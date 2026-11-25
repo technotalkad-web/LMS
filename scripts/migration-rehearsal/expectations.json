@@ -4655,7 +4655,7 @@
         {"refresh": {"views": 7}},
         {"sql": "set-0109-draft.sql"},
         {"fingerprint": {"take": "at-0107-0112"}},
-        {"apply": {"label": "0109-refused-without-0108: 0109 on a database at 0107 and 0112 only, with the draft lock open (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-0108) by its section 0: 0108's end state is missing, every other prerequisite present", "code": "P0001", "contains": "0109 refused: 0108 is not applied (context_derive_log is still present; the trigger course_attempts_context_derive is still present; journey_versions.day_ids is not not null). Nothing changed."}}}},
+        {"apply": {"label": "0109-refused-without-0108: 0109 on a database at 0107 and 0112 only, with the draft lock open (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-0108) by its section 0: 0108's end state is missing, every other prerequisite present", "code": "P0001", "contains": "0109 refused: 0108 is not applied (context_derive_log is still present; the trigger course_attempts_context_derive is still present; journey_versions.day_ids still allows null). Nothing changed."}}}},
         {"fingerprint": {"label": "0109-refused-without-0108: the refused paste changed nothing", "equals": "at-0107-0112"}},
         {"script": {"label": "the 0112 reverse (staging only), so the database holds 0107 without 0112", "file": "ops/0112-reverse.sql", "times": 1}},
         {"sql": "seed-0108.sql"},

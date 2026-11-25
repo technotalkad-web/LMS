@@ -15,10 +15,12 @@
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
 --   1. public.report_refresh_log, new: one row per refreshed view per run
---      (name, time, duration, row count, error text), no learner data. Row
---      level security on with one deny-all policy; service_role reads it;
---      no API role writes it (only the two refresh functions will, as
---      security definer, in a later slice).
+--      (name, time, duration, row count, error text), no learner data: the
+--      refresh functions (a later slice) must write only the error's main
+--      message (SQLERRM), never its detail text. Row level security on with
+--      one deny-all policy; service_role reads it; no API role writes it
+--      (only the two refresh functions will, as security definer, in a later
+--      slice).
 --   2. public.v_individual_enrollment_status, new, security_invoker: one row
 --      per (course, learner) of v_course_enrollments_expanded, with the
 --      Individual status in four words (not_started, in_progress, completed,
@@ -52,7 +54,10 @@
 --
 -- Locks (grows with each slice): slice 1 creates one table, its index and
 -- one view; creating the view takes ACCESS SHARE on the relations it reads
--- until commit, which conflicts only with an ACCESS EXCLUSIVE lock.
+-- until commit, which conflicts only with an ACCESS EXCLUSIVE lock. A second
+-- paste also takes ACCESS EXCLUSIVE briefly on report_refresh_log (row level
+-- security, the policy's drop and create) and on the view (create or replace
+-- view), both covered by the 5 s lock_timeout.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
 --
@@ -167,7 +172,7 @@ begin
   if not exists (select 1 from pg_attribute a
                   where a.attrelid = to_regclass('public.journey_versions') and a.attname = 'day_ids'
                     and a.attnotnull and not a.attisdropped) then
-    v_missing := v_missing || 'journey_versions.day_ids is not not null'::text;
+    v_missing := v_missing || 'journey_versions.day_ids still allows null'::text;
   end if;
   if cardinality(v_missing) > 0 then
     v_refused := v_refused || format('0108 is not applied (%s)', array_to_string(v_missing, '; '));
@@ -209,7 +214,7 @@ create index if not exists report_refresh_log_view_time_idx
   on public.report_refresh_log (view_name, refreshed_at desc);
 
 comment on table public.report_refresh_log is
-  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error text, null when it refreshed. No learner data. Written only by the refresh functions; service_role reads it.';
+  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error text, null when it refreshed. No learner data: the refresh functions (a later slice) must write only the error''s main message (SQLERRM), never its detail text. Written only by the refresh functions; service_role reads it.';
 
 alter table public.report_refresh_log enable row level security;
 drop policy if exists "no direct access to report_refresh_log" on public.report_refresh_log;
@@ -245,13 +250,20 @@ grant select on public.report_refresh_log to service_role;
 --                   live_attempt_count above 0, the 0099 meaning)
 --   6. not_started  otherwise: no row, or only reset rows
 -- passed keeps what completed does not say: the official result passed.
--- started_at and completed_at read as v_path_progress reads them (0107,
--- section 4g), for the Individual context: started_at is the earliest
--- started_at of the learner's Individual rows that are not revision rows and
--- not abandoned (the Individual key holds no preview); completed_at is the
--- official attempt's completed_at when status is completed or failed, else
--- null. due_at is v_course_enrollment_terms' (decision A9); overdue is a past
--- due date on an enrolment whose status is not completed.
+-- done is the Individual rule's "the official result is done" (step 52):
+-- an official attempt exists and it passed, or the course does not require
+-- a pass. It is the standing result's and does not follow status: while a
+-- granted retake is live, status reads in_progress and done keeps the
+-- standing result (ADR 0014 steps 7 and 10; the reading of v_path_progress,
+-- 0107 section 4g, build note N11), and a failed result on a course that
+-- requires no pass reads failed and is done.
+-- started_at is the earliest started_at of the learner's Individual rows
+-- that are not revision rows and not abandoned (the Individual key holds no
+-- preview). completed_at is the standing official attempt's completed_at
+-- when done, else null. due_at is v_course_enrollment_terms' (decision A9);
+-- overdue is a past due date on an enrolment that is not done.
+-- A reader that splits every enrolment once reads status; no reader takes
+-- done from status.
 create or replace view public.v_individual_enrollment_status with (security_invoker = on) as
 select
   e.course_id,
@@ -261,9 +273,9 @@ select
   coalesce(s.official_status = 'passed', false) as passed,
   s.official_score,
   sa.started_at,
-  case when st.status in ('completed', 'failed') then oa.completed_at end as completed_at,
+  case when d.done then oa.completed_at end as completed_at,
   t.due_at,
-  (t.due_at is not null and t.due_at < now() and st.status <> 'completed') as overdue
+  (t.due_at is not null and t.due_at < now() and not d.done) as overdue
 from public.v_course_enrollments_expanded e
 join public.courses c on c.id = e.course_id
 left join public.v_course_attempt_summary s
@@ -303,10 +315,14 @@ cross join lateral (
     and not ca.is_revision
 ) a
 cross join lateral (
+  select (s.official_attempt_id is not null
+          and (coalesce(s.official_status = 'passed', false) or not c.pass_required)) as done
+) d
+cross join lateral (
   select case
     when s.official_attempt_id is not null and coalesce(a.retake_live, false) then 'in_progress'
     when s.official_attempt_id is not null and s.official_status = 'failed' then 'failed'
-    when s.official_attempt_id is not null and (s.official_status = 'passed' or not c.pass_required) then 'completed'
+    when d.done then 'completed'
     when s.official_attempt_id is not null then 'in_progress'
     when coalesce(s.live_attempt_count, 0) > 0 then 'in_progress'
     else 'not_started'
@@ -316,7 +332,7 @@ cross join lateral (
 alter view public.v_individual_enrollment_status set (security_invoker = on);
 
 comment on view public.v_individual_enrollment_status is
-  'One row per (course, learner) enrolled on the course as an Individual course (ADR 0024 step 52): the status in four words (not_started, in_progress, completed, failed) from the official attempt of the Individual context, passed, the official score, started_at, completed_at, due_at and overdue.';
+  'One row per (course, learner) enrolled on the course as an Individual course (ADR 0024 step 52): the status in four words (not_started, in_progress, completed, failed) from the official attempt of the Individual context, passed, the official score, started_at, completed_at, due_at and overdue. completed_at and overdue read whether the standing official result is done, not status: a live granted retake changes neither (ADR 0014 steps 7 and 10).';
 
 revoke all on public.v_individual_enrollment_status from public, anon, authenticated, service_role;
 grant select on public.v_individual_enrollment_status to authenticated, service_role;
