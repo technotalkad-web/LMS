@@ -1,8 +1,8 @@
-# Container image for running the LMS as a plain Node server (Cloud Run).
-# See docs/CLOUD_RUN_STAGING.md. The Cloudflare deployment does not use this.
+# Container image for running the LMS as a plain Node server (any container host).
+# The Cloud Run staging trial that used it is retired (ADR 0037); the Cloudflare deployment does not use this.
 #
 # NEXT_PUBLIC_* values are inlined into the client bundles at build time, so
-# they arrive as build args (cloudbuild.yaml passes them from substitutions).
+# they arrive as build args (docker build --build-arg).
 # Secrets (service-role key, cron secret, …) are runtime env vars only and
 # must never be baked into the image.
 

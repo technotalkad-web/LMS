@@ -9,9 +9,9 @@
  *
  * Default OFF. Staging: set after 0100_alds_core.sql was confirmed there,
  * `ALDS_P4 = "on"` in the top-level [vars] of wrangler.toml (the staging
- * Worker; `vars` is not inherited by [env.production]) and on Cloud Run
- * staging only when the deploy runs with ALDS_P4=on
- * (scripts/cloud-run-deploy.sh). Production: `ALDS_P4 = "on"` in
+ * Worker; `vars` is not inherited by [env.production]) and in the two
+ * in-runner scripts (scripts/e2e-in-runner.sh, scripts/lifecycle-nightly.sh);
+ * Cloud Run staging is retired (ADR 0037). Production: `ALDS_P4 = "on"` in
  * [env.production.vars] from the v1.4.0 tag, deployed BEFORE 0100 is pasted
  * there (0103 and 0104 first, then the tag, then 0100;
  * docs/release/v1.4.0.md). That order is safe because the flag on with 0100
