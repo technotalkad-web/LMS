@@ -1499,14 +1499,14 @@ async function recipientSelfCheck() {
   console.log(`platform leg guard: the fixed alias accepted for ${legAccepted} of ${boxes.length} mailbox(es); ${legRefused} of ${legTried} other addresses refused => ${legPass ? "pass" : "FAIL"}`);
   const baseChecks = [
     ["https://my-lms.mentora.workers.dev", true],
-    ["https://my-lms-staging-123456789.asia-south1.run.app", true],
+    ["https://my-lms-staging-123456789.asia-south1.run.app", false],
     ["https://my-lms-prod.mentora.workers.dev", false],
     ["http://localhost:3100", false],
     ["https://my-lms.mentora.workers.dev:8443", false],
     ["https://example.invalid", false],
   ];
   const baseOk = baseChecks.every(([u, want]) => isStagingAppUrl(`${u}/`) === want);
-  console.log(`platform leg address test: the cron poster's isStagingAppUrl admits the two staging apps and refuses ${baseChecks.length - 2} other addresses => ${baseOk ? "pass" : "FAIL"}`);
+  console.log(`platform leg address test: the cron poster's isStagingAppUrl admits the staging Worker and refuses ${baseChecks.length - 1} other addresses => ${baseOk ? "pass" : "FAIL"}`);
   return pass && legPass && baseOk;
 }
 
