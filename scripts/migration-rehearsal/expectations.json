@@ -4207,7 +4207,7 @@
     },
     {
       "name": "0107-0112-0108-then-0109",
-      "title": "ADR 0024 phase 7, step 21, slice 1 of 0109 (0107-0112-0108-then-0109; it replaces step 63's name 0107-0108-then-0109): the 0107-then-0108 scenario with 0112 after each paste of 0107 and before each paste of 0108, staging's order (0112 twice after 0107's first paste and its assertion files, with its static rule, a refresh and assert-0112.sql; again after 0107's second paste). Then, on that database: the static rule that 0109 has no generated column and names no delete of course_attempts or preview_runs, no pg_policies and no instance_pass_required call; the fingerprint of public before 0109; 0109-refused-without-lock: a paste without the draft lock is refused by its section 0 (P0001, \"0109 refused: draft: ...\") and changes nothing; set-0109-draft.sql; 0109 pasted, its fingerprint taken, pasted again and equal; assert-0109.sql (the two objects and their privilege matrix with real 42501 refusals, the Individual status of the seed's learners and of one fixture learner per test, the role reads, one row per enrolment); refresh_report_views() with its seven entries and assert-0112.sql; 0109-then-0112-refused: 0112 is refused by 0109's real view and changes nothing; 0109-reverse-then-0109: ops/0109-reverse.sql twice, after which public equals its fingerprint from before 0109 with no exception, then 0109 again (equal to its first paste) and assert-0109.sql.",
+      "title": "ADR 0024 phase 7, step 21, slice 1 of 0109 (0107-0112-0108-then-0109; it replaces step 63's name 0107-0108-then-0109): the 0107-then-0108 scenario with 0112 after each paste of 0107 and before each paste of 0108, the order docs/MIGRATIONS.md gives (0112 directly after 0107; after 0112, every later paste of 0107 is followed by 0112, and by 0108 if 0108 was pasted; on staging 0112 was there by 2026-11-17 and 0108 was pasted on 2026-11-26) (0112 twice after 0107's first paste and its assertion files, with its static rule, a refresh and assert-0112.sql; again after 0107's second paste). Then, on that database: the static rule that 0109 has no generated column and names no delete of course_attempts or preview_runs, no pg_policies and no instance_pass_required call; the fingerprint of public before 0109; 0109-refused-without-lock: a paste without the draft lock is refused by its section 0 (P0001, \"0109 refused: draft: ...\") and changes nothing; set-0109-draft.sql; 0109 pasted, its fingerprint taken, pasted again and equal; assert-0109.sql (the two objects and their privilege matrix with real 42501 refusals, the Individual status of the seed's learners and of one fixture learner per test, the role reads, one row per enrolment); refresh_report_views() with its seven entries and assert-0112.sql; 0109-then-0112-refused: 0112 is refused by 0109's real view and changes nothing; 0109-reverse-then-0109: ops/0109-reverse.sql twice, after which public equals its fingerprint from before 0109 with no exception, then 0109 again (equal to its first paste) and assert-0109.sql.",
       "steps": [
         { "sql": "shim.sql" },
         { "sql": "shim-dashboard.sql" },
@@ -4412,7 +4412,7 @@
         { "sql": "assert-0107-parity.sql" },
         { "sql": "assert-0107-rulechange.sql" },
         {"static": {"file": "0112", "generatedStored": 0, "functionList": true, "mustNotContain": ["insert into", "update public.", "delete from", "truncate", "alter table", "create table", "create view", "create materialized view", "create index", "create trigger"]}},
-        {"apply": {"label": "0112 after 0107's first paste and before 0108 (staging's order), pasted twice", "files": ["0112"], "times": 2}},
+        {"apply": {"label": "0112 after 0107's first paste and before 0108 (docs/MIGRATIONS.md: 0112 directly after 0107, then 0108), pasted twice", "files": ["0112"], "times": 2}},
         {"refresh": {"views": 7}},
         {"sql": "assert-0112.sql"},
         { "sql": "seed-0108.sql" },
@@ -4438,7 +4438,7 @@
         {"fingerprint": {"take": "before-0109"}},
         {"apply": {"label": "0109-refused-without-lock: 0109 on a database at 0107, 0112 and 0108 without the draft lock (times 0: the refusal, then set-0109-draft.sql)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-lock) by its draft lock, every other prerequisite present", "code": "P0001", "contains": "0109 refused: draft: slice 1 of 12 of this file is not pasteable (the draft lock adr0024.rehearsal_0109 is not on). Nothing changed.", "then": "set-0109-draft.sql"}}}},
         {"fingerprint": {"label": "0109-refused-without-lock: the refused paste changed nothing", "equals": "before-0109"}},
-        {"apply": {"label": "0109 first paste (ADR 0024 step 21, slice 1; staging's order 0107, 0112, 0108)", "files": ["0109"], "times": 1}},
+        {"apply": {"label": "0109 first paste (ADR 0024 step 21, slice 1; after 0107, 0112 and 0108 in the order docs/MIGRATIONS.md gives)", "files": ["0109"], "times": 1}},
         {"fingerprint": {"take": "after-0109"}},
         {"apply": {"label": "0109 pasted again (idempotent)", "files": ["0109"], "times": 1}},
         {"fingerprint": {"label": "0109's second paste changed nothing", "equals": "after-0109"}},

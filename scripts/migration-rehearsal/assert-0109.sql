@@ -23,13 +23,14 @@
 --       no verdict and K requires no pass; S's previews are no attempt
 --   (2) one fixture learner per test, on two fixture courses (one that
 --       requires a pass, one that does not): a live granted retake after a
---       pass (the control: the same rows with no grant read completed); a
---       failed official result on a course that needs no pass, and on one
---       that needs a pass, the latter also with a live granted retake after
---       it; a passed result; a completion with no verdict on a course that
---       needs a pass, and on one that does not; an open first attempt; only
---       reset rows; no row. status, passed, started_at, completed_at and
---       overdue (a due date in the past and in the future) are asserted;
+--       pass, on each course (the control: the same rows with no grant read
+--       completed); a failed official result on a course that needs no
+--       pass, and on one that needs a pass, the latter also with a live
+--       granted retake after it; a passed result; a completion with no
+--       verdict on a course that needs a pass, and on one that does not; an
+--       open first attempt; only reset rows (due in the past); no row.
+--       status, passed, started_at, completed_at and overdue (a due date in
+--       the past and in the future) are asserted;
 --       completed_at and overdue read whether the standing official result
 --       is done, not status, so a live granted retake changes neither (ADR
 --       0014 steps 7 and 10), and a live retake's completed_at is the
@@ -351,16 +352,17 @@ $$;
 -- (2) one fixture learner per test
 -- ---------------------------------------------------------------------------
 -- Courses CN (no pass required) and CR (pass required), each with one
--- SCORM 1.2 version; learners F1 to F11, members of Org A, each assigned one
+-- SCORM 1.2 version; learners F1 to F12, members of Org A, each assigned one
 -- course by a user row. F9 is the control of test 1: F1's two rows without
 -- the grant. F10 and F11 are on CR: a failed result, and the same result
--- with a live granted retake after it.
+-- with a live granted retake after it. F12 is test 1 on CR: F1's rows on a
+-- course that needs a pass.
 do $$
 declare
   org constant uuid := '00000000-0000-0000-0000-00000000000a';
   i   int;
 begin
-  for i in 1..11 loop
+  for i in 1..12 loop
     -- a synthetic login name, not an address (profiles.email is not null)
     insert into auth.users (id, email)
     values (pg_temp.id_0109('0001090100' || lpad(i::text, 2, '0')), format('learner-f%s-0109', i));
@@ -394,11 +396,12 @@ from (values
   (4, '000109030002', '2000-01-01 00:00:00+00'),
   (5, '000109030001', null),
   (6, '000109030001', '2999-01-01 00:00:00+00'),
-  (7, '000109030001', null),
+  (7, '000109030001', '2000-01-01 00:00:00+00'),
   (8, '000109030001', '2000-01-01 00:00:00+00'),
   (9, '000109030001', null),
   (10, '000109030002', '2000-01-01 00:00:00+00'),
-  (11, '000109030002', '2000-01-01 00:00:00+00')
+  (11, '000109030002', '2000-01-01 00:00:00+00'),
+  (12, '000109030002', '2000-01-01 00:00:00+00')
 ) as t(f, course, due);
 
 -- attempts, each naming its context: (n, learner, version, status,
@@ -435,7 +438,10 @@ from (values
   (12, 10, '000109032002', 'failed',     'completed',   'failed',  0.2,          300),
   -- F11, CR: the same failed result, then the retake a grant names, open
   (13, 11, '000109032002', 'failed',     'completed',   'failed',  0.2,          300),
-  (14, 11, '000109032002', 'in_progress', 'in_progress', 'unknown', null,        60)
+  (14, 11, '000109032002', 'in_progress', 'in_progress', 'unknown', null,        60),
+  -- F12, CR: a pass, then the retake a grant names, open
+  (15, 12, '000109032002', 'passed',     'completed',   'passed',  0.9,          300),
+  (16, 12, '000109032002', 'in_progress', 'in_progress', 'unknown', null,        60)
 ) as t(n, f, ver, st, comp, succ, score, ago);
 
 insert into public.attempt_requests (id, organization_id, course_id, user_id, status, decided_at, used_at, used_attempt_id)
@@ -444,7 +450,10 @@ values (pg_temp.id_0109('000109060001'), '00000000-0000-0000-0000-00000000000a',
         pg_temp.id_0109('000109050002')),
        (pg_temp.id_0109('000109060002'), '00000000-0000-0000-0000-00000000000a', pg_temp.id_0109('000109030002'),
         pg_temp.id_0109('000109010011'), 'approved', now() - interval '2 hours', now() - interval '1 hour',
-        pg_temp.id_0109('000109050014'));
+        pg_temp.id_0109('000109050014')),
+       (pg_temp.id_0109('000109060003'), '00000000-0000-0000-0000-00000000000a', pg_temp.id_0109('000109030002'),
+        pg_temp.id_0109('000109010012'), 'approved', now() - interval '2 hours', now() - interval '1 hour',
+        pg_temp.id_0109('000109050016'));
 
 do $$
 declare
@@ -468,8 +477,8 @@ begin
        'completed passed=false score=- started=true completed=true due=- overdue=false'),
       ('test 5, F6: an open first attempt, due in the future', cn, 6,
        'in_progress passed=false score=- started=true completed=false due=2999-01-01 overdue=false'),
-      ('test 6, F7: only reset rows', cn, 7,
-       'not_started passed=false score=- started=false completed=false due=- overdue=false'),
+      ('test 6, F7: only reset rows, due in the past', cn, 7,
+       'not_started passed=false score=- started=false completed=false due=2000-01-01 overdue=true'),
       ('test 6, F8: no row, due in the past', cn, 8,
        'not_started passed=false score=- started=false completed=false due=2000-01-01 overdue=true'),
       ('control of test 1, F9: the same rows as F1 and no grant', cn, 9,
@@ -477,7 +486,9 @@ begin
       ('test 2, F10: a failed result on a course that needs a pass, due in the past', cr, 10,
        'failed passed=false score=0.2 started=true completed=false due=2000-01-01 overdue=true'),
       ('test 1, F11: a live granted retake after a failed result on a course that needs a pass, due in the past', cr, 11,
-       'in_progress passed=false score=0.2 started=true completed=false due=2000-01-01 overdue=true')
+       'in_progress passed=false score=0.2 started=true completed=false due=2000-01-01 overdue=true'),
+      ('test 1, F12: a live granted retake after a pass on a course that needs a pass, due in the past', cr, 12,
+       'in_progress passed=true score=0.9 started=true completed=true due=2000-01-01 overdue=false')
     ) as t(what, course, f, want)
   loop
     got := pg_temp.row_0109(r.course, pg_temp.id_0109('0001090100' || lpad(r.f::text, 2, '0')));
@@ -492,6 +503,11 @@ begin
        where course_id = cn and user_id = pg_temp.id_0109('000109010001'))
      is distinct from (select completed_at from public.course_attempts where id = pg_temp.id_0109('000109050001')) then
     bad := bad || 'F1: completed_at is not the standing official attempt''s'::text;
+  end if;
+  if (select completed_at from public.v_individual_enrollment_status
+       where course_id = cr and user_id = pg_temp.id_0109('000109010012'))
+     is distinct from (select completed_at from public.course_attempts where id = pg_temp.id_0109('000109050015')) then
+    bad := bad || 'F12: completed_at is not the standing official attempt''s'::text;
   end if;
 
   if cardinality(bad) > 0 then
@@ -572,8 +588,8 @@ begin
     bad := bad || 'F3 reads no own row'::text;
   end if;
   if (select count(distinct user_id) from public.v_individual_enrollment_status
-       where organization_id = '00000000-0000-0000-0000-00000000000a') < 12 then
-    bad := bad || 'Org A has fewer than 12 learners in the view as postgres'::text;
+       where organization_id = '00000000-0000-0000-0000-00000000000a') < 13 then
+    bad := bad || 'Org A has fewer than 13 learners in the view as postgres'::text;
   end if;
   if cardinality(bad) > 0 then
     raise exception 'assert-0109: (3) %', array_to_string(bad, '; ');
@@ -612,7 +628,7 @@ begin
   end if;
   select count(*), count(distinct (course_id, user_id)) into n_view, n_pair from public.v_individual_enrollment_status;
   select count(*) into n_enr from public.v_course_enrollments_expanded;
-  if n_view <> n_enr or n_pair <> n_view or n_view < 16 then
+  if n_view <> n_enr or n_pair <> n_view or n_view < 17 then
     bad := bad || format('the view has %s rows over %s (course, learner) pairs; v_course_enrollments_expanded has %s',
                          n_view, n_pair, n_enr);
   end if;
