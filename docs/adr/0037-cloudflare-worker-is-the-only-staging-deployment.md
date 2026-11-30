@@ -506,6 +506,13 @@ One line per read-only check of "Decisions requested from the owner". (e) and F5
 
 The `reminders` and `journey-nudges` lines stay as they print today, plus the wall time. A new unit test pins the address rows and the printed output, so the `unit` job checks the address rule without staging settings. The readings need the staging Worker's cron secret in the executor's environment as `STAGING_CRON_SECRET`. No workflow secret holds it, so without it the readings are not made and the lead asks the owner. A reading in which the drain had nothing to do is short. It is recorded as made, and S6's long-request question then stays unread; no backlog is made to force it.
 
+**Reading of request 5, 2026-12-01.** Not made: 0 of 2 requests went to the Workers staging.
+- `gamification-refresh --once`: not sent. No status, no wall time, no outcome, no 1102 reading.
+- `refresh-report-views --once`: not sent. No status, no wall time, no outcome, no 1102 reading.
+- Why: `STAGING_CRON_SECRET` was not in the executor's environment (nor `STAGING_BASE_URL`), by a name-only check at 2026-11-30 20:40 UTC that read no file. No secret was set, rotated or typed on a command line. The secret gate failed first, so the budget and time checks were not reached.
+- For ADR 0024 S6 (`0024:2429`): the wall-time risk is unchanged. How the free-plan Worker treats a request of about 25 s or 45 s is still not verified, and `maxCalls` is not lowered, since no request was seen cut.
+- As things stand, the first reading will come from production's scheduled runs of the two routes (`cron.yml:24`, `:28`) once the drain runs there; a run's log gives the HTTP status and the step's duration, not a 1102 flag (`cron.yml:79-85`). Request 5's answer is unchanged, and the secret stays the lead's ask to the owner under the note on F2's detail.
+
 ## References
 
 - ADR 0001 (records are not rewritten). The accepted records of section 2.
