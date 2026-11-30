@@ -45,7 +45,7 @@
  * Settings: the lifecycle suite's (NEXT_PUBLIC_SUPABASE_URL and the two
  * keys, E2E_BASE_URL), and the app's cron secret as spec 78 reads it
  * (LIFECYCLE_CRON_SECRET, which scripts/lifecycle-nightly.sh sets for the app
- * it starts; ADR 0037: an in-runner or local build only). The
+ * it starts; ADR 0037: run it on an in-runner or local build). The
  * mail cases read the bot inbox settings (./inbox.ts).
  *
  * Nothing printed holds an address, a link, a token or a code.
