@@ -20,9 +20,9 @@
  * The spec never skips: a target without 0100, with ALDS_P4 off, whose gate skipped
  * (a failed listing, read or run-row insert) or with a build older than this
  * checkout's rules bundle fails with a message that says which.
- * It targets Cloud Run staging or an in-runner build (scripts/lifecycle-nightly.sh),
- * never the Workers staging, whose free plan cannot finish a Guardian run (ADR 0022
- * item 20): the seed refuses a *.workers.dev host before anything is written.
+ * It targets an in-runner build (scripts/lifecycle-nightly.sh; ADR 0037), never the
+ * Workers staging, whose free plan cannot finish a Guardian run (ADR 0022 item 20):
+ * the seed refuses a *.workers.dev host before anything is written.
  * STAGING only (the lifecycle global setup refuses other projects); its
  * organisation is lifecycle-* test data. Nothing here is graded or assigned.
  */
@@ -91,7 +91,7 @@ const NO_RUN_ROW =
 
 const EXPECTED_GATE =
   "uncertified with engine_not_allowlisted expected; U5:rules_bundle_unknown means the deployed build does not carry rules bundle " +
-  `${LATEST.n} (redeploy Cloud Run at main >= 8a440ef); no run row and tier unverified means ${NO_RUN_ROW}`;
+  `${LATEST.n} (run it on an in-runner build of a checkout at or after main 8a440ef); no run row and tier unverified means ${NO_RUN_ROW}`;
 
 /** 0100 on the target: real selects of its columns and its table (the filter on a nil id reads no organisation's row). */
 async function requires0100(): Promise<void> {
@@ -170,10 +170,10 @@ async function gateDiagnosis(versionId: string): Promise<string> {
       : `no run row while the tier reads ${v.analytics_tier}. ${EXPECTED_GATE}`;
   }
   if (last.reason_code === "U5:rules_bundle_unknown") {
-    return `U5:rules_bundle_unknown: the deployed build does not carry rules bundle ${LATEST.n}; redeploy Cloud Run at main >= 8a440ef`;
+    return `U5:rules_bundle_unknown: the deployed build does not carry rules bundle ${LATEST.n}; run it on an in-runner build of a checkout at or after main 8a440ef`;
   }
   if (last.status === "pending" || !last.finished_at || v.analytics_tier === "pending") {
-    return "the run never finished (pending, check_running): spec 66 targets Cloud Run or an in-runner build, never the Workers staging (ADR 0022 item 20)";
+    return "the run never finished (pending, check_running): spec 66 targets an in-runner build, never the Workers staging (ADR 0022 item 20; ADR 0037)";
   }
   if (last.reason_code === "check_error") return `check_error on the target: ${last.reason ?? ""}`;
   if (/^U[123]:/.test(last.reason_code ?? "")) return `kivo2-stub.ts and base.json disagree: ${last.reason ?? ""}`;
@@ -308,7 +308,7 @@ test.describe.serial("ADR 0022 G item 18: the Package Guardian's write path with
   test("seed: 0100 on the target, the stub's contract, then an organisation with a super owner (API key) and an admin", async ({ browser, baseURL }) => {
     expect(
       new URL(baseURL!).hostname.endsWith(".workers.dev"),
-      "ADR 0022 item 20: spec 66 targets Cloud Run staging or an in-runner build, never a Workers host (its free plan cannot finish a Guardian run)"
+      "ADR 0022 item 20, ADR 0037: spec 66 targets an in-runner build, never a Workers host (its free plan cannot finish a Guardian run)"
     ).toBe(false);
     await requires0100();
 

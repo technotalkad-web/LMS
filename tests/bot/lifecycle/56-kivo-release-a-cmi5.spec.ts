@@ -14,10 +14,11 @@
  *   Wire log: <KIVO_REALRUN_OUT>/wire.json, every /api/xapi/ request of every launch (method, path, stateId,
  *   registration, status, statement summaries, State document summaries; never a URL with its tokens).
  *   ENGINE_VERSION is read from the frame on every launch (evidence.json "launches").
- *   KIVO_CLOUD_RUN_CRON_SECRET  the Cloud Run staging deployment's CRON_SECRET, required by the sweep POSTs of ADR 0015
- *                          step 9 (the §3.4 case, CR (iii)). The runner sets it under this name: the lifecycle config
- *                          loads the env files with override: true, so a shell CRON_SECRET would be replaced by theirs,
- *                          which differs from Cloud Run's. Never logged.
+ *   LIFECYCLE_CRON_SECRET  the cron secret of the app under test, required by the sweep POSTs of ADR 0015 step 9
+ *                          (the §3.4 case, CR (iii)). scripts/lifecycle-nightly.sh sets it, a fresh value per run, for
+ *                          the app it builds and starts (ADR 0037: run this spec with LIFECYCLE_SPECS=56 on an
+ *                          in-runner or local build). It is not CRON_SECRET: the lifecycle config loads the env files
+ *                          with override: true, so a CRON_SECRET of theirs would replace the run's. Never logged.
  *   § numbers and ids such as S-1, S-16r2 and S-30 in the comments below cite KIVO's plans, also outside this
  *   repository.
  *
@@ -2150,16 +2151,16 @@ async function officialPass(browser: Browser, baseURL: string, last: string, run
 }
 
 // =================================================================== ADR 0015 helpers (the sweep POST, the latch, crafted statements)
-// ADR 0015 step 9. Staging has no scheduled crons, so the specs POST the sweep by hand, on Cloud Run only: the Workers
+// ADR 0015 step 9. Staging has no scheduled crons, so the specs POST the sweep by hand, on an in-runner or local build only (ADR 0037): the Workers
 // staging's free plan could cut a run between a latch and its message, so a Workers host is refused. A lifecycle
 // organisation has no webhook URL, so the assertions are the latch and the ids in `webhook_sweep`; the route test proves
 // the payloads. The secret and the launch tokens never reach a log or the evidence: these calls use plain fetch, as
 // spec 46 does, because a Playwright request that fails in transport carries its call log, every request header with
 // it, into the error and the reports.
-const SWEEP_SECRET = process.env.KIVO_CLOUD_RUN_CRON_SECRET || "";
+const SWEEP_SECRET = process.env.LIFECYCLE_CRON_SECRET || "";
 function assertSweepTarget(baseURL: string) {
-  expect(new URL(baseURL).hostname.endsWith(".workers.dev"), "ADR 0015: the sweep is POSTed on Cloud Run staging, never on a Workers host").toBe(false);
-  expect(!!SWEEP_SECRET, "set KIVO_CLOUD_RUN_CRON_SECRET (the Cloud Run deployment's CRON_SECRET)").toBe(true);
+  expect(new URL(baseURL).hostname.endsWith(".workers.dev"), "ADR 0015: the sweep is POSTed on an in-runner or local build (ADR 0037), never on a Workers host").toBe(false);
+  expect(!!SWEEP_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts)").toBe(true);
 }
 async function postSweep(baseURL: string) {
   assertSweepTarget(baseURL);

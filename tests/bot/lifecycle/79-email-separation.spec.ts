@@ -45,7 +45,7 @@
  * Settings: the lifecycle suite's (NEXT_PUBLIC_SUPABASE_URL and the two
  * keys, E2E_BASE_URL), and the app's cron secret as spec 78 reads it
  * (LIFECYCLE_CRON_SECRET, which scripts/lifecycle-nightly.sh sets for the app
- * it starts, or KIVO_CLOUD_RUN_CRON_SECRET for a hand run on Cloud Run). The
+ * it starts; ADR 0037: an in-runner or local build only). The
  * mail cases read the bot inbox settings (./inbox.ts).
  *
  * Nothing printed holds an address, a link, a token or a code.
@@ -61,7 +61,7 @@ import { aliasFor, configureOrgSmtp } from "./inbox";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || process.env.KIVO_CLOUD_RUN_CRON_SECRET || "";
+const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || "";
 const MAIL_READY = !!(process.env.BOT_MAIL_ADDRESS && process.env.BOT_SMTP_USER && process.env.BOT_SMTP_PASS);
 const MAIL_SKIP = "the bot inbox is not configured (BOT_MAIL_ADDRESS, BOT_SMTP_USER, BOT_SMTP_PASS)";
 
@@ -446,7 +446,7 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
   });
 
   test("staging holds 0114 and 0117, takes no fallback, and leaves the account lookup room", async () => {
-    expect(CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts) or KIVO_CLOUD_RUN_CRON_SECRET (Cloud Run)").not.toBe("");
+    expect(CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts)").not.toBe("");
 
     // The public routes' lookup reads one page of accounts (ADR 0027 slice 2 changes that).
     const { data: page1, error: listError } = await db().auth.admin.listUsers({ page: 1, perPage: LOOKUP_PAGE });

@@ -63,8 +63,8 @@
  *
  * WHEN: by hand on staging, after 0112's paste (S3), against an app that
  * carries the drain: the app scripts/lifecycle-nightly.sh builds from the
- * branch (LIFECYCLE_SPECS=78; no deploy needed), or Cloud Run after the
- * owner's deploy. Never while another lifecycle run is in progress. It is in
+ * branch (LIFECYCLE_SPECS=78; no deploy needed; ADR 0037: never a deployed
+ * staging site). Never while another lifecycle run is in progress. It is in
  * neither DEFAULT_SPECS nor PRODUCT_SPECS: by step 64 and the note's S6 it
  * joins PRODUCT_SPECS after one green hand run (with a check beside those of
  * specs 68 and 69 in tests/unit/lifecycle-nightly-lists.test.ts), and BATCH_1
@@ -75,9 +75,7 @@
  * Env (part B; a missing secret fails the spec, it is never a skip):
  *   LIFECYCLE_CRON_SECRET       set by scripts/lifecycle-nightly.sh for the
  *                               app it starts (a fresh random value per run)
- *   KIVO_CLOUD_RUN_CRON_SECRET  a hand run on Cloud Run: that deployment's
- *                               CRON_SECRET, as spec 56 reads it
- * Neither is CRON_SECRET: the lifecycle config loads the env files with
+ * It is not CRON_SECRET: the lifecycle config loads the env files with
  * override: true, so a CRON_SECRET of theirs would replace the shell's. The
  * routes are POSTed with plain fetch (as spec 56 does), never on a Workers
  * host, and the secret never reaches a log or an annotation.
@@ -98,7 +96,7 @@ const BATCH_ROUTE = 30;
  * 1 more, at most 9 in all, and BATCH_1 can grow to 600 rows within the cap.
  */
 const LEARNERS = 30;
-const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || process.env.KIVO_CLOUD_RUN_CRON_SECRET || "";
+const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || "";
 
 type Entry = { view?: string; ms?: number; rows?: number | null; error?: string | null; sweep?: Record<string, unknown> | null };
 type Drain = { calls: number; candidates: number; handled: number; failed: number; stalled: number; stopped: string; ms: number };
@@ -239,8 +237,8 @@ test.describe.serial("ADR 0024 step 16 (note of 2026-11-16): the completion swee
 
   test("B: the two cron routes drain first, in calls of their own, then refresh", async ({ baseURL }) => {
     test.setTimeout(600_000);
-    expect(new URL(baseURL!).hostname.endsWith(".workers.dev"), "the routes are POSTed on the app under test or Cloud Run, never on a Workers host").toBe(false);
-    expect(!!CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts) or KIVO_CLOUD_RUN_CRON_SECRET (Cloud Run)").toBe(true);
+    expect(new URL(baseURL!).hostname.endsWith(".workers.dev"), "the routes are POSTed on the app under test (an in-runner build, ADR 0037), never on a Workers host").toBe(false);
+    expect(!!CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts)").toBe(true);
     const post = async (route: string) => {
       const t0 = Date.now();
       const res = await fetch(new URL(`/api/cron/${route}`, baseURL), {
