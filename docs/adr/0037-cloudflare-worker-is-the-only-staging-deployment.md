@@ -1,6 +1,6 @@
 # 0037. The Workers staging is the only deployed test environment; Cloud Run staging is retired
 
-Status: Proposed (2026-11-27). Decision 1 restates the owner's direction of 2026-11-27, which is in force from that date whatever the answers below. The rest of this record is the architect's plan for carrying it out, and it waits for the owner's answers under "Decisions requested from the owner". Documentation only: no migration, table, view, function, policy, grant, role, permission or API change.
+Status: Accepted (owner, 2026-12-01; the answers are under "Owner answers", the owner's read-only checks under "Owner checks, 2026-12-01", and the acceptance note follows them). Proposed 2026-11-27. Decision 1 restates the owner's direction of 2026-11-27, which is in force from that date. Documentation only: no migration, table, view, function, policy, grant, role, permission or API change.
 Date: 2026-11-27
 Deciders: owner
 Architect: Opus 5.5, standing in for Fable 5.2, which is at its usage limit until 2026-12-01
@@ -477,11 +477,34 @@ Owner checks, read-only, each recorded as a dated note:
 
 One line per question. Nothing is built for a question before its line is filled.
 
-- 1, accept this record (yes or no):
-- 2, the budget figures (yes, or other figures):
-- 3, shut down the trial project (yes or no):
-- 4, the redirect addresses (remove when convenient, or leave):
-- 5, the long-request reading (a staging hand POST, or production's runs):
+- 1, accept this record (yes or no): yes (the owner, 2026-12-01).
+- 2, the budget figures (yes, or other figures): yes, as proposed in section 5, rule 5 (the owner, 2026-12-01).
+- 3, shut down the trial project (yes or no): yes, later. The owner shuts it down after checking that nothing else is in it (the owner, 2026-12-01). Until then risks 5 and 6 of this record stand.
+- 4, the redirect addresses (remove when convenient, or leave): asked 2026-12-01, no answer yet.
+- 5, the long-request reading (a staging hand POST, or production's runs): a staging hand POST: one POST of each of the two refresh routes on the Workers staging, with `--once` (the owner, 2026-12-01).
+
+### Owner checks, 2026-12-01
+
+One line per read-only check of "Decisions requested from the owner". (e) and F5 stay open.
+
+- (a) Confirmed. `nightly-e2e` ran green on 2026-11-30, a scheduled run after the stop, so the secret `STAGING_NEXT_PUBLIC_SITE_URL` holds the Workers staging address.
+- (b) Confirmed. The owner ran the select on staging on 2026-12-01. Exactly two jobs, both SQL, with no `net.` call: `refresh-report-views`, schedule `30 3 * * *`, command `select public.refresh_report_views()`; and `completion-sweep`, schedule `*/15 * * * *`, command `select public.sweep_completion_side_effects_timed(200, 5000)`, identical to `supabase/migrations/0112_sweep_time_box.sql:153`.
+- (c) Confirmed. The outside uptime monitor service has exactly two monitors, both on production: the sign-in page and the platform owner gate. None watches a Cloud Run address.
+- (d) Where the figure is: the Cloudflare dashboard shows the account's daily requests under Workers & Pages, Overview / Metrics. The day rolls over at 00:00 UTC (05:30 IST). Open: the `nightly-e2e` figure of F5 is still to be read.
+- (e) Partly done by the lead on 2026-11-27: no Cloud Run address or old cron secret name in the local environment file used for hand runs, no scheduled task on the developer machine, and no scheduled cloud agent. Open: the scheduler or build triggers inside the stopped trial project, until the owner's shutdown of request 3.
+
+**Note 2026-12-01 (the acceptance).** With the answers above this record is Accepted. The rules it left waiting for the owner hold from 2026-12-01: the (R) target of section 1, the remaps of section 2 and the three changes of section 2a, the rule and figures of section 5, and follow-ups F1 to F6. Where this record or a correction of section 6 says "proposed" or "awaiting the owner", read "accepted 2026-12-01". The earlier text is not rewritten, and the corrections in `docs/ARCHITECTURE.md` carry a dated note saying so. Still open: request 4, the trial project's shutdown (request 3), owner check (e)'s last item, F5, and the two readings of request 5, which are recorded here as a dated note when made. F4 is done with this note: one pointer line, dated 2026-12-01, under each accepted record of section 2 (ADR 0005, 0006, 0007, 0009, 0013, 0014, 0015, 0017, 0018, 0019, 0020, 0021, 0022, 0024, 0033 and 0034), placed where each record keeps its dated notes. The acceptance was recorded by Opus 5.5, standing in for Fable 5.2 until Fable's usage limit resets on 2026-12-01 at 19:30 IST.
+
+**Note 2026-12-01 (a minor decision, the architect's: one pull request).** F1, F2 and F3 ship in one pull request together with this acceptance. Its commits run in this order: the acceptance (with F4), then F1, F2 and F3. This replaces "Each is its own small pull request" under "Steps for the executor" and the cost line of decision request 1. Why: the owner merges each pull request, the three follow-ups touch separate files, and the pull request still has one independent review. F5 and F6 stay as written.
+
+**Note 2026-12-01 (F2's detail, for the readings of request 5; the architect's, a minor decision).** As step F2 was written, `scripts/staging-cron-post.mjs` prints only the answer's top-level numbers and booleans and times nothing. For the two refresh routes that is `ok` and `total_ms`, and `total_ms` is the refresh's own time, taken after the drain. So F2 also does the following:
+- it times every call, around the request and the reading of its answer, and prints that wall time;
+- for the two refresh routes only, it also prints the answer's top-level key names, the drain's counts and its `stopped` word, the length of each held-webhook list (never the ids in them), and how many refresh entries there are and how many carry an error;
+- for the two refresh routes only, it prints nothing but whether the text holds `1102` when an answer is not JSON;
+- for the two refresh routes only, it gives the call a 150-second limit; reaching it ends the run as a recorded outcome, never a retry;
+- it refuses the two refresh routes without `--once`.
+
+The `reminders` and `journey-nudges` lines stay as they print today, plus the wall time. A new unit test pins the address rows and the printed output, so the `unit` job checks the address rule without staging settings. The readings need the staging Worker's cron secret in the executor's environment as `STAGING_CRON_SECRET`. No workflow secret holds it, so without it the readings are not made and the lead asks the owner. A reading in which the drain had nothing to do is short. It is recorded as made, and S6's long-request question then stays unread; no backlog is made to force it.
 
 ## References
 

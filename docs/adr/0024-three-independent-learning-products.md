@@ -2473,3 +2473,5 @@ The round 3 days per phase, before any addition (the Days column of step 72's ta
   5. C5, the staging validation: row R19; step 73, "Staging validation"; step 72 (release dependency 4; the gates of phases 6, 9a, P and 9b).
 
   ADR 0033 changes nothing else in this record (its section 7). It adds pilot conditions on top of step 74a's gate (its section 6). This record applies again as written when release 2 is on production.
+
+- Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.
