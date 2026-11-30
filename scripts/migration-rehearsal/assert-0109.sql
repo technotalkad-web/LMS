@@ -43,7 +43,19 @@
 --       is never null, and no row that reads completed or has a
 --       completed_at is overdue; the view has exactly one row per row of
 --       v_course_enrollments_expanded
--- The fixture rows have ids whose last group starts 000109. Every new
+--   (5) the parity pair individual (ADR 0024 steps 52 and 62): the cases of
+--       fixtures/parity-individual.cases.json, which the scenario's cases
+--       step loads into pg_temp.parity_cases, run against the view. The
+--       world is inserted once and each case in a subtransaction undone
+--       after it. The fields compared are status, done, passed, the official
+--       score, started_at, completed_at, due_at and overdue. The view has no
+--       done column (step 21 fixes its ten columns), and every case is due
+--       in the past, so done is read as not overdue and checked against
+--       completed_at. A control case with done and status flipped must
+--       report exactly those two fields. 25 cases (pinned), and nothing left
+--       behind.
+-- The fixture rows have ids whose last group starts 000109; (5)'s rows are
+-- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
 -- ends in ROLLBACK. Every check raises 'assert-0109: (n) ...' on failure;
 -- the runner then reports the file as failed and stops the scenario.
@@ -640,6 +652,293 @@ begin
   if cardinality(bad) > 0 then
     raise exception 'assert-0109: (4) %', array_to_string(bad, '; ');
   end if;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
+-- (5) parity: the Individual status against its TypeScript twin
+-- ---------------------------------------------------------------------------
+-- The cases of fixtures/parity-individual.cases.json (ADR 0024 steps 52 and
+-- 62), loaded by the scenario's cases step, run against the view: the world
+-- once, each case in a subtransaction undone after it. Every case is due in
+-- the past, so done is read as not overdue and checked against completed_at.
+-- The scaffold is assert-0107-parity.sql's, cut to the tables this pair uses;
+-- p109_diff is its par_diff renamed, and tests/unit/context-parity.test.ts
+-- compares the two bodies.
+
+-- The insert order: parents first (a grant after the attempt it names).
+create function pg_temp.p109_tables() returns text[] language sql immutable as $$
+  select array['organizations', 'users', 'courses', 'course_versions', 'learning_paths', 'course_assignments',
+               'course_attempts', 'attempt_requests']
+$$;
+
+-- The NOT NULL columns a case does not care about; the row overrides each.
+create function pg_temp.p109_defaults(p_table text, r jsonb) returns jsonb language sql immutable as $$
+  select (case p_table
+    when 'organizations' then jsonb_build_object('name', 'parity', 'slug', 'parity-' || (r ->> 'id'))
+    when 'courses' then jsonb_build_object('title', 'parity', 'slug', 'parity-' || (r ->> 'id'))
+    when 'course_versions' then jsonb_build_object(
+      'version_number', 1, 'manifest_type', 'scorm12', 'launch_url', 'index.html',
+      'storage_prefix', 'parity/' || (r ->> 'id') || '/', 'manifest_data', '{}'::jsonb,
+      'package_id', md5((r ->> 'id') || 'pkg')::uuid)
+    when 'learning_paths' then jsonb_build_object('name', 'parity', 'slug', 'parity-' || (r ->> 'id'))
+    else '{}'::jsonb
+  end) || r
+$$;
+
+-- One row into one table, through jsonb_populate_record: the insert names
+-- exactly the row's keys and the defaults', never a generated column; then
+-- each generated column the row names is compared with the stored value.
+-- users is the scaffold's own: an auth.users row (a synthetic login name, not
+-- an address, as section (2) writes) and, with organization_id, an
+-- organization_members row.
+create function pg_temp.p109_put(p_table text, r jsonb) returns void language plpgsql as $$
+declare
+  v_row  jsonb;
+  v_gen  text[];
+  v_cols text[];
+  v_bad  text[];
+  v_list text;
+  g      text;
+  v_got  text;
+begin
+  if p_table = 'users' then
+    insert into auth.users (id, email)
+    values ((r ->> 'id')::uuid, 'parity-' || right(r ->> 'id', 12) || '-0109');
+    if r ? 'organization_id' then
+      insert into public.organization_members (organization_id, user_id, role, status)
+      values ((r ->> 'organization_id')::uuid, (r ->> 'id')::uuid,
+              coalesce(r ->> 'role', 'user')::public.org_role, coalesce(r ->> 'status', 'active'));
+    end if;
+    return;
+  end if;
+  if p_table = 'course_versions' then
+    insert into public.course_packages (id, course_id)
+    values (md5((r ->> 'id') || 'pkg')::uuid, (r ->> 'course_id')::uuid)
+    on conflict (id) do nothing;
+  end if;
+  v_row := pg_temp.p109_defaults(p_table, r);
+  select coalesce(array_agg(a.attname::text), '{}') into v_gen
+    from pg_attribute a
+   where a.attrelid = ('public.' || p_table)::regclass and a.attnum > 0 and not a.attisdropped
+     and a.attgenerated <> '';
+  select coalesce(array_agg(k order by k), '{}') into v_cols
+    from jsonb_object_keys(v_row) as k
+   where not (k = any(v_gen));
+  select coalesce(array_agg(k), '{}') into v_bad
+    from unnest(v_cols) as k
+   where not exists (select 1 from pg_attribute a
+                      where a.attrelid = ('public.' || p_table)::regclass and a.attname = k
+                        and a.attnum > 0 and not a.attisdropped);
+  if cardinality(v_bad) > 0 then
+    raise exception 'assert-0109: (5) % has no column %', p_table, array_to_string(v_bad, ', ');
+  end if;
+  select string_agg(format('%I', k), ', ') into v_list from unnest(v_cols) as k;
+  execute format('insert into public.%I (%s) select %s from jsonb_populate_record(null::public.%I, $1)',
+                 p_table, v_list, v_list, p_table)
+    using v_row;
+  foreach g in array v_gen loop
+    if r ? g then
+      execute format('select %I::text from public.%I where id = $1', g, p_table) into v_got using (r ->> 'id')::uuid;
+      if v_got is distinct from (r ->> g) then
+        raise exception 'assert-0109: (5) %.% of % is generated as % (the fixture says %)',
+          p_table, g, r ->> 'id', coalesce(v_got, 'null'), coalesce(r ->> g, 'null');
+      end if;
+    end if;
+  end loop;
+end
+$$;
+
+-- Every table of a world or of a case's given, in the scaffold's order.
+create function pg_temp.p109_load(p_tables jsonb) returns void language plpgsql as $$
+declare
+  t text;
+  r jsonb;
+  v_unknown text;
+begin
+  if p_tables is null or p_tables = '{}'::jsonb then
+    return;
+  end if;
+  select string_agg(k, ', ') into v_unknown
+    from jsonb_object_keys(p_tables) as k
+   where not (k = any(pg_temp.p109_tables()));
+  if v_unknown is not null then
+    raise exception 'assert-0109: (5) the scaffold has no table %', v_unknown;
+  end if;
+  foreach t in array pg_temp.p109_tables() loop
+    for r in select x from jsonb_array_elements(coalesce(p_tables -> t, '[]'::jsonb)) as x loop
+      perform pg_temp.p109_put(t, r);
+    end loop;
+  end loop;
+end
+$$;
+
+-- The comparator, assert-0107-parity.sql's par_diff renamed: objects key by
+-- key (a key on one side only is a mismatch), arrays in order, numbers at 4
+-- decimals, an ISO time against an ISO time as timestamptz, anything else as
+-- jsonb.
+create function pg_temp.p109_diff(p text, want jsonb, got jsonb) returns setof text language plpgsql as $$
+declare
+  k  text;
+  i  int;
+  tw text := jsonb_typeof(want);
+  tg text := jsonb_typeof(got);
+  c_time constant text := '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}';
+begin
+  if tw = 'object' and tg = 'object' then
+    for k in select x from jsonb_object_keys(want) as x union select x from jsonb_object_keys(got) as x order by 1 loop
+      if not want ? k then
+        return next format('%s.%s: not in expect (got %s)', p, k, got -> k);
+      elsif not got ? k then
+        return next format('%s.%s: expected %s, not produced', p, k, want -> k);
+      else
+        return query select * from pg_temp.p109_diff(p || '.' || k, want -> k, got -> k);
+      end if;
+    end loop;
+  elsif tw = 'array' and tg = 'array' then
+    if jsonb_array_length(want) <> jsonb_array_length(got) then
+      return next format('%s: expected %s, got %s', p, want, got);
+    else
+      for i in 0 .. jsonb_array_length(want) - 1 loop
+        return query select * from pg_temp.p109_diff(p || '[' || i || ']', want -> i, got -> i);
+      end loop;
+    end if;
+  elsif tw = 'number' and tg = 'number' then
+    if round((want #>> '{}')::numeric, 4) <> round((got #>> '{}')::numeric, 4) then
+      return next format('%s: expected %s, got %s', p, want, got);
+    end if;
+  elsif tw = 'string' and tg = 'string' and (want #>> '{}') ~ c_time and (got #>> '{}') ~ c_time then
+    if (want #>> '{}')::timestamptz <> (got #>> '{}')::timestamptz then
+      return next format('%s: expected %s, got %s', p, want, got);
+    end if;
+  elsif want is distinct from got then
+    return next format('%s: expected %s, got %s', p, coalesce(want::text, 'absent'), coalesce(got::text, 'absent'));
+  end if;
+end
+$$;
+
+-- The SQL answer of one case: the view's row for the call's (course,
+-- learner), with done read as not overdue (every case is due in the past),
+-- then three checks of the row itself: the due date is in the past,
+-- completed_at agrees with done, and organization_id is the course's.
+create function pg_temp.p109_read(c jsonb) returns setof text language plpgsql as $$
+declare
+  v_user   uuid := (c #>> '{call,user_id}')::uuid;
+  v_course uuid := (c #>> '{call,course_id}')::uuid;
+  v        record;
+  n        int;
+begin
+  select count(*) into n from public.v_individual_enrollment_status x
+   where x.course_id = v_course and x.user_id = v_user;
+  if n <> 1 then
+    return next format('the view has %s rows for the enrolment (expected 1)', n);
+    return;
+  end if;
+  select * into v from public.v_individual_enrollment_status x
+   where x.course_id = v_course and x.user_id = v_user;
+  return query select * from pg_temp.p109_diff('expect', c -> 'expect', jsonb_build_object(
+    'status', v.status, 'done', not v.overdue, 'passed', v.passed, 'official_score', v.official_score,
+    'started_at', v.started_at, 'completed_at', v.completed_at, 'due_at', v.due_at, 'overdue', v.overdue));
+  if v.due_at is null or v.due_at >= now() then
+    return next format('due_at %s is not in the past', coalesce(v.due_at::text, 'null'));
+  end if;
+  if (v.completed_at is not null) is distinct from (not v.overdue) then
+    return next format('completed_at %s and overdue %s disagree on done', coalesce(v.completed_at::text, 'null'), v.overdue);
+  end if;
+  if v.organization_id is distinct from (select co.organization_id from public.courses co where co.id = v_course) then
+    return next format('organization_id %s is not the course''s', coalesce(v.organization_id::text, 'null'));
+  end if;
+end
+$$;
+
+-- One case in a subtransaction undone after it: its rows, its read, its
+-- mismatches (a local variable keeps them past the undo).
+create function pg_temp.p109_case(c jsonb) returns text[] language plpgsql as $$
+declare
+  bad text[] := '{}';
+begin
+  begin
+    perform pg_temp.p109_load(c -> 'given');
+    bad := array(select * from pg_temp.p109_read(c));
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when others then
+    if sqlstate <> 'R0109' then
+      bad := bad || format('error %s: %s', sqlstate, sqlerrm);
+    end if;
+  end;
+  return bad;
+end
+$$;
+
+-- The world, every case the SQL side runs and the control, all undone; the
+-- results are kept in a local variable and checked after the undo.
+do $$
+declare
+  d        jsonb;
+  c        jsonb;
+  res      jsonb := '[]'::jsonb;
+  ctl      text[];
+  failed   text;
+  n_ran    int;
+  n_file   int;
+  n_before bigint;
+begin
+  if to_regclass('pg_temp.parity_cases') is null then
+    raise exception 'assert-0109: (5) the individual parity cases are not loaded (the cases step comes before this file)';
+  end if;
+  if not exists (select 1 from pg_temp.parity_cases where pair = 'individual') then
+    raise exception 'assert-0109: (5) the individual parity cases are not loaded (the cases step comes before this file)';
+  end if;
+  select doc into d from pg_temp.parity_cases where pair = 'individual';
+  select count(*) into n_before from public.v_individual_enrollment_status;
+  begin
+    perform pg_temp.p109_load(d -> 'world');
+    for c in select x from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql' loop
+      res := res || jsonb_build_array(jsonb_build_object('name', c ->> 'name', 'bad', to_jsonb(pg_temp.p109_case(c))));
+    end loop;
+    -- the control: a live granted retake after a pass, with done and status
+    -- flipped, reports exactly those two fields (p109_diff walks the keys in
+    -- sorted order, so done comes before status)
+    select x into c from jsonb_array_elements(d -> 'cases') as x
+     where x ->> 'name' = 'individual/a live granted retake after a pass, pass required';
+    if c is null then
+      res := res || jsonb_build_array(jsonb_build_object('name', '(the control)',
+                                                         'bad', jsonb_build_array('the control case is missing')));
+    else
+      ctl := pg_temp.p109_case(jsonb_set(jsonb_set(c, '{expect,done}', 'false'), '{expect,status}', '"completed"'));
+      if not (cardinality(ctl) = 2 and ctl[1] ~ '^expect\.done: ' and ctl[2] ~ '^expect\.status: ') then
+        res := res || jsonb_build_array(jsonb_build_object('name', '(the control)',
+          'bad', jsonb_build_array('the flipped case reported ' || coalesce(nullif(array_to_string(ctl, ' | '), ''), 'nothing'))));
+      end if;
+    end if;
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when others then
+    if sqlstate <> 'R0109' then
+      res := res || jsonb_build_array(jsonb_build_object('name', '(the world)',
+                                                         'bad', jsonb_build_array(format('error %s: %s', sqlstate, sqlerrm))));
+    end if;
+  end;
+  select string_agg(format('%s: %s', x ->> 'name',
+                           (select string_agg(b, ' | ') from jsonb_array_elements_text(x -> 'bad') as b)),
+                    '; ' order by x ->> 'name')
+    into failed
+    from jsonb_array_elements(res) as x
+   where jsonb_array_length(x -> 'bad') > 0;
+  if failed is not null then
+    raise exception 'assert-0109: (5) %', failed;
+  end if;
+  -- every case the file gives the SQL side ran, once; pinned (H1)
+  select count(*) into n_ran from jsonb_array_elements(res) as x where left(x ->> 'name', 1) <> '(';
+  select count(*) into n_file from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql';
+  if n_ran <> n_file or n_ran <> 25 then
+    raise exception 'assert-0109: (5) % cases ran on the SQL side; the file gives % (pinned: 25, parity-cases.mjs BOTH_SIDED.individual)',
+      n_ran, n_file;
+  end if;
+  -- nothing left behind
+  if (select count(*) from public.v_individual_enrollment_status) <> n_before then
+    raise exception 'assert-0109: (5) the parity rows were not all undone';
+  end if;
+  raise notice 'assert-0109: (5) parity, the SQL side: % Individual cases agree', n_ran;
 end
 $$;
 

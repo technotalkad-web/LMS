@@ -52,7 +52,11 @@
  *       (h3) every case on every field, and each both-sided case reached
  *            the comparison;
  *       (h4) the control: a mapping that reads done from the word fails
- *            exactly the cases where the word and done part ways.
+ *            exactly the cases where the word and done part ways;
+ *       (h5) assert-0109.sql's comparator p109_diff is assert-0107-parity.sql's
+ *            par_diff renamed, character for character, and its pinned count
+ *            is BOTH_SIDED.individual (the control: a changed body is told
+ *            apart).
  *       The loader's refusals for this pair are in (e).
  *
  * The launch pair runs in launch-context-facts.test.ts, as the record names
@@ -514,6 +518,38 @@ if (individual) {
   ok("the word and done part ways in 6 cases (pinned)", partWays.length === 6 ? [] : [`in ${partWays.length}: ${partWays.join(" | ")}`]);
   const caught = individual.cases.filter((c) => runIndividual(individual, c, fromWord).length > 0).map((c) => c.name).sort();
   ok("done read from the word fails exactly those cases", diff("caught", partWays, caught));
+}
+
+// --- (h5) the SQL side's copy of the comparator ---------------------------------
+// assert-0109.sql (5) carries its own scaffold, because assert-0107-parity.sql's
+// functions are rolled back with that file; its comparator must stay the
+// official pair's, so both sides of every pair compare alike.
+const repoRoot = path.resolve(__dirname, "../..");
+const readText = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8").replace(/\r\n/g, "\n");
+function fnText(sql: string, name: string): string | null {
+  const start = sql.indexOf(`create function pg_temp.${name}(`);
+  if (start < 0) return null;
+  const end = sql.indexOf("\n$$;", start);
+  return end < 0 ? null : sql.slice(start, end + "\n$$;".length);
+}
+console.log("\n(h5) assert-0109.sql's p109_diff is assert-0107-parity.sql's par_diff renamed");
+{
+  const parity = readText("scripts/migration-rehearsal/assert-0107-parity.sql");
+  const a0109 = readText("scripts/migration-rehearsal/assert-0109.sql");
+  const original = fnText(parity, "par_diff");
+  const copy = fnText(a0109, "p109_diff");
+  const renamed = original === null ? null : original.split("par_diff").join("p109_diff");
+  ok("p109_diff is par_diff with only its name changed", [
+    ...(original === null ? ["assert-0107-parity.sql has no par_diff"] : []),
+    ...(copy === null ? ["assert-0109.sql has no p109_diff"] : []),
+    ...(renamed !== null && copy !== null && renamed !== copy ? ["the two bodies differ"] : []),
+  ]);
+  const pinnedSql = /n_ran <> (\d+)/.exec(a0109)?.[1] ?? null;
+  const pinned = (BOTH_SIDED as Record<string, number>).individual;
+  ok("assert-0109.sql (5) pins BOTH_SIDED.individual", pinnedSql === String(pinned) ? [] : [`it pins ${pinnedSql ?? "nothing"}, BOTH_SIDED.individual is ${pinned}`]);
+  const changed = copy === null ? null : copy.replace("round(", "trunc(");
+  ok("…the control: a body with round( changed to trunc( is told apart",
+    changed !== null && changed !== copy && changed !== renamed ? [] : ["the changed body reads as the same"]);
 }
 
 // --- (f) the key twin: contextKeyOf() against the generated column -------------
