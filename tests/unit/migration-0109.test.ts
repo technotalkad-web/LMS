@@ -89,10 +89,13 @@
  *       success, official result, pass rule, is_active, auth.uid or
  *       count(*); the reverse's statement of the function equals 0087's
  *       exactly (raw text), with 0087's two grants and a null comment, all
- *       before it drops v_individual_enrollment_status;
+ *       before it drops v_individual_enrollment_status; and the inline copy
+ *       of 0087's body in assert-0109.sql (pg_temp.old_0109_attention, its
+ *       control) is 0087's body, whitespace collapsed;
  *   (m) the journey deadlines the rehearsal pins are the TypeScript twin's:
  *       dateOfDay (lib/journey/journey.ts) gives the six deadline days the
- *       overdue count's journey arm must give.
+ *       overdue count's journey arm must give, and assert-0109.sql holds the
+ *       end of each of those days in Asia/Kolkata, `'<day> 18:30:00+00'`.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -695,6 +698,15 @@ const plantInFn = (sql: string, from: string, to: string) => {
   const a = sql.indexOf(st);
   return sql.slice(0, a) + st.replace(from, () => to) + sql.slice(a + st.length);
 };
+/** (l): assert-0109.sql, whose section (9) holds the inline copy of 0087's body and the deadlines. */
+const ASSERT = read("scripts/migration-rehearsal/assert-0109.sql");
+/** (l): the body of the inline copy pg_temp.old_0109_attention, whitespace collapsed; null without one. */
+const inlineOldBody = (sql: string) => {
+  const a = sql.indexOf("create function pg_temp.old_0109_attention(");
+  const head = a < 0 ? -1 : sql.indexOf("as $$", a);
+  const close = head < 0 ? -1 : sql.indexOf("$$", head + "as $$".length);
+  return close < 0 ? null : collapse(sql.slice(head + "as $$".length, close));
+};
 /** (l): the reverse's restore, from its create statement to its null comment. */
 const restoreBlock = (sql: string) => {
   const a = sql.search(FN_CREATE_RAW);
@@ -728,6 +740,13 @@ console.log("\n(l) the overdue count keeps 0087's signature and grants and reads
     ["the restore comes after the drop of the view"]);
   eq("control: the five planted texts were found",
     [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev, p5 !== rev], [true, true, true, true, true]);
+  const old0087 = STMT_0087 === null ? null : collapse(fnBody(STMT_0087));
+  eq("assert-0109.sql's inline copy of 0087's body (pg_temp.old_0109_attention) is 0087's body",
+    [inlineOldBody(ASSERT) !== null, inlineOldBody(ASSERT) === old0087], [true, true]);
+  const a = ASSERT.indexOf("create function pg_temp.old_0109_attention(");
+  const planted = a < 0 ? ASSERT : ASSERT.slice(0, a) + ASSERT.slice(a).replace("min(ca.due_at)", () => "max(ca.due_at)");
+  eq("control: the inline copy with max(ca.due_at) for min(ca.due_at) differs",
+    [planted !== ASSERT, inlineOldBody(planted) === old0087], [true, false]);
 }
 
 /** (m): the journey deadlines the rehearsal pins: (start, days, Sundays counted, deadline day). */
@@ -747,6 +766,14 @@ console.log("\n(m) the journey deadlines the rehearsal pins are the TypeScript t
   }
   eq("control: one more day gives another date in each case",
     DEADLINES.map(([start, days, sundays, want]) => dateOfDay(start, days + 1, sundays) !== want), DEADLINES.map(() => true));
+  for (const [, , , want] of DEADLINES) {
+    eq(`assert-0109.sql holds the end of ${want} in Asia/Kolkata, '${want} 18:30:00+00'`,
+      ASSERT.includes(`'${want} 18:30:00+00'`), true);
+  }
+  const [s0, d0, k0] = DEADLINES[0];
+  const later = dateOfDay(s0, d0 + 1, k0);
+  eq(`control: the end of ${later}, a day later than JA's deadline, is in no literal of assert-0109.sql`,
+    ASSERT.includes(`'${later} 18:30:00+00'`), false);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -155,13 +155,34 @@
 --       columns, and differ where the section says; mv_product_leaderboard
 --       equals a recount of v_context_attempt_summary, and its roll-up rows
 --       (the zero uuid) equal their instances
+--   (9) the Attention Center's overdue count, per product (ADR 0024 steps
+--       21 and 49): attention_overdue_count on Org A and on three fixture
+--       organisations, one per product (OI, OP and OJ), each count compared
+--       as a number and each latest_due as a timestamptz. A learner overdue
+--       on two courses, or in two products, counts once; a Custom Group row
+--       counts; the learner's own due date wins over a group's; an
+--       unreleased row and a row with no due date never count; an inactive
+--       member is left out of the count and of latest_due; an inactive
+--       course, path or program still counts; a stored path completion is
+--       done; a completed or reset journey enrolment, a start in the future
+--       and a program with no deadline never count; Sundays are skipped or
+--       counted as the pinned version says; the organisation's timezone is
+--       read; the deadline day itself is not overdue, at any hour of the
+--       run. Five controls must differ from the function: 0087's body
+--       written inline, the overdue rows counted as (learner, course) pairs,
+--       the arms summed, the view's rows with no membership test, and the
+--       learners with a past due date and a status other than completed.
+--       Over every organisation, a random uuid and null: one row, a count
+--       between the largest arm and the sum of the arms, and latest_due
+--       null exactly when the count is 0
 -- The fixture rows have ids whose last group starts 000109; (5)'s rows are
 -- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
 -- ends in ROLLBACK. Every check raises 'assert-0109: (n) ...' on failure;
 -- the runner then reports the file as failed and stops the scenario.
 -- PGlite runs as postgres. Due dates compared with now() are 2000-01-01 or
--- 2999-01-01.
+-- 2999-01-01, and in (9) other days of 2000; one journey start of (9) is
+-- today's date in Etc/GMT+12.
 begin;
 
 create function pg_temp.as_owner_state(p_stmt text) returns text
@@ -2991,5 +3012,632 @@ $$;
 
 drop table pg_temp.old_0109_lb;
 drop table pg_temp.old_0109_lm;
+
+-- ---------------------------------------------------------------------------
+-- (9) the Attention Center's overdue count, per product (steps 21 and 49)
+-- ---------------------------------------------------------------------------
+-- public.attention_overdue_count(uuid), called as postgres inside this
+-- transaction on Org A (the 0107 seed and the fixtures of the sections
+-- above) and on three fixture organisations, one per product: OI (the
+-- Individual arm), OP (the path arm) and OJ (the journey arm). Each count is
+-- compared as a number and each latest_due as a timestamptz; a deadline day
+-- ends at local midnight, in Asia/Kolkata at 18:30 UTC of that day. 0087's
+-- body, copied without a change into pg_temp.old_0109_attention, is read
+-- beside it. What it pins: a learner overdue on two courses, or in two
+-- products, counts once; a Custom Group row counts; the learner's own due
+-- date wins over a group's; an unreleased row is no enrolment, and a row
+-- with no due date is never overdue; an inactive member is in the view and
+-- not in the count or in latest_due; an inactive course, path or program
+-- still counts; a stored path completion is done; a completed or reset
+-- journey enrolment, a start in the future and a program with no deadline
+-- never count; Sundays are skipped or counted as the pinned version says;
+-- the organisation's timezone is read; the deadline day itself is not
+-- overdue, at any hour of the run. Five controls must differ from the
+-- function: 0087's body, the overdue rows counted as (learner, course)
+-- pairs, the arms summed, the view's rows with no membership test, and the
+-- learners with a past due date and a status other than completed. Over
+-- every organisation, a random uuid and null: one row, a count between the
+-- largest arm and the sum of the arms, and latest_due null exactly when the
+-- count is 0. OI = ...000109300001, OP = ...000109300002 and OJ =
+-- ...000109300003; U1 to U7, V1 to V6 and W1 to W8 are their members (U6,
+-- V5 and W8 inactive).
+
+-- 0087's body, copied without a change: the earlier count, for the controls
+create function pg_temp.old_0109_attention(p_org uuid)
+returns table (overdue_count integer, latest_due timestamptz)
+language sql
+stable
+as $$
+  with expanded as (
+    select ca.course_id, m.user_id, min(ca.due_at) as due_at
+      from public.course_assignments ca
+      join public.organization_members m
+        on m.organization_id = ca.organization_id
+       and m.status = 'active'
+       and (
+            ca.assignee_type = 'org'
+         or (ca.assignee_type = 'user' and ca.user_id = m.user_id)
+         or (ca.assignee_type = 'team' and exists (
+               select 1 from public.team_members tm
+                where tm.team_id = ca.team_id and tm.user_id = m.user_id))
+       )
+     where ca.organization_id = p_org
+       and ca.due_at is not null
+       and ca.due_at < now()
+     group by ca.course_id, m.user_id
+  ),
+  outstanding as (
+    select e.due_at
+      from expanded e
+     where not exists (
+            select 1
+              from public.course_attempts a
+              join public.course_versions v on v.id = a.course_version_id
+             where v.course_id = e.course_id
+               and a.user_id = e.user_id
+               and (a.completion_status = 'completed' or a.success_status = 'passed')
+           )
+  )
+  select coalesce(count(*), 0)::int as overdue_count, max(due_at) as latest_due
+    from outstanding;
+$$;
+
+create function pg_temp.u_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001093101' || lpad(n::text, 2, '0'))
+$$;
+create function pg_temp.v_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001093102' || lpad(n::text, 2, '0'))
+$$;
+create function pg_temp.w_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001093103' || lpad(n::text, 2, '0'))
+$$;
+
+-- One call rendered count|latest_due (UTC, to the minute; '-' for none): the
+-- function's, or with p_old 0087's body's
+create function pg_temp.att_0109c(p_org uuid, p_old boolean default false) returns text language plpgsql as $$
+declare
+  n int;
+  d timestamptz;
+begin
+  if p_old then
+    select a.overdue_count, a.latest_due into n, d from pg_temp.old_0109_attention(p_org) a;
+  else
+    select a.overdue_count, a.latest_due into n, d from public.attention_overdue_count(p_org) a;
+  end if;
+  return format('%s|%s', coalesce(n::text, 'null'), coalesce(to_char(d at time zone 'UTC', 'YYYY-MM-DD HH24:MI'), '-'));
+end
+$$;
+
+-- One check of a call against the expected count and latest_due, compared
+-- as an integer and a timestamptz: null when they agree, else the message
+create function pg_temp.att_0109k(p_what text, p_org uuid, p_count int, p_due timestamptz,
+                                  p_old boolean default false) returns text language plpgsql as $$
+declare
+  n int;
+  d timestamptz;
+begin
+  if p_old then
+    select a.overdue_count, a.latest_due into n, d from pg_temp.old_0109_attention(p_org) a;
+  else
+    select a.overdue_count, a.latest_due into n, d from public.attention_overdue_count(p_org) a;
+  end if;
+  if n is not distinct from p_count and d is not distinct from p_due then
+    return null;
+  end if;
+  return format('%s: %s reads %s (expected %s|%s)', p_what,
+                case when p_old then '0087''s body' else 'the function' end, pg_temp.att_0109c(p_org, p_old),
+                p_count, coalesce(to_char(p_due at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS'), '-'));
+end
+$$;
+
+-- the seed is as this section expects (Org A, before any fixture of (9))
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  org constant uuid := '00000000-0000-0000-0000-00000000000a';
+begin
+  -- the overdue rows of the Individual view in Org A: F4, F10 and F11 on CR,
+  -- F7 and F8 on CN, each due 2000-01-01
+  with want as (
+    select pg_temp.id_0109(t.course) as course_id, pg_temp.f_0109(t.f) as user_id,
+           '2000-01-01 00:00:00+00'::timestamptz as due_at
+      from (values ('000109030002', 4), ('000109030001', 7), ('000109030001', 8),
+                   ('000109030002', 10), ('000109030002', 11)) as t(course, f)
+  ),
+  have as (
+    select s.course_id, s.user_id, s.due_at
+      from public.v_individual_enrollment_status s
+     where s.organization_id = org and s.overdue
+  )
+  select string_agg(format('%s %s/%s due %s', d.side, right(d.course_id::text, 12), right(d.user_id::text, 12),
+                           to_char(d.due_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI')), '; '
+                    order by d.side, d.course_id, d.user_id)
+    into got
+    from ((select 'extra' as side, h.course_id, h.user_id, h.due_at from have h
+           except select 'extra', w.course_id, w.user_id, w.due_at from want w)
+          union all
+          (select 'missing' as side, w.course_id, w.user_id, w.due_at from want w
+           except select 'missing', h.course_id, h.user_id, h.due_at from have h)) d;
+  if got is not null then
+    bad := bad || format('the overdue rows of v_individual_enrollment_status in Org A differ: %s', got);
+  end if;
+  if exists (select 1 from public.v_path_progress p where p.organization_id = org and p.overdue) then
+    bad := bad || 'a row of v_path_progress in Org A is overdue'::text;
+  end if;
+  if exists (select 1 from public.journey_programs jp where jp.organization_id = org and jp.deadline_days is not null) then
+    bad := bad || 'a journey program of Org A has a deadline'::text;
+  end if;
+  if coalesce((select gs.timezone from public.gamification_settings gs where gs.organization_id = org), 'Asia/Kolkata')
+     is distinct from 'Asia/Kolkata' then
+    bad := bad || 'the timezone of Org A is not Asia/Kolkata'::text;
+  end if;
+  -- the function counts the five; 0087's body only F8 (F4, F7, F10 and F11
+  -- hold a completed row of some kind)
+  bad := bad || array_remove(array[
+    pg_temp.att_0109k('Org A', org, 5, '2000-01-01 00:00:00+00'),
+    pg_temp.att_0109k('Org A', org, 1, '2000-01-01 00:00:00+00', true)], null);
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (9) the seed is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- the three fixture organisations: members first (the auto-enrol trigger
+-- fires on a new member), then the content
+do $$
+declare
+  oi  constant uuid := pg_temp.id_0109('000109300001');
+  op  constant uuid := pg_temp.id_0109('000109300002');
+  oj  constant uuid := pg_temp.id_0109('000109300003');
+  xc1 constant uuid := pg_temp.id_0109('000109320001');
+  xc2 constant uuid := pg_temp.id_0109('000109320002');
+  xs  constant uuid := pg_temp.id_0109('000109320003');
+  gi  constant uuid := pg_temp.id_0109('000109330001');
+  gp  constant uuid := pg_temp.id_0109('000109330002');
+  xp  constant uuid := pg_temp.id_0109('000109350001');
+  xq  constant uuid := pg_temp.id_0109('000109350002');
+  i   int;
+begin
+  insert into public.organizations (id, name, slug) values
+    (oi, 'OI (0109)', 'oi-0109'), (op, 'OP (0109)', 'op-0109'), (oj, 'OJ (0109)', 'oj-0109');
+  -- a synthetic login name, not an address (profiles.email is not null)
+  for i in 1..7 loop
+    insert into auth.users (id, email) values (pg_temp.u_0109(i), format('learner-u%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role, status)
+    values (oi, pg_temp.u_0109(i), 'user', case when i = 6 then 'inactive' else 'active' end);
+  end loop;
+  for i in 1..6 loop
+    insert into auth.users (id, email) values (pg_temp.v_0109(i), format('learner-v%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role, status)
+    values (op, pg_temp.v_0109(i), 'user', case when i = 5 then 'inactive' else 'active' end);
+  end loop;
+  for i in 1..8 loop
+    insert into auth.users (id, email) values (pg_temp.w_0109(i), format('learner-w%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role, status)
+    values (oj, pg_temp.w_0109(i), 'user', case when i = 8 then 'inactive' else 'active' end);
+  end loop;
+
+  -- OI: XC1, and XC2 inactive (no version: no attempt is read); GI holds U2,
+  -- U3 and U6. OP: XS
+  insert into public.courses (id, organization_id, title, slug, pass_required, is_active) values
+    (xc1, oi, 'XC1 (0109)', 'xc1-0109', false, true),
+    (xc2, oi, 'XC2 (0109)', 'xc2-0109', false, false),
+    (xs, op, 'XS (0109)', 'xs-0109', false, true);
+  insert into public.org_groups (id, organization_id, name, group_type, rules, is_active, system_key) values
+    (gi, oi, 'GI (0109)', 'static', null, true, null),
+    (gp, op, 'GP (0109)', 'static', null, true, null);
+  insert into public.org_group_members (group_id, organization_id, user_id) values
+    (gi, oi, pg_temp.u_0109(2)), (gi, oi, pg_temp.u_0109(3)), (gi, oi, pg_temp.u_0109(6)),
+    (gp, op, pg_temp.v_0109(2)), (gp, op, pg_temp.v_0109(3)), (gp, op, pg_temp.v_0109(5));
+  insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, group_id, due_at,
+                                         release_at) values
+    (pg_temp.id_0109('000109340001'), xc1, oi, 'user', pg_temp.u_0109(1), null, '2000-01-01 00:00:00+00', null),
+    (pg_temp.id_0109('000109340002'), xc2, oi, 'user', pg_temp.u_0109(1), null, '2000-06-01 00:00:00+00', null),
+    (pg_temp.id_0109('000109340003'), xc1, oi, 'group', null, gi, '2000-09-01 00:00:00+00', null),
+    (pg_temp.id_0109('000109340004'), xc1, oi, 'user', pg_temp.u_0109(3), null, '2999-01-01 00:00:00+00', null),
+    (pg_temp.id_0109('000109340005'), xc1, oi, 'user', pg_temp.u_0109(4), null, '2000-01-01 00:00:00+00',
+     '2999-01-01 00:00:00+00'),
+    (pg_temp.id_0109('000109340006'), xc1, oi, 'user', pg_temp.u_0109(5), null, null, null),
+    (pg_temp.id_0109('000109340007'), xc2, oi, 'user', pg_temp.u_0109(6), null, '2000-12-01 00:00:00+00', null),
+    (pg_temp.id_0109('000109340008'), xc2, oi, 'user', pg_temp.u_0109(7), null, '2000-07-01 00:00:00+00', null);
+
+  -- OP: XP, and XQ inactive, each with XS as step 1; GP holds V2, V3 and V5;
+  -- V4 holds a stored completion of XP
+  insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility) values
+    (xp, op, 'XP (0109)', 'xp-0109', true, 'private'),
+    (xq, op, 'XQ (0109)', 'xq-0109', false, 'private');
+  insert into public.learning_path_courses (path_id, course_id, step_number) values (xp, xs, 1), (xq, xs, 1);
+  insert into public.learning_path_assignments (id, path_id, organization_id, assignee_type, user_id, group_id,
+                                                due_at) values
+    (pg_temp.id_0109('000109360001'), xp, op, 'user', pg_temp.v_0109(1), null, '2000-02-01 00:00:00+00'),
+    (pg_temp.id_0109('000109360002'), xp, op, 'group', null, gp, '2000-04-01 00:00:00+00'),
+    (pg_temp.id_0109('000109360003'), xp, op, 'user', pg_temp.v_0109(3), null, '2999-01-01 00:00:00+00'),
+    (pg_temp.id_0109('000109360004'), xp, op, 'user', pg_temp.v_0109(4), null, '2000-02-01 00:00:00+00'),
+    (pg_temp.id_0109('000109360005'), xq, op, 'user', pg_temp.v_0109(6), null, '2000-03-01 00:00:00+00');
+  insert into public.learning_path_completions (id, organization_id, path_id, user_id, completed_at)
+  values (pg_temp.id_0109('000109370001'), op, xp, pg_temp.v_0109(4), now() - interval '1 day');
+
+  -- OJ: programs JA (a deadline of 5 days), JB (2 days, paused), JC (no
+  -- deadline), JD (2 days) and JT (1 day), auto-enrol off; versions VA, VB,
+  -- VC and VD1 skip Sundays, VD2 and VT count them
+  insert into public.journey_programs (id, organization_id, name, days_total, deadline_days, is_active) values
+    (pg_temp.id_0109('000109380001'), oj, 'JA (0109)', 5, 5, true),
+    (pg_temp.id_0109('000109380002'), oj, 'JB (0109)', 2, 2, false),
+    (pg_temp.id_0109('000109380003'), oj, 'JC (0109)', 5, null, true),
+    (pg_temp.id_0109('000109380004'), oj, 'JD (0109)', 2, 2, true),
+    (pg_temp.id_0109('000109380005'), oj, 'JT (0109)', 1, 1, true);
+  insert into public.journey_versions (id, program_id, organization_id, version_number, name, days_total, count_sundays,
+                                       completion_title, days, day_ids, day_ids_source)
+  select pg_temp.id_0109('0001093900' || t.v), pg_temp.id_0109('0001093800' || t.prog), oj, t.n, t.name, t.days,
+         t.sundays, 'Yoddha', '[]', '{}', 'editor'
+    from (values
+      ('01', '01', 1, 'JA (0109)', 5, false),   -- VA
+      ('02', '02', 1, 'JB (0109)', 2, false),   -- VB
+      ('03', '03', 1, 'JC (0109)', 5, false),   -- VC
+      ('04', '04', 1, 'JD (0109)', 2, false),   -- VD1
+      ('05', '04', 2, 'JD (0109)', 2, true),    -- VD2
+      ('06', '05', 1, 'JT (0109)', 1, true)     -- VT
+    ) as t(v, prog, n, name, days, sundays);
+  -- enrolments: (n, learner, program, version, start, status); 2000-01-01 is
+  -- a Saturday
+  insert into public.journey_enrollments (id, program_id, version_id, organization_id, user_id, start_date, status)
+  select pg_temp.id_0109('0001094000' || lpad(t.n::text, 2, '0')), pg_temp.id_0109('0001093800' || t.prog),
+         pg_temp.id_0109('0001093900' || t.ver), oj, pg_temp.w_0109(t.w), t.start::date, t.st
+    from (values
+      (1, 1, '01', '01', '2000-01-03', 'active'),      -- deadline Fri 2000-01-07
+      (2, 2, '01', '01', '2000-01-03', 'completed'),
+      (3, 3, '01', '01', '2000-01-03', 'reset'),
+      (4, 4, '01', '01', '2999-01-01', 'active'),      -- a start in the future
+      (5, 5, '02', '02', '2000-01-03', 'active'),      -- deadline Tue 2000-01-04, a paused program
+      (6, 6, '03', '03', '2000-01-03', 'active'),      -- no deadline
+      (7, 7, '04', '04', '2000-01-01', 'active'),      -- deadline Mon 2000-01-03, the Sunday skipped
+      (8, 2, '04', '05', '2000-01-01', 'active'),      -- deadline Sun 2000-01-02, the Sunday counted
+      (9, 8, '04', '05', '2000-06-01', 'active')       -- an inactive member
+    ) as t(n, w, prog, ver, start, st);
+end
+$$;
+
+-- OI, the Individual arm, and OP, the path arm
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  oi  constant uuid := pg_temp.id_0109('000109300001');
+  op  constant uuid := pg_temp.id_0109('000109300002');
+  xc1 constant uuid := pg_temp.id_0109('000109320001');
+  xc2 constant uuid := pg_temp.id_0109('000109320002');
+  xp  constant uuid := pg_temp.id_0109('000109350001');
+  xq  constant uuid := pg_temp.id_0109('000109350002');
+begin
+  -- the view's overdue rows in OI are exactly six: XC1 and XC2 for U1, XC1
+  -- for U2 (the group row; U3's own later row wins over it, U4's row is not
+  -- released and U5's has no due date), XC1 and XC2 for U6 (an inactive
+  -- member) and XC2 for U7 (an inactive course)
+  with want as (
+    select t.c as course_id, pg_temp.u_0109(t.u) as user_id
+      from (values (xc1, 1), (xc2, 1), (xc1, 2), (xc1, 6), (xc2, 6), (xc2, 7)) as t(c, u)
+  ),
+  have as (
+    select s.course_id, s.user_id from public.v_individual_enrollment_status s
+     where s.organization_id = oi and s.overdue
+  )
+  select string_agg(format('%s %s/%s', d.side, right(d.course_id::text, 12), right(d.user_id::text, 12)), '; '
+                    order by d.side, d.course_id, d.user_id)
+    into got
+    from ((select 'extra' as side, h.course_id, h.user_id from have h
+           except select 'extra', w.course_id, w.user_id from want w)
+          union all
+          (select 'missing' as side, w.course_id, w.user_id from want w
+           except select 'missing', h.course_id, h.user_id from have h)) d;
+  if got is not null then
+    bad := bad || format('OI: the overdue rows of v_individual_enrollment_status differ: %s', got);
+  end if;
+
+  -- the view's overdue rows in OP are exactly four: XP for V1, and for V2
+  -- and V5 (the group row; V3's own later row wins over it), and XQ for V6
+  -- (an inactive path); V4's stored completion is done
+  with want as (
+    select t.p as path_id, pg_temp.v_0109(t.v) as user_id
+      from (values (xp, 1), (xp, 2), (xp, 5), (xq, 6)) as t(p, v)
+  ),
+  have as (
+    select p.path_id, p.user_id from public.v_path_progress p
+     where p.organization_id = op and p.overdue
+  )
+  select string_agg(format('%s %s/%s', d.side, right(d.path_id::text, 12), right(d.user_id::text, 12)), '; '
+                    order by d.side, d.path_id, d.user_id)
+    into got
+    from ((select 'extra' as side, h.path_id, h.user_id from have h
+           except select 'extra', w.path_id, w.user_id from want w)
+          union all
+          (select 'missing' as side, w.path_id, w.user_id from want w
+           except select 'missing', h.path_id, h.user_id from have h)) d;
+  if got is not null then
+    bad := bad || format('OP: the overdue rows of v_path_progress differ: %s', got);
+  end if;
+
+  -- the function counts U1, U2 and U7 (U6 is inactive, so its 2000-12-01 is
+  -- not latest_due) and V1, V2 and V6 (V5 is inactive); 0087's body counts
+  -- the pairs U1/XC1, U1/XC2, U4/XC1 and U7/XC2 (no group row, no release
+  -- gate) and no path
+  bad := bad || array_remove(array[
+    pg_temp.att_0109k('OI', oi, 3, '2000-09-01 00:00:00+00'),
+    pg_temp.att_0109k('OI', oi, 4, '2000-07-01 00:00:00+00', true),
+    pg_temp.att_0109k('OP', op, 3, '2000-04-01 00:00:00+00'),
+    pg_temp.att_0109k('OP', op, 0, null, true)], null);
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (9) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- OJ, the journey arm, step by step
+do $$
+declare
+  bad  text[] := '{}';
+  oj   constant uuid := pg_temp.id_0109('000109300003');
+  d_lo date;
+begin
+  -- 1. W1 (JA, Fri 2000-01-07), W5 (JB, paused, Tue 2000-01-04), W7 (VD1,
+  -- Mon 2000-01-03, the Sunday skipped) and W2 (VD2, Sun 2000-01-02, the
+  -- Sunday counted; W2's completed JA enrolment does not count); W3 (reset),
+  -- W4 (a start in the future), W6 (no deadline) and W8 (inactive) do not.
+  -- The organisation's timezone reads Asia/Kolkata. 0087's body reads no
+  -- journey.
+  bad := bad || array_remove(array[
+    pg_temp.att_0109k('OJ, step 1', oj, 4, '2000-01-07 18:30:00+00'),
+    pg_temp.att_0109k('OJ, step 1', oj, 0, null, true)], null);
+  if coalesce((select gs.timezone from public.gamification_settings gs where gs.organization_id = oj), 'Asia/Kolkata')
+     is distinct from 'Asia/Kolkata' then
+    bad := bad || 'OJ, step 1: the timezone is not Asia/Kolkata'::text;
+  end if;
+  -- 2. W1's enrolment completed
+  update public.journey_enrollments set status = 'completed', completed_at = now()
+   where id = pg_temp.id_0109('000109400001');
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 2', oj, 3, '2000-01-04 18:30:00+00')], null);
+  -- 3. W5's enrolment completed
+  update public.journey_enrollments set status = 'completed', completed_at = now()
+   where id = pg_temp.id_0109('000109400005');
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 3', oj, 2, '2000-01-03 18:30:00+00')], null);
+  -- 4. W7's enrolment reset
+  update public.journey_enrollments set status = 'reset'
+   where id = pg_temp.id_0109('000109400007');
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 4', oj, 1, '2000-01-02 18:30:00+00')], null);
+  -- 5. the organisation's timezone set to UTC: W2's deadline day ends at
+  -- midnight UTC
+  insert into public.gamification_settings (organization_id, timezone) values (oj, 'UTC')
+  on conflict (organization_id) do update set timezone = excluded.timezone;
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 5', oj, 1, '2000-01-03 00:00:00+00')], null);
+  -- 6. the deadline day itself is not overdue, at any hour of the run: W4
+  -- on JT (1 day, Sundays counted) from d_lo, today in Etc/GMT+12 (UTC-12),
+  -- so its deadline day is d_lo. In Etc/GMT+12 today is d_lo: not overdue,
+  -- and W2's deadline day ends at 12:00 UTC. In Pacific/Kiritimati (UTC+14)
+  -- today is after d_lo: overdue, and latest_due is the end of d_lo there.
+  d_lo := (now() at time zone 'Etc/GMT+12')::date;
+  insert into public.journey_enrollments (id, program_id, version_id, organization_id, user_id, start_date, status)
+  values (pg_temp.id_0109('000109400010'), pg_temp.id_0109('000109380005'), pg_temp.id_0109('000109390006'), oj,
+          pg_temp.w_0109(4), d_lo, 'active');
+  update public.gamification_settings set timezone = 'Etc/GMT+12' where organization_id = oj;
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 6, Etc/GMT+12', oj, 1, '2000-01-03 12:00:00+00')], null);
+  update public.gamification_settings set timezone = 'Pacific/Kiritimati' where organization_id = oj;
+  bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 6, Pacific/Kiritimati', oj, 2,
+                                                     (d_lo + 1)::timestamp at time zone 'Pacific/Kiritimati')], null);
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (9) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- Org A, the union of the three products
+do $$
+declare
+  bad text[] := '{}';
+  res text;
+  org constant uuid := '00000000-0000-0000-0000-00000000000a';
+begin
+  -- 0. (undone) program JU (1 day, Sundays counted) with one enrolment, F8
+  -- from 2000-01-01: F8 is counted already, and latest_due becomes the end
+  -- of that deadline day
+  begin
+    insert into public.journey_programs (id, organization_id, name, days_total, deadline_days, is_active)
+    values (pg_temp.id_0109('000109380006'), org, 'JU (0109)', 1, 1, true);
+    insert into public.journey_versions (id, program_id, organization_id, version_number, name, days_total, count_sundays,
+                                         completion_title, days, day_ids, day_ids_source)
+    values (pg_temp.id_0109('000109390007'), pg_temp.id_0109('000109380006'), org, 1, 'JU (0109)', 1, true, 'Yoddha',
+            '[]', '{}', 'editor');
+    insert into public.journey_enrollments (id, program_id, version_id, organization_id, user_id, start_date, status)
+    values (pg_temp.id_0109('000109400011'), pg_temp.id_0109('000109380006'), pg_temp.id_0109('000109390007'), org,
+            pg_temp.f_0109(8), '2000-01-01', 'active');
+    res := pg_temp.att_0109k('Org A, step 0', org, 5, '2000-01-01 18:30:00+00');
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when sqlstate 'R0109' then
+    null;
+  end;
+  if res is not null then
+    bad := bad || res;
+  end if;
+  if exists (select 1 from public.journey_programs where id = pg_temp.id_0109('000109380006')) then
+    bad := bad || 'Org A, step 0: program JU was not undone'::text;
+  end if;
+  bad := bad || array_remove(array[pg_temp.att_0109k('Org A, after step 0', org, 5, '2000-01-01 00:00:00+00')], null);
+
+  -- 1. F8 on path PY, due 2000-05-01: F8 was counted already
+  insert into public.learning_path_assignments (id, path_id, organization_id, assignee_type, user_id, due_at)
+  values (pg_temp.id_0109('000109360010'), pg_temp.id_0109('000109130002'), org, 'user', pg_temp.f_0109(8),
+          '2000-05-01 00:00:00+00');
+  bad := bad || array_remove(array[pg_temp.att_0109k('Org A, step 1', org, 5, '2000-05-01 00:00:00+00')], null);
+  -- 2. Q5's row on PX due 2000-07-01: Q5 has a failed step, so the path is
+  -- not done
+  update public.learning_path_assignments set due_at = '2000-07-01 00:00:00+00'
+   where id = pg_temp.id_0109('000109140005');
+  bad := bad || array_remove(array[pg_temp.att_0109k('Org A, step 2', org, 6, '2000-07-01 00:00:00+00')], null);
+  -- 3. Q3's and Q11's rows on PX due 2000-08-01: each holds a stored path
+  -- completion (Q11 also a live granted retake), so neither counts
+  update public.learning_path_assignments set due_at = '2000-08-01 00:00:00+00'
+   where id in (pg_temp.id_0109('000109140003'), pg_temp.id_0109('000109140011'));
+  bad := bad || array_remove(array[pg_temp.att_0109k('Org A, step 3', org, 6, '2000-07-01 00:00:00+00')], null);
+  -- 4. program JU (1 day, Sundays counted), enrolments of F8 from 2000-01-01
+  -- and of learner I from 2000-10-01
+  insert into public.journey_programs (id, organization_id, name, days_total, deadline_days, is_active)
+  values (pg_temp.id_0109('000109380006'), org, 'JU (0109)', 1, 1, true);
+  insert into public.journey_versions (id, program_id, organization_id, version_number, name, days_total, count_sundays,
+                                       completion_title, days, day_ids, day_ids_source)
+  values (pg_temp.id_0109('000109390007'), pg_temp.id_0109('000109380006'), org, 1, 'JU (0109)', 1, true, 'Yoddha',
+          '[]', '{}', 'editor');
+  insert into public.journey_enrollments (id, program_id, version_id, organization_id, user_id, start_date, status) values
+    (pg_temp.id_0109('000109400011'), pg_temp.id_0109('000109380006'), pg_temp.id_0109('000109390007'), org,
+     pg_temp.f_0109(8), '2000-01-01', 'active'),
+    (pg_temp.id_0109('000109400012'), pg_temp.id_0109('000109380006'), pg_temp.id_0109('000109390007'), org,
+     '00000000-0000-0000-0000-000107010001', '2000-10-01', 'active');
+  -- the arms: Individual F4, F7, F8, F10 and F11; path F8 and Q5; journey F8
+  -- and I: seven learners
+  bad := bad || array_remove(array[
+    pg_temp.att_0109k('Org A, step 4', org, 7, '2000-10-01 18:30:00+00'),
+    pg_temp.att_0109k('Org A, step 4', org, 1, '2000-01-01 00:00:00+00', true)], null);
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (9) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- the five controls, then every organisation
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  n   bigint;
+  m   bigint;
+  d   timestamptz;
+  ni  bigint;
+  np  bigint;
+  nj  bigint;
+  k   int := 0;
+  org constant uuid := '00000000-0000-0000-0000-00000000000a';
+  oi  constant uuid := pg_temp.id_0109('000109300001');
+  op  constant uuid := pg_temp.id_0109('000109300002');
+  oj  constant uuid := pg_temp.id_0109('000109300003');
+begin
+  -- the journey arm's learners, from the fixtures: W2 and W4 in OJ, F8 and
+  -- I in Org A
+  create temporary table att_0109_jw as
+  select t.org_id, t.user_id
+    from (values (oj, pg_temp.w_0109(2)), (oj, pg_temp.w_0109(4)),
+                 (org, pg_temp.f_0109(8)), (org, '00000000-0000-0000-0000-000107010001'::uuid)) as t(org_id, user_id);
+
+  -- (a) 0087's body differs from the function: OI 4 against 3, OP 0
+  -- against 3, OJ 0 against 2 (after its six steps) and Org A 1 against 7
+  for r in
+    select * from (values ('OI', oi, 4, 3), ('OP', op, 0, 3), ('OJ', oj, 0, 2), ('Org A', org, 1, 7))
+      as t(what, o, old_n, new_n)
+  loop
+    select a.overdue_count into n from pg_temp.old_0109_attention(r.o) a;
+    select a.overdue_count into m from public.attention_overdue_count(r.o) a;
+    if n is distinct from r.old_n or m is distinct from r.new_n or n = m then
+      bad := bad || format('control (a), %s: 0087''s body reads %s, the function %s (expected %s and %s)',
+                           r.what, n, m, r.old_n, r.new_n);
+    end if;
+  end loop;
+
+  -- (b) the overdue rows counted as (learner, course) pairs: OI's active
+  -- members hold four, where the function counts three learners
+  select count(*) into n
+    from public.v_individual_enrollment_status s
+    join public.organization_members om
+      on om.organization_id = s.organization_id and om.status = 'active' and om.user_id = s.user_id
+   where s.organization_id = oi and s.overdue;
+  select a.overdue_count into m from public.attention_overdue_count(oi) a;
+  if n <> 4 or n = m then
+    bad := bad || format('control (b): OI''s active members hold %s overdue rows (expected 4), the function counts %s', n, m);
+  end if;
+
+  -- (c) the arms summed: in Org A 5 + 2 + 2 = 9, where the function counts 7
+  select count(distinct s.user_id) into ni
+    from public.v_individual_enrollment_status s
+    join public.organization_members om
+      on om.organization_id = s.organization_id and om.status = 'active' and om.user_id = s.user_id
+   where s.organization_id = org and s.overdue;
+  select count(distinct p.user_id) into np
+    from public.v_path_progress p
+    join public.organization_members om
+      on om.organization_id = p.organization_id and om.status = 'active' and om.user_id = p.user_id
+   where p.organization_id = org and p.overdue;
+  select count(*) into nj from pg_temp.att_0109_jw j where j.org_id = org;
+  select a.overdue_count into m from public.attention_overdue_count(org) a;
+  if ni <> 5 or np <> 2 or nj <> 2 or ni + np + nj = m then
+    bad := bad || format('control (c): the arms of Org A count %s, %s and %s (expected 5, 2 and 2), summed %s, the function %s',
+                         ni, np, nj, ni + np + nj, m);
+  end if;
+
+  -- (d) the view's rows with no membership test: OI gives four learners (U6
+  -- among them) and a latest due date of 2000-12-01, where the function
+  -- reads three and 2000-09-01
+  select count(distinct s.user_id), max(s.due_at) into n, d
+    from public.v_individual_enrollment_status s
+   where s.organization_id = oi and s.overdue;
+  if n <> 4 or d is distinct from '2000-12-01 00:00:00+00'::timestamptz
+     or exists (select 1 from public.attention_overdue_count(oi) a where a.overdue_count = n and a.latest_due = d) then
+    bad := bad || format('control (d): OI''s overdue rows with no membership test count %s learners and the latest due %s (expected 4 and 2000-12-01)',
+                         n, d);
+  end if;
+
+  -- (e) a past due date and a status other than completed: eight learners
+  -- of Org A (F1, F2, F4, F7, F8, F10, F11 and F12), where the Individual
+  -- arm counts five
+  select count(distinct s.user_id) into n
+    from public.v_individual_enrollment_status s
+   where s.organization_id = org and s.due_at < now() and s.status <> 'completed';
+  if n <> 8 or ni <> 5 or n = ni then
+    bad := bad || format('control (e): %s learners of Org A have a past due date and a status other than completed (expected 8), the Individual arm counts %s (expected 5)',
+                         n, ni);
+  end if;
+
+  -- every organisation, a random uuid and null: one row; the count not null
+  -- and not negative; latest_due null exactly when the count is 0; the
+  -- count at least the largest arm and at most the sum of the arms (the two
+  -- views joined to the active members, recounted here, and the journey arm
+  -- of the fixtures)
+  for r in
+    select g.what, g.o,
+           (select count(*) from public.attention_overdue_count(g.o)) as n_rows,
+           a.overdue_count, a.latest_due,
+           (select count(distinct s.user_id)
+              from public.v_individual_enrollment_status s
+              join public.organization_members om
+                on om.organization_id = s.organization_id and om.status = 'active' and om.user_id = s.user_id
+             where s.organization_id = g.o and s.overdue) as ni,
+           (select count(distinct p.user_id)
+              from public.v_path_progress p
+              join public.organization_members om
+                on om.organization_id = p.organization_id and om.status = 'active' and om.user_id = p.user_id
+             where p.organization_id = g.o and p.overdue) as np,
+           (select count(*) from pg_temp.att_0109_jw j where j.org_id = g.o) as nj
+      from (select o.slug as what, o.id as o from public.organizations o
+            union all select 'a random uuid', gen_random_uuid()
+            union all select 'null', null::uuid) g
+      left join lateral public.attention_overdue_count(g.o) a on true
+  loop
+    k := k + 1;
+    if r.n_rows <> 1 then
+      bad := bad || format('%s: %s row(s), not 1', r.what, r.n_rows);
+    elsif r.overdue_count is null or r.overdue_count < 0 then
+      bad := bad || format('%s: the count reads %s', r.what, coalesce(r.overdue_count::text, 'null'));
+    elsif (r.latest_due is null) <> (r.overdue_count = 0) then
+      bad := bad || format('%s: the count %s with latest_due %s', r.what, r.overdue_count, coalesce(r.latest_due::text, 'null'));
+    elsif r.overdue_count < greatest(r.ni, r.np, r.nj) or r.overdue_count > r.ni + r.np + r.nj then
+      bad := bad || format('%s: the count %s is outside its arms %s, %s and %s', r.what, r.overdue_count, r.ni, r.np, r.nj);
+    end if;
+  end loop;
+  if k < 7 then
+    bad := bad || format('only %s calls were judged over every organisation', k);
+  end if;
+
+  drop table pg_temp.att_0109_jw;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (9) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
 
 rollback;
