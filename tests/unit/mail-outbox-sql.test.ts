@@ -33,7 +33,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { TENANT_EVENTS } from "../../lib/notifications/routing";
+import { QUEUE_EVENTS, TENANT_EVENTS } from "../../lib/notifications/routing";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -46,14 +46,12 @@ const read = (rel: string) => fs.readFileSync(path.join(root, rel), "utf8").repl
 const MIGRATION = "supabase/migrations/0118_mail_outbox.sql";
 const BEFORE_CHECK = "ops/0118-before-checks.sql";
 
-/** The events the waiting list admits: the queue's events and journey_completion. */
-const WAITING_LIST_EVENTS = [
-  "asset_assignment", "asset_unassignment", "asset_update",
-  "path_assignment", "path_unassignment",
-  "asset_completion", "path_completion", "journey_completion",
-  "asset_reminder", "journey_nudge", "journey_escalation",
-  "custom_broadcast",
-];
+/**
+ * The events the waiting list admits: the code's QUEUE_EVENTS and
+ * journey_completion, in the file's order (journey_completion after
+ * path_completion).
+ */
+const WAITING_LIST_EVENTS: string[] = QUEUE_EVENTS.flatMap((e) => (e === "path_completion" ? [e, "journey_completion"] : [e]));
 const CREDENTIAL_EVENTS = ["password_reset", "magic_link", "account_creation", "account_invite"];
 
 /** The SQL as code: comments dropped and string literals kept, in one left-to-right pass. */
@@ -249,6 +247,7 @@ const before = read(BEFORE_CHECK);
 
 console.log(`${MIGRATION}: the event check`);
 eq("no credential event, and exactly the twelve events of the waiting list", eventFindings(mig), []);
+eq("…the code's QUEUE_EVENTS are eleven, and twelve with journey_completion", [QUEUE_EVENTS.length, WAITING_LIST_EVENTS.length, WAITING_LIST_EVENTS.includes("journey_completion")], [11, 12, true]);
 eq("the eleven that are not journey_completion are tenant events of the app today",
   WAITING_LIST_EVENTS.filter((e) => e !== "journey_completion" && !(TENANT_EVENTS as readonly string[]).includes(e)), []);
 eq("…and no credential event is outside the app's tenant events (the four are real events)",

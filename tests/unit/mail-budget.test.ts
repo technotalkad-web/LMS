@@ -47,7 +47,15 @@
  *   - pull request B's bulk file carries neither budget;
  *   - the state write that misses (the note of 2026-11-22, part 4): its read
  *     again and its write again are counted as made, and a healthy run's sum
- *     does not move; the public routes' job, each limit claimed before the
+ *     does not move;
+ *   - the waiting list: its three costs (a claim, a members read, an
+ *     insert) are one call each; the room a claim needs is 15 for a fresh
+ *     run's claim of four, 11 for a later one and 8 for a claim of one; a
+ *     second sendMany call on a run that already sent still sends its first
+ *     mail alone, while the drain's claim on that run goes as one group; a
+ *     request that queues, a page drain call and a scheduled drain call,
+ *     with an alert due and without, each stay within their limit with the
+ *     count equal to the calls made; the public routes' job, each limit claimed before the
  *     send, makes at most 40 calls with the calls before its answer, on the
  *     four paths and on a platform owner's own code and link (over
  *     tests/unit/public-mail-world.ts).
@@ -80,6 +88,8 @@ import {
 } from "../../lib/notifications/smtp-state";
 import { WORKERS_SUBREQUEST_BUDGET } from "../../lib/integrations/webhook-hold";
 import { sendMany } from "../../lib/notifications/send";
+import { claimRoomCalls } from "../../lib/notifications/smtp-state";
+import { batchKey, drainOrg, drainWithRun, newBatchId, queueMail } from "../../lib/notifications/outbox";
 
 const people = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `0b000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, email: `person${i + 1}@tenant.stub` }));
 const mailTo = (p: { id: string; email: string }) => ({ event: "asset_assignment" as const, to: { user_id: p.id, email: p.email }, context: {} });
@@ -215,11 +225,101 @@ async function main() {
       const r = await sendMany(bulk, people(60), mailTo);
       eq("pull request B's bulk file carries neither budget: sixty sent, none left", [r.filter((x) => x.status === "sent").length, sends().length], [60, 60]);
     }
+
+    await waitingListSums();
   } finally {
     removeStub();
   }
   await publicJobSums();
   finish();
+}
+
+/* ------------------------- the waiting list: the claim's room and the drain's sums */
+
+async function waitingListSums() {
+  const membersOf = (list: Array<{ id: string }>) => list.map((p) => ({ organization_id: ORG, user_id: p.id, role: "user", status: "active" }));
+  const queue = async (n: number, event: "asset_assignment" | "path_assignment" = "asset_assignment") => {
+    const list = people(n);
+    freshWorld({ outbox: "present", members: membersOf(list) });
+    const run = await openRun({ organizationId: ORG, budget: unboundedBudget() });
+    const batch = newBatchId();
+    await queueMail(run, list.map((p) => ({ event, to: { user_id: p.id, email: p.email }, context: {}, key: batchKey(batch, p.id) })), { batchId: batch });
+    requests.splice(0);
+  };
+
+  console.log("\nthe waiting list: the claim's room and the run's first send");
+  eq("a claim, a members read and an insert are one call each", [MAIL_CALL_COSTS.claim, MAIL_CALL_COSTS.membersRead, MAIL_CALL_COSTS.enqueue], [1, 1, 1]);
+  eq("the room a claim needs: the claim, the members read, a template, its sends and a tail for each group", [claimRoomCalls(4, true), claimRoomCalls(4, false), claimRoomCalls(1, true)], [15, 11, 8]);
+  {
+    freshWorld();
+    const run = await openRun({ organizationId: ORG, budget: requestBudget() });
+    await sendMany(run, people(1), mailTo);
+    const before = requests.length;
+    await sendMany(run, people(4), mailTo);
+    const later = requests.slice(before);
+    const firstLog = later.findIndex((q) => q.table === "notification_log");
+    eq("on a run that already sent, a second sendMany call still sends its first mail alone, then the rest: two log inserts",
+      [later.slice(0, firstLog).filter((q) => q.path === "/functions/v1/send-smtp").length, later.filter((q) => q.table === "notification_log").length], [1, 2]);
+  }
+  {
+    // The waiting rows' event has its own template, so the claim's room is used whole.
+    await queue(4, "path_assignment");
+    const b = requestBudget();
+    const run = await openRun({ organizationId: ORG, budget: b });
+    await sendMany(run, [{ id: "0b000000-0000-4000-8000-0000000000ff", email: "first@example.test" }], mailTo);
+    const before = requests.length;
+    // Exactly the room a later claim of four needs: one group's tail, no second.
+    b.calls = CALL_SUM_LIMIT - claimRoomCalls(4, false);
+    const spentBefore = b.calls;
+    await drainWithRun(run);
+    const later = requests.slice(before);
+    const order = later.filter((q) => q.path === "/functions/v1/send-smtp" || q.table === "rpc/mail_outbox_finish").map((q) => (q.table === "rpc/mail_outbox_finish" ? "finish" : "send"));
+    eq("…while the drain's claim of four on that run goes as one group: with room for one group's tail, all four are sent, then one finish",
+      [(later.find((q) => q.table === "rpc/mail_outbox_claim")?.body as Row | undefined)?.p_limit, order], [4, ["send", "send", "send", "send", "finish"]]);
+    eq("…within 40, counted equals made", [b.calls <= CALL_SUM_LIMIT, b.calls - spentBefore], [true, later.length]);
+  }
+
+  console.log("\nthe waiting list's sums: each within its limit, the count equal to the calls made");
+  {
+    const list = people(50);
+    freshWorld({ outbox: "present", members: membersOf(list) });
+    const b = requestBudget({ spent: ADMIN_REQUEST_OWN_CALLS });
+    const run = await openRun({ organizationId: ORG, budget: b });
+    const r = await sendMany(run, list, mailTo, { deliver: "first_group" });
+    eq("a request that queues fifty and sends its own claim: four sent, the rest waiting, within 40, counted equals made",
+      [r.filter((x) => x.status === "sent").length, r.filter((x) => x.status === "queued").length, b.calls <= CALL_SUM_LIMIT, b.calls - ADMIN_REQUEST_OWN_CALLS], [4, 46, true, outbound()]);
+  }
+  {
+    await queue(20);
+    // The page drain's own calls before its drain: the middleware, the session, the membership, and the batch's numbers kept for its end.
+    const own = 4;
+    const b = requestBudget({ spent: own });
+    const r = await drainOrg({ mode: "page", organizationId: ORG, budget: b });
+    eq("a page drain call: twelve to sixteen mails, within 40, counted equals made", [r.sent >= 12 && r.sent <= 16, b.calls <= CALL_SUM_LIMIT, b.calls - own], [true, true, outbound()]);
+  }
+  {
+    await queue(20);
+    const b = cronBudget();
+    const alert = await sendDueAlert({ baseUrl: "https://lms.stub", env: PLATFORM_ENV, budget: b });
+    const r = await drainOrg({ mode: "scheduled", budget: b });
+    eq("a scheduled call with no alert due: its read, then claims of four, about sixteen mails, within 38, counted equals made",
+      [alert.kind, r.sent >= 12 && r.sent <= 16, b.calls <= cronBudget().callLimit, b.calls], ["none", true, true, outbound()]);
+  }
+  {
+    const list = people(20);
+    const admins = [{ organization_id: OTHER_ORG, user_id: "s1", role: "super_owner", status: "active" }, { organization_id: OTHER_ORG, user_id: "a1", role: "admin", status: "active" }];
+    freshWorld({ outbox: "present", members: [...membersOf(list), ...admins], profiles: { s1: "s1@example.test", a1: "a1@example.test" }, otherOrgs: [{ id: OTHER_ORG, name: "Tenant B", slug: "tenant-b", deleted_at: null }],
+      otherStates: [{ organization_id: OTHER_ORG, state: "failing", state_changed_at: new Date().toISOString(), failed_recipients: [], last_error_code: "auth", alert_due_at: new Date(Date.now() - 60_000).toISOString() }] });
+    const run = await openRun({ organizationId: ORG, budget: unboundedBudget() });
+    const batch = newBatchId();
+    await queueMail(run, list.map((p) => ({ event: "asset_assignment" as const, to: { user_id: p.id, email: p.email }, context: {}, key: batchKey(batch, p.id) })), { batchId: batch });
+    requests.splice(0);
+    const b = cronBudget();
+    const alert = await sendDueAlert({ baseUrl: "https://lms.stub", env: PLATFORM_ENV, budget: b });
+    const r = await drainOrg({ mode: "scheduled", budget: b });
+    eq("a scheduled call with an alert due: the alert first, then the claims that fit, within 38, the count covering the calls made",
+      [alert.kind, r.sent > 0 && r.sent <= 8, b.calls <= cronBudget().callLimit, b.calls >= outbound()], ["sent", true, true, true]);
+  }
 }
 
 /* ------------------------- the public job, its calls before the answer and after it */

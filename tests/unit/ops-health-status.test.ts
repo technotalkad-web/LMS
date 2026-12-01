@@ -269,7 +269,7 @@ console.log("\nthe errored-run rule with the two mail crons in the list it is gi
 
 console.log("\nthe mail crons' detail: words, builder, reader, carry, pending");
 {
-  eq("the fixed word list", [...CRON_ERROR_WORDS], ["config_read", "members_read", "assignments_read", "progress_read", "state_read", "state_write", "profiles_read", "mail_status_read", "log_write", "alert", "call_limit", "unknown"]);
+  eq("the fixed word list", [...CRON_ERROR_WORDS], ["config_read", "members_read", "assignments_read", "progress_read", "state_read", "state_write", "profiles_read", "mail_status_read", "log_write", "queue", "alert", "call_limit", "unknown"]);
   const clean = buildMailCronDetail({ errors: {}, unreadableOrgs: 0, stoppedBeforeSend: false, due: 12, sent: 9, failed: 1, left: 2, leftComplete: true, leftDailyLimit: 0, leftOrgs: 0, no0114: false }, { courses: 3 });
   eq("a clean run: ok, v 1, no failed steps, the route's own counts kept in the answer", [clean.ok, clean.answer.v, clean.answer.failed_steps, clean.answer.courses], [true, 1, 0, 3]);
   eq("…the answer holds numbers and booleans only", Object.values(clean.answer).every((v) => typeof v === "number" || typeof v === "boolean"), true);
