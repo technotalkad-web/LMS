@@ -1289,6 +1289,31 @@ console.log("\nthe routes fixed for this rule: an effect, and a role check befor
     [jpNoCheck !== jpSrc, verdict(plant(jpNoCheck)).filter((v) => v.startsWith("POST:"))], [true, ["POST:FLAGGED"]]);
 }
 
+console.log("\nthe waiting list's two drain routes: the administrator's guarded first, the scheduled one under the cron secret");
+{
+  const DRAIN = "app/api/notifications/outbox/drain/route.ts";
+  const CRON = "app/api/cron/mail-drain/route.ts";
+  const page = all.find((x) => x.file === DRAIN && x.method === "POST");
+  eq(`${DRAIN} POST: an effect is seen (${page?.firstEffect ?? "none"}) and a guard comes first`, [!!page?.firstEffect, page?.unguarded ?? null], [true, null]);
+  eq("…its only handler is POST", all.filter((x) => x.file === DRAIN).map((x) => x.method), ["POST"]);
+  eq("…its guard is the broadcast route's: a role comparison on the membership resolver's answer, exiting before the claim, the finish and the summary reads",
+    [
+      (page?.events ?? []).some((e) => e.kind === "lookup" && e.what === "resolveOrgMembership"),
+      (page?.events ?? []).some((e) => e.kind === "guard"),
+      ["claim", "finish", "summary"].map((f) => (page?.events ?? []).some((e) => e.kind === "safe-effect" && e.what === `service-role rpc mail_outbox_${f}`)),
+    ],
+    [true, true, [true, true, true]]);
+  eq("…it is on no allow-list (an administrator's route, not a membership or machine route)", allowFor(page!, ALLOW) ?? null, null);
+  const src = fs.readFileSync(path.join(root, DRAIN), "utf8");
+  const noCheck = src.replace(/\s*if \(!canWrite\) return NextResponse\.json\(\{ error: "Forbidden" \}, \{ status: 403 \}\);/, "");
+  eq("…planted: the same route with its role check taken out is flagged",
+    [noCheck !== src, verdict(plant(noCheck))], [true, ["POST:FLAGGED"]]);
+  const cron = all.filter((x) => x.file === CRON);
+  eq(`${CRON}: one POST handler, flagged and covered by the cron prefix, whose authority (CRON_SECRET) is in its code`,
+    [cron.map((x) => x.method), cron.map((x) => x.unguarded !== null), cron.map((x) => allowFor(x, ALLOW)?.prefix ?? null), /CRON_SECRET/.test(codeOf(CRON))],
+    [["POST"], [true], ["app/api/cron/"], true]);
+}
+
 console.log("\nthe detectors see what a text search sees in lib/ (no blind spot on fetch / auth.admin)");
 {
   const libFiles: string[] = [];

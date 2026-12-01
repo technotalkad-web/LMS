@@ -55,7 +55,19 @@
  *     mail alone, while the drain's claim on that run goes as one group; a
  *     request that queues, a page drain call and a scheduled drain call,
  *     with an alert due and without, each stay within their limit with the
- *     count equal to the calls made; the public routes' job, each limit claimed before the
+ *     count equal to the calls made;
+ *   - the two drain routes run whole: the scheduled route (POST
+ *     /api/cron/mail-drain) with no alert due sends twelve to sixteen mails,
+ *     never more than sixteen, and with an alert due (to one administrator
+ *     or to five) sends the alert and what still fits, its own requests
+ *     within 38 and every request, the heartbeat's included, within 40, a
+ *     failed call with its carry read too; the administrator's route (POST
+ *     /api/notifications/outbox/drain) counts its own calls from the
+ *     middleware's (the session, the membership's two reads), keeps its
+ *     end's reads (the organisation's waiting count and the batch's numbers)
+ *     out of the drain's room, and with the middleware's call stays within
+ *     40, with a batch named and without;
+ *   - the public routes' job, each limit claimed before the
  *     send, makes at most 40 calls with the calls before its answer, on the
  *     four paths and on a platform owner's own code and link (over
  *     tests/unit/public-mail-world.ts).
@@ -68,7 +80,8 @@
  *
  * Run:  npx tsx tests/unit/mail-budget.test.ts   (or npm run test:unit)
  */
-import { ORG, OTHER_ORG, PLATFORM_ENV, SERVER_ROW_CAP, captureLogs, eq, finish, freshWorld, installStub, logRows, outbound, removeStub, requests, sends, world, type Row } from "./mail-world";
+import Module from "node:module";
+import { ORG, OTHER_ORG, PLATFORM_ENV, SERVER_ROW_CAP, captureLogs, eq, finish, freshWorld, installStub, logRows, outbound, removeStub, requests, sends, stub as worldStub, world, type Row } from "./mail-world";
 import {
   ADMIN_REQUEST_OWN_CALLS,
   ALERT_CALL_COST,
@@ -76,6 +89,7 @@ import {
   CRON_END_CALLS,
   CRON_SEND_WINDOW_MS,
   MAIL_CALL_COSTS,
+  MIDDLEWARE_CALLS,
   REMINDER_LATER_READS,
   REQUEST_SEND_WINDOW_MS,
   SENDS_AT_ONCE,
@@ -90,6 +104,20 @@ import { WORKERS_SUBREQUEST_BUDGET } from "../../lib/integrations/webhook-hold";
 import { sendMany } from "../../lib/notifications/send";
 import { claimRoomCalls } from "../../lib/notifications/smtp-state";
 import { batchKey, drainOrg, drainWithRun, newBatchId, queueMail } from "../../lib/notifications/outbox";
+
+/** The administrator's route reads its session through next/headers: a signed-in administrator of ORG. */
+const DRAIN_ADMIN = { id: "0c000000-0000-4000-8000-0000000000a0", aud: "authenticated", role: "authenticated", email: "admin@example.test" };
+const DRAIN_SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r", token_type: "bearer", expires_in: 3600, expires_at: 4102444800, user: DRAIN_ADMIN });
+const moduleLoad = (Module as unknown as { _load: (...a: unknown[]) => unknown })._load;
+(Module as unknown as { _load: (...a: unknown[]) => unknown })._load = function (this: unknown, request: unknown, ...rest: unknown[]) {
+  if (request === "next/headers") {
+    return {
+      cookies: async () => ({ getAll: () => [{ name: "sb-stub-auth-token", value: DRAIN_SESSION }], get: () => undefined, set() {} }),
+      headers: async () => new Headers({ host: "lms.test" }),
+    };
+  }
+  return moduleLoad.call(this, request, ...rest);
+};
 
 const people = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `0b000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, email: `person${i + 1}@tenant.stub` }));
 const mailTo = (p: { id: string; email: string }) => ({ event: "asset_assignment" as const, to: { user_id: p.id, email: p.email }, context: {} });
@@ -227,6 +255,7 @@ async function main() {
     }
 
     await waitingListSums();
+    await drainRouteSums();
   } finally {
     removeStub();
   }
@@ -319,6 +348,126 @@ async function waitingListSums() {
     const r = await drainOrg({ mode: "scheduled", budget: b });
     eq("a scheduled call with an alert due: the alert first, then the claims that fit, within 38, the count covering the calls made",
       [alert.kind, r.sent > 0 && r.sent <= 8, b.calls <= cronBudget().callLimit, b.calls >= outbound()], ["sent", true, true, true]);
+  }
+}
+
+/* ------------------------- the two drain routes, run whole */
+
+async function drainRouteSums() {
+  process.env.CRON_SECRET = CRON_SECRET;
+  process.env.NEXT_PUBLIC_SITE_URL = "https://lms.stub";
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "stub-anon-key";
+  const savedEnv = Object.fromEntries(Object.keys(PLATFORM_ENV).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, PLATFORM_ENV);
+  // The session's user read is answered here and counted; everything else by the world.
+  let authReads = 0;
+  const plainFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === "/auth/v1/user") {
+      authReads++;
+      return new Response(JSON.stringify(DRAIN_ADMIN), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return worldStub(input, init);
+  }) as typeof fetch;
+  try {
+    const cron = await import("../../app/api/cron/mail-drain/route");
+    const page = await import("../../app/api/notifications/outbox/drain/route");
+    const ownCalls = () => requests.filter((r) => r.table !== "ops_heartbeats").length;
+    const scheduled = async () => {
+      const res = await cron.POST(new Request("http://lms.stub/api/cron/mail-drain", { method: "POST", headers: { "x-cron-secret": CRON_SECRET } }));
+      return { status: res.status, body: (await res.json()) as Row };
+    };
+    const pageCall = async (batchId?: string) => {
+      authReads = 0;
+      const res = await page.POST(new Request("http://lms.stub/api/notifications/outbox/drain", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ orgSlug: "tenant-a", ...(batchId ? { batchId } : {}) }) }));
+      return { status: res.status, body: (await res.json()) as Row, total: MIDDLEWARE_CALLS + authReads + requests.length };
+    };
+    const membersOf = (list: Array<{ id: string }>, org = ORG) => list.map((p) => ({ organization_id: org, user_id: p.id, role: "user", status: "active" }));
+    /** `n` people of ORG queued in one batch; the drain administrator; `admins` administrators of OTHER_ORG, whose alert is due when `alertDue`. */
+    const seed = async (n: number, o: { alertDue?: boolean; admins?: number } = {}) => {
+      const list = people(n);
+      const admins = Array.from({ length: o.admins ?? 0 }, (_, i) => ({ organization_id: OTHER_ORG, user_id: `0c100000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, role: i === 0 ? "super_owner" : "admin", status: "active" }));
+      freshWorld({
+        outbox: "present",
+        members: [{ organization_id: ORG, user_id: DRAIN_ADMIN.id, role: "admin", status: "active" }, ...membersOf(list), ...admins],
+        profiles: Object.fromEntries(admins.map((a, i) => [a.user_id, `alert-admin${i + 1}@example.test`])),
+        otherOrgs: [{ id: OTHER_ORG, name: "Tenant B", slug: "tenant-b", deleted_at: null }],
+        otherStates: o.alertDue ? [{ organization_id: OTHER_ORG, state: "failing", state_changed_at: new Date(Date.now() - 3_600_000).toISOString(), failed_recipients: [], last_error_code: "auth", alert_due_at: new Date(Date.now() - 60_000).toISOString() }] : [],
+      });
+      const run = await openRun({ organizationId: ORG, budget: unboundedBudget() });
+      const batch = newBatchId();
+      await queueMail(run, list.map((p) => ({ event: "asset_assignment" as const, to: { user_id: p.id, email: p.email }, context: {}, key: batchKey(batch, p.id) })), { batchId: batch });
+      requests.splice(0);
+      return batch;
+    };
+
+    console.log("\nthe scheduled drain route, run whole: within 38, and 40 with its heartbeat");
+    for (const n of [20, 40]) {
+      await seed(n);
+      const r = await scheduled();
+      const sent = Number(r.body.sent);
+      console.log(`  (${n} waiting, no alert due: ${sent} sent, ${ownCalls()} requests of its own, ${requests.length} with the heartbeat)`);
+      eq(`${n} waiting, no alert due: 200, twelve to sixteen mails (never more than sixteen), the rest left, its own requests within 38 and all within 40, the heartbeat written`,
+        [r.status, r.body.alert, sent >= 12 && sent <= 16, r.body.left, ownCalls() <= CALL_SUM_LIMIT - CRON_END_CALLS, requests.length <= CALL_SUM_LIMIT, requests.filter((q) => q.table === "ops_heartbeats").map((q) => q.method)],
+        [200, 0, true, n - sent, true, true, ["POST"]]);
+    }
+    for (const admins of [1, 5]) {
+      await seed(20, { alertDue: true, admins });
+      const r = await scheduled();
+      console.log(`  (an alert to ${admins}: ${r.body.sent} sent after it, ${ownCalls()} requests of its own, ${requests.length} with the heartbeat)`);
+      eq(`an alert due to ${admins} administrator(s): 200, the alert sent first, then what fits (at most eight), its own requests within 38 and all within 40`,
+        [r.status, r.body.alert, world.platformLog.length, Number(r.body.sent) <= 8, ownCalls() <= CALL_SUM_LIMIT - CRON_END_CALLS, requests.length <= CALL_SUM_LIMIT],
+        [200, 1, admins, true, true, true]);
+    }
+    {
+      await seed(1, { alertDue: true, admins: 1 });
+      const r = await scheduled();
+      eq("an alert to one administrator leaves room for a claim: its mail is sent too", [r.body.alert, r.body.sent], [1, 1]);
+    }
+    {
+      await seed(20);
+      world.outboxFails = (what) => what === "finish";
+      world.heartbeat = { last_status: "ok", last_run_at: "2026-12-01T06:00:00.000Z", last_detail: { v: 1 } };
+      const r = await scheduled();
+      eq("a call whose finish fails: 500, and its requests, the carry read and the heartbeat included, within 40",
+        [r.status, requests.filter((q) => q.table === "ops_heartbeats").map((q) => q.method), ownCalls() <= CALL_SUM_LIMIT - CRON_END_CALLS, requests.length <= CALL_SUM_LIMIT], [500, ["GET", "POST"], true, true]);
+    }
+
+    console.log("\nthe administrator's drain route, run whole: within 40 with the middleware's call");
+    for (const named of [true, false]) {
+      const batch = await seed(40);
+      const r = await pageCall(named ? batch : undefined);
+      const sentNow = Number(r.body.sent_now);
+      console.log(`  (${named ? "a batch named" : "no batch named"}: ${sentNow} sent, ${r.total} calls with the middleware's and the session's)`);
+      eq(`${named ? "a batch named" : "no batch named"}: 200, twelve to sixteen mails, every call (the middleware's, the session's and the route's) within 40`,
+        [r.status, sentNow >= 12 && sentNow <= 16, r.total <= CALL_SUM_LIMIT], [200, true, true]);
+      // The sum, call by call, over this world (one event, a healthy
+      // organisation with no state row yet). Its own 4 (the middleware, the
+      // session, the membership's two reads); the run's opening 3 (7); a
+      // fresh claim of four, room 15, spends 9 (the claim, the members read,
+      // the template, four sends, the first success's state write, the
+      // finish: 16); two later claims of four, room 11, spend 7 each (30).
+      // The end's reads (2 with a batch, 1 without) come off the drain's
+      // room: 38 or 39 is its limit. So a last claim of one fits with a
+      // batch (room 8, 38: spends 4, 34) and of two without (room 9, 39:
+      // spends 5, 35); then the end's reads: 36 either way, and 13 or 14
+      // mails. With the end's reads not kept, that last claim would be of
+      // three with a batch.
+      eq("…the whole sum, call by call: 36 calls, and 13 mails with a batch named or 14 without (the end's reads kept out of the drain's room)",
+        [r.total, sentNow], [36, named ? 13 : 14]);
+      eq("…its own calls come first: the session, then the membership's organisation and member reads",
+        [authReads, requests.slice(0, 2).map((q) => q.table)], [1, ["organizations", "organization_members"]]);
+      eq(`…its end: the organisation's waiting count${named ? ", then the batch's numbers" : ""}, after the drain's last finish`,
+        requests.slice(requests.map((q) => q.table).lastIndexOf("rpc/mail_outbox_finish") + 1).map((q) => [q.table, (q.body as Row | null)?.p_batch ?? null]),
+        named ? [["rpc/mail_outbox_summary", null], ["rpc/mail_outbox_summary", batch]] : [["rpc/mail_outbox_summary", null]]);
+    }
+  } finally {
+    globalThis.fetch = plainFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 }
 
