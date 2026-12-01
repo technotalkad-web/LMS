@@ -20,21 +20,32 @@
  *       read of who holds those roles answers 503 before any row;
  *   (c) POST /api/invitations/accept: the invitation acts for the person
  *       who made it (invited_by), with the role their membership here holds
- *       while it counts. An invitation to a super owner's or a legacy
- *       owner's address made by anyone else gets the edit route's 403 and
- *       body, with no write, no account change and no sign-in; one a super
- *       owner made is applied. An invitation naming super_owner is applied
- *       only when a super owner made it. The role of a row the person
- *       already holds is written only after the password test passes: a
- *       wrong password writes no role, leaves the invitation open and
- *       answers 401 with a sentence to try again. A failed read of that row
- *       answers 503 with nothing written.
+ *       while it counts, or as a platform owner. An invitation to a super
+ *       owner's or a legacy owner's address made by anyone else gets the
+ *       edit route's 403 and body, with no write, no account change and no
+ *       sign-in; one a super owner or a platform owner made is applied. An
+ *       invitation naming super_owner is applied only when a super owner or
+ *       a platform owner made it: the console's invitation of a new
+ *       organisation's first super owner is made by a platform owner who
+ *       holds no row there. The role of a row the person already holds is
+ *       written only after the password test passes: a wrong password
+ *       writes no role, leaves the invitation open and answers 401 with a
+ *       sentence to try again. A failed read of that row, or of the
+ *       platform owners, answers 503 with nothing written;
+ *   (d) PUT /api/integrations/employees, the sync's create of a new
+ *       employee_id: when the address belongs to an account that is a super
+ *       owner, a legacy owner or an administrator here (at any status), the
+ *       answer is the sync's 403 for administrator accounts and nothing is
+ *       written for that person (no account change, no profile, no row); an
+ *       ordinary member's row takes the new employee_id; a failed read of
+ *       the account's row answers 503 and writes nothing.
  *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/member-role-rule.test.ts   (or npm run test:unit)
  */
 import Module from "node:module";
+import { createHash } from "node:crypto";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -65,12 +76,20 @@ const B: Account = { id: "u-b", email: "bystander@example.test", password: "b-pa
 const AD: Account = { id: "u-ad", email: "admin@example.test", password: "ad-password-1" };
 const SO: Account = { id: "u-so", email: "second-owner@example.test", password: "so-password-1" };
 const EMPLOYEE_ID: Record<string, string> = { [S.id]: "E-S", [O.id]: "E-O", [T.id]: "E-T", [B.id]: "E-B", [AD.id]: "E-AD", [SO.id]: "E-SO" };
+// Two makers of invitations in (c) who hold no row in LIVE: PO is a platform
+// owner and X is not.
+const PO: Account = { id: "u-po", email: "platform-owner@example.test", password: "po-password-1" };
+const X: Account = { id: "u-x", email: "outsider@example.test", password: "x-password-1" };
+/** The organisation's sync key in (d), and the hash the key table holds. */
+const API_KEY = `ambk_${"0123456789abcdef".repeat(3)}`;
+const API_KEY_ROW = { id: "key-1", organization_id: LIVE.id, is_active: true, key_hash: createHash("sha256").update(API_KEY).digest("hex") };
 
 /* ---------------- the world behind the stub ---------------- */
 let orgs: Row[] = [];
 let members: Row[] = [];
 let accounts: Account[] = [];
 let invitations: Row[] = [];
+let platformOwners: Row[] = [];
 let requests: Req[] = [];
 /** Every call, data API and auth server alike, in order, as "METHOD path". */
 let calls: string[] = [];
@@ -136,6 +155,14 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return page(members.filter((r) => matches(r, q)).sort((a, b) => String(a.user_id).localeCompare(String(b.user_id))));
   }
   if (table === "profiles") return json([{ must_change_password: false }]);
+  if (table === "platform_owners") return page(platformOwners.filter((r) => matches(r, q)));
+  if (table === "org_api_keys") {
+    // The organisation is embedded as PostgREST embeds a to-one relation.
+    return json([API_KEY_ROW].filter((r) => matches(r, q)).map((r) => {
+      const o = orgs.find((x) => x.id === r.organization_id);
+      return { ...r, organizations: o ? { slug: o.slug, deleted_at: o.deleted_at } : null };
+    }));
+  }
   if (table === "invitations") {
     // The organisation is embedded as PostgREST embeds a to-one relation.
     return json(invitations.filter((r) => matches(r, q)).map((r) => {
@@ -194,7 +221,7 @@ function write(method: string, table: string, q: URLSearchParams, body: unknown,
 const row = (a: { id: string }, role: string, status = "active"): Row => ({
   organization_id: LIVE.id, user_id: a.id, role, status, employee_id: EMPLOYEE_ID[a.id] ?? null,
 });
-/** LIVE with its six people, and the caller's row when a role is given. */
+/** LIVE with its six people, and the caller's row when a role is given; PO is the one platform owner. */
 const world = (o: { callerRole?: string; invitations?: Row[]; failRead?: (table: string, q: URLSearchParams) => boolean } = {}) => {
   orgs = [{ ...LIVE }];
   members = [
@@ -203,6 +230,7 @@ const world = (o: { callerRole?: string; invitations?: Row[]; failRead?: (table:
   ];
   accounts = [S, O, T, B, AD, SO].map((a) => ({ ...a }));
   invitations = (o.invitations ?? []).map((r) => ({ ...r }));
+  platformOwners = [{ user_id: PO.id }];
   requests = [];
   calls = [];
   failRead = o.failRead ?? (() => false);
@@ -232,6 +260,7 @@ async function main() {
     const usersRoute = await import("../../app/api/users/route");
     const bulkRoute = await import("../../app/api/users/bulk/route");
     const acceptRoute = await import("../../app/api/invitations/accept/route");
+    const employeesRoute = await import("../../app/api/integrations/employees/route");
 
     const answer = async (res: Response): Promise<Answer> => ({ status: res.status, body: (await res.json()) as Row });
     const editUser = async (a: Account, body: Row) =>
@@ -474,6 +503,45 @@ async function main() {
           [got.status, got.body.ok, made ? memberOf(made)?.role : null, made ? memberOf(made)?.status : null, signInTried(), stamped()],
           [200, true, "user", "active", true, true]);
       }
+
+      // The console's invitation of a new organisation's first super owner:
+      // made by a platform owner, who holds no row here.
+      world({ invitations: [invitation(NEWCOMER, "super_owner", PO)] });
+      {
+        const got = await accept("a-long-password-1");
+        const made = accounts.find((x) => x.email === NEWCOMER.email);
+        eq("a platform owner's invitation naming super_owner, to a new address: accepted, a new active super_owner row, signed in, stamped",
+          [got.status, got.body.ok, made ? memberOf(made)?.role : null, made ? memberOf(made)?.status : null, signInTried(), stamped()],
+          [200, true, "super_owner", "active", true, true]);
+      }
+      world({ invitations: [invitation(NEWCOMER, "super_owner", PO)], failRead: (table) => table === "platform_owners" });
+      {
+        const got = await accept("a-long-password-1");
+        eq("the same invitation, the read of the platform owners fails: 503, try again", [got.status, /try again/i.test(String(got.body.error))], [503, true]);
+        eq("…no account is made, nothing is written, no sign-in, the invitation left open",
+          [accountCalls(), writes(), accounts.length, stamped()], [[], [], 6, false]);
+      }
+      world({ invitations: [invitation(NEWCOMER, "super_owner", X)] });
+      {
+        const got = await accept("a-long-password-1");
+        eq("an invitation naming super_owner made by someone who is neither a super owner here nor a platform owner: the edit route's answer", got, appointAnswer);
+        eq("…no account is made, nothing is written, the invitation left open",
+          [accountCalls(), writes(), accounts.length, stamped()], [[], [], 6, false]);
+      }
+      world({ invitations: [invitation(S, "admin", PO)] });
+      {
+        const got = await accept(S.password);
+        eq("a platform owner's invitation (role admin) to a super owner's address, the right password: accepted, the row takes the role, stamped",
+          [got.status, got.body.ok, memberOf(S)?.role, stamped()], [200, true, "admin", true]);
+        eq("…the role is written after the password test", roleAfterPassword(), true);
+      }
+      world({ invitations: [invitation(S, "admin", X)] });
+      {
+        const before = snapshot(S);
+        const got = await accept(S.password);
+        eq("the same invitation made by someone who is neither a super owner here nor a platform owner: the edit route's answer", got, modifyAnswer);
+        eq("…no write, no sign-in, the row as it was", [writes(), signInTried(), memberOf(S)], [[], false, before]);
+      }
       world({ invitations: [invitation(T, "admin", AD)], failRead: (table, q) => table === "organization_members" && q.get("user_id") === `eq.${T.id}` });
       {
         const before = snapshot(T);
@@ -481,6 +549,63 @@ async function main() {
         eq("the read of the invitee's row fails: 503, try again", [got.status, /try again/i.test(String(got.body.error))], [503, true]);
         eq("…no write, no account change, no sign-in, the invitation left open, the row as it was",
           [writes(), accountCalls(), stamped(), memberOf(T)], [[], [], false, before]);
+      }
+    }
+
+    console.log("\n(d) PUT /api/integrations/employees: the sync's create of a new employee_id");
+    {
+      const ADMIN_REFUSED = { status: 403, body: { error: "Admin accounts are not managed via the integration" } };
+      const sync = async (email: string) =>
+        answer(await employeesRoute.PUT(new Request("http://lms.test/api/integrations/employees", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${API_KEY}` },
+          body: JSON.stringify({ employee_id: "E-NEW-1", email, first_name: "Person" }),
+        })));
+      /** The data writes other than the key's use stamp, which every sync makes. */
+      const syncWrites = () => writes().filter((w) => !w.endsWith(" org_api_keys"));
+
+      for (const [who, a] of [
+        ["a super owner", S],
+        ["a legacy owner", O],
+        ["an administrator", AD],
+      ] as Array<[string, Account]>) {
+        world();
+        const before = snapshot(a);
+        const got = await sync(a.email);
+        eq(`a new employee_id with ${who}'s address: 403, administrator accounts are not managed here`, got, ADMIN_REFUSED);
+        eq("…no account change, nothing is written (no profile, no row)", [accountCalls(), syncWrites(), writesFor(a)], [[], [], []]);
+        eq("…the row is as it was", memberOf(a), before);
+      }
+      world();
+      {
+        memberOf(AD)!.status = "inactive";
+        const before = snapshot(AD);
+        const got = await sync(AD.email);
+        eq("a new employee_id with the address of an administrator whose row is inactive: 403", got, ADMIN_REFUSED);
+        eq("…nothing is written, the row is as it was", [syncWrites(), memberOf(AD)], [[], before]);
+      }
+      world();
+      {
+        const got = await sync(T.email);
+        eq("a new employee_id with an ordinary member's address: 200, created, the row takes the employee_id",
+          [got.status, got.body.action, got.body.user_id, memberOf(T)?.role, memberOf(T)?.status, memberOf(T)?.employee_id],
+          [200, "created", T.id, "user", "active", "E-NEW-1"]);
+        eq("…the profile and the row are written", syncWrites(), ["POST profiles", "POST organization_members"]);
+      }
+      world();
+      {
+        const got = await sync("joiner@example.test");
+        const made = accounts.find((x) => x.email === "joiner@example.test");
+        eq("a new employee_id with a new address: 200, created, an account and a new active learner row",
+          [got.status, got.body.action, made ? memberOf(made)?.role : null, made ? memberOf(made)?.status : null],
+          [200, "created", "user", "active"]);
+      }
+      world({ failRead: (table, q) => table === "organization_members" && q.get("user_id") === `eq.${T.id}` });
+      {
+        const before = snapshot(T);
+        const got = await sync(T.email);
+        eq("the read of the account's row fails: 503, try again", [got.status, /Nothing was changed; try again/.test(String(got.body.error))], [503, true]);
+        eq("…no account change, nothing is written, the row is as it was", [accountCalls(), syncWrites(), memberOf(T)], [[], [], before]);
       }
     }
   } finally {

@@ -34,7 +34,10 @@ import {
  *     answer adds `tokens_expired: false`.
  *   - Integration-created accounts are always LEARNERS ('user'); role can
  *     never be set or escalated here, and existing ADMIN accounts are
- *     refused entirely (403) — a CRM compromise cannot touch admins.
+ *     refused entirely (403) — a CRM compromise cannot touch admins. That
+ *     holds whether the row is found by employee_id or, on create, the
+ *     account is found by its address; a failed read of that account's
+ *     row answers 503 with nothing written.
  *   - Master-data governance applies exactly as in the admin UI: governed
  *     fields (designation, city, …) must use master values → 400 with the
  *     same message admins see.
@@ -311,7 +314,30 @@ export async function PUT(request: Request) {
   const { data: userList } = await svc.auth.admin.listUsers({ page: 1, perPage: 1000 });
   let authUserId =
     userList?.users?.find((u) => u.email?.toLowerCase() === email)?.id ?? null;
-  if (!authUserId) {
+  if (authUserId) {
+    // An existing account: the row it holds here, at any status, read before
+    // anything is written. An administrator's account is refused with the
+    // answer an administrator's employee_id gets; a failed read writes
+    // nothing.
+    const { data: held, error: heldErr } = await svc
+      .from("organization_members")
+      .select("role")
+      .eq("organization_id", orgId)
+      .eq("user_id", authUserId)
+      .maybeSingle();
+    if (heldErr) {
+      return NextResponse.json(
+        { error: "Could not read the roles held in this organisation. Nothing was changed; try again." },
+        { status: 503 }
+      );
+    }
+    if (["super_owner", "owner", "admin"].includes((held as { role?: string } | null)?.role ?? "")) {
+      return NextResponse.json(
+        { error: "Admin accounts are not managed via the integration" },
+        { status: 403 }
+      );
+    }
+  } else {
     const { data: created, error: createErr } = await svc.auth.admin.createUser({
       email,
       password: randomBytes(24).toString("base64url"),

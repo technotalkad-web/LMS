@@ -99,6 +99,7 @@ const READS: Record<string, Entry> = {
   "app/api/integrations/employees/route.ts#GET#1": { cls: "subject", reason: "API key: the managers' employee ids" },
   "app/api/integrations/employees/route.ts#exQ#1": { cls: "subject", reason: "API key: an existing row by employee id, any status" },
   "app/api/integrations/employees/route.ts#DELETE#1": { cls: "subject", reason: "API key: the row the deactivation changes" },
+  "app/api/integrations/employees/route.ts#PUT#1": { cls: "subject", reason: "API key: on create, the role an existing account found by its address holds here (any status), read before any write" },
   "app/api/invitations/accept/route.ts#POST#1": { cls: "subject", reason: "the invitee's row here, read before any write for the super owner rule" },
   "app/api/journey/enrollments/route.ts#POST#1": { cls: "subject", reason: "the named users are rows of the org" },
   "app/api/journey/program/route.ts#memQ#1": { cls: "subject", reason: "journey audience candidates (active rows)" },

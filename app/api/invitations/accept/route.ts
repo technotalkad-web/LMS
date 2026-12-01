@@ -28,7 +28,10 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
  * change the row of a super owner or a legacy owner: the rule and the
  * answers of the edit route (app/api/users/[userId]/route.ts), with the
  * person who made the invitation as the one acting, read from a membership
- * that counts. Both are checked before anything is written. For a person
+ * that counts. A platform owner who made the invitation may do both too:
+ * the console's invitation of a new organisation's first super owner is
+ * made by a platform owner, who holds no row there. Both are checked
+ * before anything is written. For a person
  * who already holds a row here, the invitation's role is written only after
  * the password test passes; a wrong password writes no role, leaves the
  * invitation open and answers 401.
@@ -263,10 +266,11 @@ function organisationIsLive(invitation: { organizations?: unknown }): boolean {
 }
 
 /**
- * Whether the person who made the invitation is a super owner (or a legacy
- * owner) of its organisation, from a membership that counts; "unreadable"
- * when that could not be read. An invitation that names no maker was made
- * by no super owner.
+ * Whether the person who made the invitation may appoint a super owner
+ * here: a super owner (or a legacy owner) of its organisation, from a
+ * membership that counts, or a platform owner; "unreadable" when either
+ * could not be read. An invitation that names no maker was made by no one
+ * who may.
  */
 async function makerIsSuperOwner(
   svc: SupabaseClient,
@@ -275,5 +279,14 @@ async function makerIsSuperOwner(
   if (!invitation.invited_by) return false;
   const maker = await resolveOrgMembership(svc, { id: invitation.organization_id }, invitation.invited_by);
   if (maker === "unreadable") return "unreadable";
-  return maker !== "none" && (maker.role === "super_owner" || maker.role === "owner");
+  if (maker !== "none" && (maker.role === "super_owner" || maker.role === "owner")) return true;
+  // The console's invitation for a new organisation is made by a platform
+  // owner, who holds no row here.
+  const { data, error } = await svc
+    .from("platform_owners")
+    .select("user_id")
+    .eq("user_id", invitation.invited_by)
+    .maybeSingle();
+  if (error) return "unreadable";
+  return !!data;
 }
