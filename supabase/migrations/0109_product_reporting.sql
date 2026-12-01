@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 4 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 5 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3 and 4; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4 and 5; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -56,18 +56,42 @@
 --      their names, types and order, and context_kind is the last column;
 --      the unique indexes keep their names and gain context_kind. Select for
 --      service_role only.
---   6. After-checks, in this file (section 5): they read the catalog only
+--   6. public.mv_leaderboard and public.mv_learner_metrics, dropped and
+--      created again per product (steps 21 and 35), and
+--      public.mv_product_leaderboard, new. Since 0107 the two averaged
+--      Individual scores only (step 59). The average score is now taken over
+--      the official scores of the Individual and path contexts, one per
+--      course and context; journeys and previews are not read. Done is the
+--      official attempt of v_context_attempt_summary: no body reads a
+--      status, a completion column or a pass rule. mv_learner_metrics counts
+--      a course completed in the context that enrols the member, and
+--      courses_assigned is unchanged; mv_leaderboard differs from 0073 in
+--      its scores CTE only. Both keep their names, columns, column order,
+--      types and unique indexes. mv_product_leaderboard holds, per
+--      organisation, product kind (individual or path), instance (the course
+--      or the path) and member, the official results and their mean score,
+--      with one roll-up row per member and kind whose instance_id is the
+--      zero uuid. Select for service_role only on all three.
+--   7. After-checks, in this file (section 6): they read the catalog only
 --      and compare no row. So far they cover relations and no function:
 --      report_refresh_log, v_individual_enrollment_status,
 --      mv_path_enrollment_status, mv_path_performance,
---      mv_course_interaction_breakdown and mv_course_interaction_top_wrong.
---      They raise on any failure, which rolls the whole file back.
+--      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
+--      mv_leaderboard, mv_learner_metrics and mv_product_leaderboard. They
+--      raise on any failure, which rolls the whole file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
 -- mv_path_performance) means every current step is done. It is not
 -- v_path_progress.completed, which says a stored completion exists (step
 -- 14): a step added later does not undo that one, and a path finished
 -- before 0107 has none (note N22).
+--
+-- mv_leaderboard.courses_completed is the points engine's counter
+-- (user_gamification) and does not change.
+-- mv_learner_metrics.courses_completed is the one this file moves.
+--
+-- mv_product_leaderboard is refreshed by no function yet; a later slice adds
+-- it to the nightly list. Until then its rows are those of the paste.
 --
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
 --   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
@@ -87,16 +111,16 @@
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `create or
 -- replace view`, and the revoke and grant repeat cleanly; a second paste
--- changes nothing and keeps every row of report_refresh_log. The four
--- matviews (the two path and the two question matviews) are dropped and
--- created again, so a second paste rebuilds their rows (the same rows, a new
--- refreshed_at) and changes nothing else.
+-- changes nothing and keeps every row of report_refresh_log. The seven
+-- matviews (the two path, the two question and the three leaderboard
+-- matviews) are dropped and created again, so a second paste rebuilds their
+-- rows (the same rows, a new refreshed_at) and changes nothing else.
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
 -- stand).
 --
--- Row writes at paste: none in any table; the four matviews are filled at
+-- Row writes at paste: none in any table; the seven matviews are filled at
 -- the paste (derived rows).
 --
 -- Locks (grows with each slice): slice 1 creates one table, its index and
@@ -113,8 +137,15 @@
 -- on the two question matviews until commit, and creating them scans
 -- public.xapi_statements twice inside the paste. Unlike the path matviews
 -- these two have page readers (the course Reports page and the course lens
--- of Learner Analytics): a page read waits until the commit. Paste in the
--- window with no nightly, no e2e job and no harness.
+-- of Learner Analytics): a page read waits until the commit. Slice 5 takes
+-- ACCESS EXCLUSIVE on mv_leaderboard and mv_learner_metrics until commit.
+-- Both have readers on learner pages: the leaderboard page, the Verticals
+-- board and the dashboard strip (get_my_gamification reads mv_leaderboard
+-- on every dashboard load); a read waits until the commit. The 15-minute
+-- refresh holds a lock on each while it runs: the paste then waits up to
+-- 5 s and rolls back. Paste between two refresh runs. Creating the three
+-- matviews reads v_context_attempt_summary three times inside the paste.
+-- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
 --
@@ -131,7 +162,10 @@
 -- ordered). mv_course_interaction_breakdown and
 -- mv_course_interaction_top_wrong: every privilege revoked from public,
 -- anon, authenticated and service_role, then select granted to service_role
--- (0049's state).
+-- (0049's state). mv_leaderboard, mv_learner_metrics and
+-- mv_product_leaderboard: every privilege revoked from public, anon,
+-- authenticated and service_role, then select granted to service_role
+-- (0073's state for the first two).
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -145,7 +179,7 @@
 --          to_regclass('public.context_derive_log') as derive_log_still_there,
 --          to_regprocedure('public.sweep_completion_side_effects_timed(integer,integer)') as has_0112;
 --   (expected: null, null, null, not null)
---   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance', 'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong');
+--   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance', 'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong', 'mv_leaderboard', 'mv_learner_metrics');
 --   select * from public.mv_path_enrollment_status order by path_id;
 --   select * from public.mv_path_performance order by path_id;
 --   (the numbers change at the paste: they move from Individual results to
@@ -156,20 +190,31 @@
 --   select count(*) from public.xapi_statements where verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered');
 --   (the answers drop at the paste: previews, revision visits and reset
 --   attempts are no longer counted; and they split by product kind)
+--   select organization_id, count(*) as rows, count(avg_score) as with_score, count(rank_highest_scorer) as ranked from public.mv_leaderboard group by 1 order by 1;
+--   select organization_id, user_id, avg_score, rank_highest_scorer from public.mv_leaderboard where avg_score is not null order by 1, 2;
+--   select organization_id, count(*) as members, sum(courses_assigned) as assigned, sum(courses_completed) as completed, count(avg_score) as with_score from public.mv_learner_metrics group by 1 order by 1;
+--   select organization_id, user_id, courses_assigned, courses_completed, avg_score from public.mv_learner_metrics where courses_assigned > 0 order by 1, 2;
+--   (download the two lists as CSV; the numbers move at the paste: averages
+--   take path scores too; completed is counted in the product that enrols
+--   the learner, by an official result; assigned does not move)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 5 run
+-- AFTER the apply (grows with each slice): the after-checks of section 6 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
 --          has_table_privilege(r.rol, 'public.mv_path_enrollment_status', p.priv) as on_path_status,
 --          has_table_privilege(r.rol, 'public.mv_path_performance', p.priv) as on_path_performance,
 --          has_table_privilege(r.rol, 'public.mv_course_interaction_breakdown', p.priv) as on_breakdown,
---          has_table_privilege(r.rol, 'public.mv_course_interaction_top_wrong', p.priv) as on_top_wrong
+--          has_table_privilege(r.rol, 'public.mv_course_interaction_top_wrong', p.priv) as on_top_wrong,
+--          has_table_privilege(r.rol, 'public.mv_leaderboard', p.priv) as on_leaderboard,
+--          has_table_privilege(r.rol, 'public.mv_learner_metrics', p.priv) as on_learner_metrics,
+--          has_table_privilege(r.rol, 'public.mv_product_leaderboard', p.priv) as on_product_leaderboard
 --   from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
 --   cross join (values ('select'), ('insert'), ('update'), ('delete')) as p(priv);
---   (on_log, on_path_status, on_path_performance, on_breakdown and
---   on_top_wrong true only for service_role select; on_view true only for
---   select by authenticated and service_role)
+--   (on_log, on_path_status, on_path_performance, on_breakdown,
+--   on_top_wrong, on_leaderboard, on_learner_metrics and
+--   on_product_leaderboard true only for service_role select; on_view true
+--   only for select by authenticated and service_role)
 --   select status, count(*) from public.v_individual_enrollment_status group by 1 order by 1;
 --   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
 --   select * from public.mv_path_enrollment_status order by path_id;
@@ -191,13 +236,50 @@
 --       from public.mv_course_interaction_breakdown group by 1, 2) x
 --    where all_total is distinct from kinds_total or all_learners > kinds_learners or all_learners < top_kind_learners;
 --   (expected: 0)
+--   select organization_id, count(*) as rows, count(avg_score) as with_score, count(rank_highest_scorer) as ranked from public.mv_leaderboard group by 1 order by 1;
+--   select organization_id, user_id, avg_score, rank_highest_scorer from public.mv_leaderboard where avg_score is not null order by 1, 2;
+--   select organization_id, count(*) as members, sum(courses_assigned) as assigned, sum(courses_completed) as completed, count(avg_score) as with_score from public.mv_learner_metrics group by 1 order by 1;
+--   select organization_id, user_id, courses_assigned, courses_completed, avg_score from public.mv_learner_metrics where courses_assigned > 0 order by 1, 2;
+--   select context_kind, (instance_id = '00000000-0000-0000-0000-000000000000') as roll_up, count(*) as rows, sum(completions) as completions from public.mv_product_leaderboard group by 1, 2 order by 1, 2;
+--   select count(*) from public.mv_learner_metrics where courses_completed > courses_assigned;
+--   (expected: 0)
+--   the learners whose completed count moved (0073's count written inline):
+--   select m.organization_id, m.user_id, m.courses_completed, b.completed_before
+--     from public.mv_learner_metrics m
+--     join (
+--          with ent as (
+--            select c.organization_id, e.course_id, e.user_id
+--            from public.v_course_enrollments_expanded e
+--            join public.courses c on c.id = e.course_id and c.is_active
+--            union
+--            select c.organization_id, lpc.course_id, pe.user_id
+--            from public.v_path_enrollments_expanded pe
+--            join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+--            join public.courses c on c.id = lpc.course_id and c.is_active
+--          ),
+--          done as (
+--            select distinct cv.course_id, ca.user_id
+--            from public.course_attempts ca
+--            join public.course_versions cv on cv.id = ca.course_version_id
+--            where ca.completion_status = 'completed' or ca.success_status = 'passed'
+--          )
+--          select om.organization_id, om.user_id,
+--                 count(distinct ent.course_id) filter (where d.user_id is not null) as completed_before
+--            from public.organization_members om
+--            left join ent on ent.organization_id = om.organization_id and ent.user_id = om.user_id
+--            left join done d on d.user_id = om.user_id and d.course_id = ent.course_id
+--           group by om.organization_id, om.user_id) b
+--       on b.organization_id = m.organization_id and b.user_id = m.user_id
+--    where m.courses_completed is distinct from b.completed_before
+--    order by 1, 2;
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
--- mv_course_interaction_breakdown (0031) and mv_course_interaction_top_wrong
--- (0035) statement for statement, with select for service_role only, and
--- drops the view and the table; save report_refresh_log's rows first (its
--- header). A code rollback never needs it.
+-- mv_course_interaction_breakdown (0031), mv_course_interaction_top_wrong
+-- (0035), mv_leaderboard and mv_learner_metrics (0073) statement for
+-- statement, with select for service_role only, and drops
+-- mv_product_leaderboard, the view and the table; save report_refresh_log's
+-- rows first (its header). A code rollback never needs it.
 
 begin;
 
@@ -218,9 +300,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 4 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 5 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 4 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 5 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -702,7 +784,203 @@ revoke all on public.mv_course_interaction_top_wrong from public, anon, authenti
 grant select on public.mv_course_interaction_top_wrong to service_role;
 
 -- ---------------------------------------------------------------------------
--- 5. After-checks (from the catalog; the paste handles no row)
+-- 5. The leaderboard matviews, per product (steps 21 and 35)
+-- ---------------------------------------------------------------------------
+-- mv_leaderboard and mv_learner_metrics (last defined in 0073, section 6)
+-- read v_course_attempt_summary, which since 0107 is the Individual
+-- product's, so they averaged Individual scores only (step 59). Both are
+-- recreated with the same names, columns, column order, types and unique
+-- indexes, and mv_product_leaderboard is new:
+--   mv_leaderboard.avg_score       the mean of the official scores of the
+--                                  learner's Individual and path contexts on
+--                                  the organisation's courses, one per course
+--                                  and context, as the monthly highest scorer
+--                                  reads them since 0107 (step 35); journeys
+--                                  and previews are not read
+--   mv_leaderboard, the rest       as in 0073; courses_completed is the
+--                                  points engine's counter (user_gamification)
+--                                  and the five ranks are 0073's
+--   mv_learner_metrics             courses_assigned: the distinct active
+--                                  courses the member is enrolled on as an
+--                                  Individual course or as a step of a path,
+--                                  as before; courses_completed: those with an
+--                                  official result in the context that enrols
+--                                  the member (the Individual context, or
+--                                  that path's); avg_score: the mean of the
+--                                  official scores of those contexts
+--   mv_product_leaderboard         per organisation, product kind (individual
+--                                  or path), instance (the course, or the
+--                                  path) and member: completions, the
+--                                  member's official results, and their mean
+--                                  score; one roll-up row per member and kind
+--                                  whose instance_id is the zero uuid; rows
+--                                  only where an official result exists, and
+--                                  only for members of the course's
+--                                  organisation
+-- Done is the official attempt of the summary row (official_attempt_id is
+-- not null): no body reads a status, a completion column or a pass rule, so
+-- a fail on a course that requires a pass still counts as completed, as
+-- before, and a reset attempt, a revision visit, a journey and a preview
+-- count nowhere. mv_learner_metrics no longer reads course_attempts.
+-- mv_leaderboard differs from 0073 in its scores CTE only. ADR 0020
+-- (decision 5) left mv_learner_metrics alone; step 21 orders this recreate,
+-- and its path arm still counts the steps that are not released yet. A
+-- materialized view cannot be replaced in place, so each is dropped and
+-- created again; nothing depends on either (get_my_gamification names
+-- mv_leaderboard inside a function body). The refresh functions name the two
+-- in dynamic SQL, which needs only the name and the unique index for its
+-- concurrent refresh. mv_product_leaderboard is refreshed by no function yet.
+-- The instance and the kind are aliased "instance" and "kind" so that the
+-- grouping sets name input columns only.
+drop materialized view if exists public.mv_leaderboard;
+create materialized view public.mv_leaderboard as
+with settings as (
+  select organization_id, allow_opt_out from public.gamification_settings
+),
+xp_windows as (
+  select e.organization_id, e.user_id,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '30 days'), 0) as xp_30d,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '60 days'
+                                 and e.created_at <  now() - interval '30 days'), 0) as xp_prev_30d,
+    count(*) filter (where e.rule = 'daily_activity'
+                       and e.created_at >= now() - interval '30 days') as active_days_30d,
+    max(e.created_at) as last_event_at
+  from public.xp_events e
+  group by 1, 2
+),
+scores as (
+  select c.organization_id, s.user_id,
+    avg(s.official_score) filter (where s.official_attempt_id is not null) as avg_score
+  from public.v_context_attempt_summary s
+  join public.courses c on c.id = s.course_id
+  where s.context_kind in ('individual', 'path')
+  group by 1, 2
+),
+badge_counts as (
+  select organization_id, user_id, count(*) as badges_count
+  from public.user_badges where revoked_at is null
+  group by 1, 2
+),
+base as (
+  select
+    ug.organization_id, ug.user_id,
+    p.first_name, p.last_name, p.email, p.avatar_url,
+    ug.total_xp, ug.current_level, ug.current_streak_days, ug.longest_streak_days,
+    ug.courses_completed,
+    coalesce(b.badges_count, 0) as badges_count,
+    coalesce(w.xp_30d, 0) as xp_30d,
+    coalesce(w.xp_prev_30d, 0) as xp_prev_30d,
+    coalesce(w.active_days_30d, 0) as active_days_30d,
+    sc.avg_score,
+    w.last_event_at,
+    (ug.opted_out and coalesce(s.allow_opt_out, true)) as hidden
+  from public.user_gamification ug
+  join public.profiles p on p.id = ug.user_id
+  left join settings s on s.organization_id = ug.organization_id
+  left join xp_windows w
+    on w.organization_id = ug.organization_id and w.user_id = ug.user_id
+  left join scores sc
+    on sc.organization_id = ug.organization_id and sc.user_id = ug.user_id
+  left join badge_counts b
+    on b.organization_id = ug.organization_id and b.user_id = ug.user_id
+)
+select
+  base.*,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by total_xp desc, courses_completed desc, last_event_at asc nulls last, user_id)
+  end as rank_overall,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by active_days_30d desc, xp_30d desc, user_id)
+  end as rank_most_active,
+  case when hidden or avg_score is null then null else
+    rank() over (partition by organization_id, hidden, (avg_score is null)
+      order by avg_score desc nulls last, courses_completed desc, user_id)
+  end as rank_highest_scorer,
+  case when hidden or xp_prev_30d < 50 then null else
+    rank() over (partition by organization_id, hidden, (xp_prev_30d >= 50)
+      order by (xp_30d - xp_prev_30d) desc, xp_30d desc, user_id)
+  end as rank_most_improved,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by current_streak_days desc, longest_streak_days desc, user_id)
+  end as rank_longest_streak,
+  now() as refreshed_at
+from base;
+create unique index mv_leaderboard_idx on public.mv_leaderboard (organization_id, user_id);
+comment on materialized view public.mv_leaderboard is
+  'Per learner with a points row (ADR 0024 steps 21 and 35): points, streaks, badges and the five ranks as before. avg_score is the mean of the official scores of the learner''s Individual and path contexts on the organisation''s courses, one per course and context; journeys and previews are not read. courses_completed is the points engine''s counter. Service role only.';
+revoke all on public.mv_leaderboard from public, anon, authenticated, service_role;
+grant select on public.mv_leaderboard to service_role;
+
+drop materialized view if exists public.mv_learner_metrics;
+create materialized view public.mv_learner_metrics as
+with ent as (
+  select c.organization_id, e.course_id, e.user_id, 'individual'::text as context_key
+  from public.v_course_enrollments_expanded e
+  join public.courses c on c.id = e.course_id and c.is_active
+  union
+  select c.organization_id, lpc.course_id, pe.user_id, 'path:' || pe.path_id::text
+  from public.v_path_enrollments_expanded pe
+  join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+  join public.courses c on c.id = lpc.course_id and c.is_active
+)
+select
+  om.organization_id,
+  om.user_id,
+  count(distinct ent.course_id)::int as courses_assigned,
+  count(distinct ent.course_id) filter (where s.official_attempt_id is not null)::int as courses_completed,
+  avg(s.official_score) filter (where s.official_score is not null)::numeric(6, 4) as avg_score,
+  now() as refreshed_at
+from public.organization_members om
+left join ent
+  on ent.organization_id = om.organization_id and ent.user_id = om.user_id
+left join public.v_context_attempt_summary s
+  on s.user_id = om.user_id and s.course_id = ent.course_id and s.context_key = ent.context_key
+group by om.organization_id, om.user_id;
+create unique index mv_learner_metrics_idx
+  on public.mv_learner_metrics (organization_id, user_id);
+comment on materialized view public.mv_learner_metrics is
+  'Per member (ADR 0024 step 21): courses_assigned, the distinct active courses the member is enrolled on as an Individual course or as a step of a path; courses_completed, those with an official result in the context that enrols them (the Individual context, or that path''s); avg_score, the mean of the official scores of those contexts. A result in another product, a journey, a preview, a revision visit or a reset attempt does not count. Service role only.';
+revoke all on public.mv_learner_metrics from public, anon, authenticated, service_role;
+grant select on public.mv_learner_metrics to service_role;
+
+drop materialized view if exists public.mv_product_leaderboard;
+create materialized view public.mv_product_leaderboard as
+with results as (
+  select
+    c.organization_id,
+    s.context_kind as kind,
+    case when s.context_kind = 'path' then s.learning_path_id else s.course_id end as instance,
+    s.user_id,
+    s.official_score
+  from public.v_context_attempt_summary s
+  join public.courses c on c.id = s.course_id
+  join public.organization_members om
+    on om.organization_id = c.organization_id and om.user_id = s.user_id
+  where s.context_kind in ('individual', 'path')
+    and s.official_attempt_id is not null
+)
+select
+  organization_id,
+  kind as context_kind,
+  case when grouping(instance) = 1 then '00000000-0000-0000-0000-000000000000'::uuid else instance end as instance_id,
+  user_id,
+  count(*)::int as completions,
+  avg(official_score)::numeric(6, 4) as avg_score,
+  now() as refreshed_at
+from results
+group by grouping sets ((organization_id, kind, instance, user_id), (organization_id, kind, user_id));
+create unique index mv_product_leaderboard_idx
+  on public.mv_product_leaderboard (organization_id, context_kind, instance_id, user_id);
+comment on materialized view public.mv_product_leaderboard is
+  'Per organisation, product kind (individual or path), instance and member (ADR 0024 step 21): completions, the member''s official results in that instance, and avg_score, the mean of their official scores. The instance is the course for the Individual product and the path for a learning path; the row whose instance_id is the zero uuid is the member''s roll-up over the kind. Rows exist only where an official result exists. It holds no name and no opt-out: a reader reads both live. Service role only.';
+revoke all on public.mv_product_leaderboard from public, anon, authenticated, service_role;
+grant select on public.mv_product_leaderboard to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 6. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -924,14 +1202,109 @@ begin
     end if;
   end loop;
 
-  -- the privileges of the four matviews: the matrix, each privilege tested,
-  -- true only for service_role select; and from the ACL, by grantee
+  -- the three leaderboard matviews (section 5): one of each name, a filled
+  -- materialized view; its columns and types; exactly one index, unique,
+  -- valid, on plain columns, whose key columns are the ones listed; it reads
+  -- at least the relations listed and none of the earlier sources; it reads
+  -- official_attempt_id of v_context_attempt_summary; and it reads no column,
+  -- of any relation, that holds a status, a completion or a pass rule. No row
+  -- is compared.
+  for m in
+    select * from (values
+      ('mv_leaderboard',
+       'organization_id uuid, user_id uuid, first_name text, last_name text, email text, avatar_url text, '
+       || 'total_xp integer, current_level integer, current_streak_days integer, longest_streak_days integer, '
+       || 'courses_completed integer, badges_count bigint, xp_30d bigint, xp_prev_30d bigint, active_days_30d bigint, '
+       || 'avg_score numeric, last_event_at timestamp with time zone, hidden boolean, rank_overall bigint, '
+       || 'rank_most_active bigint, rank_highest_scorer bigint, rank_most_improved bigint, rank_longest_streak bigint, '
+       || 'refreshed_at timestamp with time zone',
+       'organization_id,user_id',
+       array['v_context_attempt_summary', 'user_gamification']),
+      ('mv_learner_metrics',
+       'organization_id uuid, user_id uuid, courses_assigned integer, courses_completed integer, avg_score numeric(6,4), '
+       || 'refreshed_at timestamp with time zone',
+       'organization_id,user_id',
+       array['v_context_attempt_summary', 'v_course_enrollments_expanded', 'v_path_enrollments_expanded',
+             'organization_members']),
+      ('mv_product_leaderboard',
+       'organization_id uuid, context_kind text, instance_id uuid, user_id uuid, completions integer, '
+       || 'avg_score numeric(6,4), refreshed_at timestamp with time zone',
+       'organization_id,context_kind,instance_id,user_id',
+       array['v_context_attempt_summary', 'organization_members', 'courses'])
+    ) as t(name, cols, key, reads_at_least)
+  loop
+    select count(*) into n from pg_class c
+     where c.relnamespace = 'public'::regnamespace and c.relname = m.name;
+    if n <> 1 or not exists (select 1 from pg_class c
+                              where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('public.%s: %s relation(s) of that name, not one filled materialized view', m.name, n);
+      continue;
+    end if;
+
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.' || m.name) and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from m.cols then
+      bad := bad || format('public.%s has the columns %s', m.name, coalesce(v, 'none'));
+    end if;
+
+    select string_agg(format('%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             (i.indexprs is null and i.indpred is null)::text,
+                             (select string_agg(pg_get_indexdef(i.indexrelid, g.k, false), ',' order by g.k)
+                                from generate_series(1, i.indnkeyatts) as g(k))), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+     where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from format('%s_idx|true|true|true|%s', m.name, m.key) then
+      bad := bad || format('public.%s: its indexes read %s, not the one unique index on %s', m.name, coalesce(v, 'none'), m.key);
+    end if;
+
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || m.name);
+    if not (reads @> m.reads_at_least) then
+      bad := bad || format('public.%s reads %s, not at least %s', m.name, array_to_string(reads, ', '),
+                           array_to_string(m.reads_at_least, ', '));
+    end if;
+    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'course_attempts', 'course_versions'] then
+      bad := bad || format('public.%s still reads an earlier source (it reads %s)', m.name, array_to_string(reads, ', '));
+    end if;
+
+    if not exists (select 1 from pg_rewrite w
+                     join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                     and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                     join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                    where w.ev_class = to_regclass('public.' || m.name)
+                      and d.refobjid = to_regclass('public.v_context_attempt_summary')
+                      and a.attname = 'official_attempt_id') then
+      bad := bad || format('public.%s does not read official_attempt_id of v_context_attempt_summary', m.name);
+    end if;
+
+    if exists (select 1 from pg_rewrite w
+                 join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                 and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                 join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                where w.ev_class = to_regclass('public.' || m.name)
+                  and a.attname in ('status', 'completion_status', 'success_status', 'latest_completion',
+                                    'latest_success', 'latest_live_completion', 'latest_live_success',
+                                    'ever_completed', 'ever_passed', 'official_status', 'pass_required')) then
+      bad := bad || format('public.%s reads a status or a pass rule, not the summary''s official attempt', m.name);
+    end if;
+  end loop;
+
+  -- the privileges of the seven matviews: the matrix, each privilege
+  -- tested, true only for service_role select; and from the ACL, by grantee
   -- (privilege names as text): nothing for PUBLIC, anon or authenticated,
   -- and exactly SELECT for service_role. Only these four grantees are judged.
   for m in
     select o.obj, r.rol, p.priv
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
-                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong')) as o(obj)
+                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
+                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard')) as o(obj)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
     where to_regclass(o.obj) is not null
@@ -947,7 +1320,8 @@ begin
                and x.grantee = case when g.who = 'PUBLIC' then 0::oid
                                     else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
-                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong')) as o(obj)
+                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
+                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard')) as o(obj)
     cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
     where to_regclass(o.obj) is not null
   loop

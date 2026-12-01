@@ -1,6 +1,6 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1, 3 and 4 of
+-- after its reverse and a third paste): what slices 1, 3, 4 and 5 of
 -- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49 and 52)
 -- must have done.
 --   (0) the two objects, read again from outside the file: the table's
@@ -38,15 +38,28 @@
 --       completion_status, success_status, completed_at and score (the
 --       control: course_attempts has those four columns), and carries a
 --       comment that names step 21. Then the two leaderboard matviews (ADR
---       0024 step 21), mv_leaderboard and mv_learner_metrics, last defined in
---       0073, from the catalog in the same way: the columns with their
---       types, the unique index on (organization_id, user_id), the relations
---       each definition reads, and that neither was recreated. The privilege
---       matrix and PUBLIC's cover the eight matviews. Then real refusals: as
---       anon and as authenticated a select on each path, each question and
---       each leaderboard matview raises 42501; the controls: service_role
---       reads all six, and so does anon once granted (taken back right
---       after); 39 role cases (pinned)
+--       0024 steps 21 and 35), mv_leaderboard and mv_learner_metrics, last
+--       defined in 0073, from the catalog in the same way: recreated with the
+--       columns and types before-0109.sql kept, the unique index on
+--       (organization_id, user_id), and the exact set of relations each
+--       definition reads (v_context_attempt_summary in place of
+--       v_course_attempt_summary, and mv_learner_metrics no longer reads
+--       course_attempts or course_versions); and mv_product_leaderboard, new
+--       (no row in pre_0109_matviews): filled, its seven columns and types,
+--       its unique index on (organization_id, context_kind, instance_id,
+--       user_id), reading exactly courses, organization_members and
+--       v_context_attempt_summary. Each of the three reads official_attempt_id
+--       of v_context_attempt_summary and none of status, completion_status,
+--       success_status, latest_completion, latest_success,
+--       latest_live_completion, latest_live_success, ever_completed,
+--       ever_passed, official_status and pass_required (the control:
+--       v_context_attempt_summary has ever_completed and official_status),
+--       and carries a comment that names step 21. The privilege matrix and
+--       PUBLIC's cover the nine matviews. Then real refusals: as anon and as
+--       authenticated a select on each path, each question and each
+--       leaderboard matview raises 42501; the controls: service_role reads
+--       all seven, and so does anon once granted (taken back right after);
+--       43 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -253,10 +266,11 @@ end
 $$;
 
 -- (0) the four course and path report matviews, the two question matviews
--- and the two leaderboard matviews (ADR 0024 steps 21 and 49), from the
--- catalog: kept is whether the matview must be the object before-0109.sql
--- found (same oid) or a recreated one; the columns of each are the ones
--- before-0109.sql kept, and a question matview's gain context_kind, last
+-- and the three leaderboard matviews (ADR 0024 steps 21, 35 and 49), from
+-- the catalog: kept is whether the matview must be the object
+-- before-0109.sql found (same oid) or a recreated one; the columns of each
+-- are the ones before-0109.sql kept, and a question matview's gain
+-- context_kind, last; mv_product_leaderboard is new
 do $$
 declare
   bad text[] := '{}';
@@ -305,12 +319,12 @@ begin
        || 'avg_score numeric, last_event_at timestamp with time zone, hidden boolean, rank_overall bigint, '
        || 'rank_most_active bigint, rank_highest_scorer bigint, rank_most_improved bigint, rank_longest_streak bigint, '
        || 'refreshed_at timestamp with time zone',
-       '{courses,gamification_settings,profiles,user_badges,user_gamification,v_course_attempt_summary,xp_events}', true),
+       '{courses,gamification_settings,profiles,user_badges,user_gamification,v_context_attempt_summary,xp_events}', false),
       ('mv_learner_metrics', 'organization_id, user_id',
        'organization_id uuid, user_id uuid, courses_assigned integer, courses_completed integer, avg_score numeric(6,4), '
        || 'refreshed_at timestamp with time zone',
-       '{course_attempts,course_versions,courses,learning_path_courses,organization_members,v_course_attempt_summary,'
-       || 'v_course_enrollments_expanded,v_path_enrollments_expanded}', true)
+       '{courses,learning_path_courses,organization_members,v_context_attempt_summary,v_course_enrollments_expanded,'
+       || 'v_path_enrollments_expanded}', false)
     ) as t(name, key, cols, reads, kept)
   loop
     if not exists (select 1 from pg_class c
@@ -371,7 +385,7 @@ begin
     from unnest(array['mv_course_enrollment_status', 'mv_course_performance',
                       'mv_path_enrollment_status', 'mv_path_performance',
                       'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
-                      'mv_leaderboard', 'mv_learner_metrics']) as o(name)
+                      'mv_leaderboard', 'mv_learner_metrics', 'mv_product_leaderboard']) as o(name)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
                        ('maintain')) as p(priv)
@@ -386,7 +400,8 @@ begin
                               to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'),
                               to_regclass('public.mv_course_interaction_breakdown'),
                               to_regclass('public.mv_course_interaction_top_wrong'),
-                              to_regclass('public.mv_leaderboard'), to_regclass('public.mv_learner_metrics'))
+                              to_regclass('public.mv_leaderboard'), to_regclass('public.mv_learner_metrics'),
+                              to_regclass('public.mv_product_leaderboard'))
                 and x.grantee = 0) then
     bad := bad || 'PUBLIC holds a privilege on a report or leaderboard matview'::text;
   end if;
@@ -459,6 +474,83 @@ begin
     bad := bad || 'a path matview carries no comment that names step 21'::text;
   end if;
 
+  -- mv_product_leaderboard (new, so not in pre_0109_matviews): a filled
+  -- materialized view, its columns and types, its one unique index and the
+  -- exact set of relations it reads
+  if not exists (select 1 from pg_class c
+                  where c.oid = to_regclass('public.mv_product_leaderboard') and c.relkind = 'm' and c.relispopulated) then
+    bad := bad || 'mv_product_leaderboard is not a populated materialized view'::text;
+  end if;
+  if exists (select 1 from pg_temp.pre_0109_matviews p where p.name = 'mv_product_leaderboard') then
+    bad := bad || 'mv_product_leaderboard existed before 0109'::text;
+  end if;
+  select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+    from pg_attribute a
+   where a.attrelid = to_regclass('public.mv_product_leaderboard') and a.attnum > 0 and not a.attisdropped;
+  if v is distinct from 'organization_id uuid, context_kind text, instance_id uuid, user_id uuid, completions integer, '
+                        || 'avg_score numeric(6,4), refreshed_at timestamp with time zone' then
+    bad := bad || format('mv_product_leaderboard columns: %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(pg_get_indexdef(i.indexrelid), ' | ' order by pg_get_indexdef(i.indexrelid)) into v
+    from pg_index i where i.indrelid = to_regclass('public.mv_product_leaderboard');
+  if v is distinct from 'CREATE UNIQUE INDEX mv_product_leaderboard_idx ON public.mv_product_leaderboard USING btree '
+                        || '(organization_id, context_kind, instance_id, user_id)' then
+    bad := bad || format('mv_product_leaderboard indexes: %s', coalesce(v, 'none'));
+  end if;
+  select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+    from pg_rewrite w
+    join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                    and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+    join pg_class rc on rc.oid = d.refobjid
+   where w.ev_class = to_regclass('public.mv_product_leaderboard');
+  if v is distinct from '{courses,organization_members,v_context_attempt_summary}' then
+    bad := bad || format('mv_product_leaderboard reads %s (expected {courses,organization_members,v_context_attempt_summary})', v);
+  end if;
+
+  -- each of the three leaderboard matviews reads official_attempt_id of
+  -- v_context_attempt_summary, and no column named for a status, a
+  -- completion or a pass rule (the control: v_context_attempt_summary has
+  -- ever_completed and official_status), and carries a comment that names
+  -- step 21
+  for r in
+    select n.name,
+           exists (select 1
+                     from pg_rewrite w
+                     join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                     and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                     join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                    where w.ev_class = to_regclass('public.' || n.name)
+                      and d.refobjid = to_regclass('public.v_context_attempt_summary')
+                      and a.attname = 'official_attempt_id') as reads_official,
+           (select coalesce(string_agg(distinct rc.relname || '.' || a.attname, ',' order by rc.relname || '.' || a.attname), '')
+              from pg_rewrite w
+              join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                              and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+              join pg_class rc on rc.oid = d.refobjid
+              join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+             where w.ev_class = to_regclass('public.' || n.name)
+               and a.attname in ('status', 'completion_status', 'success_status', 'latest_completion', 'latest_success',
+                                 'latest_live_completion', 'latest_live_success', 'ever_completed', 'ever_passed',
+                                 'official_status', 'pass_required')) as done_cols,
+           coalesce(obj_description(to_regclass('public.' || n.name), 'pg_class'), '') as note
+      from unnest(array['mv_leaderboard', 'mv_learner_metrics', 'mv_product_leaderboard']) as n(name)
+  loop
+    if not r.reads_official then
+      bad := bad || format('%s does not read official_attempt_id of v_context_attempt_summary', r.name);
+    end if;
+    if r.done_cols <> '' then
+      bad := bad || format('%s reads %s, a status, a completion or a pass rule', r.name, r.done_cols);
+    end if;
+    if r.note !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || format('%s carries no comment that names step 21', r.name);
+    end if;
+  end loop;
+  if (select count(*) from pg_attribute a
+       where a.attrelid = to_regclass('public.v_context_attempt_summary') and not a.attisdropped
+         and a.attname in ('ever_completed', 'official_status')) <> 2 then
+    bad := bad || 'the control: v_context_attempt_summary lacks ever_completed or official_status'::text;
+  end if;
+
   if cardinality(bad) > 0 then
     raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
   end if;
@@ -488,7 +580,8 @@ from (values
   ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
   ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
-  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false')
+  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false'),
+  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false')
 ) as s(what, stmt);
 reset role;
 
@@ -504,7 +597,8 @@ from (values
   ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
   ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
-  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false')
+  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false'),
+  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false')
 ) as s(what, stmt);
 reset role;
 
@@ -521,7 +615,8 @@ from (values
   ('select the question breakdown matview (control)', 'select 1 from public.mv_course_interaction_breakdown where false'),
   ('select the question top-wrong matview (control)', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview (control)', 'select 1 from public.mv_leaderboard where false'),
-  ('select the learner metrics matview (control)', 'select 1 from public.mv_learner_metrics where false')
+  ('select the learner metrics matview (control)', 'select 1 from public.mv_learner_metrics where false'),
+  ('select the product leaderboard matview (control)', 'select 1 from public.mv_product_leaderboard where false')
 ) as s(what, stmt);
 reset role;
 
@@ -579,16 +674,17 @@ reset role;
 revoke select on public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong from anon;
 
 -- the control of the leaderboard matviews' 42501, in the same way
-grant select on public.mv_leaderboard, public.mv_learner_metrics to anon;
+grant select on public.mv_leaderboard, public.mv_learner_metrics, public.mv_product_leaderboard to anon;
 set local role anon;
 insert into pg_temp.r0109_roles
 select 'anon', s.what, pg_temp.as_owner_state(s.stmt)
 from (values
   ('select the leaderboard matview, granted (control)', 'select 1 from public.mv_leaderboard where false'),
-  ('select the learner metrics matview, granted (control)', 'select 1 from public.mv_learner_metrics where false')
+  ('select the learner metrics matview, granted (control)', 'select 1 from public.mv_learner_metrics where false'),
+  ('select the product leaderboard matview, granted (control)', 'select 1 from public.mv_product_leaderboard where false')
 ) as s(what, stmt);
 reset role;
-revoke select on public.mv_leaderboard, public.mv_learner_metrics from anon;
+revoke select on public.mv_leaderboard, public.mv_learner_metrics, public.mv_product_leaderboard from anon;
 
 do $$
 declare
@@ -596,8 +692,8 @@ declare
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 39 then
-    bad := bad || format('%s of the 39 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 43 then
+    bad := bad || format('%s of the 43 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -621,6 +717,8 @@ begin
       when 'service_role/select the learner metrics matview (control)' then 'no error, 0 row(s)'
       when 'anon/select the leaderboard matview, granted (control)' then 'no error, 0 row(s)'
       when 'anon/select the learner metrics matview, granted (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the product leaderboard matview (control)' then 'no error, 0 row(s)'
+      when 'anon/select the product leaderboard matview, granted (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then

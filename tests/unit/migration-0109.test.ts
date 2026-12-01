@@ -17,16 +17,17 @@
  *       reverse script holds the word;
  *   (e) every `create ... public.X` of a table, view or materialized view in
  *       the migration is followed by a literal `grant ... on public.X to`
- *       (the two path and the two question matviews of ADR 0024 step 21
- *       among them);
+ *       (the two path, the two question and the three leaderboard matviews
+ *       of ADR 0024 step 21 among them);
  *   (f) the migration's drop and create materialized view statements name
  *       exactly mv_path_enrollment_status, mv_path_performance,
- *       mv_course_interaction_breakdown and mv_course_interaction_top_wrong,
- *       once each, and no drop, create, create index, revoke, grant or
- *       comment statement names mv_course_enrollment_status or
- *       mv_course_performance (the two course matviews are left alone);
- *   (g) each created matview is followed by one create unique index on it,
- *       `revoke all on public.X from public, anon, authenticated,
+ *       mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
+ *       mv_leaderboard, mv_learner_metrics and mv_product_leaderboard, once
+ *       each, and no drop, create, create index, revoke, grant or comment
+ *       statement names mv_course_enrollment_status or mv_course_performance
+ *       (the two course matviews are left alone);
+ *   (g) each created matview (seven) is followed by one create unique index
+ *       on it, `revoke all on public.X from public, anon, authenticated,
  *       service_role` and `grant select on public.X to service_role`, and
  *       by no other grant on it;
  *   (h) neither create materialized view statement of a path matview holds
@@ -41,11 +42,13 @@
  *       mv_path_enrollment_status equal 0099_postgrest_write_guards.sql's,
  *       those of mv_path_performance equal
  *       0090_official_status_everywhere.sql's, those of
- *       mv_course_interaction_breakdown equal 0031_reports_foundation.sql's
- *       and those of mv_course_interaction_top_wrong equal
- *       0035_interaction_top_wrong.sql's (whitespace collapsed, `if not
- *       exists` included where the source has it), and its grants on each
- *       are the wide revoke and select for service_role only;
+ *       mv_course_interaction_breakdown equal 0031_reports_foundation.sql's,
+ *       those of mv_course_interaction_top_wrong equal
+ *       0035_interaction_top_wrong.sql's and those of mv_leaderboard and
+ *       mv_learner_metrics equal 0073_attempt_scoring_rules.sql's
+ *       (whitespace collapsed, `if not exists` included where the source has
+ *       it), and its grants on each are the wide revoke and select for
+ *       service_role only;
  *   (j) the question matviews count by the official rule and read no
  *       result (ADR 0024 steps 21 and 49; ADR 0014 step 2): each create
  *       statement's verb filter is exactly ANSWERED_VERBS; it holds `not
@@ -55,6 +58,21 @@
  *       success_status, completed_at, official_attempt_id, pass_required,
  *       summary or enrolment view, and no `.done`; the breakdown's label is
  *       the en-US name, and both select lists end with context_kind after
+ *       refreshed_at;
+ *   (k) the leaderboard matviews read done from the summary (ADR 0024
+ *       steps 21 and 35): each of the three create statements (comments
+ *       dropped, whitespace collapsed, lower case) holds
+ *       `public.v_context_attempt_summary` and `s.official_attempt_id is not
+ *       null`, and none of the word status, completion_status,
+ *       success_status, ever_completed, ever_passed, latest_completion,
+ *       pass_required, v_course_attempt_summary, `public.course_attempts`,
+ *       `public.course_versions`, the word journey or the word preview;
+ *       mv_leaderboard and mv_product_leaderboard keep the Individual and
+ *       path kinds only; mv_leaderboard with its scores CTE cut out equals
+ *       0073's statement with the same cut; mv_learner_metrics joins the
+ *       summary on the context that enrols the member and keeps its select
+ *       list; mv_product_leaderboard builds its roll-up rows by grouping sets
+ *       and its select list ends with completions, avg_score and
  *       refreshed_at.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
@@ -254,6 +272,10 @@ console.log("\n(e) literal grants");
   const planted3 = statements(mig.replace(/^grant select on public\.mv_course_interaction_top_wrong to [^;]*;$/m, ""));
   eq("control: mv_course_interaction_top_wrong without its grant is caught", ungranted(planted3),
     ["mv_course_interaction_top_wrong"]);
+  eq("the three leaderboard matviews are seen",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_(leaderboard|learner_metrics|product_leaderboard)\s/i.test(s)).length, 3);
+  const planted4 = statements(mig.replace(/^grant select on public\.mv_product_leaderboard to [^;]*;$/m, ""));
+  eq("control: mv_product_leaderboard without its grant is caught", ungranted(planted4), ["mv_product_leaderboard"]);
 }
 
 /** One line of a statement, for a message. */
@@ -319,6 +341,8 @@ const SOURCES = [
   ["mv_path_performance", "supabase/migrations/0090_official_status_everywhere.sql"],
   ["mv_course_interaction_breakdown", "supabase/migrations/0031_reports_foundation.sql"],
   ["mv_course_interaction_top_wrong", "supabase/migrations/0035_interaction_top_wrong.sql"],
+  ["mv_leaderboard", "supabase/migrations/0073_attempt_scoring_rules.sql"],
+  ["mv_learner_metrics", "supabase/migrations/0073_attempt_scoring_rules.sql"],
 ] as const;
 const sourceStmts = new Map(SOURCES.map(([, f]) => [f, statements(read(f))]));
 const restoreProblems = (stmts: string[]) =>
@@ -395,14 +419,79 @@ const questionRuleProblems = (stmts: string[]) => {
 const plantInQuestion = (stmts: string[], name: string, from: string, to: string) =>
   stmts.map((s) => (QUESTION_MV_CREATE.exec(s)?.[1].toLowerCase() === name ? s.replace(from, to) : s));
 
+/** (k): the create statements of the three leaderboard matviews, by name. */
+const LEADERBOARD_MV_CREATE = /^create\s+materialized\s+view\s+public\.(mv_(?:leaderboard|learner_metrics|product_leaderboard))\s/i;
+const LEADERBOARD_MVS = ["mv_leaderboard", "mv_learner_metrics", "mv_product_leaderboard"];
+const DONE_TERMS = ["public.v_context_attempt_summary", "s.official_attempt_id is not null"];
+const NOT_DONE_WORDS = [["the word status", /\bstatus\b/], ["the word journey", /\bjourney\b/],
+  ["the word preview", /\bpreview\b/]] as const;
+const NOT_DONE_TERMS = ["completion_status", "success_status", "ever_completed", "ever_passed", "latest_completion",
+  "pass_required", "v_course_attempt_summary", "public.course_attempts", "public.course_versions"];
+const KIND_LIST = "s.context_kind in ('individual', 'path')";
+const METRICS_TERMS = ["'individual'::text as context_key", "'path:' || pe.path_id::text", "s.context_key = ent.context_key"];
+const METRICS_LIST = "om.organization_id, om.user_id, count(distinct ent.course_id)::int as courses_assigned, "
+  + "count(distinct ent.course_id) filter (where s.official_attempt_id is not null)::int as courses_completed, "
+  + "avg(s.official_score) filter (where s.official_score is not null)::numeric(6, 4) as avg_score, now() as refreshed_at";
+const PRODUCT_LIST_TAIL = "count(*)::int as completions, avg(official_score)::numeric(6, 4) as avg_score, now() as refreshed_at";
+
+/** (k): a statement (collapsed, lower case) with mv_leaderboard's scores CTE cut out; null without one. */
+const withoutScores = (s: string) => {
+  const a = s.indexOf("scores as (");
+  const b = s.indexOf(", badge_counts as (");
+  return a < 0 || b < a ? null : s.slice(0, a) + s.slice(b);
+};
+const LEADERBOARD_0073 = (sourceStmts.get("supabase/migrations/0073_attempt_scoring_rules.sql") ?? [])
+  .filter((s) => /^create\s+materialized\s+view\s+public\.mv_leaderboard\s/i.test(s)).map((s) => collapse(s).toLowerCase());
+
+/**
+ * (k): where a leaderboard matview's create statement (comments dropped,
+ * whitespace collapsed, lower case) reads done otherwise than from the
+ * summary's official attempt, or leaves its form.
+ */
+const leaderboardRuleProblems = (stmts: string[]) => {
+  const found = stmts.flatMap((s) => {
+    const m = LEADERBOARD_MV_CREATE.exec(s);
+    return m ? [[m[1].toLowerCase(), collapse(s).toLowerCase()] as const] : [];
+  });
+  const out: string[] = [];
+  if (JSON.stringify(found.map(([n]) => n)) !== JSON.stringify(LEADERBOARD_MVS)) {
+    out.push(`the leaderboard matviews created: ${JSON.stringify(found.map(([n]) => n))}`);
+  }
+  for (const [name, s] of found) {
+    for (const t of DONE_TERMS) if (!s.includes(t)) out.push(`${name}: lacks "${t}"`);
+    for (const [label, re] of NOT_DONE_WORDS) if (re.test(s)) out.push(`${name}: holds ${label}`);
+    for (const t of NOT_DONE_TERMS) if (s.includes(t)) out.push(`${name}: holds "${t}"`);
+    if (name !== "mv_learner_metrics" && !s.includes(KIND_LIST)) out.push(`${name}: lacks "${KIND_LIST}"`);
+    if (name === "mv_leaderboard") {
+      const want = LEADERBOARD_0073.length === 1 ? withoutScores(LEADERBOARD_0073[0]) : null;
+      if (want === null || withoutScores(s) !== want) out.push(`${name}: outside its scores CTE it differs from 0073's statement`);
+    } else if (name === "mv_learner_metrics") {
+      for (const t of METRICS_TERMS) if (!s.includes(t)) out.push(`${name}: lacks "${t}"`);
+      const list = /\) select (.*) from public\.organization_members om /.exec(s)?.[1] ?? "";
+      if (list !== METRICS_LIST) out.push(`${name}: its select list reads ${list}`);
+    } else {
+      if (!s.includes("grouping sets")) out.push(`${name}: lacks "grouping sets"`);
+      const list = /\) select (.*) from results group by /.exec(s)?.[1] ?? "";
+      if (!list.endsWith(PRODUCT_LIST_TAIL)) out.push(`${name}: its select list reads ${list}`);
+    }
+  }
+  return out;
+};
+
+/** (k): the migration's statements with one leaderboard matview's statement changed. */
+const plantInLeaderboard = (stmts: string[], name: string, from: string, to: string) =>
+  stmts.map((s) => (LEADERBOARD_MV_CREATE.exec(s)?.[1].toLowerCase() === name ? s.replace(from, to) : s));
+
 console.log("\n(f) the matviews 0109 recreates");
 {
-  eq("drop and create materialized view name exactly the two path and the two question matviews, once each",
+  eq("drop and create materialized view name exactly the two path, the two question and the three leaderboard matviews, once each",
     matviewDdl(migStmts),
     ["create mv_course_interaction_breakdown", "create mv_course_interaction_top_wrong",
-      "create mv_path_enrollment_status", "create mv_path_performance",
+      "create mv_leaderboard", "create mv_learner_metrics",
+      "create mv_path_enrollment_status", "create mv_path_performance", "create mv_product_leaderboard",
       "drop mv_course_interaction_breakdown", "drop mv_course_interaction_top_wrong",
-      "drop mv_path_enrollment_status", "drop mv_path_performance"]);
+      "drop mv_leaderboard", "drop mv_learner_metrics",
+      "drop mv_path_enrollment_status", "drop mv_path_performance", "drop mv_product_leaderboard"]);
   eq("no drop, create, create index, revoke, grant or comment statement names a course matview", courseTouched(migStmts), []);
   const planted = statements(mig + "\ndrop materialized view if exists public.mv_course_performance;");
   eq("control: a planted drop of mv_course_performance is caught",
@@ -423,6 +512,16 @@ console.log("\n(g) the matviews' index and grants");
         "grant select on public.mv_course_interaction_breakdown to authenticated",
       ])}`,
     ]);
+  eq("seven created matviews are judged",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 7);
+  const planted3 = statements(mig + "\ngrant select on public.mv_product_leaderboard to authenticated;");
+  eq("control: a planted grant on mv_product_leaderboard to authenticated is caught",
+    matviewGrantProblems(planted3), [
+      `mv_product_leaderboard: its grants read ${JSON.stringify([
+        "grant select on public.mv_product_leaderboard to service_role",
+        "grant select on public.mv_product_leaderboard to authenticated",
+      ])}`,
+    ]);
 }
 
 console.log("\n(h) no rule of their own in the path matviews");
@@ -438,8 +537,11 @@ console.log("\n(h) no rule of their own in the path matviews");
 
 console.log("\n(i) the reverse restores the earlier statements");
 {
-  eq("the reverse's statements of the two path matviews equal 0099's and 0090's, and of the two question matviews 0031's and 0035's, with the wide revoke and select for service_role",
+  eq("the reverse's statements of the two path matviews equal 0099's and 0090's, of the two question matviews 0031's and 0035's, and of the two leaderboard matviews 0073's, with the wide revoke and select for service_role",
     restoreProblems(revStmts), []);
+  const planted3 = statements(rev.replace("from public.v_course_attempt_summary s", "from public.v_context_attempt_summary s"));
+  eq("control: the restored leaderboard reading v_context_attempt_summary is reported", restoreProblems(planted3),
+    ["mv_leaderboard: the reverse's create materialized view statement differs from 0073_attempt_scoring_rules.sql's"]);
   const planted = statements(rev.replace(">=", ">"));
   eq("control: '>=' changed to '>' in the reverse is reported", restoreProblems(planted).length > 0, true);
   const planted2 = statements(rev.replace("group by course_id, interaction_id", "group by interaction_id, course_id"));
@@ -462,6 +564,27 @@ console.log("\n(j) the question matviews count by the official rule and read no 
     "where s.verb in (\n    'http://adlnet.gov/expapi/verbs/responded',");
   eq("control: a third verb planted in the breakdown's filter is caught",
     questionRuleProblems(planted3).map((p) => p.split(" reads ")[0]), ["mv_course_interaction_breakdown: the verb filter"]);
+  eq("control: the three planted texts were found",
+    [planted, planted2, planted3].map((p) => p.join("\n") !== migStmts.join("\n")), [true, true, true]);
+}
+
+console.log("\n(k) the leaderboard matviews read done from the summary");
+{
+  eq("0073 holds one create statement of mv_leaderboard, with a scores CTE",
+    [LEADERBOARD_0073.length, LEADERBOARD_0073.length === 1 && withoutScores(LEADERBOARD_0073[0]) !== null], [1, true]);
+  eq("the three create statements read done from the summary's official attempt and keep their form",
+    leaderboardRuleProblems(migStmts), []);
+  const planted = plantInLeaderboard(migStmts, "mv_leaderboard",
+    "filter (where s.official_attempt_id is not null) as avg_score", "filter (where s.ever_completed) as avg_score");
+  eq("control: a sticky completion planted in mv_leaderboard's scores CTE is caught", leaderboardRuleProblems(planted),
+    ['mv_leaderboard: lacks "s.official_attempt_id is not null"', 'mv_leaderboard: holds "ever_completed"']);
+  const planted2 = plantInLeaderboard(migStmts, "mv_product_leaderboard",
+    "in ('individual', 'path')", "in ('individual', 'path', 'journey')");
+  eq("control: journeys added to mv_product_leaderboard's kinds are caught", leaderboardRuleProblems(planted2),
+    ["mv_product_leaderboard: holds the word journey", `mv_product_leaderboard: lacks "${KIND_LIST}"`]);
+  const planted3 = plantInLeaderboard(migStmts, "mv_leaderboard", "end as rank_overall", "end as rank_total");
+  eq("control: rank_overall renamed in mv_leaderboard is caught by the comparison with 0073",
+    leaderboardRuleProblems(planted3), ["mv_leaderboard: outside its scores CTE it differs from 0073's statement"]);
   eq("control: the three planted texts were found",
     [planted, planted2, planted3].map((p) => p.join("\n") !== migStmts.join("\n")), [true, true, true]);
 }

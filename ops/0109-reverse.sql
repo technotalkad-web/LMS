@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 4 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 5 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -17,13 +17,16 @@
 --   (1) Refusals: none yet (nothing a drop or a restore could fail on); the
 --       block prints what of 0109 is present and which definition each path
 --       matview holds (0109's when it reads v_path_progress or
---       v_path_step_status, else the earlier one) and which definition each
+--       v_path_step_status, else the earlier one), which definition each
 --       question matview holds (0109's when it has a column context_kind,
---       else the earlier one).
+--       else the earlier one) and which definition each leaderboard matview
+--       holds (0109's when it reads v_context_attempt_summary, else the
+--       earlier one).
 --   (2) Restores mv_path_enrollment_status from 0099 (section 3b),
 --       mv_path_performance from 0090 (section 4),
---       mv_course_interaction_breakdown from 0031 (section 6) and
---       mv_course_interaction_top_wrong from 0035, each statement copied
+--       mv_course_interaction_breakdown from 0031 (section 6),
+--       mv_course_interaction_top_wrong from 0035, and mv_leaderboard and
+--       mv_learner_metrics from 0073 (section 6), each statement copied
 --       without a change, with its unique index. When 0109 is whole, this
 --       part also restores 0112's bodies of refresh_report_views() and
 --       refresh_gamification_views() (never 0107's, never older ones), and
@@ -31,21 +34,27 @@
 --       at 0107 + 0112 + 0108 (from the 0099, 0090, 0031, 0035, 0073, 0087
 --       and 0106 bodies), with their grants.
 --   (3) Drops every object 0109 creates, each `if exists`:
---       v_individual_enrollment_status and report_refresh_log.
+--       mv_product_leaderboard, v_individual_enrollment_status and
+--       report_refresh_log.
 --
--- RE-PASTE. Idempotent: a second paste drops and creates the same four
+-- RE-PASTE. Idempotent: a second paste drops and creates the same six
 -- matviews again and finds nothing else to drop.
 --
 -- Row writes: none but the rows of report_refresh_log, which go with the
--- table (save them first, above); the four restored matviews are filled at
--- the paste (derived rows). Locks: ACCESS EXCLUSIVE on the two dropped
--- objects, on the two path matviews and on the two question matviews until
--- commit; restoring the matviews runs their queries once, with ACCESS SHARE
--- on the relations they read, and the two question matviews scan
--- public.xapi_statements once each. The question matviews have page readers:
--- a page read waits until the commit. lock_timeout 5 s: if a lock is not
--- granted the whole script rolls back; paste it again, clear of the staging
--- crons and harness runs listed in 0107's header.
+-- table (save them first, above); the six restored matviews are filled at
+-- the paste (derived rows). Locks: ACCESS EXCLUSIVE on the three dropped
+-- objects, on the two path matviews, on the two question matviews and on
+-- the two leaderboard matviews until commit; restoring the matviews runs
+-- their queries once, with ACCESS SHARE on the relations they read, and the
+-- two question matviews scan public.xapi_statements once each. The question
+-- matviews have page readers: a page read waits until the commit. The two
+-- leaderboard matviews have readers on learner pages (the leaderboard page,
+-- the Verticals board and the dashboard strip, whose get_my_gamification
+-- reads mv_leaderboard on every dashboard load): a read waits until the
+-- commit, and a 15-minute refresh that holds one makes the paste wait up to
+-- 5 s and roll back. lock_timeout 5 s: if a lock is not granted the whole
+-- script rolls back; paste it again, clear of the staging crons and harness
+-- runs listed in 0107's header.
 --
 -- Grants: the dropped objects take theirs with them. Each restored matview
 -- ends with select for service_role and nothing for public, anon or
@@ -57,7 +66,10 @@
 -- apply to a materialized view, and maintain, on Postgres 17 and later,
 -- allows only its upkeep, such as a refresh). The revoke names public,
 -- anon, authenticated and service_role, so the end is the same under any
--- default privileges.
+-- default privileges. 0073 states select for service_role and nothing for
+-- anon or authenticated on the two leaderboard matviews. Where a project's
+-- default privileges had given service_role more than select on them, that
+-- is not given back; the service role only reads them.
 
 begin;
 
@@ -72,7 +84,8 @@ declare
   v_defs  text;
 begin
   select string_agg(r, ', ' order by r) into v_names
-    from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status']) r
+    from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
+                      'public.mv_product_leaderboard']) r
    where to_regclass(r) is not null;
   select string_agg(format('%s holds %s', m.name,
                            case
@@ -101,13 +114,30 @@ begin
                                              end), '; ' order by m.name)
     into v_defs
     from unnest(array['mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as m(name);
+  select v_defs || '; ' || string_agg(format('%s holds %s', m.name,
+                                             case
+                                               when to_regclass('public.' || m.name) is null then 'no definition (absent)'
+                                               when exists (select 1
+                                                              from pg_rewrite w
+                                                              join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                                                              and d.refclassid = 'pg_class'::regclass
+                                                              join pg_class rc on rc.oid = d.refobjid
+                                                             where w.ev_class = to_regclass('public.' || m.name)
+                                                               and rc.relnamespace = 'public'::regnamespace
+                                                               and rc.relname = 'v_context_attempt_summary')
+                                                 then '0109''s definition'
+                                               else 'the earlier definition'
+                                             end), '; ' order by m.name)
+    into v_defs
+    from unnest(array['mv_leaderboard', 'mv_learner_metrics']) as m(name);
   raise notice '0109 reverse: present before the drops: %. %.', coalesce(v_names, 'nothing of 0109'), v_defs;
 end
 $$;
 
 -- ---------------------------------------------------------------------------
--- 2. Restores: the two path report matviews, from 0099 and 0090, and the two
--- question matviews, from 0031 and 0035
+-- 2. Restores: the two path report matviews, from 0099 and 0090, the two
+-- question matviews, from 0031 and 0035, and the two leaderboard matviews,
+-- from 0073
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -306,9 +336,132 @@ create unique index if not exists mv_course_interaction_top_wrong_idx
 revoke all on public.mv_course_interaction_top_wrong from public, anon, authenticated, service_role;
 grant select on public.mv_course_interaction_top_wrong to service_role;
 
+-- mv_leaderboard and mv_learner_metrics: the 0073 statements (section 6)
+-- and their unique indexes, copied without a change (never 0053's or 0056's
+-- older ones). The privileges are those 0073 states: select for
+-- service_role only.
+drop materialized view if exists public.mv_leaderboard;
+create materialized view public.mv_leaderboard as
+with settings as (
+  select organization_id, allow_opt_out from public.gamification_settings
+),
+xp_windows as (
+  select e.organization_id, e.user_id,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '30 days'), 0) as xp_30d,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '60 days'
+                                 and e.created_at <  now() - interval '30 days'), 0) as xp_prev_30d,
+    count(*) filter (where e.rule = 'daily_activity'
+                       and e.created_at >= now() - interval '30 days') as active_days_30d,
+    max(e.created_at) as last_event_at
+  from public.xp_events e
+  group by 1, 2
+),
+scores as (
+  -- Official score per completed course, scoped to the course's own org.
+  select c.organization_id, s.user_id,
+    avg(s.official_score) filter (where s.ever_completed) as avg_score
+  from public.v_course_attempt_summary s
+  join public.courses c on c.id = s.course_id
+  group by 1, 2
+),
+badge_counts as (
+  select organization_id, user_id, count(*) as badges_count
+  from public.user_badges where revoked_at is null
+  group by 1, 2
+),
+base as (
+  select
+    ug.organization_id, ug.user_id,
+    p.first_name, p.last_name, p.email, p.avatar_url,
+    ug.total_xp, ug.current_level, ug.current_streak_days, ug.longest_streak_days,
+    ug.courses_completed,
+    coalesce(b.badges_count, 0) as badges_count,
+    coalesce(w.xp_30d, 0) as xp_30d,
+    coalesce(w.xp_prev_30d, 0) as xp_prev_30d,
+    coalesce(w.active_days_30d, 0) as active_days_30d,
+    sc.avg_score,
+    w.last_event_at,
+    (ug.opted_out and coalesce(s.allow_opt_out, true)) as hidden
+  from public.user_gamification ug
+  join public.profiles p on p.id = ug.user_id
+  left join settings s on s.organization_id = ug.organization_id
+  left join xp_windows w
+    on w.organization_id = ug.organization_id and w.user_id = ug.user_id
+  left join scores sc
+    on sc.organization_id = ug.organization_id and sc.user_id = ug.user_id
+  left join badge_counts b
+    on b.organization_id = ug.organization_id and b.user_id = ug.user_id
+)
+select
+  base.*,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by total_xp desc, courses_completed desc, last_event_at asc nulls last, user_id)
+  end as rank_overall,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by active_days_30d desc, xp_30d desc, user_id)
+  end as rank_most_active,
+  case when hidden or avg_score is null then null else
+    rank() over (partition by organization_id, hidden, (avg_score is null)
+      order by avg_score desc nulls last, courses_completed desc, user_id)
+  end as rank_highest_scorer,
+  case when hidden or xp_prev_30d < 50 then null else
+    rank() over (partition by organization_id, hidden, (xp_prev_30d >= 50)
+      order by (xp_30d - xp_prev_30d) desc, xp_30d desc, user_id)
+  end as rank_most_improved,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by current_streak_days desc, longest_streak_days desc, user_id)
+  end as rank_longest_streak,
+  now() as refreshed_at
+from base;
+create unique index mv_leaderboard_idx on public.mv_leaderboard (organization_id, user_id);
+revoke all on public.mv_leaderboard from public, anon, authenticated, service_role;
+grant select on public.mv_leaderboard to service_role;
+
+drop materialized view if exists public.mv_learner_metrics;
+create materialized view public.mv_learner_metrics as
+with ent as (
+  select c.organization_id, e.course_id, e.user_id
+  from public.v_course_enrollments_expanded e
+  join public.courses c on c.id = e.course_id and c.is_active
+  union
+  select c.organization_id, lpc.course_id, pe.user_id
+  from public.v_path_enrollments_expanded pe
+  join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+  join public.courses c on c.id = lpc.course_id and c.is_active
+),
+done as (
+  select distinct cv.course_id, ca.user_id
+  from public.course_attempts ca
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where ca.completion_status = 'completed' or ca.success_status = 'passed'
+)
+select
+  om.organization_id,
+  om.user_id,
+  count(distinct ent.course_id)::int as courses_assigned,
+  count(distinct ent.course_id) filter (where d.user_id is not null)::int as courses_completed,
+  avg(s.official_score) filter (where s.official_score is not null)::numeric(6, 4) as avg_score,
+  now() as refreshed_at
+from public.organization_members om
+left join ent
+  on ent.organization_id = om.organization_id and ent.user_id = om.user_id
+left join done d
+  on d.user_id = om.user_id and d.course_id = ent.course_id
+left join public.v_course_attempt_summary s
+  on s.user_id = om.user_id and s.course_id = ent.course_id
+group by om.organization_id, om.user_id;
+create unique index mv_learner_metrics_idx
+  on public.mv_learner_metrics (organization_id, user_id);
+revoke all on public.mv_learner_metrics from public, anon, authenticated, service_role;
+grant select on public.mv_learner_metrics to service_role;
+
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
+drop materialized view if exists public.mv_product_leaderboard;
 drop view if exists public.v_individual_enrollment_status;
 drop table if exists public.report_refresh_log;
 
@@ -323,7 +476,8 @@ declare
   v     text;
 begin
   if to_regclass('public.v_individual_enrollment_status') is not null
-     or to_regclass('public.report_refresh_log') is not null then
+     or to_regclass('public.report_refresh_log') is not null
+     or to_regclass('public.mv_product_leaderboard') is not null then
     bad := bad || 'an object of 0109 is still present'::text;
   end if;
 
@@ -380,10 +534,43 @@ begin
     end if;
   end loop;
 
+  -- each leaderboard matview exists, is filled and holds the earlier
+  -- definition (it reads v_course_attempt_summary, not
+  -- v_context_attempt_summary; its one index is unique, valid, on plain
+  -- columns, keyed organization_id and user_id)
+  for m in select unnest(array['mv_leaderboard', 'mv_learner_metrics']) as name loop
+    if not exists (select 1 from pg_class c
+                    where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('public.%s is not a filled materialized view', m.name);
+      continue;
+    end if;
+    select coalesce(array_agg(distinct rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || m.name);
+    if not (reads @> array['v_course_attempt_summary']) or reads && array['v_context_attempt_summary'] then
+      bad := bad || format('public.%s reads %s, not the earlier definition', m.name, array_to_string(reads, ', '));
+    end if;
+    select string_agg(format('%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             (i.indexprs is null and i.indpred is null)::text,
+                             (select string_agg(pg_get_indexdef(i.indexrelid, g.k, false), ',' order by g.k)
+                                from generate_series(1, i.indnkeyatts) as g(k))), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+     where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from format('%s_idx|true|true|true|organization_id,user_id', m.name) then
+      bad := bad || format('public.%s: its indexes read %s, not the one unique index on organization_id,user_id', m.name, coalesce(v, 'none'));
+    end if;
+  end loop;
+
   -- among PUBLIC, anon, authenticated and service_role only service_role
-  -- holds a privilege on each of the four matviews: select
+  -- holds a privilege on each of the six matviews: select
   for m in select unnest(array['mv_path_enrollment_status', 'mv_path_performance',
-                               'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as name loop
+                               'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
+                               'mv_leaderboard', 'mv_learner_metrics']) as name loop
     if to_regclass('public.' || m.name) is null then
       continue;
     end if;
