@@ -20,18 +20,24 @@
  *       read of who holds those roles answers 503 before any row;
  *   (c) POST /api/invitations/accept: the invitation acts for the person
  *       who made it (invited_by), with the role their membership here holds
- *       while it counts, or as a platform owner. An invitation to a super
- *       owner's or a legacy owner's address made by anyone else gets the
- *       edit route's 403 and body, with no write, no account change and no
- *       sign-in; one a super owner or a platform owner made is applied. An
- *       invitation naming super_owner is applied only when a super owner or
- *       a platform owner made it: the console's invitation of a new
- *       organisation's first super owner is made by a platform owner who
- *       holds no row there. The role of a row the person already holds is
- *       written only after the password test passes: a wrong password
- *       writes no role, leaves the invitation open and answers 401 with a
- *       sentence to try again. A failed read of that row, or of the
- *       platform owners, answers 503 with nothing written;
+ *       while it counts. An invitation to a super owner's or a legacy
+ *       owner's address that no super owner here made gets the edit route's
+ *       403 and body, with no write, no account change and no sign-in, and
+ *       that check reads no platform owner; one a super owner made is
+ *       applied. An invitation naming super_owner or owner is applied when a
+ *       super owner here made it. The console's invitation of a new
+ *       organisation's first super owner is made by a platform owner, who
+ *       holds no row there: a platform owner's invitation naming super_owner
+ *       is applied only to a person who holds no row here (a new address,
+ *       or an account with no row here); to a person who holds a row here,
+ *       at any status, and for the legacy role owner, it gets the edit
+ *       route's appoint answer, with nothing written. The role of a row the
+ *       person already holds is written only after the password test
+ *       passes. When it does not pass, no role is written, the invitation
+ *       stays open, and the answer follows what the sign-in service says:
+ *       401 with a sentence to try again for a wrong password, 429 when it
+ *       limits the rate, 503 when it gives no verdict. A failed read of that
+ *       row, or of the platform owners, answers 503 with nothing written;
  *   (d) PUT /api/integrations/employees, the sync's create of a new
  *       employee_id: when the address belongs to an account that is a super
  *       owner, a legacy owner or an administrator here (at any status), the
@@ -94,6 +100,8 @@ let requests: Req[] = [];
 /** Every call, data API and auth server alike, in order, as "METHOD path". */
 let calls: string[] = [];
 let failRead: (table: string, q: URLSearchParams) => boolean = () => false;
+/** What the sign-in service answers to a password, when a case sets it; null tests the password. */
+let tokenAnswer: null | (() => Response) = null;
 
 const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._load;
 (Module as unknown as { _load: (...a: unknown[]) => unknown })._load = function (this: unknown, request: unknown, ...rest: unknown[]) {
@@ -184,6 +192,7 @@ function authServer(method: string, p: string, body: unknown): Response {
     return json(userJson(a));
   }
   if (p === "/auth/v1/token") {
+    if (tokenAnswer) return tokenAnswer();
     const b = (body ?? {}) as { email?: string; password?: string };
     const a = accounts.find((x) => x.email === b.email);
     if (!a || a.password !== b.password) {
@@ -221,19 +230,23 @@ function write(method: string, table: string, q: URLSearchParams, body: unknown,
 const row = (a: { id: string }, role: string, status = "active"): Row => ({
   organization_id: LIVE.id, user_id: a.id, role, status, employee_id: EMPLOYEE_ID[a.id] ?? null,
 });
-/** LIVE with its six people, and the caller's row when a role is given; PO is the one platform owner. */
-const world = (o: { callerRole?: string; invitations?: Row[]; failRead?: (table: string, q: URLSearchParams) => boolean } = {}) => {
+/**
+ * LIVE with its six people, and the caller's row when a role is given; PO is
+ * the one platform owner. extraAccounts are accounts that hold no row in LIVE.
+ */
+const world = (o: { callerRole?: string; invitations?: Row[]; failRead?: (table: string, q: URLSearchParams) => boolean; extraAccounts?: Account[] } = {}) => {
   orgs = [{ ...LIVE }];
   members = [
     ...(o.callerRole ? [row(ME, o.callerRole)] : []),
     row(S, "super_owner"), row(O, "owner"), row(T, "user"), row(B, "user"), row(AD, "admin"), row(SO, "super_owner"),
   ];
-  accounts = [S, O, T, B, AD, SO].map((a) => ({ ...a }));
+  accounts = [S, O, T, B, AD, SO, ...(o.extraAccounts ?? [])].map((a) => ({ ...a }));
   invitations = (o.invitations ?? []).map((r) => ({ ...r }));
   platformOwners = [{ user_id: PO.id }];
   requests = [];
   calls = [];
   failRead = o.failRead ?? (() => false);
+  tokenAnswer = null;
 };
 const memberOf = (a: { id: string }) => members.find((r) => r.organization_id === LIVE.id && r.user_id === a.id);
 const snapshot = (a: { id: string }) => ({ ...memberOf(a) });
@@ -246,6 +259,8 @@ const namesPerson = (r: Req, id: string) =>
 const writesFor = (a: { id: string }) => requests.filter((r) => r.method !== "GET" && namesPerson(r, a.id)).map((r) => `${r.method} ${r.table}`);
 /** Calls to the auth server other than reading the list of accounts. */
 const accountCalls = () => calls.filter((c) => c.includes("/auth/v1/") && c !== "GET /auth/v1/admin/users");
+/** True when the platform owners were read, whatever the read answered. */
+const platformOwnersRead = () => requests.some((r) => r.table === "platform_owners");
 
 async function main() {
   process.env.NEXT_PUBLIC_SUPABASE_URL = SUPABASE;
@@ -521,6 +536,38 @@ async function main() {
         eq("…no account is made, nothing is written, no sign-in, the invitation left open",
           [accountCalls(), writes(), accounts.length, stamped()], [[], [], 6, false]);
       }
+      world({ invitations: [invitation(X, "super_owner", PO)], extraAccounts: [X] });
+      {
+        // This branch's answer for an existing account that holds no row
+        // here: the platform owner's invitation appoints it.
+        const got = await accept(X.password);
+        eq("a platform owner's invitation naming super_owner, to an existing account with no row here, the right password: accepted, a new active super_owner row, signed in, stamped",
+          [got.status, got.body.ok, memberOf(X)?.role, memberOf(X)?.status, signInTried(), stamped()],
+          [200, true, "super_owner", "active", true, true]);
+      }
+      world({ invitations: [invitation(T, "super_owner", PO)] });
+      {
+        const before = snapshot(T);
+        const got = await accept(T.password);
+        eq("a platform owner's invitation naming super_owner, to a learner who holds an active row here, the right password: the edit route's appoint answer", got, appointAnswer);
+        eq("…no write, no account change, the invitation left open, the row as it was",
+          [writes(), accountCalls(), stamped(), memberOf(T)], [[], [], false, before]);
+      }
+      world({ invitations: [invitation(T, "super_owner", PO)] });
+      {
+        memberOf(T)!.status = "inactive";
+        const before = snapshot(T);
+        const got = await accept(T.password);
+        eq("the same, the learner's row inactive: the edit route's appoint answer", got, appointAnswer);
+        eq("…no write, the invitation left open, the row as it was", [writes(), stamped(), memberOf(T)], [[], false, before]);
+      }
+      world({ invitations: [invitation(NEWCOMER, "owner", PO)] });
+      {
+        const got = await accept("a-long-password-1");
+        eq("a platform owner's invitation naming the legacy role owner, to a new address: the edit route's appoint answer", got, appointAnswer);
+        eq("…no account is made, nothing is written, the invitation left open",
+          [accountCalls(), writes(), accounts.length, stamped()], [[], [], 6, false]);
+      }
       world({ invitations: [invitation(NEWCOMER, "super_owner", X)] });
       {
         const got = await accept("a-long-password-1");
@@ -530,10 +577,33 @@ async function main() {
       }
       world({ invitations: [invitation(S, "admin", PO)] });
       {
+        const before = snapshot(S);
         const got = await accept(S.password);
-        eq("a platform owner's invitation (role admin) to a super owner's address, the right password: accepted, the row takes the role, stamped",
+        eq("a platform owner's invitation (role admin) to a super owner's address, the right password: the edit route's answer", got, modifyAnswer);
+        eq("…no write, no sign-in, the row as it was, the platform owners not read",
+          [writes(), signInTried(), memberOf(S), platformOwnersRead()], [[], false, before, false]);
+      }
+      world({ invitations: [invitation(S, "super_owner", PO)] });
+      {
+        const before = snapshot(S);
+        const got = await accept(S.password);
+        eq("a platform owner's invitation naming super_owner, to a super owner's address: the edit route's answer", got, modifyAnswer);
+        eq("…no write, no account change, no sign-in, the invitation left open, the row as it was",
+          [writes(), accountCalls(), signInTried(), stamped(), memberOf(S)], [[], [], false, false, before]);
+      }
+      world({ invitations: [invitation(S, "admin", AD)], failRead: (table) => table === "platform_owners" });
+      {
+        const before = snapshot(S);
+        const got = await accept(S.password);
+        eq("an administrator's invitation (role admin) to a super owner's address, the read of the platform owners failing: the edit route's answer, not 503", got, modifyAnswer);
+        eq("…no write, no sign-in, the row as it was, the platform owners not read",
+          [writes(), signInTried(), memberOf(S), platformOwnersRead()], [[], false, before, false]);
+      }
+      world({ invitations: [invitation(S, "admin", SO)], failRead: (table) => table === "platform_owners" });
+      {
+        const got = await accept(S.password);
+        eq("a super owner's invitation (role admin) to a super owner's address, the read of the platform owners failing: accepted, the row takes the role, stamped",
           [got.status, got.body.ok, memberOf(S)?.role, stamped()], [200, true, "admin", true]);
-        eq("…the role is written after the password test", roleAfterPassword(), true);
       }
       world({ invitations: [invitation(S, "admin", X)] });
       {
@@ -549,6 +619,57 @@ async function main() {
         eq("the read of the invitee's row fails: 503, try again", [got.status, /try again/i.test(String(got.body.error))], [503, true]);
         eq("…no write, no account change, no sign-in, the invitation left open, the row as it was",
           [writes(), accountCalls(), stamped(), memberOf(T)], [[], [], false, before]);
+      }
+
+      // For a person who already holds a row here, the answer follows what
+      // the sign-in service says to their password. In each, no role is
+      // written (the one member request is the insert that leaves a row
+      // already there as it is), the invitation stays open and the row is as
+      // it was.
+      const TOO_MANY = { status: 429, body: { error: "Too many tries. Wait a minute and try again." } };
+      const NO_VERDICT = { status: 503, body: { error: "Could not check your password right now. Nothing was changed; try again." } };
+      const WRONG = { status: 401, body: { error: "The password didn't match your existing account. The invitation is still open; try again." } };
+      const RATE_LIMITED: [string, () => Response, Answer] = ["429 over_request_rate_limit",
+        () => json({ code: 429, error_code: "over_request_rate_limit", msg: "Request rate limit reached" }, 429), TOO_MANY];
+      const SERVER_FAILURE: [string, () => Response, Answer] = ["500 unexpected_failure",
+        () => json({ code: 500, error_code: "unexpected_failure", msg: "Unexpected failure" }, 500), NO_VERDICT];
+      const serviceAnswers: Array<[string, () => Response, Answer]> = [
+        RATE_LIMITED,
+        ["429 with a body that carries no code", () => json({ msg: "Too many requests" }, 429), TOO_MANY],
+        ["400 over_request_rate_limit", () => json({ code: 400, error_code: "over_request_rate_limit", msg: "Request rate limit reached" }, 400), TOO_MANY],
+        SERVER_FAILURE,
+        ["503", () => json({ msg: "Service unavailable" }, 503), NO_VERDICT],
+        ["no answer (the network call fails)", () => { throw new TypeError("fetch failed"); }, NO_VERDICT],
+        ["400 email_not_confirmed", () => json({ code: 400, error_code: "email_not_confirmed", msg: "Email not confirmed" }, 400), NO_VERDICT],
+        ["200 with a body that carries no session", () => json({}), NO_VERDICT],
+        ["400 invalid_grant with no code", () => json({ error: "invalid_grant", error_description: "Invalid login credentials" }, 400), WRONG],
+      ];
+      for (const [said, answerToken, want] of serviceAnswers) {
+        world({ invitations: [invitation(T, "admin", AD)] });
+        tokenAnswer = answerToken;
+        const before = snapshot(T);
+        const got = await accept(T.password);
+        eq(`an administrator's invitation (role admin) to a learner, the sign-in service answers ${said}: ${want.status}`, got, want);
+        eq("…no role write and no stamp, the invitation left open, the row as it was",
+          [writes(), stamped(), memberOf(T)], [["POST organization_members"], false, before]);
+      }
+      for (const [said, answerToken, want] of [RATE_LIMITED, SERVER_FAILURE]) {
+        world({ invitations: [invitation(S, "admin", SO)] });
+        tokenAnswer = answerToken;
+        const before = snapshot(S);
+        const got = await accept(S.password);
+        eq(`a super owner's invitation (role admin) to a super owner's address, the sign-in service answers ${said}: ${want.status}`, got, want);
+        eq("…no role write and no stamp, the invitation left open, the row still super_owner",
+          [writes(), stamped(), memberOf(S), memberOf(S)?.role], [["POST organization_members"], false, before, "super_owner"]);
+      }
+      world({ invitations: [invitation(NEWCOMER, "user", AD)] });
+      {
+        tokenAnswer = RATE_LIMITED[1];
+        const got = await accept("a-long-password-1");
+        const made = accounts.find((x) => x.email === NEWCOMER.email);
+        eq("an administrator's invitation (role user) to a new address, the sign-in service answers 429: accepted with a manual sign-in, a new active row with that role, stamped",
+          [got.status, got.body.ok, got.body.needsManualSignIn, made ? memberOf(made)?.role : null, made ? memberOf(made)?.status : null, stamped()],
+          [200, true, true, "user", "active", true]);
       }
     }
 
