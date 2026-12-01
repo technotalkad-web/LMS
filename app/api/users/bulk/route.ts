@@ -21,6 +21,15 @@ import {
   type ManagerAssignment,
 } from "@/lib/org/reporting-line";
 import { expireLaunchTokensForMembers, logLaunchTokenExpiryFailed } from "@/lib/attempts/abandon";
+import {
+  ATTACH_REFUSED_MESSAGE,
+  CHECK_UNAVAILABLE_MESSAGE,
+  EMPLOYEE_ID_TAKEN_MESSAGE,
+  attachRefused,
+  isAlreadyRegistered,
+  readAccounts,
+  readMemberships,
+} from "@/lib/users/attach-guard";
 
 /**
  *   POST /api/users/bulk
@@ -52,6 +61,16 @@ import { expireLaunchTokensForMembers, logLaunchTokenExpiryFailed } from "@/lib/
  *     (account_invite, below). The app never asks Supabase Auth to send
  *     (ADR 0029 section F; tests/unit/auth-mailer-calls.test.ts).
  *   - profile + membership are upserted.
+ *   - An account that existed before the file is added only when it already
+ *     has a row in this organisation, of any status; any other such row is
+ *     skipped with the platform owner's sentence (ADR 0038). The rows of
+ *     those accounts in every organisation are read once, before the first
+ *     row; a failed read answers 503 and writes no row. The account list is
+ *     read whole, page by page, before the first row; a list that cannot be
+ *     read whole answers 503. A row whose address the sign-in service
+ *     answers as already registered is skipped with the same sentence.
+ *   - A row whose unique_id another member of this organisation holds, or an
+ *     earlier row of the file took, is skipped before any account is made.
  *
  * After the loop, one call closes the open course launches of every person
  * whose row this upload last wrote inactive or suspended (ADR 0030 decision
@@ -148,22 +167,29 @@ export async function POST(request: Request) {
   // Whether each row's account is new decides whether an account and a
   // welcome are made, so a failed read is never "no accounts" (ADR 0029,
   // stage 2's one rule): no row is written and the answer is 503.
-  let listed: Awaited<ReturnType<typeof svc.auth.admin.listUsers>> | null;
-  try {
-    listed = await svc.auth.admin.listUsers({
-      page: 1,
-      perPage: 1000,
-    });
-  } catch {
-    listed = null;
-  }
-  if (!listed || listed.error || !Array.isArray(listed.data?.users)) {
+  const listed = await readAccounts(svc);
+  if (!listed.ok) {
     return NextResponse.json({ error: ACCOUNTS_UNREADABLE }, { status: 503 });
   }
   const userIdByEmail = new Map<string, string>();
-  for (const u of listed.data.users) {
+  for (const u of listed.accounts) {
     if (u.email) userIdByEmail.set(u.email.toLowerCase(), u.id);
   }
+  // ADR 0038: the accounts that existed before this file (the loop adds the
+  // accounts it makes to userIdByEmail), and the rows in every organisation
+  // of those the file names, read once before the first row.
+  const existedBeforeFile = new Set(userIdByEmail.values());
+  const namedIds = new Set<string>();
+  for (const r of rows) {
+    const id = userIdByEmail.get((r.email ?? "").trim().toLowerCase());
+    if (id) namedIds.add(id);
+  }
+  const ties = await readMemberships(svc, [...namedIds]);
+  if (!ties.ok) {
+    return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
+  }
+  /** The employee IDs this file has written so far, each with its account. */
+  const takenInFile = new Map<string, string>();
 
   // Only a super owner (or a legacy owner) may change the row of a super
   // owner or a legacy owner here: the rule of the edit route
@@ -446,6 +472,10 @@ export async function POST(request: Request) {
     }
     const existingId = userIdByEmail.get(email) ?? null;
     const existingMem = existingId ? hierarchy.find((m) => m.user_id === existingId) : undefined;
+    if (existingId && existedBeforeFile.has(existingId) && attachRefused(ties.byUser.get(existingId) ?? [], org.id as string)) {
+      results.push({ row: rowNum, email, status: "skipped", message: ATTACH_REFUSED_MESSAGE });
+      continue;
+    }
     const managerNext: ManagerAssignment = {};
     if (r.line_manager_id !== undefined) managerNext.line_manager_id = lm.id;
     if (r.indirect_manager_id !== undefined) managerNext.indirect_manager_id = ilm.id;
@@ -483,6 +513,18 @@ export async function POST(request: Request) {
     }
     const managerNote = messagesOf(managerCheck.warnings).join(" ") || undefined;
 
+    // An employee ID that another member of this organisation holds, or that
+    // an earlier row of this file took, is refused before any account is made.
+    const rowEmployeeId = r.unique_id!.trim();
+    const takenBy = takenInFile.get(rowEmployeeId);
+    if (
+      (takenBy !== undefined && takenBy !== existingId) ||
+      hierarchy.some((h) => (h.employee_id ?? "").trim() === rowEmployeeId && h.user_id !== existingId)
+    ) {
+      results.push({ row: rowNum, email, status: "skipped", message: EMPLOYEE_ID_TAKEN_MESSAGE });
+      continue;
+    }
+
     // ---- Find or create auth user ----
     let authUserId = userIdByEmail.get(email) ?? null;
     let createdThisRow: "created" | "invited" | null = null;
@@ -495,12 +537,11 @@ export async function POST(request: Request) {
           const { data: inv, error: invErr } =
             await svc.auth.admin.generateLink({ type: "invite", email });
           if (invErr || !inv?.user) {
-            results.push({
-              row: rowNum,
-              email,
-              status: "error",
-              message: invErr?.message ?? "invite failed",
-            });
+            results.push(
+              isAlreadyRegistered(invErr)
+                ? { row: rowNum, email, status: "skipped", message: ATTACH_REFUSED_MESSAGE }
+                : { row: rowNum, email, status: "error", message: invErr?.message ?? "invite failed" }
+            );
             continue;
           }
           authUserId = inv.user.id;
@@ -515,12 +556,11 @@ export async function POST(request: Request) {
               email_confirm: true,
             });
           if (createErr || !created?.user) {
-            results.push({
-              row: rowNum,
-              email,
-              status: "error",
-              message: createErr?.message ?? "create failed",
-            });
+            results.push(
+              isAlreadyRegistered(createErr)
+                ? { row: rowNum, email, status: "skipped", message: ATTACH_REFUSED_MESSAGE }
+                : { row: rowNum, email, status: "error", message: createErr?.message ?? "create failed" }
+            );
             continue;
           }
           authUserId = created.user.id;
@@ -633,6 +673,7 @@ export async function POST(request: Request) {
 
     upsertSnapshot(hierarchy, { user_id: authUserId, status, ...effective });
     lastWritten.set(authUserId, { status, row: rowNum });
+    takenInFile.set(rowEmployeeId, authUserId);
 
     let outcome: ResultRow["status"];
     if (createdThisRow === "invited") outcome = "invited";

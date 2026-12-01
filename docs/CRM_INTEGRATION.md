@@ -124,8 +124,15 @@ Rules your sync can rely on:
 - **Admin accounts are refused (403)**, whether the `employee_id` is one of
   theirs or a new `employee_id` carries the address of an account that is a
   Super Owner or an administrator in your organisation. Nothing is changed.
-  If the LMS could not read that account's role, the answer is `503` and
-  nothing is changed: retry.
+- **An email that already has an LMS account** (at create, a new
+  `employee_id`): the account is linked only when it is already a member of
+  your organisation, as a learner or a data analyst, and of no other
+  organisation on the platform, and is not a platform owner's account. An
+  existing member keeps their role. Any other existing account answers `409`
+  with `"code": "platform_owner_must_add"`, and the platform owner adds such
+  a person. If these checks cannot be read, the answer is `503` with
+  "Could not check this address. Nothing was changed; try again.": nothing
+  changed; retry.
 - `GET /api/integrations/employees?employee_id=…` reads a record back for
   reconciliation.
 
@@ -398,14 +405,15 @@ returns to your URL and ends embedded mode.
 - Links are one-time; mint fresh per click, redirect immediately.
 - `target` must be a path inside your org (`/ambak/…`); omit it to land on
   the dashboard. `return_url` must be https.
-- **Admin accounts are refused (403)** — by design, the integration can only
-  ever sign in learners.
+- Only learner accounts get a link (role `user`, or `member` in older organisations); any other role answers `403`.
 - A link is issued only for the employee you named, at their LMS login
   address. If you name them by `email` rather than `employee_id`, it must be
   that address (case does not matter); any other address answers `404`.
 - An employee whose LMS account signs in through your organisation's
   identity provider (SAML single sign-on) gets no link: the answer is the
   same `404`, and they sign in at the LMS through that provider.
+- A person who also belongs to another organisation on the platform, with any status, or a platform owner's account, gets the same `404` as no member, and signs in with their password or their organisation's identity provider.
+- On a `404` from the sign-in link for an employee your records show as active, do not re-send the employee and retry; that person signs in at the LMS.
 - Works identically in a mobile app's browser view (top-level navigation, no
   cookie issues), and the same links can power email deep links.
 
@@ -503,7 +511,11 @@ cache-refresh signal, the summary as truth.
 | `/api/integrations/enter` / `exit` | GET | browser | Embedded-mode cookies (used automatically; not called by the CRM) |
 
 **Status codes:** `401` bad or revoked key, or the key of an organisation
-that has been deleted (the same answer) · `403` admin account refused ·
+that has been deleted (the same answer) · `403` an account that is not a
+learner (sign-in link), or an administrator account (employee sync) ·
+`409` `platform_owner_must_add` on employees create (the email belongs to an
+existing account that is not a learner member of this organisation only;
+the platform owner adds such a person) ·
 `404` no active LMS account for that employee_id or email (on `sso-link`, an
 email must be the person's LMS login address, and an account that signs in
 through an identity provider gets no link) · `400` validation
@@ -511,8 +523,9 @@ through an identity provider gets no link) · `400` validation
 `503` `grants_unreadable` on `learner-summary` and `progress` (the records
 behind an official result could not be read; retry) · `503`
 `account_lookup_unavailable` on `sso-link` (the account could not be read
-and no link was minted; retry) · `503` on the `employees` PUT (the role an
-existing account holds could not be read and nothing was changed; retry).
+and no link was minted; retry) · `503` "Could not check this address.
+Nothing was changed; try again." on employees create (nothing changed;
+retry).
 `warnings: []` on success responses = applied with noted skips.
 
 ## 5. Security model

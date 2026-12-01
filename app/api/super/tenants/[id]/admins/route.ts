@@ -22,6 +22,16 @@ import {
   LAUNCH_TOKENS_NOT_EXPIRED_ON_REMOVE,
 } from "@/lib/attempts/abandon";
 import { originFromRequest } from "@/lib/http/origin";
+import {
+  AFTER_ADD_STEPS,
+  MIN_REASON_LENGTH,
+  NEW_MEMBER_REFUSED_MESSAGE,
+  REASON_REQUIRED_CODE,
+  REASON_REQUIRED_MESSAGE,
+  findAccountByEmail,
+  otherOrganisationCount,
+  readMemberships,
+} from "@/lib/users/attach-guard";
 
 /**
  * The console's administrators of a tenant (ADR 0029 step 15, section N
@@ -35,7 +45,18 @@ import { originFromRequest } from "@/lib/http/origin";
  *           sent and holds the link only when it was not (rule N8). An
  *           account that already existed is added as before and mailed
  *           nothing. Without migration 0117 a new account is refused before
- *           anything is created; an existing one is added as before;
+ *           anything is created; an existing one is added as before.
+ *           ADR 0038: the role may also be `user` ("Member"), for an account
+ *           that already exists only (a new address answers 400). An
+ *           existing account with no row in this organisation needs a
+ *           `reason` of at least 10 characters (409 reason_required, with
+ *           the number of other organisations it belongs to); the reason
+ *           and that number are kept in the audit row and the answer, and
+ *           the answer says whether the audit row was written (`audited`).
+ *           An existing account added with a reason gets the after-add
+ *           steps in the answer (`after_add_steps`), which the console
+ *           shows. A found account's profile is written only where none
+ *           exists;
  *   PUT     "Send setup link again" (rule N12): a new link, the older one
  *           ended, for an administrator the console created with a link who
  *           has never signed in, at most three in 24 hours;
@@ -48,6 +69,8 @@ import { originFromRequest } from "@/lib/http/origin";
 
 const ADMIN_ROLES = new Set(["super_owner", "admin", "data_analyst"]);
 type AdminRole = "super_owner" | "admin" | "data_analyst";
+/** The roles the console's add accepts: the administrator roles, and `user` for an existing account (ADR 0038). */
+const ADD_ROLES = new Set([...ADMIN_ROLES, "user"]);
 
 const TRY_AGAIN = "Could not check this right now. Please try again.";
 
@@ -160,13 +183,15 @@ export async function POST(
   const body = (await request.json().catch(() => ({}))) as {
     email?: string;
     role?: string;
+    reason?: string;
   };
   const email = body.email?.trim().toLowerCase();
   const role = body.role;
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
   if (!email) return NextResponse.json({ error: "email required" }, { status: 400 });
-  if (!role || !ADMIN_ROLES.has(role)) {
+  if (!role || !ADD_ROLES.has(role)) {
     return NextResponse.json(
-      { error: "role must be super_owner, admin, or data_analyst" },
+      { error: "role must be super_owner, admin, data_analyst or user" },
       { status: 400 }
     );
   }
@@ -186,18 +211,20 @@ export async function POST(
   // Whether the account is new decides whether an account, a link and a
   // welcome are made, so a failed read is never "no account" (ADR 0029,
   // stage 2's one rule): nothing is made and the console is asked to try
-  // again. One page of up to 1,000 accounts, as before ADR 0027's slice 2.
-  let listed: Awaited<ReturnType<typeof s.auth.admin.listUsers>> | null;
-  try {
-    listed = await s.auth.admin.listUsers({ page: 1, perPage: 1000 });
-  } catch {
-    listed = null;
-  }
-  if (!listed || listed.error || !Array.isArray(listed.data?.users)) {
+  // again. The whole account list is read, page by page (ADR 0038).
+  const lookup = await findAccountByEmail(s, email);
+  if (!lookup.ok) {
     return NextResponse.json({ error: TRY_AGAIN }, { status: 503 });
   }
-  let user = listed.data.users.find((u) => u.email?.toLowerCase() === email);
+  let user = lookup.account;
   let isBrandNew = false;
+
+  // ADR 0038: a member (role user) is added from the console only when the
+  // account already exists. A new learner is added on the organisation's own
+  // Users page. Nothing is made.
+  if (!user && role === "user") {
+    return NextResponse.json({ error: NEW_MEMBER_REFUSED_MESSAGE }, { status: 400 });
+  }
 
   if (!user) {
     // A new account gets a setup link (rule N9), which needs migration 0117:
@@ -236,9 +263,26 @@ export async function POST(
   }
   const reactivated = previousStatus !== null && previousStatus !== "active";
 
+  // ADR 0038: the found account's rows in every organisation. One with no
+  // row here is added only with a reason, which the audit row keeps. A
+  // failed read writes nothing.
+  let otherOrganisations = 0;
+  if (!isBrandNew) {
+    const ties = await readMemberships(s, [user.id]);
+    if (!ties.ok) return NextResponse.json({ error: TRY_AGAIN }, { status: 503 });
+    otherOrganisations = otherOrganisationCount(ties.byUser.get(user.id) ?? [], tenantId);
+    if (previousStatus === null && reason.length < MIN_REASON_LENGTH) {
+      return NextResponse.json(
+        { error: REASON_REQUIRED_MESSAGE, code: REASON_REQUIRED_CODE, other_organisations: otherOrganisations },
+        { status: 409 }
+      );
+    }
+  }
+
   // profiles uses `id` as the FK to auth.users(id) in this DB. The forced
   // change is never set: a new account has no password to change, and a
-  // found account's flag is left as it is.
+  // found account's flag is left as it is. A found account's profile is
+  // written only where none exists (ADR 0038).
   await s
     .from("profiles")
     .upsert(
@@ -249,7 +293,7 @@ export async function POST(
         username: email,
         ...(isBrandNew ? { must_change_password: false } : {}),
       },
-      { onConflict: "id" }
+      { onConflict: "id", ...(isBrandNew ? {} : { ignoreDuplicates: true }) }
     );
 
   const { error: memErr } = await s
@@ -283,9 +327,9 @@ export async function POST(
     }
   }
 
-  await auditLog({
+  const audit = await auditLog({
     actorUserId: guard.userId,
-    action: "tenant.add_admin",
+    action: role === "user" ? "tenant.add_member" : "tenant.add_admin",
     targetType: "organization",
     targetId: tenantId,
     metadata: {
@@ -295,6 +339,8 @@ export async function POST(
       reactivated,
       previous_status: previousStatus,
       welcome: welcome ? (welcome.status === "sent" ? "sent" : welcome.class) : null,
+      reason: reason || null,
+      other_organisations: otherOrganisations,
     },
   });
 
@@ -303,6 +349,12 @@ export async function POST(
     user_id: user.id,
     invited: isBrandNew,
     reactivated,
+    other_organisations: otherOrganisations,
+    reason: reason || null,
+    audited: audit.error === null,
+    // An existing account added with a reason: the steps that follow the add
+    // (ADR 0038, decision 4, point 5), which the console shows.
+    ...(!isBrandNew && reason ? { after_add_steps: AFTER_ADD_STEPS } : {}),
     email_outcome: welcome,
     ...(setupLink ? { setup_link: setupLink } : {}),
     login_url: `${origin}/${org.slug}/login`,

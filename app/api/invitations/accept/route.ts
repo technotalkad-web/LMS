@@ -3,6 +3,15 @@ import { createClient } from "@/lib/supabase/server";
 import { createClient as createServiceClient, isAuthApiError, type AuthError, type SupabaseClient } from "@supabase/supabase-js";
 import { endImpersonationForSessionChange } from "@/lib/auth/impersonation";
 import { resolveOrgMembership } from "@/lib/auth/org-membership";
+import {
+  ATTACH_REFUSED_CODE,
+  CHECK_UNAVAILABLE_MESSAGE,
+  INVITE_REFUSED_MESSAGE,
+  attachRefused,
+  findAccountByEmail,
+  isAlreadyRegistered,
+  readMemberships,
+} from "@/lib/users/attach-guard";
 
 /**
  *   POST /api/invitations/accept
@@ -15,9 +24,16 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
  *      changed.
  *   2. If an auth.users row already exists for the invitation's email, just
  *      sign the user in with the given password and write the membership.
+ *      Such an account accepts only when it already has a row in the
+ *      invitation's organisation, of any status (ADR 0038); otherwise the
+ *      answer is 409 platform_owner_must_add, nothing is written and the
+ *      invitation stays open. The account is looked up in the whole account
+ *      list, page by page; a list that cannot be read whole, or a failed
+ *      read of its rows, answers 503.
  *   3. Otherwise create the auth user with that password (email pre-confirmed
  *      since the admin vouched for the address by inviting them), sign in,
- *      and write the membership.
+ *      and write the membership. When the sign-in service answers that the
+ *      address already has an account, the answer is the 409 of step 2.
  *   4. Mark invitation accepted.
  *
  * Sign-in happens via signInWithPassword on the cookie-bound supabase
@@ -140,20 +156,28 @@ export async function POST(request: Request) {
 
   // 2) Look up or create the auth user.
   let userId: string | null = null;
-  // The shortcut view we used to query is gone in newer Supabase; skip
-  // straight to the admin API. (Old chained .then/.catch removed because
-  // PostgrestThenable no longer exposes .catch in @supabase/supabase-js
-  // 2.105+.)
-  const existing: { data: null } = { data: null };
-  void existing;
-  // Use admin API instead.
-  const { data: existingList } = await svc.auth.admin.listUsers({
-    page: 1,
-    perPage: 200,
-  });
-  const found = existingList?.users?.find(
-    (u) => u.email?.toLowerCase() === email
-  );
+  // The whole account list, page by page. A list that cannot be read whole
+  // is never "no account": nothing is written and the invitation stays open.
+  const lookup = await findAccountByEmail(svc, email);
+  if (!lookup.ok) {
+    return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
+  }
+  const found = lookup.account;
+
+  // ADR 0038: an existing account accepts only an invitation of an
+  // organisation where it already has a row. Nothing is written before this.
+  if (found) {
+    const ties = await readMemberships(svc, [found.id]);
+    if (!ties.ok) {
+      return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
+    }
+    if (attachRefused(ties.byUser.get(found.id) ?? [], invitation.organization_id)) {
+      return NextResponse.json(
+        { error: INVITE_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+        { status: 409 }
+      );
+    }
+  }
 
   // The row this person already holds here, if any, read before anything is
   // written; a failed read writes nothing.
@@ -206,6 +230,12 @@ export async function POST(request: Request) {
       email_confirm: true,
     });
     if (createError || !created?.user) {
+      if (isAlreadyRegistered(createError)) {
+        return NextResponse.json(
+          { error: INVITE_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: createError?.message ?? "Failed to create user" },
         { status: 400 }
