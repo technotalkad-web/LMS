@@ -519,6 +519,12 @@ Request 4 of the first version, the read-only count, is not a question: step 17 
 - Commits 1 to 3 hold the helper, P6 and their unit tests. The unit suite is green after commit 3.
 - The big update's tag waits for this pull request, merged with its `unit` and `e2e (playwright)` jobs green.
 
+### Note 2026-12-02: built on the member role rule
+
+- This record's pull request is built on the member role rule (`docs/ARCHITECTURE.md` §1 Roles, note 2026-12-02), which merges first. P4 holds both: the role rule's appoint check on the invitation's role, then this record's check after the account lookup and before the first write.
+- Alternative 7 stays not chosen. Its stated reason changes: P4 now reads `platform_owners` for the role rule's appoint check, so the read is no longer the cost. The reason that stands is risk 10 and the runbook line of step 14: an existing account is added by the platform owner through the console, with a reason.
+- The pull request holds four commits: this record; the unit and e2e cases; the helper and the P1 to P6 paths with the CRM guide, the runbook and the release notes; and, on its own, the employee sync's learner-only rule, so it can be taken back alone if the owner answers request 6 the other way. The commit list under "Steps for the executor" is the build order, not the final history.
+
 ## References
 
 - ADR 0033 (the pilot release; D3, the one big update; part 1, the CRM off). ADR 0035 (decision 4, the add paths). ADR 0037 (the Workers staging and its request budget).
