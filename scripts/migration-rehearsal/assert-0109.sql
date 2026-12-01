@@ -37,11 +37,16 @@
 --       context_kind and status of course_attempts and none of
 --       completion_status, success_status, completed_at and score (the
 --       control: course_attempts has those four columns), and carries a
---       comment that names step 21. The privilege matrix and PUBLIC's cover
---       the six matviews. Then real refusals: as anon and as authenticated
---       a select on each path and each question matview raises 42501; the
---       controls: service_role reads all four, and so does anon once granted
---       (taken back right after); 31 role cases (pinned)
+--       comment that names step 21. Then the two leaderboard matviews (ADR
+--       0024 step 21), mv_leaderboard and mv_learner_metrics, last defined in
+--       0073, from the catalog in the same way: the columns with their
+--       types, the unique index on (organization_id, user_id), the relations
+--       each definition reads, and that neither was recreated. The privilege
+--       matrix and PUBLIC's cover the eight matviews. Then real refusals: as
+--       anon and as authenticated a select on each path, each question and
+--       each leaderboard matview raises 42501; the controls: service_role
+--       reads all six, and so does anon once granted (taken back right
+--       after); 39 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -247,11 +252,11 @@ begin
 end
 $$;
 
--- (0) the four course and path report matviews and the two question matviews
--- (ADR 0024 steps 21 and 49), from the catalog: kept is whether the matview
--- must be the object before-0109.sql found (same oid) or a recreated one;
--- the columns of each are the ones before-0109.sql kept, and a question
--- matview's gain context_kind, last
+-- (0) the four course and path report matviews, the two question matviews
+-- and the two leaderboard matviews (ADR 0024 steps 21 and 49), from the
+-- catalog: kept is whether the matview must be the object before-0109.sql
+-- found (same oid) or a recreated one; the columns of each are the ones
+-- before-0109.sql kept, and a question matview's gain context_kind, last
 do $$
 declare
   bad text[] := '{}';
@@ -292,7 +297,20 @@ begin
       ('mv_course_interaction_top_wrong', 'course_id, context_kind, interaction_id, rank',
        'course_id uuid, interaction_id text, rank bigint, response text, freq bigint, '
        || 'refreshed_at timestamp with time zone, context_kind text',
-       '{course_attempts,course_versions,xapi_statements}', false)
+       '{course_attempts,course_versions,xapi_statements}', false),
+      ('mv_leaderboard', 'organization_id, user_id',
+       'organization_id uuid, user_id uuid, first_name text, last_name text, email text, avatar_url text, '
+       || 'total_xp integer, current_level integer, current_streak_days integer, longest_streak_days integer, '
+       || 'courses_completed integer, badges_count bigint, xp_30d bigint, xp_prev_30d bigint, active_days_30d bigint, '
+       || 'avg_score numeric, last_event_at timestamp with time zone, hidden boolean, rank_overall bigint, '
+       || 'rank_most_active bigint, rank_highest_scorer bigint, rank_most_improved bigint, rank_longest_streak bigint, '
+       || 'refreshed_at timestamp with time zone',
+       '{courses,gamification_settings,profiles,user_badges,user_gamification,v_course_attempt_summary,xp_events}', true),
+      ('mv_learner_metrics', 'organization_id, user_id',
+       'organization_id uuid, user_id uuid, courses_assigned integer, courses_completed integer, avg_score numeric(6,4), '
+       || 'refreshed_at timestamp with time zone',
+       '{course_attempts,course_versions,courses,learning_path_courses,organization_members,v_course_attempt_summary,'
+       || 'v_course_enrollments_expanded,v_path_enrollments_expanded}', true)
     ) as t(name, key, cols, reads, kept)
   loop
     if not exists (select 1 from pg_class c
@@ -352,7 +370,8 @@ begin
     select o.name, ro.rol, p.priv
     from unnest(array['mv_course_enrollment_status', 'mv_course_performance',
                       'mv_path_enrollment_status', 'mv_path_performance',
-                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as o(name)
+                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
+                      'mv_leaderboard', 'mv_learner_metrics']) as o(name)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
                        ('maintain')) as p(priv)
@@ -366,9 +385,10 @@ begin
               where c.oid in (to_regclass('public.mv_course_enrollment_status'), to_regclass('public.mv_course_performance'),
                               to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'),
                               to_regclass('public.mv_course_interaction_breakdown'),
-                              to_regclass('public.mv_course_interaction_top_wrong'))
+                              to_regclass('public.mv_course_interaction_top_wrong'),
+                              to_regclass('public.mv_leaderboard'), to_regclass('public.mv_learner_metrics'))
                 and x.grantee = 0) then
-    bad := bad || 'PUBLIC holds a privilege on a report matview'::text;
+    bad := bad || 'PUBLIC holds a privilege on a report or leaderboard matview'::text;
   end if;
 
   -- each question matview reads is_revision, context_kind and status of
@@ -466,7 +486,9 @@ from (values
   ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
   ('select the path performance matview', 'select 1 from public.mv_path_performance where false'),
   ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
-  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false')
+  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
+  ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
+  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false')
 ) as s(what, stmt);
 reset role;
 
@@ -480,7 +502,9 @@ from (values
   ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
   ('select the path performance matview', 'select 1 from public.mv_path_performance where false'),
   ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
-  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false')
+  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
+  ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
+  ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false')
 ) as s(what, stmt);
 reset role;
 
@@ -495,7 +519,9 @@ from (values
   ('select the path status matview (control)', 'select 1 from public.mv_path_enrollment_status where false'),
   ('select the path performance matview (control)', 'select 1 from public.mv_path_performance where false'),
   ('select the question breakdown matview (control)', 'select 1 from public.mv_course_interaction_breakdown where false'),
-  ('select the question top-wrong matview (control)', 'select 1 from public.mv_course_interaction_top_wrong where false')
+  ('select the question top-wrong matview (control)', 'select 1 from public.mv_course_interaction_top_wrong where false'),
+  ('select the leaderboard matview (control)', 'select 1 from public.mv_leaderboard where false'),
+  ('select the learner metrics matview (control)', 'select 1 from public.mv_learner_metrics where false')
 ) as s(what, stmt);
 reset role;
 
@@ -552,14 +578,26 @@ from (values
 reset role;
 revoke select on public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong from anon;
 
+-- the control of the leaderboard matviews' 42501, in the same way
+grant select on public.mv_leaderboard, public.mv_learner_metrics to anon;
+set local role anon;
+insert into pg_temp.r0109_roles
+select 'anon', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('select the leaderboard matview, granted (control)', 'select 1 from public.mv_leaderboard where false'),
+  ('select the learner metrics matview, granted (control)', 'select 1 from public.mv_learner_metrics where false')
+) as s(what, stmt);
+reset role;
+revoke select on public.mv_leaderboard, public.mv_learner_metrics from anon;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 31 then
-    bad := bad || format('%s of the 31 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 39 then
+    bad := bad || format('%s of the 39 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -579,6 +617,10 @@ begin
       when 'service_role/select the question top-wrong matview (control)' then 'no error, 0 row(s)'
       when 'anon/select the question breakdown matview, granted (control)' then 'no error, 0 row(s)'
       when 'anon/select the question top-wrong matview, granted (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the leaderboard matview (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the learner metrics matview (control)' then 'no error, 0 row(s)'
+      when 'anon/select the leaderboard matview, granted (control)' then 'no error, 0 row(s)'
+      when 'anon/select the learner metrics matview, granted (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then

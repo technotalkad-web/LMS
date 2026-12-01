@@ -3,16 +3,18 @@
 -- 0109 and before the fingerprint "before-0109" (ADR 0024 step 21).
 --   (1) The start state. grants-0107.sql stands in for a project's defaults
 --       with "grant select on all tables in schema public to anon,
---       authenticated", which also reaches materialized views. 0049, 0090
---       and 0099 take that select from anon and authenticated on the six
---       report matviews (the four course and path matviews, and the two
---       question matviews of 0031 and 0035, whose privileges 0049 states:
---       select for service_role only), so no project holds it; this file
---       takes it back from the six.
---   (2) A check that each of the six now holds select for service_role and
---       nothing else (the owner's entries left out); it raises
+--       authenticated", which also reaches materialized views. 0049, 0073,
+--       0090 and 0099 take that select from anon and authenticated on the
+--       eight report and leaderboard matviews (the four course and path
+--       matviews; the two question matviews of 0031 and 0035, whose
+--       privileges 0049 states; and the two leaderboard matviews
+--       mv_leaderboard and mv_learner_metrics, last defined in 0073, which
+--       states select for service_role only), so no project holds it; this
+--       file takes it back from the eight.
+--   (2) A check that each of the eight now holds select for service_role
+--       and nothing else (the owner's entries left out); it raises
 --       'before-0109: ...' otherwise.
---   (3) The oids and the column lists of the six, kept in the session's
+--   (3) The oids and the column lists of the eight, kept in the session's
 --       temporary table pre_0109_matviews (as parity_cases is kept), so
 --       assert-0109.sql can tell a matview left alone from one recreated,
 --       and a column kept from one changed. It is not in schema public, so
@@ -26,7 +28,8 @@
 -- later) allows only its upkeep, such as a refresh.
 revoke select on public.mv_course_enrollment_status, public.mv_path_enrollment_status,
                  public.mv_course_performance, public.mv_path_performance,
-                 public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong
+                 public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong,
+                 public.mv_leaderboard, public.mv_learner_metrics
   from anon, authenticated;
 
 do $$
@@ -42,7 +45,8 @@ begin
              where c.oid = to_regclass('public.' || n.name) and x.grantee <> c.relowner) as acl
     from unnest(array['mv_course_enrollment_status', 'mv_path_enrollment_status',
                       'mv_course_performance', 'mv_path_performance',
-                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as n(name)
+                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
+                      'mv_leaderboard', 'mv_learner_metrics']) as n(name)
   loop
     if to_regclass('public.' || r.name) is null then
       bad := bad || format('public.%s is missing', r.name);
@@ -66,4 +70,5 @@ select c.relname::text as name, c.oid as rel_oid,
    and c.relkind = 'm'
    and c.relname in ('mv_course_enrollment_status', 'mv_path_enrollment_status',
                      'mv_course_performance', 'mv_path_performance',
-                     'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong');
+                     'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
+                     'mv_leaderboard', 'mv_learner_metrics');
