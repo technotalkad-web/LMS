@@ -13,7 +13,18 @@
 --       control that shows the check can fail (a read the role holds; the
 --       same writes passing once the privilege is granted, and taken back
 --       right after; a granted select of anon and authenticated reading no
---       row, the policy)
+--       row, the policy). Then the four course and path report matviews
+--       (ADR 0024 step 21), mv_course_enrollment_status,
+--       mv_course_performance, mv_path_enrollment_status and
+--       mv_path_performance, from the catalog: the columns with their types,
+--       populated, the one unique index, the privilege matrix of the three
+--       API roles (maintain included) and PUBLIC's, the relations each
+--       definition reads (pg_depend, an exact set each), and whether each is
+--       the object before-0109.sql found (its oid, kept in
+--       pg_temp.pre_0109_matviews). Then real refusals: as anon and as
+--       authenticated a select on each path matview raises 42501; the
+--       controls: service_role reads both, and so does anon once granted
+--       (taken back right after)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -193,6 +204,111 @@ begin
 end
 $$;
 
+-- (0) the four course and path report matviews (ADR 0024 step 21), from the
+-- catalog: kept is whether the matview must be the object before-0109.sql
+-- found (same oid) or a recreated one
+do $$
+declare
+  bad text[] := '{}';
+  v   text;
+  m   record;
+  r   record;
+  k   oid;
+begin
+  if to_regclass('pg_temp.pre_0109_matviews') is null then
+    raise exception 'assert-0109: (0) the matview oids were not kept (before-0109.sql comes before this file)';
+  end if;
+  for r in
+    select * from (values
+      ('mv_course_enrollment_status', 'course_id',
+       'course_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
+       || 'refreshed_at timestamp with time zone',
+       '{v_course_attempt_summary,v_course_enrollments_expanded}', true),
+      ('mv_course_performance', 'course_id',
+       'course_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
+       || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '
+       || 'overall_rating numeric, rating_count bigint, refreshed_at timestamp with time zone',
+       '{course_ratings,v_course_attempt_summary,v_course_enrollments_expanded}', true),
+      ('mv_path_enrollment_status', 'path_id',
+       'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
+       || 'refreshed_at timestamp with time zone',
+       '{courses,learning_path_courses,v_course_attempt_summary,v_path_enrollments_expanded}', true),
+      ('mv_path_performance', 'path_id',
+       'path_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
+       || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '
+       || 'overall_rating numeric, rating_count bigint, refreshed_at timestamp with time zone',
+       '{course_ratings,learning_path_courses,v_course_attempt_summary,v_path_enrollments_expanded}', true)
+    ) as t(name, key, cols, reads, kept)
+  loop
+    if not exists (select 1 from pg_class c
+                    where c.oid = to_regclass('public.' || r.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('%s is not a populated materialized view', r.name);
+      continue;
+    end if;
+
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.' || r.name) and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from r.cols then
+      bad := bad || format('%s columns: %s', r.name, coalesce(v, 'none'));
+    end if;
+
+    select string_agg(pg_get_indexdef(i.indexrelid), ' | ' order by pg_get_indexdef(i.indexrelid)) into v
+      from pg_index i where i.indrelid = to_regclass('public.' || r.name);
+    if v is distinct from format('CREATE UNIQUE INDEX %s_idx ON public.%s USING btree (%s)', r.name, r.name, r.key) then
+      bad := bad || format('%s indexes: %s', r.name, coalesce(v, 'none'));
+    end if;
+
+    -- the relations the definition reads, through the matview's rewrite rule
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || r.name);
+    if v is distinct from r.reads then
+      bad := bad || format('%s reads %s (expected %s)', r.name, v, r.reads);
+    end if;
+
+    -- the object before-0109.sql found, or a recreated one
+    select p.rel_oid into k from pg_temp.pre_0109_matviews p where p.name = r.name;
+    if k is null then
+      bad := bad || format('%s: before-0109.sql kept no oid', r.name);
+    elsif r.kept and k <> to_regclass('public.' || r.name)::oid then
+      bad := bad || format('%s was recreated (expected the object before-0109.sql found)', r.name);
+    elsif not r.kept and k = to_regclass('public.' || r.name)::oid then
+      bad := bad || format('%s is the object before-0109.sql found (expected a recreated one)', r.name);
+    end if;
+  end loop;
+
+  -- the privilege matrix of the three API roles (maintain included), and
+  -- PUBLIC's: select for service_role only
+  for m in
+    select o.name, ro.rol, p.priv
+    from unnest(array['mv_course_enrollment_status', 'mv_course_performance',
+                      'mv_path_enrollment_status', 'mv_path_performance']) as o(name)
+    cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+    cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
+                       ('maintain')) as p(priv)
+    where to_regclass('public.' || o.name) is not null
+      and has_table_privilege(ro.rol, 'public.' || o.name, p.priv)
+          is distinct from (p.priv = 'select' and ro.rol = 'service_role')
+  loop
+    bad := bad || format('%s: %s %s differs from the expectation', m.name, m.rol, m.priv);
+  end loop;
+  if exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+              where c.oid in (to_regclass('public.mv_course_enrollment_status'), to_regclass('public.mv_course_performance'),
+                              to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'))
+                and x.grantee = 0) then
+    bad := bad || 'PUBLIC holds a privilege on a report matview'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
 -- (0) real refusals, as each API role, in a savepoint. One row of the log
 -- exists (written as postgres), so a read that passes reads it.
 insert into public.report_refresh_log (view_name, duration_ms, rows, error)
@@ -210,7 +326,9 @@ select 'anon', s.what, pg_temp.as_owner_state(s.stmt)
 from (values
   ('select the table', 'select 1 from public.report_refresh_log'),
   ('select the view', 'select 1 from public.v_individual_enrollment_status'),
-  ('select a table it holds select on (control)', 'select 1 from public.courses where false')
+  ('select a table it holds select on (control)', 'select 1 from public.courses where false'),
+  ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
+  ('select the path performance matview', 'select 1 from public.mv_path_performance where false')
 ) as s(what, stmt);
 reset role;
 
@@ -220,7 +338,9 @@ select 'authenticated', s.what, pg_temp.as_owner_state(s.stmt)
 from (values
   ('select the table', 'select 1 from public.report_refresh_log'),
   ('insert into the table', 'insert into public.report_refresh_log (view_name, duration_ms) values (''x'', 1)'),
-  ('select the view (control)', 'select 1 from public.v_individual_enrollment_status where false')
+  ('select the view (control)', 'select 1 from public.v_individual_enrollment_status where false'),
+  ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
+  ('select the path performance matview', 'select 1 from public.mv_path_performance where false')
 ) as s(what, stmt);
 reset role;
 
@@ -231,7 +351,9 @@ from (values
   ('insert into the table', 'insert into public.report_refresh_log (view_name, duration_ms) values (''x'', 1)'),
   ('update the table', 'update public.report_refresh_log set error = ''x'''),
   ('delete from the table', 'delete from public.report_refresh_log'),
-  ('select the table (control)', 'select 1 from public.report_refresh_log')
+  ('select the table (control)', 'select 1 from public.report_refresh_log'),
+  ('select the path status matview (control)', 'select 1 from public.mv_path_enrollment_status where false'),
+  ('select the path performance matview (control)', 'select 1 from public.mv_path_performance where false')
 ) as s(what, stmt);
 reset role;
 
@@ -263,14 +385,27 @@ reset role;
 revoke select on public.report_refresh_log from anon, authenticated;
 revoke insert, update, delete on public.report_refresh_log from service_role;
 
+-- the control of the path matviews' 42501: once anon is granted select (and
+-- it is taken back right after, as postgres), both reads pass
+grant select on public.mv_path_enrollment_status, public.mv_path_performance to anon;
+set local role anon;
+insert into pg_temp.r0109_roles
+select 'anon', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('select the path status matview, granted (control)', 'select 1 from public.mv_path_enrollment_status where false'),
+  ('select the path performance matview, granted (control)', 'select 1 from public.mv_path_performance where false')
+) as s(what, stmt);
+reset role;
+revoke select on public.mv_path_enrollment_status, public.mv_path_performance from anon;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 15 then
-    bad := bad || format('%s of the 15 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 23 then
+    bad := bad || format('%s of the 23 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -282,6 +417,10 @@ begin
       when 'service_role/delete from the table, granted (control)' then 'no error, 2 row(s)'
       when 'authenticated/select the table, granted (control: the policy)' then 'no error, 0 row(s)'
       when 'anon/select the table, granted (control: the policy)' then 'no error, 0 row(s)'
+      when 'service_role/select the path status matview (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the path performance matview (control)' then 'no error, 0 row(s)'
+      when 'anon/select the path status matview, granted (control)' then 'no error, 0 row(s)'
+      when 'anon/select the path performance matview, granted (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then
