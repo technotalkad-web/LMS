@@ -29,6 +29,22 @@
  * from the rows as they are when it arrives and handed back after a wait
  * (`readDelayMs`, else one turn of the event loop), so that runs started
  * together interleave.
+ *
+ * The waiting list of migration 0118 (`outbox`): "missing" by default, as a
+ * database without 0118 answers (the table PGRST205, its three functions
+ * PGRST202), so every case that does not turn it on runs the code's path for
+ * a database without the list. "present": `outboxRows` holds the rows; an
+ * insert skips a key already there (ignore-duplicates on the organisation
+ * and the key), applies the table's checks and asks back the columns of its
+ * select; mail_outbox_claim, mail_outbox_finish and mail_outbox_summary
+ * answer by the file's rules: the claim's two sweeps (each ended row with
+ * one failed log row in `log`), the organisation named or the one with the
+ * oldest waiting row not on hold, up to p_limit rows claimed for 5 minutes;
+ * the finish changes only rows still sending, writes its log rows into
+ * `log`, frees a cancelled row's key and applies the hold after the
+ * outcomes, capped at 60 minutes. The reminder state the file writes for a
+ * reminder row, and a completion notice's stamp, are left out here: the
+ * rehearsal holds them. `outboxFails` fails one chosen insert or call.
  */
 
 export type Row = Record<string, unknown>;
@@ -85,6 +101,12 @@ export type World = {
   readDelayMs: number;
   /** A write (an insert, an upsert or an update) for which this answers true fails: one chosen write, such as the state write that flips. */
   failWrite: ((r: Req) => boolean) | null;
+  /** The waiting list: "missing" (no 0118, the default) or "present". */
+  outbox: "missing" | "present";
+  /** mail_outbox's rows, while the list is present. */
+  outboxRows: Row[];
+  /** An insert or a call of the waiting list for which this answers true (or a message) fails (a server error, not "missing"). */
+  outboxFails: ((what: "insert" | "claim" | "finish" | "summary", r: Req) => boolean | string) | null;
 };
 
 /** The server answers at most this many rows, whatever a read asks (lib/db/chunked.ts). */
@@ -144,10 +166,14 @@ export function freshWorld(over: Partial<World> = {}): World {
     log: [],
     readDelayMs: 0,
     failWrite: null,
+    outbox: "missing",
+    outboxRows: [],
+    outboxFails: null,
     ...over,
   };
   lastStamp = 0;
   nextId = 1;
+  nextRowId = 1;
   return world;
 }
 
@@ -159,6 +185,9 @@ export function stamp(): string {
   return new Date(lastStamp).toISOString();
 }
 const newId = (prefix: string) => `${prefix}-${String(nextId++).padStart(6, "0")}`;
+let nextRowId = 1;
+/** A waiting-list row's id: a uuid, as the finish checks. */
+const newRowId = () => `0c000000-0000-4000-8000-${String(nextRowId++).padStart(12, "0")}`;
 /** One turn of the event loop, or the world's wait: an answer is handed back after other runs have gone on. */
 const pause = () => new Promise<void>((res) => (world.readDelayMs > 0 ? setTimeout(res, world.readDelayMs) : setImmediate(res)));
 
@@ -403,6 +432,7 @@ const serve = async (input: RequestInfo | URL, init?: RequestInit): Promise<Resp
     return /return=representation/.test(prefer) ? json(added.map((r) => project(r, select)), 201) : new Response(null, { status: 201 });
   }
   if (table === "tenant_smtp_state") return stateTable(method, q, body, prefer, accept);
+  if (table === "mail_outbox" || OUTBOX_FUNCTIONS.includes(table)) return outboxCall(req);
   if (table === "organization_members") {
     if (world.membersFail) return json({ code: "XX000", message: "stub read failure" }, 500);
     let rows = world.members.filter((r) => matches(r as Row, q)).sort((a, b) => a.user_id.localeCompare(b.user_id));
@@ -435,6 +465,150 @@ const serve = async (input: RequestInfo | URL, init?: RequestInit): Promise<Resp
   throw new Error(`stub: unexpected ${method} ${p}`);
 };
 
+/* ---------------- the waiting list (migration 0118) ---------------- */
+
+const OUTBOX_FUNCTIONS = ["rpc/mail_outbox_claim", "rpc/mail_outbox_finish", "rpc/mail_outbox_summary"];
+/** The table's event check: the twelve events of the waiting list. */
+const OUTBOX_EVENTS = [
+  "asset_assignment", "asset_unassignment", "asset_update", "path_assignment", "path_unassignment",
+  "asset_completion", "path_completion", "journey_completion", "asset_reminder", "journey_nudge", "journey_escalation", "custom_broadcast",
+];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOCK_MS = 5 * 60_000;
+const LIFE_MS = 24 * 3_600_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const held = (r: Row, now: number) => r.not_before !== null && r.not_before !== undefined && asTime(r.not_before) > now;
+const byAge = (a: Row, b: Row) => (asTime(a.created_at) - asTime(b.created_at)) || String(a.id).localeCompare(String(b.id));
+
+/** One failed log row for a row the claim ends, from its values as read. */
+function sweptLog(r: Row, error: string): void {
+  const p = (r.payload ?? {}) as Row;
+  const log = (p.log ?? {}) as Row;
+  world.log.push({ id: newId("log"), sent_at: stamp(), organization_id: r.organization_id, event_type: r.event_type, channel: "email", to_user_id: r.to_user_id, to_address: r.to_address, subject: log.subject ?? null, status: "failed", error, context: log.context ?? null });
+}
+
+function outboxCall(req: Req): Response {
+  const fn = req.table === "mail_outbox" ? "insert" : (req.table.slice("rpc/mail_outbox_".length) as "claim" | "finish" | "summary");
+  if (world.outbox === "missing") {
+    return req.table === "mail_outbox"
+      ? json({ code: "PGRST205", message: "Could not find the table 'public.mail_outbox' in the schema cache" }, 404)
+      : json({ code: "PGRST202", message: `Could not find the function public.${req.table.slice(4)} in the schema cache` }, 404);
+  }
+  const failed = world.outboxFails?.(fn, req);
+  if (failed) return json({ code: "XX000", message: typeof failed === "string" ? failed : "stub waiting-list failure" }, 500);
+  const now = Date.now();
+  const body = (req.body ?? {}) as Row;
+  if (fn === "insert") {
+    if (req.method !== "POST") throw new Error(`stub: ${req.method} mail_outbox`);
+    const rows = (Array.isArray(req.body) ? req.body : [req.body]) as Row[];
+    for (const r of rows) {
+      const ctx = ((r.payload as Row | null)?.context ?? null) as Row | null;
+      if (!OUTBOX_EVENTS.includes(String(r.event_type))) return json({ code: "23514", message: "new row violates check constraint \"mail_outbox_event_type_check\"" }, 400);
+      if (ctx && ("password" in ctx || "otp_code" in ctx)) return json({ code: "23514", message: "new row violates check constraint \"mail_outbox_no_credential\"" }, 400);
+      if (!r.to_address || !r.payload) return json({ code: "23514", message: "new row violates check constraint \"mail_outbox_live_has_address\"" }, 400);
+    }
+    const ignore = /resolution=ignore-duplicates/.test(req.prefer);
+    const added: Row[] = [];
+    for (const r of rows) {
+      const taken = r.dedupe_key !== null && r.dedupe_key !== undefined &&
+        [...world.outboxRows, ...added].some((o) => o.organization_id === r.organization_id && o.dedupe_key === r.dedupe_key);
+      if (taken) {
+        if (ignore) continue;
+        return json({ code: "23505", message: "duplicate key value violates unique constraint \"mail_outbox_dedupe_idx\"" }, 409);
+      }
+      const created = stamp();
+      added.push({ id: newRowId(), status: "pending", error_code: null, created_at: created, expires_at: iso(asTime(created) + LIFE_MS), locked_until: null, not_before: null, finished_at: null, batch_id: null, dedupe_key: null, ...r });
+    }
+    world.outboxRows.push(...added);
+    const select = req.query.get("select") ?? "";
+    return /return=representation/.test(req.prefer) ? json(added.map((r) => project(r, select)), 201) : new Response(null, { status: 201 });
+  }
+  if (fn === "claim") {
+    const limit = body.p_limit;
+    if (typeof limit !== "number" || limit < 1 || limit > 8) return json({ code: "22023", message: "mail_outbox_claim: p_limit must be 1 to 8" }, 400);
+    const pOrg = (body.p_org ?? null) as string | null;
+    let unconfirmed = 0, expired = 0;
+    for (const r of world.outboxRows.filter((o) => o.status === "sending" && asTime(o.locked_until) < now).sort((a, b) => asTime(a.locked_until) - asTime(b.locked_until)).slice(0, 200)) {
+      sweptLog(r, "queue_unconfirmed");
+      Object.assign(r, { status: "unconfirmed", error_code: "queue_unconfirmed", finished_at: stamp(), locked_until: null, to_address: null, payload: null });
+      unconfirmed++;
+    }
+    for (const r of world.outboxRows.filter((o) => o.status === "pending" && asTime(o.expires_at) < now).sort((a, b) => asTime(a.expires_at) - asTime(b.expires_at)).slice(0, 200)) {
+      sweptLog(r, "queue_expired");
+      Object.assign(r, { status: "expired", error_code: "queue_expired", finished_at: stamp(), locked_until: null, to_address: null, payload: null, dedupe_key: null });
+      expired++;
+    }
+    const live = (o: Row) => o.status === "pending" && asTime(o.expires_at) >= now;
+    const org = pOrg ?? (world.outboxRows.filter((o) => live(o) && !held(o, now)).sort(byAge)[0]?.organization_id as string | undefined) ?? null;
+    const claimed = org === null ? [] : world.outboxRows.filter((o) => o.organization_id === org && live(o) && (pOrg !== null || !held(o, now))).sort(byAge).slice(0, limit);
+    for (const r of claimed) Object.assign(r, { status: "sending", locked_until: iso(now + LOCK_MS) });
+    const pending = world.outboxRows.filter(live);
+    return json({
+      org,
+      rows: claimed.map((r) => ({ id: r.id, event_type: r.event_type, to_user_id: r.to_user_id, to_address: r.to_address, payload: r.payload, dedupe_key: r.dedupe_key, batch_id: r.batch_id, created_at: r.created_at })),
+      workable: pending.filter((o) => !held(o, now)).length,
+      on_hold: pending.filter((o) => held(o, now)).length,
+      swept: { unconfirmed, expired },
+    });
+  }
+  if (fn === "finish") {
+    const results = body.p_results;
+    if (!Array.isArray(results)) return json({ code: "22023", message: "mail_outbox_finish: p_results must be an array" }, 400);
+    for (const [n, e] of (results as unknown[]).entries()) {
+      const item = e as Row | null;
+      const log = item?.log;
+      const bad = !item || typeof item !== "object" || !UUID.test(String(item.id ?? "")) ||
+        !["sent", "failed", "unconfirmed", "cancelled", "retry"].includes(String(item.outcome ?? "")) ||
+        (log !== undefined && log !== null && (typeof log !== "object" || Array.isArray(log) || !["sent", "failed"].includes(String((log as Row).status ?? ""))));
+      if (bad) return json({ code: "22023", message: `mail_outbox_finish: entry ${n + 1} is not { id, outcome, error_code?, log? }` }, 400);
+    }
+    let finished = 0, retried = 0, skipped = 0;
+    for (const item of results as Row[]) {
+      const r = world.outboxRows.find((o) => o.id === item.id && o.status === "sending");
+      if (!r) { skipped++; continue; }
+      if (item.outcome === "retry") { Object.assign(r, { status: "pending", locked_until: null }); retried++; continue; }
+      const log = item.log as Row | null | undefined;
+      if (log && typeof log === "object") {
+        world.log.push({ id: newId("log"), sent_at: stamp(), organization_id: r.organization_id, event_type: r.event_type, channel: "email", to_user_id: r.to_user_id, to_address: r.to_address, subject: log.subject ?? null, status: log.status, error: log.error ?? null, context: log.context ?? null });
+      }
+      Object.assign(r, { status: item.outcome, finished_at: stamp(), error_code: item.error_code ?? null, locked_until: null, to_address: null, payload: null, ...(item.outcome === "cancelled" ? { dedupe_key: null } : {}) });
+      finished++;
+    }
+    if (body.p_hold_org) {
+      const minutes = Math.min(Math.max(Number(body.p_hold_minutes ?? 1) || 1, 1), 60);
+      for (const r of world.outboxRows) if (r.organization_id === body.p_hold_org && r.status === "pending") r.not_before = iso(now + minutes * 60_000);
+    }
+    return json({ finished, retried, skipped });
+  }
+  // summary
+  const pOrg = (body.p_org ?? null) as string | null;
+  const pBatch = (body.p_batch ?? null) as string | null;
+  if (pBatch !== null && pOrg === null) return json([]);
+  const dayAgo = now - LIFE_MS;
+  const summarise = (orgId: string, rows: Row[], whole: boolean) => {
+    const recent = (r: Row) => whole || asTime(r.finished_at) >= dayAgo;
+    const pend = rows.filter((r) => r.status === "pending");
+    const holds = pend.filter((r) => held(r, now)).map((r) => asTime(r.not_before));
+    const count = (st: string) => rows.filter((r) => r.status === st && recent(r)).length;
+    const oldest = pend.map((r) => asTime(r.created_at)).sort((a, b) => a - b)[0];
+    return {
+      organization_id: orgId,
+      pending: pend.filter((r) => !held(r, now)).length,
+      on_hold: holds.length,
+      sending: rows.filter((r) => r.status === "sending").length,
+      oldest_pending_at: oldest === undefined ? null : iso(oldest),
+      hold_ends_at: holds.length ? iso(Math.max(...holds)) : null,
+      sent: count("sent"), failed: count("failed"), unconfirmed: count("unconfirmed"), expired: count("expired"), cancelled: count("cancelled"),
+    };
+  };
+  if (pOrg !== null) {
+    return json([summarise(pOrg, world.outboxRows.filter((r) => r.organization_id === pOrg && (pBatch === null || r.batch_id === pBatch)), pBatch !== null)]);
+  }
+  const orgs = [...new Set(world.outboxRows.map((r) => String(r.organization_id)))].sort();
+  return json(orgs.map((o) => summarise(o, world.outboxRows.filter((r) => r.organization_id === o), false))
+    .filter((x) => x.pending + x.on_hold + x.sending + x.sent + x.failed + x.unconfirmed + x.expired + x.cancelled > 0));
+}
+
 /* ---------------- what was asked ---------------- */
 
 export const sends = () => requests.filter((r) => r.path === "/functions/v1/send-smtp").map((r) => r.body as Row);
@@ -442,6 +616,9 @@ export const logInserts = () => requests.filter((r) => r.table === "notification
 export const logRows = () => logInserts().flatMap((r) => (Array.isArray(r.body) ? (r.body as Row[]) : [r.body as Row]));
 export const statusCalls = () => requests.filter((r) => r.table === "rpc/tenant_mail_status");
 export const stateWrites = () => requests.filter((r) => r.table === "tenant_smtp_state" && r.method !== "GET");
+export const outboxInserts = () => requests.filter((r) => r.table === "mail_outbox" && r.method === "POST");
+export const claims = () => requests.filter((r) => r.table === "rpc/mail_outbox_claim");
+export const finishes = () => requests.filter((r) => r.table === "rpc/mail_outbox_finish");
 export const outbound = () => requests.length;
 
 export const PLATFORM_ENV: Record<string, string> = {

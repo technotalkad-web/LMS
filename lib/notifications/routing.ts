@@ -47,6 +47,35 @@ type UnlistedTenantEvent = Exclude<NotificationEvent, TenantEvent>;
 const everyNotificationEventIsListed: [UnlistedTenantEvent] extends [never] ? true : never = true;
 void everyNotificationEventIsListed;
 
+/**
+ * The events whose mail may wait on the tenant mail waiting list (the table
+ * mail_outbox of migration 0118): what is sent to many people at once, or
+ * after a learner's own action. Never a credential: a reset code, a sign-in
+ * link, an account's creation or an invitation is always sent at once. The
+ * table's own check admits one more event, journey_completion, which joins
+ * this list when it becomes a NotificationEvent.
+ */
+export const QUEUE_EVENTS = [
+  "asset_assignment",
+  "asset_unassignment",
+  "asset_update",
+  "path_assignment",
+  "path_unassignment",
+  "asset_completion",
+  "path_completion",
+  "asset_reminder",
+  "journey_nudge",
+  "journey_escalation",
+  "custom_broadcast",
+] as const satisfies readonly NotificationEvent[];
+
+export type QueueEvent = (typeof QUEUE_EVENTS)[number];
+
+// No credential event may ever be queued: adding one fails the type check.
+type QueuedCredentialEvent = Extract<QueueEvent, "password_reset" | "magic_link" | "account_creation" | "account_invite">;
+const noCredentialEventIsQueued: [QueuedCredentialEvent] extends [never] ? true : never = true;
+void noCredentialEventIsQueued;
+
 export { PLATFORM_EVENTS, type PlatformEvent };
 
 export type MailSystem = "tenant" | "platform";
@@ -56,6 +85,12 @@ export type RoutingRow = {
   events: readonly string[];
   /** The files that send these events, relative to the repository root. */
   files: readonly string[];
+  /**
+   * The files of this row may put these events on the waiting list (a
+   * queueMail call, or sendMany with `deliver`). A row without the mark
+   * sends its mail at once, and the scan refuses a queue call from it.
+   */
+  queued?: true;
 };
 
 /**
@@ -86,6 +121,7 @@ export const ROUTING_TABLE: readonly RoutingRow[] = [
   {
     system: "tenant",
     events: ["asset_assignment", "asset_unassignment", "asset_update"],
+    queued: true,
     files: [
       "app/api/assignments/route.ts",
       "lib/assignments/direct.ts",
@@ -97,11 +133,13 @@ export const ROUTING_TABLE: readonly RoutingRow[] = [
   {
     system: "tenant",
     events: ["path_assignment", "path_unassignment"],
+    queued: true,
     files: ["app/api/learning-path-assignments/route.ts", "app/api/learning-path-assignments/[id]/route.ts"],
   },
   {
     system: "tenant",
     events: ["asset_completion", "path_completion"],
+    queued: true,
     files: ["app/api/scorm/[attemptId]/commit/route.ts"],
   },
   {
@@ -112,6 +150,7 @@ export const ROUTING_TABLE: readonly RoutingRow[] = [
   {
     system: "tenant",
     events: ["custom_broadcast"],
+    queued: true,
     files: ["app/api/notifications/broadcast/route.ts", "lib/tickets/notify.ts", "lib/attempts/requests.ts"],
   },
   {
@@ -152,6 +191,11 @@ export const PLATFORM_SENDER_IMPORTERS: readonly string[] = [
 
 export function isTenantEvent(value: unknown): value is TenantEvent {
   return typeof value === "string" && (TENANT_EVENTS as readonly string[]).includes(value);
+}
+
+/** Whether this event's mail may wait on the waiting list (QUEUE_EVENTS). */
+export function isQueueEvent(value: unknown): value is QueueEvent {
+  return typeof value === "string" && (QUEUE_EVENTS as readonly string[]).includes(value);
 }
 
 /** The system an event belongs to; null for a name in neither list. */

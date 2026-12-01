@@ -18,8 +18,17 @@
  *     row of that file, or of the other system;
  *   - a send call that passes `event` as anything but a string literal;
  *   - an import of the platform sender outside PLATFORM_SENDER_IMPORTERS;
- *   - an import of the tenant pipeline under app/api/super/.
+ *   - an import of the tenant pipeline under app/api/super/;
+ *   - a call that puts mail on the waiting list (queueMail, or sendMany
+ *     passing `deliver`) whose literal event is not in QUEUE_EVENTS, or
+ *     whose file and event are in no row marked `queued`. So a reminder or
+ *     a nudge cannot be queued by accident: their row has no mark.
  * Planted sources prove each scan fires and that a clean source passes.
+ *
+ * The waiting list's events: QUEUE_EVENTS holds no credential event, is
+ * the event check of migration 0118 less journey_completion, and exactly
+ * four rows carry the mark. sendMany with `deliver` refuses an event that
+ * never waits, and hooks, before anything is read.
  *
  * Files still to come (pull request B is built in stages; ADR 0029, note of
  * 2026-11-20, part 3): a file that an early stage could not yet pass was
@@ -39,8 +48,10 @@ import ts from "typescript";
 import {
   PLATFORM_EVENTS,
   PLATFORM_SENDER_IMPORTERS,
+  QUEUE_EVENTS,
   ROUTING_TABLE,
   TENANT_EVENTS,
+  isQueueEvent,
   isTenantEvent,
   systemOf,
 } from "../../lib/notifications/routing";
@@ -61,10 +72,15 @@ const SEND_CALLS: Record<string, "tenant" | "platform"> = {
   sendNotification: "tenant",
   notifyBackground: "tenant",
   sendMany: "tenant",
+  queueMail: "tenant",
   sendPlatformEmail: "platform",
 };
-/** The two pipelines themselves pass the event through. */
-const PIPELINES = new Set(["lib/notifications/send.ts", "lib/email/platform-sender.ts"]);
+/**
+ * The pipelines themselves pass the event through: the two senders, and the
+ * waiting list, which sends events read from its rows, each checked by
+ * isQueueEvent before it is rendered.
+ */
+const PIPELINES = new Set(["lib/notifications/send.ts", "lib/email/platform-sender.ts", "lib/notifications/outbox.ts"]);
 
 const PLATFORM_SENDER = "lib/email/platform-sender";
 const TENANT_PIPELINE = "lib/notifications/send";
@@ -111,15 +127,25 @@ function scanSource(file: string, src: string): { findings: Finding[]; literals:
       const system = name && Object.prototype.hasOwnProperty.call(SEND_CALLS, name) ? SEND_CALLS[name] : undefined;
       if (system && !PIPELINES.has(file)) {
         const events: ts.Node[] = [];
+        let deliver = false;
         const find = (n: ts.Node) => {
           if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) && ts.isIdentifier(n.name) && n.name.text === "event") events.push(n);
+          if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) && ts.isIdentifier(n.name) && n.name.text === "deliver") deliver = true;
           ts.forEachChild(n, find);
         };
         node.arguments.forEach(find);
+        // A call that puts mail on the waiting list.
+        const queues = name === "queueMail" || (name === "sendMany" && deliver);
         if (events.length === 0) findings.push({ file, line: lineOf(node), what: `${name}: no event given as a string literal` });
         for (const e of events) {
-          if (ts.isPropertyAssignment(e) && ts.isStringLiteral(e.initializer)) literals.push({ file, event: e.initializer.text, system });
-          else findings.push({ file, line: lineOf(e), what: `${name}: event is not a string literal` });
+          if (ts.isPropertyAssignment(e) && ts.isStringLiteral(e.initializer)) {
+            const event = e.initializer.text;
+            literals.push({ file, event, system });
+            if (queues && !isQueueEvent(event)) findings.push({ file, line: lineOf(e), what: `${name}: event "${event}" never waits on the waiting list` });
+            else if (queues && !ROUTING_TABLE.some((r) => r.queued === true && r.files.includes(file) && r.events.includes(event))) {
+              findings.push({ file, line: lineOf(e), what: `${name}: event "${event}" is queued from a file whose row is not marked queued` });
+            }
+          } else findings.push({ file, line: lineOf(e), what: `${name}: event is not a string literal` });
         }
       }
     }
@@ -160,6 +186,18 @@ async function main() {
     eq("every event of both lists has a row", [...TENANT_EVENTS, ...PLATFORM_EVENTS].filter((e) => !rowed.has(e)), []);
     eq("an event in neither list belongs to no system", [systemOf("journey_completion"), systemOf("smtp_test"), systemOf(""), systemOf(42)], [null, null, null, null]);
     eq("isTenantEvent reads the list", [isTenantEvent("magic_link"), isTenantEvent("platform_test"), isTenantEvent("constructor")], [true, false, false]);
+    eq("the waiting list's events are tenant events, and none is a credential event",
+      [QUEUE_EVENTS.filter((e) => !(TENANT_EVENTS as readonly string[]).includes(e)), QUEUE_EVENTS.filter((e) => ["password_reset", "magic_link", "account_creation", "account_invite"].includes(e))], [[], []]);
+    eq("isQueueEvent reads the list", [isQueueEvent("custom_broadcast"), isQueueEvent("asset_reminder"), isQueueEvent("account_invite"), isQueueEvent("journey_completion"), isQueueEvent("constructor")], [true, true, false, false, false]);
+    eq("exactly four rows are marked queued: assignments and updates, paths, completion, and the broadcast's",
+      ROUTING_TABLE.filter((r) => r.queued === true).map((r) => r.events.join(",")),
+      ["asset_assignment,asset_unassignment,asset_update", "path_assignment,path_unassignment", "asset_completion,path_completion", "custom_broadcast"]);
+    eq("…the reminders' and nudges' row carries no mark", ROUTING_TABLE.find((r) => r.events.includes("asset_reminder"))?.queued, undefined);
+    eq("…a marked row is a tenant row whose events all wait", ROUTING_TABLE.filter((r) => r.queued === true && (r.system !== "tenant" || !r.events.every(isQueueEvent))).length, 0);
+    const mig = fs.readFileSync(path.join(ROOT, "supabase/migrations/0118_mail_outbox.sql"), "utf8");
+    const check = /constraint\s+mail_outbox_event_type_check\s+check\s*\(\s*event_type\s+in\s*\(([^)]*)\)/i.exec(mig)?.[1] ?? "";
+    const listed = [...check.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).sort();
+    eq("migration 0118's event check is QUEUE_EVENTS and journey_completion", [listed.length > 0, listed], [true, [...QUEUE_EVENTS, "journey_completion"].sort()]);
     eq("the platform sender's importers are the sender, its health reader and section A's platform senders", [...PLATFORM_SENDER_IMPORTERS].sort(), [
       "app/api/super/email/test/route.ts",
       "app/api/super/tenants/[id]/admins/route.ts",
@@ -187,6 +225,8 @@ async function main() {
       const fakeRun = { organizationId: "o1" } as never;
       eq("sendMany refuses a platform event", await threw(() => sendMany(fakeRun, [1], () => ({ event: "tenant_smtp_alert" as never, to, context: {} }))), "TypeError");
       eq("the platform sender refuses a tenant event", await threw(() => sendPlatformEmail({ event: "password_reset" as never, to: { userId: "u1", email: "person@tenant.stub", platformOwner: false }, organizationId: "o1", content: {} as never })), "TypeError");
+      eq("sendMany with deliver refuses an event that never waits", await threw(() => sendMany(fakeRun, [1], () => ({ event: "magic_link", to, context: {} }), { deliver: "first_group" })), "TypeError");
+      eq("…and hooks", await threw(() => sendMany(fakeRun, [1], () => ({ event: "asset_assignment", to, context: {} }), { deliver: "queue_only", hooks: { after: async () => ({ calls: 0 }) } })), "TypeError");
       eq("…none of them read or sent anything", calls, 0);
     } finally {
       globalThis.fetch = realFetch;
@@ -223,6 +263,21 @@ async function main() {
     eq("an import of the tenant pipeline under app/api/super/ fails", scanSource("app/api/super/x/route.ts", imports).findings.filter((f) => f.what.includes("tenant pipeline")).length, 1);
     eq("…elsewhere it passes", scanSource("app/api/users/route.ts", `import { notifyBackground } from "@/lib/notifications/send";`).findings, []);
     eq("a mention in a comment or a string is not a call", scanSource("app/api/x/route.ts", `// sendNotification({ event: "nope" })\nconst s = "sendPlatformEmail({ event: 'x' })";`).findings, []);
+    const deliverClean = `await sendMany(run, people, (p) => ({ event: "custom_broadcast", to, context: {}, override }), { deliver: "first_group" });`;
+    eq("a queued broadcast from the broadcast route passes", scanSource("app/api/notifications/broadcast/route.ts", deliverClean).findings, []);
+    const queuedClean = `await queueMail(run, [{ event: "asset_completion", to, context: {}, key }, { event: "path_completion", to, context: {}, key: k2 }]);`;
+    eq("…and a queueMail of completion mail from the commit route", scanSource("app/api/scorm/[attemptId]/commit/route.ts", queuedClean).findings, []);
+    const reminder = `await queueMail(run, [{ event: "asset_reminder", to, context: {}, key }]);
+      await sendMany(run, due, (d) => ({ event: "asset_reminder", to, context: {} }), { deliver: "first_group" });
+      await sendMany(run, due, (d) => ({ event: "asset_reminder", to, context: {} }));`;
+    eq("a reminder or a nudge put on the list from their row's file fails (it carries no mark); sending it at once passes",
+      scanSource("app/api/cron/reminders/route.ts", reminder).findings.map((f) => f.what), [
+        'queueMail: event "asset_reminder" is queued from a file whose row is not marked queued',
+        'sendMany: event "asset_reminder" is queued from a file whose row is not marked queued',
+      ]);
+    const credential = `await sendMany(run, people, (p) => ({ event: "account_invite", to, context: {} }), { deliver: "queue_only" });`;
+    eq("a credential event put on the list fails", scanSource("app/api/users/route.ts", credential).findings.map((f) => f.what), ['sendMany: event "account_invite" never waits on the waiting list']);
+    eq("…queueMail is a send call: its event is a string literal", scanSource("app/api/notifications/broadcast/route.ts", `await queueMail(run, mails);`).findings.map((f) => f.what), ["queueMail: no event given as a string literal"]);
   }
 
   console.log("\nthe code: app/ and lib/");

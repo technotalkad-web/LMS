@@ -62,3 +62,15 @@ export type TemplateRow = {
   is_active: boolean;
   cta_label?: string | null;
 };
+
+/*
+ * An announcement's limits, each in bytes of UTF-8 (a Hindi letter is three
+ * bytes). The broadcast route refuses above them and its page counts against
+ * them. This file imports nothing, so a page may read them.
+ */
+/** The announcement's text. */
+export const BROADCAST_BODY_MAX_BYTES = 8000;
+/** The announcement's subject. */
+export const BROADCAST_SUBJECT_MAX_BYTES = 300;
+/** A custom button's link. */
+export const BROADCAST_LINK_MAX_BYTES = 2000;
