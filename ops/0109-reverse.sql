@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 5 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 6 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -19,17 +19,22 @@
 --       matview holds (0109's when it reads v_path_progress or
 --       v_path_step_status, else the earlier one), which definition each
 --       question matview holds (0109's when it has a column context_kind,
---       else the earlier one) and which definition each leaderboard matview
+--       else the earlier one), which definition each leaderboard matview
 --       holds (0109's when it reads v_context_attempt_summary, else the
---       earlier one).
+--       earlier one) and which definition attention_overdue_count(uuid)
+--       holds (0109's when its body reads v_individual_enrollment_status,
+--       else the earlier one).
 --   (2) Restores mv_path_enrollment_status from 0099 (section 3b),
 --       mv_path_performance from 0090 (section 4),
 --       mv_course_interaction_breakdown from 0031 (section 6),
 --       mv_course_interaction_top_wrong from 0035, and mv_leaderboard and
 --       mv_learner_metrics from 0073 (section 6), each statement copied
---       without a change, with its unique index. When 0109 is whole, this
---       part also restores 0112's bodies of refresh_report_views() and
---       refresh_gamification_views() (never 0107's, never older ones), and
+--       without a change, with its unique index; and
+--       attention_overdue_count(uuid) from 0087, the statement and its two
+--       grants copied without a change, with its comment set back to null,
+--       before part (3) drops the view the 0109 body reads. When 0109 is
+--       whole, this part also restores 0112's bodies of refresh_report_views()
+--       and refresh_gamification_views() (never 0107's, never older ones), and
 --       the definitions each other object 0109 recreates had on a database
 --       at 0107 + 0112 + 0108 (from the 0099, 0090, 0031, 0035, 0073, 0087
 --       and 0106 bodies), with their grants.
@@ -38,7 +43,9 @@
 --       report_refresh_log.
 --
 -- RE-PASTE. Idempotent: a second paste drops and creates the same six
--- matviews again and finds nothing else to drop.
+-- matviews again and finds nothing else to drop. It replaces
+-- attention_overdue_count(uuid) again with the same statement, grants and
+-- null comment.
 --
 -- Row writes: none but the rows of report_refresh_log, which go with the
 -- table (save them first, above); the six restored matviews are filled at
@@ -70,6 +77,8 @@
 -- anon or authenticated on the two leaderboard matviews. Where a project's
 -- default privileges had given service_role more than select on them, that
 -- is not given back; the service role only reads them.
+-- attention_overdue_count(uuid) ends with execute for service_role and
+-- nothing for public, anon or authenticated, which is what 0087 states.
 
 begin;
 
@@ -130,14 +139,25 @@ begin
                                              end), '; ' order by m.name)
     into v_defs
     from unnest(array['mv_leaderboard', 'mv_learner_metrics']) as m(name);
+  select v_defs || '; ' || format('attention_overdue_count holds %s',
+                                  case
+                                    when to_regprocedure('public.attention_overdue_count(uuid)') is null
+                                      then 'no definition (absent)'
+                                    when exists (select 1 from pg_proc p
+                                                  where p.oid = to_regprocedure('public.attention_overdue_count(uuid)')
+                                                    and position('v_individual_enrollment_status' in p.prosrc) > 0)
+                                      then '0109''s definition'
+                                    else 'the earlier definition'
+                                  end)
+    into v_defs;
   raise notice '0109 reverse: present before the drops: %. %.', coalesce(v_names, 'nothing of 0109'), v_defs;
 end
 $$;
 
 -- ---------------------------------------------------------------------------
 -- 2. Restores: the two path report matviews, from 0099 and 0090, the two
--- question matviews, from 0031 and 0035, and the two leaderboard matviews,
--- from 0073
+-- question matviews, from 0031 and 0035, the two leaderboard matviews, from
+-- 0073, and the Attention Center's overdue count, from 0087
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -458,6 +478,56 @@ create unique index mv_learner_metrics_idx
 revoke all on public.mv_learner_metrics from public, anon, authenticated, service_role;
 grant select on public.mv_learner_metrics to service_role;
 
+-- attention_overdue_count(uuid): the 0087 statement and its two grants,
+-- copied without a change (the round trip compares the stored body, so the
+-- copy keeps every character and line break). 0087 gave the function no
+-- comment, so the comment 0109 adds is set back to null. This comes before
+-- part 3, which drops the view the 0109 body reads.
+create or replace function public.attention_overdue_count(p_org uuid)
+returns table (overdue_count integer, latest_due timestamptz)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with expanded as (
+    select ca.course_id, m.user_id, min(ca.due_at) as due_at
+      from public.course_assignments ca
+      join public.organization_members m
+        on m.organization_id = ca.organization_id
+       and m.status = 'active'
+       and (
+            ca.assignee_type = 'org'
+         or (ca.assignee_type = 'user' and ca.user_id = m.user_id)
+         or (ca.assignee_type = 'team' and exists (
+               select 1 from public.team_members tm
+                where tm.team_id = ca.team_id and tm.user_id = m.user_id))
+       )
+     where ca.organization_id = p_org
+       and ca.due_at is not null
+       and ca.due_at < now()
+     group by ca.course_id, m.user_id
+  ),
+  outstanding as (
+    select e.due_at
+      from expanded e
+     where not exists (
+            select 1
+              from public.course_attempts a
+              join public.course_versions v on v.id = a.course_version_id
+             where v.course_id = e.course_id
+               and a.user_id = e.user_id
+               and (a.completion_status = 'completed' or a.success_status = 'passed')
+           )
+  )
+  select coalesce(count(*), 0)::int as overdue_count, max(due_at) as latest_due
+    from outstanding;
+$$;
+
+revoke all on function public.attention_overdue_count(uuid) from public, anon, authenticated;
+grant execute on function public.attention_overdue_count(uuid) to service_role;
+comment on function public.attention_overdue_count(uuid) is null;
+
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
@@ -565,6 +635,38 @@ begin
       bad := bad || format('public.%s: its indexes read %s, not the one unique index on organization_id,user_id', m.name, coalesce(v, 'none'));
     end if;
   end loop;
+
+  -- the overdue count holds the earlier definition: its body reads
+  -- course_assignments and completion_status and not
+  -- v_individual_enrollment_status; it carries no comment; and among
+  -- PUBLIC, anon, authenticated and service_role only service_role holds a
+  -- privilege on it: execute
+  if to_regprocedure('public.attention_overdue_count(uuid)') is null then
+    bad := bad || 'public.attention_overdue_count(uuid) is missing'::text;
+  else
+    select p.prosrc into v from pg_proc p where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
+    if position('course_assignments' in v) = 0 or position('completion_status' in v) = 0
+       or position('v_individual_enrollment_status' in v) > 0 then
+      bad := bad || 'public.attention_overdue_count(uuid) does not hold the earlier definition'::text;
+    end if;
+    if obj_description(to_regprocedure('public.attention_overdue_count(uuid)'), 'pg_proc') is not null then
+      bad := bad || 'public.attention_overdue_count(uuid) still carries a comment'::text;
+    end if;
+    if exists (select 1
+                 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                where p.oid = to_regprocedure('public.attention_overdue_count(uuid)')
+                  and (x.grantee = 0
+                       or x.grantee in (select ro.oid from pg_roles ro where ro.rolname in ('anon', 'authenticated'))
+                       or (x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                           and x.privilege_type <> 'EXECUTE')))
+       or not exists (select 1
+                        from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                       where p.oid = to_regprocedure('public.attention_overdue_count(uuid)')
+                         and x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                         and x.privilege_type = 'EXECUTE') then
+      bad := bad || 'public.attention_overdue_count(uuid): its privileges for PUBLIC, anon, authenticated and service_role are not execute for service_role only'::text;
+    end if;
+  end if;
 
   -- among PUBLIC, anon, authenticated and service_role only service_role
   -- holds a privilege on each of the six matviews: select

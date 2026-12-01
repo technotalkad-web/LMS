@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 5 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 6 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4 and 5; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5 and 6; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -72,13 +72,24 @@
 --      or the path) and member, the official results and their mean score,
 --      with one roll-up row per member and kind whose instance_id is the
 --      zero uuid. Select for service_role only on all three.
---   7. After-checks, in this file (section 6): they read the catalog only
---      and compare no row. So far they cover relations and no function:
---      report_refresh_log, v_individual_enrollment_status,
---      mv_path_enrollment_status, mv_path_performance,
---      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
---      mv_leaderboard, mv_learner_metrics and mv_product_leaderboard. They
---      raise on any failure, which rolls the whole file back.
+--   7. public.attention_overdue_count(uuid), last defined in 0087, replaced
+--      in place (steps 21 and 49): one row per call, as before, now the
+--      number of the organisation's active members who are overdue in at
+--      least one product, each counted once: an Individual course enrolment
+--      (v_individual_enrollment_status.overdue), a learning path enrolment
+--      (v_path_progress.overdue), or an active journey enrolment past its
+--      program's live deadline (decision D17), read in the organisation's
+--      timezone; latest_due is the latest due moment among them. It reads
+--      no attempt row itself. The same signature, columns, attributes and
+--      grants as 0087 (execute for service_role only).
+--   8. After-checks, in this file (section 7): they read the catalog only
+--      and compare no row. They cover the nine relations and one function,
+--      attention_overdue_count(uuid). The relations: report_refresh_log,
+--      v_individual_enrollment_status, mv_path_enrollment_status,
+--      mv_path_performance, mv_course_interaction_breakdown,
+--      mv_course_interaction_top_wrong, mv_leaderboard, mv_learner_metrics
+--      and mv_product_leaderboard. They raise on any failure, which rolls
+--      the whole file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
 -- mv_path_performance) means every current step is done. It is not
@@ -92,6 +103,11 @@
 --
 -- mv_product_leaderboard is refreshed by no function yet; a later slice adds
 -- it to the nightly list. Until then its rows are those of the paste.
+--
+-- The Attention Center's number changes at the paste: it counted learner and
+-- course pairs, it now counts learners. An item marked as read comes back
+-- once, because its key holds the count. On a database with no journey
+-- enrolment the journey arm adds nothing.
 --
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
 --   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
@@ -110,11 +126,12 @@
 --
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `create or
--- replace view`, and the revoke and grant repeat cleanly; a second paste
--- changes nothing and keeps every row of report_refresh_log. The seven
--- matviews (the two path, the two question and the three leaderboard
--- matviews) are dropped and created again, so a second paste rebuilds their
--- rows (the same rows, a new refreshed_at) and changes nothing else.
+-- replace view`, `create or replace function`, and the revoke and grant
+-- repeat cleanly; a second paste changes nothing and keeps every row of
+-- report_refresh_log. The seven matviews (the two path, the two question and
+-- the three leaderboard matviews) are dropped and created again, so a second
+-- paste rebuilds their rows (the same rows, a new refreshed_at) and changes
+-- nothing else.
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
@@ -145,6 +162,8 @@
 -- refresh holds a lock on each while it runs: the paste then waits up to
 -- 5 s and rolls back. Paste between two refresh runs. Creating the three
 -- matviews reads v_context_attempt_summary three times inside the paste.
+-- Slice 6 replaces one function in place and locks no table. A call that
+-- began before the commit ends on the earlier body.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -165,7 +184,9 @@
 -- (0049's state). mv_leaderboard, mv_learner_metrics and
 -- mv_product_leaderboard: every privilege revoked from public, anon,
 -- authenticated and service_role, then select granted to service_role
--- (0073's state for the first two).
+-- (0073's state for the first two). attention_overdue_count(uuid): execute
+-- revoked from public, anon and authenticated and granted to service_role,
+-- 0087's two statements restated.
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -197,8 +218,11 @@
 --   (download the two lists as CSV; the numbers move at the paste: averages
 --   take path scores too; completed is counted in the product that enrols
 --   the learner, by an official result; assigned does not move)
+--   select o.id, o.slug, a.overdue_count, a.latest_due from public.organizations o cross join lateral public.attention_overdue_count(o.id) a where a.overdue_count > 0 order by o.slug;
+--   (the earlier count: learner and course pairs)
+--   select p.proacl from pg_proc p where p.oid = 'public.attention_overdue_count(uuid)'::regprocedure;
 --
--- AFTER the apply (grows with each slice): the after-checks of section 6 run
+-- AFTER the apply (grows with each slice): the after-checks of section 7 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
@@ -272,12 +296,24 @@
 --       on b.organization_id = m.organization_id and b.user_id = m.user_id
 --    where m.courses_completed is distinct from b.completed_before
 --    order by 1, 2;
+--   select o.id, o.slug, a.overdue_count, a.latest_due from public.organizations o cross join lateral public.attention_overdue_count(o.id) a where a.overdue_count > 0 order by o.slug;
+--   (now learners)
+--   select r.rol, has_function_privilege(r.rol, 'public.attention_overdue_count(uuid)', 'execute') as may_call from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   (true only for service_role)
+--   select 'individual' as arm, s.organization_id, count(distinct s.user_id) as learners from public.v_individual_enrollment_status s join public.organization_members m on m.organization_id = s.organization_id and m.status = 'active' and m.user_id = s.user_id where s.overdue group by 2
+--   union all
+--   select 'path', p.organization_id, count(distinct p.user_id) from public.v_path_progress p join public.organization_members m on m.organization_id = p.organization_id and m.status = 'active' and m.user_id = p.user_id where p.overdue group by 2
+--   order by 2, 1;
+--   (per organisation the function's count is at least the larger of these
+--   two arms and at most their sum plus the journey arm's learners)
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
 -- mv_course_interaction_breakdown (0031), mv_course_interaction_top_wrong
 -- (0035), mv_leaderboard and mv_learner_metrics (0073) statement for
--- statement, with select for service_role only, and drops
+-- statement, with select for service_role only, and
+-- attention_overdue_count(uuid) (0087) statement for statement, with
+-- execute for service_role only and its comment removed, and drops
 -- mv_product_leaderboard, the view and the table; save report_refresh_log's
 -- rows first (its header). A code rollback never needs it.
 
@@ -300,9 +336,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 5 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 6 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 5 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 6 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -980,7 +1016,99 @@ revoke all on public.mv_product_leaderboard from public, anon, authenticated, se
 grant select on public.mv_product_leaderboard to service_role;
 
 -- ---------------------------------------------------------------------------
--- 6. After-checks (from the catalog; the paste handles no row)
+-- 6. The Attention Center's overdue count, per product (steps 21 and 49)
+-- ---------------------------------------------------------------------------
+-- public.attention_overdue_count(uuid) was last defined in 0087. It counted
+-- (learner, course) pairs past the earliest due date with no completed or
+-- passed attempt in any context, over user, team and org-wide assignment
+-- rows. It now answers one row per call, as before, and counts the
+-- organisation's active members who are overdue in at least one product,
+-- each once (count(distinct user_id) over the three arms; the arms are never
+-- summed):
+--   Individual  v_individual_enrollment_status.overdue
+--   path        v_path_progress.overdue
+--   journey     an enrolment with status 'active' whose program has a
+--               deadline_days, read live (decision D17): the deadline day is
+--               the deadline_days-th counted day from start_date (a Sunday
+--               counts only when the pinned version counts Sundays; the day
+--               series of 0107's late test, bounded at start_date + 999 as
+--               the TypeScript twin dateOfDay is), and the enrolment is
+--               overdue once that day lies before today in the
+--               organisation's timezone (gamification_settings.timezone,
+--               default Asia/Kolkata); the deadline day itself is not overdue
+-- The function holds no done rule, no due-date rule and no assignment arm of
+-- its own: the two views bring the Custom Group arm, the release gate and
+-- the one due-date rule (decision A9), and done is each product's own. No
+-- arm tests whether the course, path or program is active (note O5-c: admin
+-- reports keep every record of inactive content). latest_due is the latest
+-- due moment among the counted rows: the due date of a course or a path,
+-- and for a journey the end of its deadline day in the organisation's
+-- timezone. The membership test is 0087's (the same organisation, status
+-- 'active'). The function reads no attempt row itself. Its signature,
+-- attributes and grants are 0087's; it is replaced in place, so its oid and
+-- privileges stay. It comes after section 2, because a SQL function's body
+-- is checked when it is created. The body holds no comment (the catalog
+-- keeps the body's text).
+create or replace function public.attention_overdue_count(p_org uuid)
+returns table (overdue_count integer, latest_due timestamptz)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with z as (
+    select coalesce((select gs.timezone
+                       from public.gamification_settings gs
+                      where gs.organization_id = p_org), 'Asia/Kolkata') as tz
+  ),
+  overdue as (
+    select s.organization_id, s.user_id, s.due_at
+      from public.v_individual_enrollment_status s
+     where s.organization_id = p_org
+       and s.overdue
+    union all
+    select p.organization_id, p.user_id, p.due_at
+      from public.v_path_progress p
+     where p.organization_id = p_org
+       and p.overdue
+    union all
+    select e.organization_id, e.user_id,
+           ((d.deadline + 1)::timestamp at time zone z.tz) as due_at
+      from public.journey_enrollments e
+      join public.journey_programs jp on jp.id = e.program_id
+      join public.journey_versions jv on jv.id = e.version_id
+      cross join z
+      cross join lateral (
+        select g.x::date as deadline
+          from generate_series(
+                 e.start_date::timestamp,
+                 least((now() at time zone z.tz)::date - 1, e.start_date + 999)::timestamp,
+                 interval '1 day') as g(x)
+         where jv.count_sundays or extract(dow from g.x) <> 0
+         order by g.x
+        offset greatest(jp.deadline_days, 1) - 1
+         limit 1
+      ) d
+     where e.organization_id = p_org
+       and e.status = 'active'
+       and jp.deadline_days is not null
+  )
+  select count(distinct o.user_id)::int as overdue_count, max(o.due_at) as latest_due
+    from overdue o
+    join public.organization_members m
+      on m.organization_id = o.organization_id
+     and m.status = 'active'
+     and m.user_id = o.user_id;
+$$;
+
+comment on function public.attention_overdue_count(uuid) is
+  'The Attention Center''s overdue count for one organisation (ADR 0024 steps 21 and 49): overdue_count is the number of active members overdue in at least one product, each counted once: an Individual course enrolment (v_individual_enrollment_status.overdue), a learning path enrolment (v_path_progress.overdue), or an active journey enrolment past its program''s live deadline, read in the organisation''s timezone. latest_due is the latest due moment among them: the due date, or for a journey the end of its deadline day. Done is each product''s own; the function reads no attempt row itself. Service role only.';
+
+revoke all on function public.attention_overdue_count(uuid) from public, anon, authenticated;
+grant execute on function public.attention_overdue_count(uuid) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 7. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -1329,6 +1457,58 @@ begin
       bad := bad || format('%s: the ACL gives %s %s', m.obj, m.who, coalesce(nullif(m.privs, ''), 'nothing'));
     end if;
   end loop;
+
+  -- the overdue count (section 6): one function of that name, with the
+  -- argument uuid; its argument, result, language, volatility, security
+  -- definer, set-returning and pinned search_path are 0087's; its body
+  -- (comments dropped) reads the two product views, the journey enrolments
+  -- and the active membership, and no attempt or assignment row of its own;
+  -- execute for service_role only, from the matrix and from the ACL (only
+  -- PUBLIC, anon, authenticated and service_role are judged). No call.
+  select count(*) into n from pg_proc p
+   where p.pronamespace = 'public'::regnamespace and p.proname = 'attention_overdue_count';
+  if n <> 1 or to_regprocedure('public.attention_overdue_count(uuid)') is null then
+    bad := bad || format('public.attention_overdue_count: %s function(s) of that name, not one taking uuid', n);
+  else
+    select concat_ws('|', pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname,
+                     p.provolatile, p.prosecdef::text, p.proretset::text, array_to_string(p.proconfig, ','))
+      into v
+      from pg_proc p
+      join pg_language l on l.oid = p.prolang
+     where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
+    if v is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public' then
+      bad := bad || format('public.attention_overdue_count reads %s, not the signature and attributes of 0087', coalesce(v, 'none'));
+    end if;
+    select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
+      from pg_proc p where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
+    if not (v ~ '\mv_individual_enrollment_status\M' and v ~ '\mv_path_progress\M' and v ~ '\mjourney_enrollments\M'
+            and v ~ '\morganization_members\M' and v ~* 'status\s*=\s*''active''') then
+      bad := bad || 'public.attention_overdue_count does not read v_individual_enrollment_status, v_path_progress, journey_enrollments and the active membership'::text;
+    end if;
+    if v ~ '\m(course_attempts|course_assignments|learning_path_assignments|completion_status|success_status)\M' then
+      bad := bad || 'public.attention_overdue_count reads an attempt or an assignment itself, not the product views'::text;
+    end if;
+    for m in
+      select r.rol from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+       where has_function_privilege(r.rol, 'public.attention_overdue_count(uuid)', 'execute')
+             is distinct from (r.rol = 'service_role')
+    loop
+      bad := bad || format('public.attention_overdue_count: execute for %s differs from the expectation', m.rol);
+    end loop;
+    for m in
+      select g.who,
+             (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+                from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+               where p.oid = to_regprocedure('public.attention_overdue_count(uuid)')
+                 and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                      else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+        from (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    loop
+      if m.privs is distinct from (case when m.who = 'service_role' then 'EXECUTE' else '' end) then
+        bad := bad || format('public.attention_overdue_count: the ACL gives %s %s', m.who, coalesce(nullif(m.privs, ''), 'nothing'));
+      end if;
+    end loop;
+  end if;
 
   if cardinality(bad) > 0 then
     raise exception '0109 after-check failed: %. Nothing changed.', array_to_string(bad, '; ')

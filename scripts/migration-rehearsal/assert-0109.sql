@@ -1,6 +1,6 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1, 3, 4 and 5 of
+-- after its reverse and a third paste): what slices 1, 3, 4, 5 and 6 of
 -- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49 and 52)
 -- must have done.
 --   (0) the two objects, read again from outside the file: the table's
@@ -60,14 +60,19 @@
 --       21, last defined in 0087), from the catalog: one function of that
 --       name, its argument, result, language, volatility, security definer,
 --       set-returning and pinned search_path, each equal to the row
---       before-0109.sql kept in pg_temp.pre_0109_functions, the same oid,
---       and the definition before-0109.sql found, with no comment; execute
---       for service_role only and nothing for PUBLIC. Then real refusals: as
---       anon and as authenticated a select on each path, each question and
---       each leaderboard matview, and a call of the overdue count, raise
---       42501; the controls: service_role reads all seven and calls the
---       function (one row), and so does anon once granted (taken back right
---       after); 47 role cases (pinned)
+--       before-0109.sql kept in pg_temp.pre_0109_functions, the same oid
+--       (it is replaced in place), and a definition other than the one
+--       before-0109.sql found: 0109's, whose comment names step 21 and whose
+--       body (comments dropped) reads v_individual_enrollment_status,
+--       v_path_progress and journey_enrollments, tests status = 'active' and
+--       names none of course_attempts, course_assignments,
+--       learning_path_assignments, completion_status and success_status;
+--       execute for service_role only and nothing for PUBLIC. Then real
+--       refusals: as anon and as authenticated a select on each path, each
+--       question and each leaderboard matview, and a call of the overdue
+--       count, raise 42501; the controls: service_role reads all seven and
+--       calls the function (one row), and so does anon once granted (taken
+--       back right after); 47 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -587,14 +592,20 @@ $$;
 -- security definer, set-returning and pinned search_path, each read here
 -- and equal to the row before-0109.sql kept (pg_temp.pre_0109_functions),
 -- and the same oid; kept is whether its definition must be the one
--- before-0109.sql found (0087's, with no comment). Then its execute
--- privilege: anon and authenticated may not call it, service_role may, and
--- PUBLIC holds nothing.
+-- before-0109.sql found (0087's, with no comment) or 0109's, replaced in
+-- place: a definition other than the one kept, a comment that names step
+-- 21, a body (comments dropped) that reads v_individual_enrollment_status,
+-- v_path_progress and journey_enrollments and tests status = 'active', and
+-- names none of course_attempts, course_assignments,
+-- learning_path_assignments, completion_status and success_status. Then its
+-- execute privilege: anon and authenticated may not call it, service_role
+-- may, and PUBLIC holds nothing.
 do $$
 declare
   bad  text[] := '{}';
-  kept constant boolean := true;
+  kept constant boolean := false;
   n    bigint;
+  src  text;
   f    record;
   p    record;
   m    record;
@@ -639,6 +650,22 @@ begin
     end if;
     if f.note is not null then
       bad := bad || format('attention_overdue_count carries a comment (none expected): %s', f.note);
+    end if;
+  else
+    if f.def is not distinct from p.def then
+      bad := bad || 'attention_overdue_count: its definition is still the one before-0109.sql found'::text;
+    end if;
+    if coalesce(f.note, '') !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || 'attention_overdue_count carries no comment that names step 21'::text;
+    end if;
+    select regexp_replace(regexp_replace(pr.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into src
+      from pg_proc pr where pr.oid = f.fn_oid;
+    if not (src ~ '\mv_individual_enrollment_status\M' and src ~ '\mv_path_progress\M'
+            and src ~ '\mjourney_enrollments\M' and src ~* 'status\s*=\s*''active''') then
+      bad := bad || 'attention_overdue_count does not read v_individual_enrollment_status, v_path_progress and journey_enrollments with an active status test'::text;
+    end if;
+    if src ~ '\m(course_attempts|course_assignments|learning_path_assignments|completion_status|success_status)\M' then
+      bad := bad || 'attention_overdue_count reads an attempt or an assignment itself, not the product views'::text;
     end if;
   end if;
 

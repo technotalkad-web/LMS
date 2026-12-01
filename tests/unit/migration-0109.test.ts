@@ -73,7 +73,26 @@
  *       summary on the context that enrols the member and keeps its select
  *       list; mv_product_leaderboard builds its roll-up rows by grouping sets
  *       and its select list ends with completions, avg_score and
- *       refreshed_at.
+ *       refreshed_at;
+ *   (l) the overdue count keeps 0087's signature and grants and reads the
+ *       product views (ADR 0024 steps 21 and 49): the migration holds one
+ *       `create or replace function public.attention_overdue_count(`
+ *       statement and no drop of the function; its raw text up to `as $$`
+ *       and its grant and revoke statements on the function equal 0087's,
+ *       character for character; its raw body holds no `--`, and
+ *       collapsed and lower case it reads the overdue column of
+ *       v_individual_enrollment_status and of v_path_progress, the active
+ *       journey enrolments whose program has a deadline, and the active
+ *       membership once, counts distinct learners and takes the latest due
+ *       moment, holds `union all` twice and the word status twice, and names
+ *       no attempt, version, assignment, team, group, summary, completion,
+ *       success, official result, pass rule, is_active, auth.uid or
+ *       count(*); the reverse's statement of the function equals 0087's
+ *       exactly (raw text), with 0087's two grants and a null comment, all
+ *       before it drops v_individual_enrollment_status;
+ *   (m) the journey deadlines the rehearsal pins are the TypeScript twin's:
+ *       dateOfDay (lib/journey/journey.ts) gives the six deadline days the
+ *       overdue count's journey arm must give.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -85,6 +104,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ANSWERED_VERBS } from "../../lib/interactions/labels";
+import { dateOfDay } from "../../lib/journey/journey";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -587,6 +607,146 @@ console.log("\n(k) the leaderboard matviews read done from the summary");
     leaderboardRuleProblems(planted3), ["mv_leaderboard: outside its scores CTE it differs from 0073's statement"]);
   eq("control: the three planted texts were found",
     [planted, planted2, planted3].map((p) => p.join("\n") !== migStmts.join("\n")), [true, true, true]);
+}
+
+/** (l): the overdue count, read from the files. */
+const OVERDUE_FN = "public.attention_overdue_count(";
+const FN_CREATE = /^create\s+or\s+replace\s+function\s+public\.attention_overdue_count\(/i;
+const FN_CREATE_RAW = /create\s+or\s+replace\s+function\s+public\.attention_overdue_count\(/i;
+const raw0087 = read("supabase/migrations/0087_attention_overdue_count.sql");
+
+/** (l): a file's raw create statement of the function, from its first word to its closing "$$"; null without one. */
+const rawFnStatement = (sql: string) => {
+  const a = sql.search(FN_CREATE_RAW);
+  if (a < 0) return null;
+  const head = sql.indexOf("as $$", a);
+  const close = head < 0 ? -1 : sql.indexOf("$$", head + "as $$".length);
+  return close < 0 ? null : sql.slice(a, close + 2);
+};
+const fnHead = (st: string) => st.slice(0, st.indexOf("as $$") + "as $$".length);
+const fnBody = (st: string) => st.slice(st.indexOf("as $$") + "as $$".length, st.length - 2);
+/** (l): the grant and revoke statements that name the function, as written. */
+const fnGrants = (stmts: string[]) => stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && s.includes(OVERDUE_FN));
+const STMT_0087 = rawFnStatement(raw0087);
+const GRANTS_0087 = fnGrants(statements(raw0087));
+const OVERDUE_HAS = [
+  "from public.v_individual_enrollment_status s where s.organization_id = p_org and s.overdue",
+  "from public.v_path_progress p where p.organization_id = p_org and p.overdue",
+  "from public.journey_enrollments e",
+  "e.status = 'active'",
+  "jp.deadline_days is not null",
+  "count(distinct o.user_id)::int as overdue_count",
+  "max(o.due_at) as latest_due",
+  "join public.organization_members m on m.organization_id = o.organization_id and m.status = 'active' and m.user_id = o.user_id",
+];
+const OVERDUE_NOT = ["course_attempts", "course_versions", "course_assignments", "learning_path_assignments",
+  "learning_path_completions", "team_members", "group_member_ids", "v_course_attempt_summary",
+  "v_context_attempt_summary", "completion_status", "success_status", "official_status", "official_attempt_id",
+  "pass_required", "is_active", "auth.uid", "count(*)"];
+
+/** (l): where the migration's overdue count leaves 0087's form or reads more than the product views. */
+const overdueProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql);
+  const n = stmts.filter((s) => FN_CREATE.test(s)).length;
+  if (n !== 1) out.push(`${n} create or replace function statement(s) of the overdue count`);
+  if (stmts.some((s) => /^drop\s+function\b/i.test(s) && /\battention_overdue_count\b/i.test(s))) {
+    out.push("a drop function statement names the overdue count");
+  }
+  const st = rawFnStatement(sql);
+  if (st === null || STMT_0087 === null) return [...out, "no create statement read"];
+  if (fnHead(st) !== fnHead(STMT_0087)) out.push("its text up to as $$ differs from 0087's");
+  const grants = fnGrants(stmts);
+  if (JSON.stringify(grants) !== JSON.stringify(GRANTS_0087)) out.push(`its grants read ${JSON.stringify(grants)}`);
+  const raw = fnBody(st);
+  if (raw.includes("--")) out.push('its body holds "--"');
+  const body = collapse(raw).toLowerCase();
+  for (const x of OVERDUE_HAS) if (!body.includes(x)) out.push(`lacks "${x}"`);
+  const nUnion = body.split("union all").length - 1;
+  if (nUnion !== 2) out.push(`"union all" occurs ${nUnion} time(s)`);
+  const nStatus = (body.match(/\bstatus\b/g) ?? []).length;
+  if (nStatus !== 2) out.push(`the word status occurs ${nStatus} time(s)`);
+  for (const x of OVERDUE_NOT) if (body.includes(x)) out.push(`holds "${x}"`);
+  return out;
+};
+
+const NULL_COMMENT = "comment on function public.attention_overdue_count(uuid) is null";
+const DROP_VIEW = "drop view if exists public.v_individual_enrollment_status";
+/** (l): where the reverse's restore of the overdue count leaves 0087's text or its place. */
+const reverseOverdueProblems = (sql: string) => {
+  const out: string[] = [];
+  const st = rawFnStatement(sql);
+  if (st === null || st !== STMT_0087) out.push("the reverse's create statement differs from 0087's");
+  const stmts = statements(sql);
+  const grants = fnGrants(stmts);
+  if (JSON.stringify(grants) !== JSON.stringify(GRANTS_0087)) out.push(`the reverse's grants read ${JSON.stringify(grants)}`);
+  const drop = stmts.indexOf(DROP_VIEW);
+  const at = [stmts.findIndex((s) => FN_CREATE.test(s)), ...grants.map((g) => stmts.indexOf(g)), stmts.indexOf(NULL_COMMENT)];
+  if (drop < 0) out.push("the reverse drops no v_individual_enrollment_status");
+  if (at.some((k) => k < 0)) out.push("the reverse lacks the restore or the null comment");
+  else if (drop >= 0 && at.some((k) => k > drop)) out.push("the restore comes after the drop of the view");
+  return out;
+};
+
+/** (l): a SQL text with one change made inside the function's create statement only. */
+const plantInFn = (sql: string, from: string, to: string) => {
+  const st = rawFnStatement(sql);
+  if (st === null || !st.includes(from)) return sql;
+  const a = sql.indexOf(st);
+  return sql.slice(0, a) + st.replace(from, () => to) + sql.slice(a + st.length);
+};
+/** (l): the reverse's restore, from its create statement to its null comment. */
+const restoreBlock = (sql: string) => {
+  const a = sql.search(FN_CREATE_RAW);
+  const b = a < 0 ? -1 : sql.indexOf(NULL_COMMENT + ";", a);
+  return b < 0 ? null : sql.slice(a, b + NULL_COMMENT.length + 1);
+};
+
+console.log("\n(l) the overdue count keeps 0087's signature and grants and reads the product views");
+{
+  eq("0087 holds the statement and its two grants", [STMT_0087 !== null, GRANTS_0087.length], [true, 2]);
+  eq("the migration's statement keeps 0087's text up to as $$ and its grants, and its body reads the product views",
+    overdueProblems(mig), []);
+  eq("the reverse restores 0087's statement exactly, with its two grants and a null comment, before the view is dropped",
+    reverseOverdueProblems(rev), []);
+  const p1 = plantInFn(mig, "and jp.deadline_days is not null",
+    "and jp.deadline_days is not null\n       and a.completion_status = 'completed'");
+  eq("control: a completion test planted in the body is caught", overdueProblems(p1), ['holds "completion_status"']);
+  const p2 = plantInFn(mig, "\n     and m.status = 'active'", "");
+  eq("control: the membership's status test removed is caught", overdueProblems(p2),
+    [`lacks "${OVERDUE_HAS[7]}"`, "the word status occurs 1 time(s)"]);
+  const p3 = mig.replace(/^grant execute on function public\.attention_overdue_count\(uuid\) to service_role;$/m, "");
+  eq("control: the migration without its grant is caught", overdueProblems(p3),
+    [`its grants read ${JSON.stringify(GRANTS_0087.slice(0, 1))}`]);
+  const p4 = plantInFn(rev, "count(*)", "count(distinct e.user_id)");
+  eq("control: count(*) changed in the reverse's restore is reported", reverseOverdueProblems(p4),
+    ["the reverse's create statement differs from 0087's"]);
+  const blk = restoreBlock(rev);
+  // a replacer function, so the "$$" of the moved text stays as it is
+  const p5 = blk === null ? rev : rev.replace(blk, "").replace(DROP_VIEW + ";", () => DROP_VIEW + ";\n" + blk);
+  eq("control: the restore moved after the drop of the view is reported", reverseOverdueProblems(p5),
+    ["the restore comes after the drop of the view"]);
+  eq("control: the five planted texts were found",
+    [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev, p5 !== rev], [true, true, true, true, true]);
+}
+
+/** (m): the journey deadlines the rehearsal pins: (start, days, Sundays counted, deadline day). */
+const DEADLINES: [string, number, boolean, string][] = [
+  ["2000-01-03", 5, false, "2000-01-07"],
+  ["2000-01-03", 2, false, "2000-01-04"],
+  ["2000-01-01", 2, false, "2000-01-03"],
+  ["2000-01-01", 2, true, "2000-01-02"],
+  ["2000-01-01", 1, true, "2000-01-01"],
+  ["2000-10-01", 1, true, "2000-10-01"],
+];
+
+console.log("\n(m) the journey deadlines the rehearsal pins are the TypeScript twin's");
+{
+  for (const [start, days, sundays, want] of DEADLINES) {
+    eq(`dateOfDay("${start}", ${days}, ${sundays}) is ${want}`, dateOfDay(start, days, sundays), want);
+  }
+  eq("control: one more day gives another date in each case",
+    DEADLINES.map(([start, days, sundays, want]) => dateOfDay(start, days + 1, sundays) !== want), DEADLINES.map(() => true));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
