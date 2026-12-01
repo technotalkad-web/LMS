@@ -28,10 +28,12 @@
  *       super owner here made it. The console's invitation of a new
  *       organisation's first super owner is made by a platform owner, who
  *       holds no row there: a platform owner's invitation naming super_owner
- *       is applied only to a person who holds no row here (a new address,
- *       or an account with no row here); to a person who holds a row here,
- *       at any status, and for the legacy role owner, it gets the edit
- *       route's appoint answer, with nothing written. The role of a row the
+ *       is applied only to a new address. An existing account with no row
+ *       here gets ADR 0038's 409 platform_owner_must_add, with nothing
+ *       written: the platform owner adds such a person from the console. To
+ *       a person who holds a row here, at any status, and for the legacy
+ *       role owner, it gets the edit route's appoint answer, with nothing
+ *       written. The role of a row the
  *       person already holds is written only after the password test
  *       passes. When it does not pass, no role is written, the invitation
  *       stays open, and the answer follows what the sign-in service says:
@@ -538,12 +540,19 @@ async function main() {
       }
       world({ invitations: [invitation(X, "super_owner", PO)], extraAccounts: [X] });
       {
-        // This branch's answer for an existing account that holds no row
-        // here: the platform owner's invitation appoints it.
+        // ADR 0038: an existing account that holds no row here is added by
+        // the platform owner from the console, never by an invitation.
         const got = await accept(X.password);
-        eq("a platform owner's invitation naming super_owner, to an existing account with no row here, the right password: accepted, a new active super_owner row, signed in, stamped",
-          [got.status, got.body.ok, memberOf(X)?.role, memberOf(X)?.status, signInTried(), stamped()],
-          [200, true, "super_owner", "active", true, true]);
+        eq("a platform owner's invitation naming super_owner, to an existing account with no row here, the right password: 409 platform_owner_must_add",
+          got, {
+            status: 409,
+            body: {
+              error: "This invitation cannot be accepted for this address. Ask the person who invited you to contact the platform owner.",
+              code: "platform_owner_must_add",
+            },
+          });
+        eq("…no row here, no write, no account change, no sign-in, the invitation left open",
+          [memberOf(X) ?? null, writes(), accountCalls(), signInTried(), stamped()], [null, [], [], false, false]);
       }
       world({ invitations: [invitation(T, "super_owner", PO)] });
       {
@@ -721,7 +730,9 @@ async function main() {
           [got.status, got.body.action, made ? memberOf(made)?.role : null, made ? memberOf(made)?.status : null],
           [200, "created", "user", "active"]);
       }
-      world({ failRead: (table, q) => table === "organization_members" && q.get("user_id") === `eq.${T.id}` });
+      // The sync reads the account's rows in every organisation at once
+      // (lib/users/attach-guard.ts): any read of rows naming that account fails.
+      world({ failRead: (table, q) => table === "organization_members" && [`eq.${T.id}`, `in.(${T.id})`].includes(q.get("user_id") ?? "") });
       {
         const before = snapshot(T);
         const got = await sync(T.email);

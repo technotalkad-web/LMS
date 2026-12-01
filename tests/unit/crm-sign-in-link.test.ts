@@ -18,7 +18,19 @@
  *   - resolveMember finds a profile only by its exact address, ignoring case:
  *     `%`, `_` and `\` are escaped in the pattern, and the row that comes back
  *     must carry the address asked for (which also covers `*`, a wildcard to
- *     PostgREST).
+ *     PostgREST);
+ *   - only learner accounts get a link: role `user`, or `member` in older
+ *     organisations. Any other role in the key's organisation (a data analyst
+ *     included) answers 403, with no read of the auth server (ADR 0038,
+ *     decision 3);
+ *   - a member who also has a row in another organisation (any role, any
+ *     status, a deleted organisation included), or a platform_owners row,
+ *     gets the same 404 as no member, and no link;
+ *   - the memberships read (filtered by user_id alone) and the
+ *     platform_owners read come before the read of the account on the auth
+ *     server. A failed read, or a memberships read that holds no row of the
+ *     key's organisation for the member, answers 503 account_lookup_unavailable
+ *     and issues no link.
  *
  * Today's rules stay: an admin account is refused (403) with no read of the
  * auth server, a target outside the organisation is refused (400), and
@@ -71,6 +83,15 @@ const U_IDP_PROVIDERS = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const U_IDP_IDENTITY = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 // A password account with an ordinary social sign-in linked: not an identity-provider account.
 const U_LINKED = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+// The organisation checks (ADR 0038, decision 3). Each is a member of the key's organisation.
+const U_ONLY = "e0000001-0000-4000-8000-000000000001"; // a learner, no other row
+const U_TWO_ACTIVE = "e0000002-0000-4000-8000-000000000002"; // a learner, an active row in org-2
+const U_TWO_INACTIVE = "e0000003-0000-4000-8000-000000000003"; // a learner, an inactive row in org-2
+const U_TWO_GONE = "e0000004-0000-4000-8000-000000000004"; // a learner, a row in a deleted organisation
+const U_ADMIN_ELSEWHERE = "e0000005-0000-4000-8000-000000000005"; // a learner here, an admin in org-2
+const U_OWNER = "e0000006-0000-4000-8000-000000000006"; // a learner here, a platform_owners row
+const U_ANALYST = "e0000007-0000-4000-8000-000000000007"; // a data analyst here
+const U_LEGACY = "e0000008-0000-4000-8000-000000000008"; // a learner stored as `member`
 const IDP_PROVIDER = "sso:99999999-9999-4999-8999-999999999999";
 
 /** auth.users: id → login address */
@@ -86,6 +107,14 @@ const AUTH: Record<string, string> = {
   [U_IDP_PROVIDERS]: "idp-providers@example.test",
   [U_IDP_IDENTITY]: "idp-identity@example.test",
   [U_LINKED]: "linked@example.test",
+  [U_ONLY]: "only@example.test",
+  [U_TWO_ACTIVE]: "two-active@example.test",
+  [U_TWO_INACTIVE]: "two-inactive@example.test",
+  [U_TWO_GONE]: "two-gone@example.test",
+  [U_ADMIN_ELSEWHERE]: "admin-elsewhere@example.test",
+  [U_OWNER]: "owner@example.test",
+  [U_ANALYST]: "analyst@example.test",
+  [U_LEGACY]: "legacy@example.test",
 };
 const identity = (id: string, provider: string) => ({ id: `${provider}-${id}`, identity_id: `${provider}-${id}`, user_id: id, provider });
 /** auth.users: the provider fields the admin read sends; every other account is a password account */
@@ -113,6 +142,14 @@ const PROFILES = [
   { id: U_IDP_PROVIDERS, email: "idp-providers@example.test" },
   { id: U_IDP_IDENTITY, email: "idp-identity@example.test" },
   { id: U_LINKED, email: "linked@example.test" },
+  { id: U_ONLY, email: "only@example.test" },
+  { id: U_TWO_ACTIVE, email: "two-active@example.test" },
+  { id: U_TWO_INACTIVE, email: "two-inactive@example.test" },
+  { id: U_TWO_GONE, email: "two-gone@example.test" },
+  { id: U_ADMIN_ELSEWHERE, email: "admin-elsewhere@example.test" },
+  { id: U_OWNER, email: "owner@example.test" },
+  { id: U_ANALYST, email: "analyst@example.test" },
+  { id: U_LEGACY, email: "legacy@example.test" },
 ];
 const MEMBERS = [
   // An id the auth client refuses before it sends (it throws).
@@ -127,15 +164,39 @@ const MEMBERS = [
   { user_id: U_IDP_PROVIDERS, role: "user", employee_id: "E-IDP-PROVIDERS" },
   { user_id: U_IDP_IDENTITY, role: "user", employee_id: "E-IDP-IDENTITY" },
   { user_id: U_LINKED, role: "user", employee_id: "E-LINKED" },
+  { user_id: U_ONLY, role: "user", employee_id: "E-ONLY" },
+  { user_id: U_TWO_ACTIVE, role: "user", employee_id: "E-TWO-ACTIVE" },
+  { user_id: U_TWO_INACTIVE, role: "user", employee_id: "E-TWO-INACTIVE" },
+  { user_id: U_TWO_GONE, role: "user", employee_id: "E-TWO-GONE" },
+  { user_id: U_ADMIN_ELSEWHERE, role: "user", employee_id: "E-ADMIN-ELSEWHERE" },
+  { user_id: U_OWNER, role: "user", employee_id: "E-OWNER" },
+  { user_id: U_ANALYST, role: "data_analyst", employee_id: "E-ANALYST" },
+  { user_id: U_LEGACY, role: "member", employee_id: "E-LEGACY" },
 ].map((m) => ({ ...m, organization_id: ORG, status: "active" }));
+/** The rows outside the key's organisation. "org-gone" stands for a deleted organisation: no organisation row is read. */
+const OTHER_ROWS = [
+  { user_id: U_TWO_ACTIVE, role: "user", employee_id: null, organization_id: "org-2", status: "active" },
+  { user_id: U_TWO_INACTIVE, role: "user", employee_id: null, organization_id: "org-2", status: "inactive" },
+  { user_id: U_TWO_GONE, role: "user", employee_id: null, organization_id: "org-gone", status: "active" },
+  { user_id: U_ADMIN_ELSEWHERE, role: "admin", employee_id: null, organization_id: "org-2", status: "active" },
+];
+/** platform_owners: the accounts that hold a row. */
+const PLATFORM_OWNER_IDS = [U_OWNER];
 
 type Req = { method: string; path: string; query: URLSearchParams; body: unknown };
 let requests: Req[] = [];
 let authReadFails = false;
 let mintFor: "same" | "other" | "none" = "same";
+/** The memberships read (user_id=in.(…)) answers 500. */
+let tiesReadFails = false;
+/** The memberships read leaves out the rows of the key's organisation. */
+let omitKeyOrgRow = false;
+/** The platform_owners read answers 500. */
+let ownersReadFails = false;
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const eqOf = (q: URLSearchParams, k: string) => (q.get(k) ?? "").replace(/^eq\./, "");
+const inList = (v: string) => v.replace(/^in\.\(|\)$/g, "").split(",").map((x) => x.replace(/^"|"$/g, ""));
 const reEscape = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
@@ -174,6 +235,22 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     const pattern = (q.get("email") ?? "").replace(/^ilike\./, "");
     return json(PROFILES.filter((r) => ilike(pattern, r.email)));
   }
+  if (p === "/rest/v1/organization_members" && (q.get("user_id") ?? "").startsWith("in.")) {
+    // Every row of the named accounts, in any organisation, of any role and status.
+    if (tiesReadFails) return json({ code: "XX000", message: "stub read failure" }, 500);
+    const asked = inList(q.get("user_id") ?? "");
+    const rows = [...MEMBERS, ...OTHER_ROWS]
+      .filter((m) => asked.includes(m.user_id) && !(omitKeyOrgRow && m.organization_id === ORG))
+      .map(({ user_id, organization_id, role, status }) => ({ user_id, organization_id, role, status }));
+    const offset = Number(q.get("offset") ?? 0);
+    const limit = q.has("limit") ? Number(q.get("limit")) : rows.length;
+    return json(rows.slice(offset, offset + limit));
+  }
+  if (p === "/rest/v1/platform_owners") {
+    if (ownersReadFails) return json({ code: "XX000", message: "stub read failure" }, 500);
+    const asked = inList(q.get("user_id") ?? "");
+    return json(PLATFORM_OWNER_IDS.filter((id) => asked.includes(id)).map((user_id) => ({ user_id })));
+  }
   if (p === "/rest/v1/organization_members") {
     return json(MEMBERS.filter((m) =>
       m.organization_id === eqOf(q, "organization_id") &&
@@ -205,6 +282,10 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
 const mints = () => requests.filter((r) => r.path === "/auth/v1/admin/generate_link");
 const mintedAddress = () => (mints()[0]?.body as { email?: string } | undefined)?.email ?? null;
 const authAdminReads = () => requests.filter((r) => r.path.startsWith("/auth/v1/admin/")).length;
+/** The index of the memberships read (user_id=in.(…)), of the platform_owners read, and of the auth server's read of an account. */
+const tiesRead = () => requests.findIndex((r) => r.path === "/rest/v1/organization_members" && (r.query.get("user_id") ?? "").startsWith("in."));
+const ownersRead = () => requests.findIndex((r) => r.path === "/rest/v1/platform_owners");
+const accountRead = (id: string) => requests.findIndex((r) => r.path === `/auth/v1/admin/users/${id}`);
 const profileFilters = () => requests.filter((r) => r.path === "/rest/v1/profiles").map((r) => r.query.get("email"));
 
 async function main() {
@@ -356,6 +437,56 @@ async function main() {
       eq("by employee_id: unchanged", (await resolveMember(svc, ORG, { employee_id: "E-ALICE" }))?.userId ?? null, U_ALICE);
     }
 
+    console.log("\nthe key's organisation only: learner accounts with no other organisation and no platform_owners row");
+    {
+      const r = await ask({ employee_id: "E-ONLY" });
+      eq("a learner whose only row is in the key's organisation: 200, one link", [r.status, mints().length, mintedAddress()], [200, 1, AUTH[U_ONLY]]);
+      eq("the account checks come before the read of the account on the auth server",
+        [tiesRead() >= 0, ownersRead() >= 0, tiesRead() < accountRead(U_ONLY), ownersRead() < accountRead(U_ONLY)], [true, true, true, true]);
+      const ties = requests[tiesRead()];
+      eq("the memberships read carries no organisation, status or role filter",
+        ties ? [...new Set(ties.query.keys())].filter((k) => !["select", "user_id", "order", "offset", "limit"].includes(k)) : null, []);
+      eq("…it names this member alone and selects user_id, organization_id, role and status",
+        ties ? [ties.query.get("user_id"), ties.query.get("select")] : null, [`in.(${U_ONLY})`, "user_id,organization_id,role,status"]);
+      eq("…the platform_owners read names this member alone", requests[ownersRead()]?.query.get("user_id") ?? null, `in.(${U_ONLY})`);
+    }
+    for (const [label, employeeId] of [
+      ["a learner here with an active row in another organisation: the same status and body as no member, no link", "E-TWO-ACTIVE"],
+      ["a learner here with an inactive row in another organisation: the same answer, no link", "E-TWO-INACTIVE"],
+      ["a learner here with a row in a deleted organisation: the same answer, no link", "E-TWO-GONE"],
+      ["a learner here who is an administrator in another organisation: the same answer, no link", "E-ADMIN-ELSEWHERE"],
+      ["a learner here with a platform_owners row: the same answer, no link", "E-OWNER"],
+    ] as const) {
+      const r = await ask({ employee_id: employeeId });
+      eq(label, [r.status, r.text, mints().length], [nobody.status, nobody.text, 0]);
+      eq("…no read of the auth server", authAdminReads(), 0);
+    }
+    {
+      const r = await ask({ email: "admin-elsewhere@example.test" });
+      eq("…named by email: the same answer, no link", [r.status, r.text, mints().length, authAdminReads()], [nobody.status, nobody.text, 0, 0]);
+    }
+    {
+      const r = await ask({ employee_id: "E-ANALYST" });
+      eq("a data analyst here: 403, no read of the auth server, no link",
+        [r.status, r.body.error ?? null, authAdminReads(), mints().length], [403, "Admin accounts cannot be signed in via the integration", 0, 0]);
+    }
+    {
+      const r = await ask({ employee_id: "E-LEGACY" });
+      eq("a learner stored as member: 200, one link", [r.status, mints().length, mintedAddress()], [200, 1, AUTH[U_LEGACY]]);
+    }
+    for (const [label, set] of [
+      ["the memberships read fails: 503 account_lookup_unavailable, no link", (on: boolean) => { tiesReadFails = on; }],
+      ["the platform owners read fails: 503 account_lookup_unavailable, no link", (on: boolean) => { ownersReadFails = on; }],
+      ["the memberships read holds no row of the key's organisation: 503 account_lookup_unavailable, no link", (on: boolean) => { omitKeyOrgRow = on; }],
+    ] as const) {
+      const logged = warnings.length;
+      set(true);
+      const r = await ask({ employee_id: "E-ONLY" });
+      set(false);
+      eq(label, [r.status, r.body.error ?? null, mints().length, authAdminReads()], [503, "account_lookup_unavailable", 0, 0]);
+      eq("…logged as unreadable", warnings.slice(logged).some((w) => w.includes("sso_link_ties_unreadable")), true);
+    }
+
     console.log("\ntoday's rules stay");
     {
       const r = await ask({ employee_id: "E-ADMIN" });
@@ -385,7 +516,7 @@ async function main() {
     }
 
     console.log("\nlogs");
-    eq("the refusals above were logged", ["sso_link_account_unreadable", "sso_link_user_mismatch", "sso_link_identity_provider_account"].map((e) => warnings.some((w) => w.includes(e))), [true, true, true]);
+    eq("the refusals above were logged", ["sso_link_account_unreadable", "sso_link_user_mismatch", "sso_link_identity_provider_account", "sso_link_other_ties", "sso_link_ties_unreadable"].map((e) => warnings.some((w) => w.includes(e))), [true, true, true, true, true]);
     eq("no log line carries an address", warnings.filter((w) => w.includes("@")).length, 0);
     eq("no log line carries a provider id", warnings.filter((w) => w.includes(IDP_PROVIDER.slice(4))).length, 0);
   } finally {
