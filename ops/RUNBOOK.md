@@ -452,6 +452,123 @@ without them (a deploy ahead of the sitting, or after a reverse):
   `no_0114`, or `tenant_smtp` and `mail_jobs` reading `unknown`, mean a call
   reached the database by a wrong name; send it to the architect.
 
+#### 6.3c The tenant mail waiting list (migration 0118; `lib/notifications/outbox.ts`)
+
+**What it is.** Mail to many people is put on a list, `mail_outbox` (deny-all,
+service role only), and sent a few at a time, only through the organisation's
+own SMTP, by the same run as any tenant mail: the reading, the pauses, the
+daily limit and the alert of §6.3b all hold as written there.
+- **On the list:** the mail of assigning or unassigning a course or a learning
+  path, the course update notice, an administrator's broadcast, completion
+  mail (a course's and a finished path's), and the mail to administrators
+  from a learner's ticket or attempt request.
+- **Not on the list, and read as before:** reminders, journey reminders (the
+  journey nudges and their escalations), a manager's nudge to their team, and
+  decision mail (the answer to a learner's attempt request, alone or in bulk,
+  and the notices of a forced restart). They are sent exactly as before this
+  list: what one request cannot send is reported, a reminder or nudge not
+  sent shows in `mail_crons` and in the reminders job's `left`, and an
+  action's answer counts who was not emailed. Reset codes, sign-in links,
+  welcome mail and setup links are never on the list.
+- **How it is sent.** An action that emails many people queues its mail and
+  sends one claim of up to four itself; the mail to administrators and
+  completion mail are only queued. The administrator's page then sends the
+  rest a few at a time while it is open (`POST /api/notifications/outbox/drain`,
+  the caller's own organisation only; Settings → SMTP has "Send waiting email
+  now"), and the scheduled call `/api/cron/mail-drain` serves every
+  organisation, oldest mail first, once its schedule is added (below). The
+  scheduled call holds an organisation that is not ready for 30 minutes, so
+  the next one is served; the page never holds.
+- **Each mail at most once.** A claim holds its rows for 5 minutes. A claim
+  never finished in that time ends `unconfirmed` (error `queue_unconfirmed`)
+  and is never sent again, because it may have left. A mail still waiting 24
+  hours after it was queued ends `expired` (error `queue_expired`), unsent.
+  Each writes one `failed` row in `notification_log`. When a row ends its
+  address and its text are emptied; its `notification_log` row holds the
+  address, as for any mail.
+
+**Reading it.**
+- `email_checks.mail_queue` (with the secret only, never under `checks`, so
+  the unauthenticated status never moves for it): across organisations
+  `organisations_waiting`, `waiting`, `on_hold`, `oldest_waiting_min`, and
+  over 24 hours `failed_24h`, `unconfirmed_24h`, `expired_24h` and
+  `cancelled_24h`. It reads `warn` when the oldest waiting mail, on hold or
+  not, is older than 60 minutes, or when any mail expired or ended
+  `unconfirmed` in 24 hours; `unknown` when the read failed, or with
+  `no_0118: true` when the database has no 0118; never `fail`. The `email`
+  check leaves out `queue_expired` rows (never tried) and counts
+  `queue_unconfirmed` ones.
+- `/super/email` → "Waiting list": each organisation with mail waiting or not
+  sent: waiting, on hold until, oldest waiting, not sent in 24 hours. No
+  address.
+- An organisation's Settings → SMTP → "Waiting email": waiting to be sent, on
+  hold until, and not sent in the last 24 hours (with those not confirmed,
+  which may still arrive). After an action the page shows "Waiting n: they go
+  out a few at a time." and "Emailed n of m" while it sends.
+- **What to do with a `warn`.** Old mail: find the organisation on
+  `/super/email` → "Waiting list"; a `failing` or not configured SMTP is
+  §6.3b's; at its daily limit the mail waits until earlier mail is 24 hours
+  old. Expired mail was never sent: its `notification_log` rows (error
+  `queue_expired`) name who was not emailed, for the organisation's
+  administrator. Unconfirmed mail may have been delivered and is never sent
+  again.
+
+**The manual dispatch on production.** Until the schedule line for
+`/api/cron/mail-drain` is in `.github/workflows/cron.yml`, waiting mail on
+production goes only from the administrators' pages and from a manual run:
+Actions → "Scheduled crons (prod)" → Run workflow, endpoint
+`/api/cron/mail-drain`. The run's log prints the answer's top-level numbers
+and booleans only (among them `ok`, `failed_steps`, `due`, `sent`, `failed`,
+`left`, `on_hold`, `held`, `alert`, `progress` and `no_0118`); one call also
+sends at most one due tenant alert. `"no_0118":true` means production has no 0118
+yet: nothing waits and the code sends as before. The schedule line is added
+in its own pull request, once the route is live on production and one such
+call has answered 200 with `"no_0118":false`. On staging the call is
+`node scripts/staging-cron-post.mjs mail-drain --once` (only with `--once`).
+
+**The 30-day delete.** Rows finished more than 30 days ago are deleted by the
+owner, by hand, in the SQL editor with the role on postgres; the statement is
+0118's header's, word for word:
+
+```sql
+delete from public.mail_outbox where status in ('sent', 'failed', 'unconfirmed', 'expired', 'cancelled') and finished_at < now() - interval '30 days';
+```
+
+It never touches mail that waits or is being sent. A finished row holds no
+address and no text by then.
+
+**The reverse.** `ops/0118-reverse.sql` drops the three functions and the
+table with every row. First run, on its own, the read-only count in its
+header and save it: mail still waiting is never sent. Run it once the code
+that uses the list has been rolled back, or with the owner told in plain
+words that mail still waiting will not be sent. With that code still
+deployed it does no harm: the code finds no list and sends as before. The
+`notification_log` rows stay.
+
+**Without 0118** (a deploy ahead of the paste, or after the reverse): no mail
+waits and every action sends as it did before the list; `mail_queue` reads
+`unknown` with `no_0118: true`; `/super/email` shows one line naming
+migration 0118; the scheduled drain answers 200 with `no_0118: true` (an
+alert that is due still goes); the page's drain answers done. Once 0118 is on
+an environment, any of these there means a call reached the database by a
+wrong name; send it to the architect.
+
+**Fixed log lines** (the Worker's logs; ids, codes and numbers only, never an
+address or a text):
+- `mail_queue_capped`: one request queued less than it was given, for size.
+  It carries the organisation's id, the batch id, `queued`, `past_limit` and
+  `bytes`. The mails past the limit read "not emailed" in the administrator's
+  answer, with "Left: the request had no room to queue this mail.", and
+  nothing of them is written. Seen again and again, an action reaches more
+  people than one request can queue: send the lines to the architect.
+- `mail_outbox_retry_unwritten`: mail handed back before any send could not
+  be put back to waiting, after two tries of the finishing call. It carries
+  the organisation's id and the count. Those rows stay `sending` until a
+  later claim ends them `unconfirmed` (`queue_unconfirmed`), which
+  `mail_queue` shows; they were never sent. Repeated lines mean the
+  finishing call fails: check the database and send the lines to the
+  architect.
+
 ### 6.4 RLS audit FAILED (P2, security)
 - Usually a **new org-scoped table with RLS on and zero policies** — the audit can't certify isolation (not necessarily a leak: policy-less = deny-all). Fix: migration adding `for select using (is_org_admin(organization_id))`-style policies; apply to staging (audit runs against staging live) then prod. *(Lived: 0044 → fixed by 0045.)*
 - A **runtime leak** (cross-tenant rows visible) is a real P1: pull the offending policy immediately, then root-cause.
