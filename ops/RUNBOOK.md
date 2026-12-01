@@ -390,7 +390,7 @@ Center. The platform owner sees every organisation on `/super/email` →
   hours); and routine mail halting at the daily limit. Requests only flag the alert as due; it is
   the hourly `journey-nudges` call that mails it, one alert per call at most. Staging has no
   schedule: there it goes only with `node scripts/staging-cron-post.mjs
-  journey-nudges`. A deleted organisation is never alerted.
+  journey-nudges --once` (ADR 0037: only with `--once` on the Worker). A deleted organisation is never alerted.
 
 **The daily limit.** Counted over the last 24 hours (no midnight) from the
 organisation's `sent` rows in `notification_log`, test sends included.

@@ -2,6 +2,7 @@
 // =============================================================================
 // scripts/staging-cron-post.mjs: one scheduled call made by hand on staging
 // (ADR 0029, "Gates": gate G1 (b), and with ADR 0032 gate G4).
+// Also ADR 0037 decision request 5: one --once POST of each refresh route.
 // =============================================================================
 //
 // RUN BY HAND, STAGING ONLY. .github/workflows/cron.yml posts only to
@@ -10,33 +11,41 @@
 // and stops at the first of: an answer with nothing left, a call that sent
 // nothing more, or a 4-minute limit.
 //
-// It refuses every address but staging's two apps: the staging Worker
-// (my-lms.mentora.workers.dev) and the Cloud Run staging service
-// (my-lms-staging-<project number>.asia-south1.run.app), over https, with no
-// port, path or query. The production Worker is refused by name as well.
+// It refuses every address but the staging Worker (my-lms.mentora.workers.dev),
+// over https, with no port, path or query (ADR 0037: Cloud Run staging is
+// retired). The production Worker is refused by name as well.
 //
-// Output: the route, each call's HTTP status, and the numbers and booleans of
-// its answer (the cron routes answer nothing else). Never the address, the
-// secret, an id or a message.
+// Output: the route, each call's HTTP status and wall time (from the request
+// to the end of its answer), and the answer's numbers and booleans. For the
+// two refresh routes it also prints the top-level key names, the counts and
+// stop word of completion_sweep_drain, the list lengths of webhook_sweep
+// (never the ids in them), and the number of refresh entries and of those
+// carrying an error; a refresh answer that is not JSON prints only whether it
+// holds "1102". Never the address, the secret, an id or a message.
 //
 // SETTINGS (environment only; the script reads no file):
 //   STAGING_BASE_URL      the staging app's address
 //   STAGING_CRON_SECRET   the staging app's cron secret
 //
 // USAGE:
-//   node scripts/staging-cron-post.mjs <reminders | journey-nudges> [--once]
+//   node scripts/staging-cron-post.mjs <reminders | journey-nudges | gamification-refresh | refresh-report-views> [--once]
+// The two refresh routes run only with --once: one request, never repeated,
+// with a 150 s limit (ADR 0037 section 5 and decision request 5).
 //
 // EXIT: 0 the last answer was ok; 1 an answer was not ok; 2 refused (not
-// staging, a setting or the route missing); 3 the call itself failed.
+// staging, a setting or the route missing); 3 the call itself failed, or a
+// refresh route gave no answer within 150 s.
 // =============================================================================
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROUTES = new Set(["reminders", "journey-nudges"]);
+export const ROUTES = new Set(["reminders", "journey-nudges", "gamification-refresh", "refresh-report-views"]);
+export const ONCE_ONLY = new Set(["gamification-refresh", "refresh-report-views"]);
+const CALL_LIMIT_MS = 150_000;
+const DRAIN_STOPS = new Set(["done", "busy", "time", "limit", "stalled", "error", "absent"]); // the DrainStop type, lib/ops/completion-sweep.ts:98
 const WORKER_HOST = "my-lms.mentora.workers.dev";
 const PRODUCTION_HOST = "my-lms-prod.mentora.workers.dev";
-const CLOUD_RUN_HOST = /^my-lms-staging-\d+\.asia-south1\.run\.app$/;
 const LIMIT_MS = 4 * 60_000;
 const PAUSE_MS = 2_000;
 
@@ -56,22 +65,64 @@ export function isStagingAppUrl(raw) {
   if (u.protocol !== "https:" || u.port !== "" || u.username || u.password) return false;
   if (u.pathname !== "/" || u.search || u.hash) return false;
   if (u.hostname === PRODUCTION_HOST) return false;
-  return u.hostname === WORKER_HOST || CLOUD_RUN_HOST.test(u.hostname);
+  return u.hostname === WORKER_HOST;
 }
 
-/** The answer's numbers and booleans only, in one line. */
-function printable(body) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return "(no answer body)";
-  return Object.entries(body)
-    .filter(([, v]) => (typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean")
-    .map(([k, v]) => `${k}=${v}`)
-    .join(" ");
+const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
+const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * What a refresh answer adds to its line (ADR 0037 F2): key names, counts and
+ * one stop word. Never an id, a view name, a list member or a message.
+ */
+function refreshParts(body) {
+  const parts = [`keys=${Object.keys(body).filter((k) => /^[A-Za-z0-9_]{1,40}$/.test(k)).join(",")}`];
+  const drain = body.completion_sweep_drain;
+  if (isPlainObject(drain)) {
+    for (const k of ["calls", "candidates", "handled", "failed", "stalled", "ms"]) {
+      if (isNumber(drain[k])) parts.push(`drain.${k}=${drain[k]}`);
+    }
+    if (typeof drain.stopped === "string" && DRAIN_STOPS.has(drain.stopped)) parts.push(`drain.stopped=${drain.stopped}`);
+  }
+  const sweep = body.webhook_sweep;
+  if (isPlainObject(sweep)) {
+    if (isNumber(sweep.scanned)) parts.push(`webhook_sweep.scanned=${sweep.scanned}`);
+    for (const k of ["fired", "skipped", "unfired"]) {
+      if (Array.isArray(sweep[k])) parts.push(`webhook_sweep.${k}=${sweep[k].length}`);
+    }
+    parts.push(`webhook_sweep.error=${typeof sweep.error === "string" && sweep.error !== ""}`);
+  }
+  // gamification-refresh answers its entries as `views`; refresh-report-views
+  // spreads its jsonb array into the answer, at the keys "0", "1", …
+  const entries = [];
+  if (Array.isArray(body.views)) entries.push(...body.views);
+  else for (let i = 0; Object.prototype.hasOwnProperty.call(body, String(i)); i++) entries.push(body[String(i)]);
+  const objects = entries.filter(isPlainObject);
+  const errors = objects.filter((e) => e.error !== null && e.error !== undefined).length;
+  parts.push(`entries=${objects.length} entry_errors=${errors}`);
+  return parts;
+}
+
+/** The answer's numbers and booleans, in one line; for a refresh route also refreshParts. */
+export function printable(body, route) {
+  if (!isPlainObject(body)) return "(no answer body)";
+  const parts = Object.entries(body)
+    .filter(([, v]) => isNumber(v) || typeof v === "boolean")
+    .map(([k, v]) => `${k}=${v}`);
+  if (ONCE_ONLY.has(route)) parts.push(...refreshParts(body));
+  return parts.join(" ");
+}
+
+/** A refresh answer that is not JSON: only whether it holds Cloudflare's 1102. */
+export function notJsonLine(text) {
+  return `(answer not JSON) cloudflare_1102=${/1102/.test(text)}`;
 }
 
 async function main() {
   const route = process.argv[2];
   const once = process.argv.includes("--once");
   if (!route || !ROUTES.has(route)) refuse(`name one route: ${[...ROUTES].join(" or ")}`);
+  if (ONCE_ONLY.has(route) && !once) refuse(`${route} runs only with --once`);
   const base = (process.env.STAGING_BASE_URL ?? "").trim().replace(/\/+$/, "");
   const secret = process.env.STAGING_CRON_SECRET ?? "";
   if (!base) refuse("STAGING_BASE_URL is not set");
@@ -82,20 +133,31 @@ async function main() {
   let calls = 0;
   for (;;) {
     calls++;
+    const t0 = Date.now();
     let res;
+    let text;
     try {
-      res = await fetch(`${base}/api/cron/${route}`, { method: "POST", headers: { "x-cron-secret": secret } });
-    } catch {
-      console.error(`call ${calls}: the request failed before an answer`);
+      const init = { method: "POST", headers: { "x-cron-secret": secret } };
+      if (ONCE_ONLY.has(route)) init.signal = AbortSignal.timeout(CALL_LIMIT_MS);
+      res = await fetch(`${base}/api/cron/${route}`, init);
+      text = await res.text();
+    } catch (e) {
+      const name = e && typeof e === "object" ? e.name : "";
+      if (ONCE_ONLY.has(route) && (name === "TimeoutError" || name === "AbortError")) {
+        console.error(`call ${calls}: no answer within 150 s wall_ms=${Date.now() - t0}`);
+      } else {
+        console.error(`call ${calls}: the request failed before an answer`);
+      }
       process.exit(3);
     }
+    const wallMs = Date.now() - t0;
     let body = null;
     try {
-      body = await res.json();
+      body = JSON.parse(text);
     } catch {
       body = null;
     }
-    console.log(`${route} call ${calls}: HTTP ${res.status} ${printable(body)}`);
+    console.log(`${route} call ${calls}: HTTP ${res.status} wall_ms=${wallMs} ${body === null && ONCE_ONLY.has(route) ? notJsonLine(text) : printable(body, route)}`);
     if (res.status === 401 || res.status === 403) refuse("the secret was not accepted");
     const ok = res.ok && body?.ok !== false;
     if (!ok) process.exit(1);

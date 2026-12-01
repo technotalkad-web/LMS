@@ -242,6 +242,8 @@ One line per question. Nothing is built for a question before its line is filled
 - 8, the production error-reporting key: production has no key of its own today, so its reports go to the staging project (the owner, 2026-11-26). Before launch the owner creates a separate production project and sets its key as a secret. The notice is true either way.
 - 9, send Appendix A to Ambak Legal (yes or no): yes; the owner sends it to Ambak Legal later (2026-11-26).
 
+Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.
+
 ## References
 
 - `docs/ARCHITECTURE.md` §1 (stack, roles, learning-data flow), §3 (principles 3 and 7) and §4.

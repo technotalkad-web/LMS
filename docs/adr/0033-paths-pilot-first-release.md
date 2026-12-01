@@ -358,6 +358,8 @@ One line per part. Nothing is built for a part before its line is filled.
 
 What may start. Steps 1 to 10 of section 5 are no longer held by an open part: steps 1 to 5 (part 2), step 6 (part 3 (b)), steps 7 and 9 (the pilot's share and the runbook) and step 10 (part 4's list, on the release candidate). Step 8, and phase 3 inside step 7, were never held. Each keeps ADR 0024's phase order and its own gate. Step 11, the sitting, is not opened by this note: the answers approve no production action, and the sitting stays owner-run and explained beforehand. Steps 12 and 13 follow the sitting. The owner's roster list is due before the pilot learners are entered (part 1). These answers do not settle 0112's place in the sitting (section 4). The dated note under ADR 0024 that points here is written with this note.
 
+Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).
