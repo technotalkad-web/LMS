@@ -572,6 +572,16 @@ async function main() {
         [f.lines.filter((l) => l.event === "completion_mail_not_queued"), logs.some((l) => l.includes("learner@example.test"))],
         [[{ event: "completion_mail_not_queued", attempt_id: "a1", code: "queue_unwritable", count: 2 }], false]);
 
+      /** What a commit leaves, as in (l): its answer, what it stored (each write's keys and result columns), and its RPCs other than the mail's. */
+      const kept = (r: Awaited<ReturnType<typeof run>>) => [
+        r.status,
+        r.body,
+        r.patches.map((u) => [Object.keys(u).sort(), u.status, u.completion_status, u.success_status, u.score]),
+        r.rpcs.filter(([name]) => name !== "tenant_mail_status"),
+      ];
+      eq("the answer, the stored attempt and its RPCs are the same whatever becomes of the mail: queued, already waiting, or not taken by the list, as when it is sent without the list",
+        [kept(q), kept(again), kept(f)], [kept(m), kept(m), kept(m)]);
+
       // A mail the run's own gate refuses is not queued: it gets exactly the
       // requests of its rows and alert marks that it gets without the list.
       const mailRequests = () => requests
@@ -591,7 +601,23 @@ async function main() {
         const refused = await run(PASSING, true, fresh(), {});
         eq(`${what}: nothing is queued (no insert) and nothing is sent; both mails get the rows and alert marks they get without the list`,
           [refused.status, refused.body, inserts().length, sendCalls(), mailRequests(), before.length > 0, without.body], [200, DONE, 0, 0, before, true, DONE]);
+        eq(`…${what}: the answer, the stored attempt and its RPCs are those of a commit whose mail is sent`, [kept(refused), kept(without)], [kept(m), kept(m)]);
       }
+
+      // The daily limit is a reason to wait, not to refuse: the mail is queued
+      // and the drain sends it once the limit allows. Without the list each
+      // mail wrote its daily_limit row at once.
+      mailSide = { settings: true, smtp: SMTP_OK, dailyLimit: { limit: 30, sent: 30 }, webhook: true };
+      outbox = "missing";
+      const limitWithout = await run(PASSING, true, fresh(), {});
+      const limitRowsWithout = logWrites().map((r) => [r.event_type, r.status, r.error]);
+      outbox = "present";
+      outboxRows = [];
+      const limitQueued = await run(PASSING, true, fresh(), {});
+      eq("an organisation at its daily limit: both mails wait on the list (one insert, no send, no row), where without the list each wrote its daily_limit row",
+        [inserts().length, outboxRows.map((r) => r.event_type), sendCalls(), logWrites().length, limitRowsWithout],
+        [1, ["asset_completion", "path_completion"], 0, 0, [["asset_completion", "failed", "daily_limit"], ["path_completion", "failed", "daily_limit"]]]);
+      eq("…the answer, the stored attempt and its RPCs are those of a commit whose mail is sent, with the list and without it", [kept(limitQueued), kept(limitWithout)], [kept(m), kept(m)]);
 
       outbox = "present";
       outboxRows = [];
