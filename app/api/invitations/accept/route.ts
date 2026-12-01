@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
 import { endImpersonationForSessionChange } from "@/lib/auth/impersonation";
+import { resolveOrgMembership } from "@/lib/auth/org-membership";
 
 /**
  *   POST /api/invitations/accept
@@ -22,7 +23,19 @@ import { endImpersonationForSessionChange } from "@/lib/auth/impersonation";
  * Sign-in happens via signInWithPassword on the cookie-bound supabase
  * client, so the response sets the auth cookies and the next page load
  * sees the new session.
+ *
+ * Only a super owner (or a legacy owner) may make someone a super owner or
+ * change the row of a super owner or a legacy owner: the rule and the
+ * answers of the edit route (app/api/users/[userId]/route.ts), with the
+ * person who made the invitation as the one acting, read from a membership
+ * that counts. Both are checked before anything is written. For a person
+ * who already holds a row here, the invitation's role is written only after
+ * the password test passes; a wrong password writes no role, leaves the
+ * invitation open and answers 401.
  */
+const CHECK_UNREADABLE = "Could not check this invitation. Please try again.";
+const WRONG_PASSWORD = "The password didn't match your existing account. The invitation is still open; try again.";
+
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
     token?: string;
@@ -53,7 +66,7 @@ export async function POST(request: Request) {
   // 1) Validate token, with its organisation's deletion.
   const { data: invitation, error: readError } = await svc
     .from("invitations")
-    .select("id, organization_id, email, role, accepted_at, expires_at, organizations(deleted_at)")
+    .select("id, organization_id, email, role, invited_by, accepted_at, expires_at, organizations(deleted_at)")
     .eq("token", token)
     .maybeSingle();
 
@@ -76,6 +89,22 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invitation expired" }, { status: 410 });
   }
 
+  // The invitation acts for the person who made it, read at most once.
+  let maker: Promise<boolean | "unreadable"> | null = null;
+  const madeBySuperOwner = () => (maker ??= makerIsSuperOwner(svc, invitation));
+  if (invitation.role === "super_owner" || invitation.role === "owner") {
+    const allowed = await madeBySuperOwner();
+    if (allowed === "unreadable") {
+      return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
+    }
+    if (!allowed) {
+      return NextResponse.json(
+        { error: "Only super owners can appoint other super owners" },
+        { status: 403 }
+      );
+    }
+  }
+
   const email = invitation.email.toLowerCase();
 
   // 2) Look up or create the auth user.
@@ -95,8 +124,33 @@ export async function POST(request: Request) {
     (u) => u.email?.toLowerCase() === email
   );
 
+  // The row this person already holds here, if any, read before anything is
+  // written; a failed read writes nothing.
+  let heldRow: { role?: string } | null = null;
   if (found) {
     userId = found.id;
+    const held = await svc
+      .from("organization_members")
+      .select("role")
+      .eq("organization_id", invitation.organization_id)
+      .eq("user_id", found.id)
+      .maybeSingle();
+    if (held.error) {
+      return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
+    }
+    heldRow = held.data as { role?: string } | null;
+    if (heldRow?.role === "super_owner" || heldRow?.role === "owner") {
+      const allowed = await madeBySuperOwner();
+      if (allowed === "unreadable") {
+        return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
+      }
+      if (!allowed) {
+        return NextResponse.json(
+          { error: "Only super owners can modify another super owner" },
+          { status: 403 }
+        );
+      }
+    }
     // Existing user: optionally update password and confirm email. We don't
     // overwrite an existing password without consent - just confirm the
     // email and let them use their existing credentials. If their existing
@@ -130,7 +184,8 @@ export async function POST(request: Request) {
   // inactive. An administrator does that on purpose (ADR 0030 rule 9).
   // A row that is not active is not written at all: the invitation's role
   // is not left on it for a later reactivation to grant without anyone
-  // choosing it. An active row takes the invitation's role, as before.
+  // choosing it. An active row takes the invitation's role once the
+  // password test below has passed.
   await svc
     .from("organization_members")
     .upsert(
@@ -141,23 +196,8 @@ export async function POST(request: Request) {
       },
       { onConflict: "organization_id,user_id", ignoreDuplicates: true }
     );
-  await svc
-    .from("organization_members")
-    .update({ role: invitation.role })
-    .eq("organization_id", invitation.organization_id)
-    .eq("user_id", userId)
-    .eq("status", "active");
 
-  // 4) Mark invitation accepted.
-  await svc
-    .from("invitations")
-    .update({
-      accepted_at: new Date().toISOString(),
-      accepted_by: userId,
-    })
-    .eq("id", invitation.id);
-
-  // 5) Sign the user in (cookie-bound) so the next page sees the session.
+  // 4) Sign the user in (cookie-bound) so the next page sees the session.
   // This browser may be signed in as someone else: end an impersonation
   // first, while its owner may still be signed in. Never throws.
   await endImpersonationForSessionChange();
@@ -166,6 +206,30 @@ export async function POST(request: Request) {
     email,
     password,
   });
+  if (signInError && heldRow) {
+    // A person who already holds a row here: the invitation changes only
+    // its role, and that waits for their password. No role is written and
+    // the invitation stays open.
+    return NextResponse.json({ error: WRONG_PASSWORD }, { status: 401 });
+  }
+  if (!signInError) {
+    await svc
+      .from("organization_members")
+      .update({ role: invitation.role })
+      .eq("organization_id", invitation.organization_id)
+      .eq("user_id", userId)
+      .eq("status", "active");
+  }
+
+  // 5) Mark invitation accepted.
+  await svc
+    .from("invitations")
+    .update({
+      accepted_at: new Date().toISOString(),
+      accepted_by: userId,
+    })
+    .eq("id", invitation.id);
+
   if (signInError) {
     // The membership is still created, but the password didn't match an
     // existing user. Tell them to sign in manually.
@@ -196,4 +260,20 @@ function organisationIsLive(invitation: { organizations?: unknown }): boolean {
     | undefined;
   const org = Array.isArray(embed) ? embed[0] : embed;
   return !!org && org.deleted_at === null;
+}
+
+/**
+ * Whether the person who made the invitation is a super owner (or a legacy
+ * owner) of its organisation, from a membership that counts; "unreadable"
+ * when that could not be read. An invitation that names no maker was made
+ * by no super owner.
+ */
+async function makerIsSuperOwner(
+  svc: SupabaseClient,
+  invitation: { organization_id: string; invited_by?: string | null }
+): Promise<boolean | "unreadable"> {
+  if (!invitation.invited_by) return false;
+  const maker = await resolveOrgMembership(svc, { id: invitation.organization_id }, invitation.invited_by);
+  if (maker === "unreadable") return "unreadable";
+  return maker !== "none" && (maker.role === "super_owner" || maker.role === "owner");
 }
