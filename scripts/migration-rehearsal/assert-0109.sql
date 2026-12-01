@@ -1,8 +1,8 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1 and 3 of
--- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; step 52) must have
--- done.
+-- after its reverse and a third paste): what slices 1, 3 and 4 of
+-- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49 and 52)
+-- must have done.
 --   (0) the two objects, read again from outside the file: the table's
 --       columns, defaults, index, comment, row level security and its one
 --       deny-all policy; the view's ten columns, security_invoker and
@@ -27,9 +27,21 @@
 --       matviews are recreated. Neither path matview reads a column named
 --       status, pass_required or completed (the control: the path views
 --       have such columns), and each carries a comment that names step 21.
---       Then real refusals: as anon and as authenticated a select on each
---       path matview raises 42501; the controls: service_role reads both,
---       and so does anon once granted (taken back right after)
+--       Then the two question matviews (ADR 0024 steps 21 and 49),
+--       mv_course_interaction_breakdown and mv_course_interaction_top_wrong,
+--       from the catalog in the same way: recreated, the earlier columns
+--       unchanged (the column lists before-0109.sql kept) with context_kind
+--       appended last, the one unique index keyed course_id, context_kind
+--       and interaction_id (and rank), reading exactly course_attempts,
+--       course_versions and xapi_statements; each reads is_revision,
+--       context_kind and status of course_attempts and none of
+--       completion_status, success_status, completed_at and score (the
+--       control: course_attempts has those four columns), and carries a
+--       comment that names step 21. The privilege matrix and PUBLIC's cover
+--       the six matviews. Then real refusals: as anon and as authenticated
+--       a select on each path and each question matview raises 42501; the
+--       controls: service_role reads all four, and so does anon once granted
+--       (taken back right after); 31 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -80,6 +92,22 @@
 --       and the seed's P1 and P2, four controls that must differ from the
 --       matviews, and over every path: the matviews agree with
 --       v_path_progress and with each other, with no null count
+--   (7) the question matviews count by product kind and by the official
+--       rule (ADR 0024 steps 21 and 49): answered statements on the 0107
+--       seed's attempts of every kind, after a plain refresh. An open first
+--       attempt counts; a first attempt and a live granted retake both
+--       count, and the learner once; a learner in two products counts once
+--       in the roll-up; a revision row, a reset row, a preview with a path
+--       tag and one with a journey tag count nowhere; a kind with no answer
+--       has no row; both verb spellings count; feedback and a statement
+--       with no object id do not; an answer with no success is a response,
+--       neither correct nor incorrect; an empty response is no wrong-answer
+--       row; the label is the en-US name only, the group's max. Five
+--       controls must differ from the matviews: the earlier breakdown body,
+--       a count over official attempts only, the kinds' learners summed, a
+--       roll-up merged from the per-kind lists, and the earlier top-wrong
+--       body. Over every row: the roll-up agrees with the kinds, a recount
+--       from the base tables agrees by kind, and the ranks run from 1
 -- The fixture rows have ids whose last group starts 000109; (5)'s rows are
 -- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -219,13 +247,16 @@ begin
 end
 $$;
 
--- (0) the four course and path report matviews (ADR 0024 step 21), from the
--- catalog: kept is whether the matview must be the object before-0109.sql
--- found (same oid) or a recreated one
+-- (0) the four course and path report matviews and the two question matviews
+-- (ADR 0024 steps 21 and 49), from the catalog: kept is whether the matview
+-- must be the object before-0109.sql found (same oid) or a recreated one;
+-- the columns of each are the ones before-0109.sql kept, and a question
+-- matview's gain context_kind, last
 do $$
 declare
   bad text[] := '{}';
   v   text;
+  pc  text;
   m   record;
   r   record;
   k   oid;
@@ -252,7 +283,16 @@ begin
        'path_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
        || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '
        || 'overall_rating numeric, rating_count bigint, refreshed_at timestamp with time zone',
-       '{course_ratings,v_context_attempt_summary,v_path_step_status}', false)
+       '{course_ratings,v_context_attempt_summary,v_path_step_status}', false),
+      ('mv_course_interaction_breakdown', 'course_id, context_kind, interaction_id',
+       'course_id uuid, interaction_id text, interaction_label text, total_responses bigint, '
+       || 'distinct_learners bigint, correct_count bigint, incorrect_count bigint, correct_rate numeric, '
+       || 'refreshed_at timestamp with time zone, context_kind text',
+       '{course_attempts,course_versions,xapi_statements}', false),
+      ('mv_course_interaction_top_wrong', 'course_id, context_kind, interaction_id, rank',
+       'course_id uuid, interaction_id text, rank bigint, response text, freq bigint, '
+       || 'refreshed_at timestamp with time zone, context_kind text',
+       '{course_attempts,course_versions,xapi_statements}', false)
     ) as t(name, key, cols, reads, kept)
   loop
     if not exists (select 1 from pg_class c
@@ -266,6 +306,16 @@ begin
      where a.attrelid = to_regclass('public.' || r.name) and a.attnum > 0 and not a.attisdropped;
     if v is distinct from r.cols then
       bad := bad || format('%s columns: %s', r.name, coalesce(v, 'none'));
+    end if;
+
+    -- the columns kept, proven against the object before 0109: the course and
+    -- path matviews' are the same; a question matview's are the same with
+    -- context_kind appended
+    select p.cols into pc from pg_temp.pre_0109_matviews p where p.name = r.name;
+    if pc is null then
+      bad := bad || format('%s: before-0109.sql kept no column list', r.name);
+    elsif v is distinct from (case when r.name like 'mv\_course\_interaction\_%' then pc || ', context_kind text' else pc end) then
+      bad := bad || format('%s columns: %s (before 0109: %s)', r.name, coalesce(v, 'none'), pc);
     end if;
 
     select string_agg(pg_get_indexdef(i.indexrelid), ' | ' order by pg_get_indexdef(i.indexrelid)) into v
@@ -301,7 +351,8 @@ begin
   for m in
     select o.name, ro.rol, p.priv
     from unnest(array['mv_course_enrollment_status', 'mv_course_performance',
-                      'mv_path_enrollment_status', 'mv_path_performance']) as o(name)
+                      'mv_path_enrollment_status', 'mv_path_performance',
+                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as o(name)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
                        ('maintain')) as p(priv)
@@ -313,9 +364,54 @@ begin
   end loop;
   if exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
               where c.oid in (to_regclass('public.mv_course_enrollment_status'), to_regclass('public.mv_course_performance'),
-                              to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'))
+                              to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'),
+                              to_regclass('public.mv_course_interaction_breakdown'),
+                              to_regclass('public.mv_course_interaction_top_wrong'))
                 and x.grantee = 0) then
     bad := bad || 'PUBLIC holds a privilege on a report matview'::text;
+  end if;
+
+  -- each question matview reads is_revision, context_kind and status of
+  -- course_attempts (the attempt rule) and none of completion_status,
+  -- success_status, completed_at and score (no result; the control: those
+  -- four are columns of course_attempts), and carries a comment that names
+  -- step 21
+  for r in
+    select n.name,
+           (select count(distinct a.attname)
+              from pg_rewrite w
+              join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                              and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+              join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+             where w.ev_class = to_regclass('public.' || n.name)
+               and d.refobjid = to_regclass('public.course_attempts')
+               and a.attname in ('is_revision', 'context_kind', 'status')) as rule_cols,
+           (select coalesce(string_agg(distinct a.attname::text, ',' order by a.attname::text), '')
+              from pg_rewrite w
+              join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                              and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+              join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+             where w.ev_class = to_regclass('public.' || n.name)
+               and d.refobjid = to_regclass('public.course_attempts')
+               and a.attname in ('completion_status', 'success_status', 'completed_at', 'score')) as result_cols,
+           coalesce(obj_description(to_regclass('public.' || n.name), 'pg_class'), '') as note
+      from unnest(array['mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as n(name)
+  loop
+    if r.rule_cols <> 3 then
+      bad := bad || format('%s reads %s of is_revision, context_kind and status of course_attempts (expected 3)', r.name, r.rule_cols);
+    end if;
+    if r.result_cols <> '' then
+      bad := bad || format('%s reads course_attempts.%s, a column that says a result is done', r.name, r.result_cols);
+    end if;
+    -- the comment reads "ADR 0024 steps 21 and 49"
+    if r.note !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || format('%s carries no comment that names step 21', r.name);
+    end if;
+  end loop;
+  if (select count(*) from pg_attribute a
+       where a.attrelid = to_regclass('public.course_attempts') and not a.attisdropped
+         and a.attname in ('completion_status', 'success_status', 'completed_at', 'score')) <> 4 then
+    bad := bad || 'the control: course_attempts lacks completion_status, success_status, completed_at or score'::text;
   end if;
 
   -- neither path matview reads a column named status, pass_required or
@@ -368,7 +464,9 @@ from (values
   ('select the view', 'select 1 from public.v_individual_enrollment_status'),
   ('select a table it holds select on (control)', 'select 1 from public.courses where false'),
   ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
-  ('select the path performance matview', 'select 1 from public.mv_path_performance where false')
+  ('select the path performance matview', 'select 1 from public.mv_path_performance where false'),
+  ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
+  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false')
 ) as s(what, stmt);
 reset role;
 
@@ -380,7 +478,9 @@ from (values
   ('insert into the table', 'insert into public.report_refresh_log (view_name, duration_ms) values (''x'', 1)'),
   ('select the view (control)', 'select 1 from public.v_individual_enrollment_status where false'),
   ('select the path status matview', 'select 1 from public.mv_path_enrollment_status where false'),
-  ('select the path performance matview', 'select 1 from public.mv_path_performance where false')
+  ('select the path performance matview', 'select 1 from public.mv_path_performance where false'),
+  ('select the question breakdown matview', 'select 1 from public.mv_course_interaction_breakdown where false'),
+  ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false')
 ) as s(what, stmt);
 reset role;
 
@@ -393,7 +493,9 @@ from (values
   ('delete from the table', 'delete from public.report_refresh_log'),
   ('select the table (control)', 'select 1 from public.report_refresh_log'),
   ('select the path status matview (control)', 'select 1 from public.mv_path_enrollment_status where false'),
-  ('select the path performance matview (control)', 'select 1 from public.mv_path_performance where false')
+  ('select the path performance matview (control)', 'select 1 from public.mv_path_performance where false'),
+  ('select the question breakdown matview (control)', 'select 1 from public.mv_course_interaction_breakdown where false'),
+  ('select the question top-wrong matview (control)', 'select 1 from public.mv_course_interaction_top_wrong where false')
 ) as s(what, stmt);
 reset role;
 
@@ -438,14 +540,26 @@ from (values
 reset role;
 revoke select on public.mv_path_enrollment_status, public.mv_path_performance from anon;
 
+-- the control of the question matviews' 42501, in the same way
+grant select on public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong to anon;
+set local role anon;
+insert into pg_temp.r0109_roles
+select 'anon', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('select the question breakdown matview, granted (control)', 'select 1 from public.mv_course_interaction_breakdown where false'),
+  ('select the question top-wrong matview, granted (control)', 'select 1 from public.mv_course_interaction_top_wrong where false')
+) as s(what, stmt);
+reset role;
+revoke select on public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong from anon;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 23 then
-    bad := bad || format('%s of the 23 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 31 then
+    bad := bad || format('%s of the 31 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -461,6 +575,10 @@ begin
       when 'service_role/select the path performance matview (control)' then 'no error, 0 row(s)'
       when 'anon/select the path status matview, granted (control)' then 'no error, 0 row(s)'
       when 'anon/select the path performance matview, granted (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the question breakdown matview (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the question top-wrong matview (control)' then 'no error, 0 row(s)'
+      when 'anon/select the question breakdown matview, granted (control)' then 'no error, 0 row(s)'
+      when 'anon/select the question top-wrong matview, granted (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then
@@ -1453,6 +1571,382 @@ begin
 
   if cardinality(bad) > 0 then
     raise exception 'assert-0109: (6) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
+-- (7) the question matviews count by product kind and by the official rule
+-- (steps 21 and 49)
+-- ---------------------------------------------------------------------------
+-- Answered statements on the 0107 seed's attempts (learners I, P, B, J and S;
+-- courses C1 and C2): on C1, question q1 once on each kind of attempt and
+-- question q2 eleven times on one Individual and one path attempt each; on
+-- C2, question q3 once on each kind; and two statements that are no answer.
+-- After a plain refresh of both matviews, as postgres and inside this
+-- transaction, every row is asserted, five controls must differ from the
+-- matviews, and over every row the roll-up agrees with the kinds, a recount
+-- from the base tables agrees by kind, and the ranks run from 1.
+
+-- the seed is as this section expects, and nothing has answered yet
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+begin
+  if exists (select 1 from public.xapi_statements
+              where verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered')) then
+    bad := bad || 'an answered statement exists already'::text;
+  end if;
+  if exists (select 1 from public.mv_course_interaction_breakdown)
+     or exists (select 1 from public.mv_course_interaction_top_wrong) then
+    bad := bad || 'a question matview holds a row already'::text;
+  end if;
+  select string_agg(right(v.id::text, 2) || '>' || right(v.course_id::text, 2), ',' order by v.id) into got
+    from public.course_versions v
+   where v.id in (pg_temp.id_0109('0000000000e1'), pg_temp.id_0109('0000000000e2'), pg_temp.id_0109('0000000000e3'));
+  if got is distinct from 'e1>c1,e2>c1,e3>c2' then
+    bad := bad || format('the versions read %s (expected e1>c1,e2>c1,e3>c2)', coalesce(got, 'none'));
+  end if;
+  -- (attempt, learner, course, context_kind, is_revision, status); a null is
+  -- not checked
+  for r in
+    select t.*, ca.user_id, cv.course_id, ca.context_kind, ca.is_revision, ca.status
+      from (values
+        ('000107070001', '000107010001', 'c1', 'individual', false, 'passed'),
+        ('000107070003', '000107010001', 'c1', 'individual', true, null),
+        ('000107070007', '000107010003', 'c1', 'individual', false, 'passed'),
+        ('000107070010', '000107010003', 'c1', 'individual', false, 'in_progress'),
+        ('000107070004', '000107010002', 'c1', 'path', false, 'passed'),
+        ('000107070008', '000107010003', 'c1', 'path', false, 'passed'),
+        ('000107070011', '000107010004', 'c1', 'journey', false, 'passed'),
+        ('000107070014', '000107010006', 'c1', 'preview', null, null),
+        ('000107070016', '000107010006', 'c1', 'preview', null, null),
+        ('000107070002', '000107010001', 'c2', 'individual', false, 'in_progress'),
+        ('000107070005', '000107010002', 'c2', 'path', false, 'in_progress'),
+        ('000107070009', '000107010003', 'c2', 'path', false, 'abandoned'),
+        ('000107070012', '000107010004', 'c2', 'journey', false, 'in_progress'),
+        ('000107070015', '000107010006', 'c2', 'preview', null, null)
+      ) as t(att, usr, course, kind, rev, st)
+      left join public.course_attempts ca on ca.id = pg_temp.id_0109(t.att)
+      left join public.course_versions cv on cv.id = ca.course_version_id
+  loop
+    if r.user_id is distinct from pg_temp.id_0109(r.usr)
+       or right(r.course_id::text, 2) is distinct from r.course
+       or r.context_kind is distinct from r.kind
+       or (r.rev is not null and r.is_revision is distinct from r.rev)
+       or (r.st is not null and r.status is distinct from r.st) then
+      bad := bad || format('attempt %s reads %s %s %s %s %s', r.att, coalesce(right(r.user_id::text, 12), 'none'),
+                           coalesce(right(r.course_id::text, 2), '-'), coalesce(r.context_kind, '-'),
+                           coalesce(r.is_revision::text, '-'), coalesce(r.status, '-'));
+    end if;
+  end loop;
+  if not exists (select 1 from public.attempt_requests ar
+                  where ar.id = pg_temp.id_0109('000107080001') and ar.status = 'approved'
+                    and ar.used_attempt_id = pg_temp.id_0109('000107070010')) then
+    bad := bad || 'the approved grant 080001 does not name attempt 070010'::text;
+  end if;
+  if not exists (select 1 from public.course_attempts ca
+                  where ca.id = pg_temp.id_0109('000107070014') and ca.preview_kind = 'legacy_role'
+                    and ca.learning_path_id is not null)
+     or not exists (select 1 from public.course_attempts ca
+                     where ca.id = pg_temp.id_0109('000107070016') and ca.preview_kind = 'legacy_role'
+                       and ca.journey_enrollment_id is not null) then
+    bad := bad || 'the previews 070014 (with a path tag) and 070016 (with a journey tag) are not legacy_role rows'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (7) the seed is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- one answered (or other) statement on a seed attempt, p_times times;
+-- p_question null leaves the object out, p_name null its name, and a null
+-- success or response is left out of the result
+create function pg_temp.ans_0109(p_attempt text, p_verb text, p_question text, p_success boolean, p_response text,
+                                 p_name jsonb, p_times int default 1) returns void language sql as $$
+  insert into public.xapi_statements (attempt_id, statement_id, verb, raw)
+  select ('00000000-0000-0000-0000-' || p_attempt)::uuid, gen_random_uuid(), p_verb,
+         jsonb_strip_nulls(jsonb_build_object(
+           'verb', jsonb_build_object('id', p_verb),
+           'object', case when p_question is null then null
+                          else jsonb_strip_nulls(jsonb_build_object('id', p_question, 'objectType', 'Activity',
+                                 'definition', case when p_name is null then null else jsonb_build_object('name', p_name) end)) end,
+           'result', jsonb_strip_nulls(jsonb_build_object('success', p_success, 'response', p_response))))
+    from generate_series(1, p_times)
+$$;
+
+do $$
+declare
+  iri constant text  := 'http://adlnet.gov/expapi/verbs/answered';
+  nm  constant jsonb := '{"en-US":"Question one"}';
+  hi  constant jsonb := '{"hi-Latn":"Sawaal teen"}';
+  q1  constant text  := 'urn:0109:q1';
+  q2  constant text  := 'urn:0109:q2';
+  q3  constant text  := 'urn:0109:q3';
+  n0  bigint;
+begin
+  select count(*) into n0 from public.xapi_statements;
+  -- C1, q1
+  perform pg_temp.ans_0109('000107070001', iri, q1, true, 'a', nm);          -- I, Individual, the official pass
+  perform pg_temp.ans_0109('000107070007', iri, q1, false, 'b', null);       -- B, Individual, the standing pass (no name)
+  perform pg_temp.ans_0109('000107070010', 'answered', q1, false, 'c', nm);  -- B, Individual, the live granted retake, open
+  perform pg_temp.ans_0109('000107070003', iri, q1, false, 'z', nm);         -- I's revision row: out
+  perform pg_temp.ans_0109('000107070004', iri, q1, false, 'c', nm);         -- P, path
+  perform pg_temp.ans_0109('000107070008', iri, q1, false, 'c', nm);         -- B, path
+  perform pg_temp.ans_0109('000107070011', iri, q1, false, 'b', nm);         -- J, journey
+  perform pg_temp.ans_0109('000107070014', iri, q1, false, 'z', nm);         -- S, a preview with a path tag: out
+  perform pg_temp.ans_0109('000107070016', iri, q1, false, 'z', nm);         -- S, a preview with a journey tag: out
+  -- C1, q2 (no name)
+  perform pg_temp.ans_0109('000107070001', iri, q2, false, 'w1', null, 3);
+  perform pg_temp.ans_0109('000107070001', iri, q2, false, 'w2', null, 3);
+  perform pg_temp.ans_0109('000107070001', iri, q2, false, 'w3', null, 3);
+  perform pg_temp.ans_0109('000107070001', iri, q2, false, 'x', null, 2);
+  perform pg_temp.ans_0109('000107070004', iri, q2, false, 'v1', null, 3);
+  perform pg_temp.ans_0109('000107070004', iri, q2, false, 'v2', null, 3);
+  perform pg_temp.ans_0109('000107070004', iri, q2, false, 'v3', null, 3);
+  perform pg_temp.ans_0109('000107070004', iri, q2, false, 'x', null, 2);
+  -- C2, q3
+  perform pg_temp.ans_0109('000107070002', iri, q3, true, 'a', hi);                -- I, Individual, an open first attempt
+  perform pg_temp.ans_0109('000107070005', 'answered', q3, null, 'free text', hi); -- P, path, open; no success
+  perform pg_temp.ans_0109('000107070009', iri, q3, false, 'z', hi);               -- B, path, reset: out
+  perform pg_temp.ans_0109('000107070012', iri, q3, false, '', hi);                -- J, journey, open; an empty response
+  perform pg_temp.ans_0109('000107070015', iri, q3, false, 'z', hi);               -- S, a preview: out
+  -- not answers
+  perform pg_temp.ans_0109('000107070002', 'http://adlnet.gov/expapi/verbs/responded', 'urn:0109:f1', null,
+                           'likert_3', null);                                       -- feedback: out
+  perform pg_temp.ans_0109('000107070002', iri, null, false, 'n', null);            -- no object id: out
+  if (select count(*) from public.xapi_statements) - n0 <> 38 then
+    raise exception 'assert-0109: (7) % statements were written (expected 38)',
+      (select count(*) from public.xapi_statements) - n0;
+  end if;
+end
+$$;
+
+refresh materialized view public.mv_course_interaction_breakdown;
+refresh materialized view public.mv_course_interaction_top_wrong;
+
+-- One course's rows, rendered: per question (its id's last two characters)
+-- and kind, answers/learners/correct/incorrect, the rate (4 places) and the
+-- label; and the top wrong responses as rank:response=frequency; 'none'
+-- when the matview has no row for the course
+create function pg_temp.qbd_0109(p_course uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s %s %s/%s/%s/%s rate=%s label=%s', right(m.interaction_id, 2), m.context_kind,
+                                    m.total_responses, m.distinct_learners, m.correct_count, m.incorrect_count,
+                                    round(m.correct_rate, 4), coalesce(m.interaction_label, '-')),
+                             '; ' order by m.interaction_id collate "C", m.context_kind collate "C"), 'none')
+    from public.mv_course_interaction_breakdown m
+   where m.course_id = p_course
+$$;
+create function pg_temp.qtw_0109(p_course uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s %s %s:%s=%s', right(m.interaction_id, 2), m.context_kind, m.rank, m.response,
+                                    m.freq),
+                             '; ' order by m.interaction_id collate "C", m.context_kind collate "C", m.rank), 'none')
+    from public.mv_course_interaction_top_wrong m
+   where m.course_id = p_course
+$$;
+
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+  n   bigint;
+  n2  bigint;
+  c1  constant uuid := '00000000-0000-0000-0000-0000000000c1';
+  c2  constant uuid := '00000000-0000-0000-0000-0000000000c2';
+begin
+  -- every row
+  for r in
+    select * from (values
+      ('C1 breakdown', pg_temp.qbd_0109(c1),
+       'q1 all 6/4/1/5 rate=0.1667 label=Question one; q1 individual 3/2/1/2 rate=0.3333 label=Question one; '
+       || 'q1 journey 1/1/0/1 rate=0.0000 label=Question one; q1 path 2/2/0/2 rate=0.0000 label=Question one; '
+       || 'q2 all 22/2/0/22 rate=0.0000 label=-; q2 individual 11/1/0/11 rate=0.0000 label=-; '
+       || 'q2 path 11/1/0/11 rate=0.0000 label=-'),
+      ('C2 breakdown', pg_temp.qbd_0109(c2),
+       'q3 all 3/3/1/1 rate=0.3333 label=-; q3 individual 1/1/1/0 rate=1.0000 label=-; '
+       || 'q3 journey 1/1/0/1 rate=0.0000 label=-; q3 path 1/1/0/0 rate=0.0000 label=-'),
+      ('C1 top wrong', pg_temp.qtw_0109(c1),
+       'q1 all 1:c=3; q1 all 2:b=2; q1 individual 1:b=1; q1 individual 2:c=1; q1 journey 1:b=1; q1 path 1:c=2; '
+       || 'q2 all 1:x=4; q2 all 2:v1=3; q2 all 3:v2=3; q2 individual 1:w1=3; q2 individual 2:w2=3; '
+       || 'q2 individual 3:w3=3; q2 path 1:v1=3; q2 path 2:v2=3; q2 path 3:v3=3'),
+      ('C2 top wrong', pg_temp.qtw_0109(c2), 'none')
+    ) as t(what, got, want)
+  loop
+    if r.got is distinct from r.want then
+      bad := bad || format('%s: %s (expected %s)', r.what, coalesce(r.got, 'null'), r.want);
+    end if;
+  end loop;
+
+  -- the whole matviews: 11 and 15 rows; no feedback question, no null
+  -- question, and no response of a row left out
+  select count(*) into n from public.mv_course_interaction_breakdown;
+  select count(*) into n2 from public.mv_course_interaction_top_wrong;
+  if n <> 11 or n2 <> 15 then
+    bad := bad || format('the matviews hold %s and %s rows (expected 11 and 15)', n, n2);
+  end if;
+  if exists (select 1 from public.mv_course_interaction_breakdown where interaction_id = 'urn:0109:f1' or interaction_id is null)
+     or exists (select 1 from public.mv_course_interaction_top_wrong where interaction_id = 'urn:0109:f1' or interaction_id is null) then
+    bad := bad || 'a row names the feedback question or no question'::text;
+  end if;
+  if exists (select 1 from public.mv_course_interaction_top_wrong where response in ('z', 'n')) then
+    bad := bad || 'a response of a statement left out (z or n) is in mv_course_interaction_top_wrong'::text;
+  end if;
+
+  -- control (a), the earlier breakdown body: 0031's count, inline and with no
+  -- rule, gives C1's q1 nine answers by five learners; the roll-up row reads
+  -- six by four
+  select count(*), count(distinct ca.user_id) into n, n2
+    from public.xapi_statements s
+    join public.course_attempts ca on ca.id = s.attempt_id
+    join public.course_versions cv on cv.id = ca.course_version_id
+   where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered')
+     and s.raw->'object'->>'id' = 'urn:0109:q1' and cv.course_id = c1;
+  if n <> 9 or n2 <> 5
+     or (n, n2) = (select total_responses, distinct_learners from public.mv_course_interaction_breakdown
+                    where course_id = c1 and interaction_id = 'urn:0109:q1' and context_kind = 'all') then
+    bad := bad || format('control (a): the earlier body counts %s answers by %s learners on C1 q1 (expected 9 by 5, and not the roll-up''s)', n, n2);
+  end if;
+
+  -- control (b), nothing reads the official attempt or a result: the q1
+  -- answers of C1 on the official attempt of an Individual row of
+  -- v_context_attempt_summary number two (I's pass and B's standing pass);
+  -- the Individual row reads three (B's live granted retake counts)
+  select count(*) into n
+    from public.xapi_statements s
+   where s.raw->'object'->>'id' = 'urn:0109:q1'
+     and s.attempt_id in (select x.official_attempt_id from public.v_context_attempt_summary x
+                           where x.course_id = c1 and x.context_kind = 'individual');
+  if n <> 2
+     or n = (select total_responses from public.mv_course_interaction_breakdown
+              where course_id = c1 and interaction_id = 'urn:0109:q1' and context_kind = 'individual') then
+    bad := bad || format('control (b): %s q1 answers of C1 on official Individual attempts (expected 2, and not the Individual row''s count)', n);
+  end if;
+
+  -- control (c), never summed: on C1's q1 the kinds' learners sum to five,
+  -- the roll-up reads four
+  select sum(distinct_learners) into n from public.mv_course_interaction_breakdown
+   where course_id = c1 and interaction_id = 'urn:0109:q1' and context_kind <> 'all';
+  if n is distinct from 5
+     or n = (select distinct_learners from public.mv_course_interaction_breakdown
+              where course_id = c1 and interaction_id = 'urn:0109:q1' and context_kind = 'all') then
+    bad := bad || format('control (c): the kinds'' learners on C1 q1 sum to %s (expected 5, and not the roll-up''s)', coalesce(n::text, 'null'));
+  end if;
+
+  -- control (d), not merged: x is rank 1 of C1's q2 roll-up with frequency
+  -- four, and in no per-kind row of q2
+  if not exists (select 1 from public.mv_course_interaction_top_wrong
+                  where course_id = c1 and interaction_id = 'urn:0109:q2' and context_kind = 'all'
+                    and rank = 1 and response = 'x' and freq = 4)
+     or exists (select 1 from public.mv_course_interaction_top_wrong
+                 where course_id = c1 and interaction_id = 'urn:0109:q2' and context_kind <> 'all' and response = 'x') then
+    bad := bad || 'control (d): x is not rank 1 of C1 q2''s roll-up with frequency 4 alone'::text;
+  end if;
+
+  -- control (e), the earlier top-wrong body: 0035's ranking, inline and with
+  -- no rule, puts z at rank 2 of C1's q1 (c 3, z 3, b 2); no row of the
+  -- matview holds z
+  select string_agg(format('%s:%s=%s', w.rank, w.response, w.freq), '; ' order by w.rank) into got
+    from (select response, freq,
+                 row_number() over (order by freq desc, response asc) as rank
+            from (select s.raw->'result'->>'response' as response, count(*) as freq
+                    from public.xapi_statements s
+                    join public.course_attempts ca on ca.id = s.attempt_id
+                    join public.course_versions cv on cv.id = ca.course_version_id
+                   where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered')
+                     and s.raw->'object'->>'id' = 'urn:0109:q1' and cv.course_id = c1
+                     and (s.raw->'result'->>'success')::boolean is false
+                     and s.raw->'result'->>'response' is not null
+                     and length(s.raw->'result'->>'response') > 0
+                   group by 1) c) w
+   where w.rank <= 3;
+  if got is distinct from '1:c=3; 2:z=3; 3:b=2'
+     or exists (select 1 from public.mv_course_interaction_top_wrong where response = 'z') then
+    bad := bad || format('control (e): the earlier top-wrong body ranks C1 q1 as %s (expected 1:c=3; 2:z=3; 3:b=2, and no z in the matview)',
+                         coalesce(got, 'none'));
+  end if;
+
+  -- over every row: the kinds are the three products and the roll-up, never
+  -- preview, and no count is null
+  if exists (select 1 from public.mv_course_interaction_breakdown
+              where context_kind is null or context_kind not in ('individual', 'path', 'journey', 'all')
+                 or total_responses is null or distinct_learners is null or correct_count is null
+                 or incorrect_count is null or correct_rate is null)
+     or exists (select 1 from public.mv_course_interaction_top_wrong
+                 where context_kind is null or context_kind not in ('individual', 'path', 'journey', 'all')
+                    or rank is null or freq is null or response is null) then
+    bad := bad || 'a row has another kind than individual, path, journey or all, or a null count'::text;
+  end if;
+
+  -- per (course, question): the roll-up's answers, correct and incorrect are
+  -- the kinds' sums, its learners at most their sum and at least their
+  -- largest; exactly one roll-up row where a kind row exists, none without
+  select count(*) into n
+    from (select course_id, interaction_id,
+                 sum(total_responses)   filter (where context_kind <> 'all') as kinds_total,
+                 sum(correct_count)     filter (where context_kind <> 'all') as kinds_correct,
+                 sum(incorrect_count)   filter (where context_kind <> 'all') as kinds_incorrect,
+                 sum(distinct_learners) filter (where context_kind <> 'all') as kinds_learners,
+                 max(distinct_learners) filter (where context_kind <> 'all') as top_kind_learners,
+                 count(*)               filter (where context_kind <> 'all') as kind_rows,
+                 count(*)               filter (where context_kind = 'all')  as all_rows,
+                 max(total_responses)   filter (where context_kind = 'all')  as all_total,
+                 max(correct_count)     filter (where context_kind = 'all')  as all_correct,
+                 max(incorrect_count)   filter (where context_kind = 'all')  as all_incorrect,
+                 max(distinct_learners) filter (where context_kind = 'all')  as all_learners
+            from public.mv_course_interaction_breakdown
+           group by 1, 2) x
+   where x.all_rows <> 1 or x.kind_rows = 0
+      or x.all_total is distinct from x.kinds_total
+      or x.all_correct is distinct from x.kinds_correct
+      or x.all_incorrect is distinct from x.kinds_incorrect
+      or x.all_learners > x.kinds_learners or x.all_learners < x.top_kind_learners;
+  if n <> 0 then
+    bad := bad || format('%s (course, question) pair(s) where the roll-up row disagrees with the kinds', n);
+  end if;
+
+  -- a recount from the base tables under the rule, by course and kind,
+  -- equals the kinds' answers (31 in all)
+  select count(*) into n
+    from (select cv.course_id, ca.context_kind, count(*) as n
+            from public.xapi_statements s
+            join public.course_attempts ca on ca.id = s.attempt_id
+            join public.course_versions cv on cv.id = ca.course_version_id
+           where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered')
+             and s.raw->'object'->>'id' is not null
+             and not ca.is_revision and ca.context_kind <> 'preview' and ca.status <> 'abandoned'
+           group by 1, 2) rc
+    full join (select course_id, context_kind, sum(total_responses) as n
+                 from public.mv_course_interaction_breakdown
+                where context_kind <> 'all'
+                group by 1, 2) mv using (course_id, context_kind)
+   where rc.n is distinct from mv.n;
+  select sum(total_responses) into n2 from public.mv_course_interaction_breakdown where context_kind <> 'all';
+  if n <> 0 or n2 is distinct from 31 then
+    bad := bad || format('the recount from the base tables under the rule differs from the matview in %s (course, kind) pair(s), and the kinds hold %s answers (expected 0 and 31)',
+                         n, coalesce(n2::text, 'null'));
+  end if;
+
+  -- top wrong: per (course, kind, question) the ranks run 1 to n, n at most
+  -- three, and the breakdown row of the same group counts at least as many
+  -- incorrect answers as the group's frequencies sum to
+  select count(*) into n
+    from (select t.course_id, t.context_kind, t.interaction_id, count(*) as k, min(t.rank) as lo, max(t.rank) as hi,
+                 sum(t.freq) as freq_sum
+            from public.mv_course_interaction_top_wrong t
+           group by 1, 2, 3) g
+    left join public.mv_course_interaction_breakdown b
+      on b.course_id = g.course_id and b.context_kind = g.context_kind and b.interaction_id = g.interaction_id
+   where g.lo <> 1 or g.hi <> g.k or g.k > 3
+      or b.incorrect_count is null or b.incorrect_count < g.freq_sum;
+  if n <> 0 then
+    bad := bad || format('%s top-wrong group(s) whose ranks do not run from 1 or that outnumber the breakdown''s incorrect answers', n);
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (7) %', array_to_string(bad, '; ');
   end if;
 end
 $$;
