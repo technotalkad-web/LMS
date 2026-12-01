@@ -12,13 +12,20 @@
 --       states select for service_role only), so no project holds it; this
 --       file takes it back from the eight.
 --   (2) A check that each of the eight now holds select for service_role
---       and nothing else (the owner's entries left out); it raises
---       'before-0109: ...' otherwise.
+--       and nothing else (the owner's entries left out), and that
+--       public.attention_overdue_count(uuid), last defined in 0087, holds
+--       execute for service_role and nothing else; it raises
+--       'before-0109: ...' otherwise. Nothing is revoked on the function:
+--       0087 states that grant itself, so its own state is the start state.
 --   (3) The oids and the column lists of the eight, kept in the session's
 --       temporary table pre_0109_matviews (as parity_cases is kept), so
 --       assert-0109.sql can tell a matview left alone from one recreated,
---       and a column kept from one changed. It is not in schema public, so
---       no fingerprint sees it.
+--       and a column kept from one changed; and the function's oid,
+--       argument, result, language, volatility, security definer,
+--       set-returning, settings, definition (carriage returns dropped) and
+--       comment, kept in pre_0109_functions, so assert-0109.sql can tell
+--       0087's definition from one replaced in place. Neither table is in
+--       schema public, so no fingerprint sees them.
 -- What the round trip then proves: from the privileges the migrations
 -- themselves state, 0109 and its reverse bring schema public back exactly.
 -- Privileges that a project's defaults, or this harness's stand-in grants,
@@ -60,6 +67,27 @@ begin
 end
 $$;
 
+-- 0087's function holds execute for service_role and nothing else (the
+-- owner's entries left out)
+do $$
+declare
+  acl text;
+begin
+  if to_regprocedure('public.attention_overdue_count(uuid)') is null then
+    raise exception 'before-0109: public.attention_overdue_count(uuid) is missing';
+  end if;
+  select coalesce(string_agg(case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end
+                             || '=' || x.privilege_type, ',' order by 1), '')
+    into acl
+    from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+   where p.oid = to_regprocedure('public.attention_overdue_count(uuid)') and x.grantee <> p.proowner;
+  if acl is distinct from 'service_role=EXECUTE' then
+    raise exception 'before-0109: public.attention_overdue_count(uuid) holds % (expected service_role=EXECUTE)',
+      coalesce(nullif(acl, ''), 'nothing');
+  end if;
+end
+$$;
+
 create temporary table pre_0109_matviews as
 select c.relname::text as name, c.oid as rel_oid,
        (select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum)
@@ -72,3 +100,18 @@ select c.relname::text as name, c.oid as rel_oid,
                      'mv_course_performance', 'mv_path_performance',
                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong',
                      'mv_leaderboard', 'mv_learner_metrics');
+
+create temporary table pre_0109_functions as
+select p.proname::text as name, p.oid as fn_oid,
+       pg_get_function_identity_arguments(p.oid) as args,
+       pg_get_function_result(p.oid) as result,
+       l.lanname::text as lang,
+       p.provolatile::text as volatile,
+       p.prosecdef as secdef,
+       p.proretset as retset,
+       array_to_string(p.proconfig, ',') as config,
+       replace(pg_get_functiondef(p.oid), chr(13), '') as def,
+       obj_description(p.oid, 'pg_proc') as comment
+  from pg_proc p
+  join pg_language l on l.oid = p.prolang
+ where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');

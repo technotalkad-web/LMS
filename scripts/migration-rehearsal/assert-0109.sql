@@ -55,11 +55,19 @@
 --       ever_passed, official_status and pass_required (the control:
 --       v_context_attempt_summary has ever_completed and official_status),
 --       and carries a comment that names step 21. The privilege matrix and
---       PUBLIC's cover the nine matviews. Then real refusals: as anon and as
---       authenticated a select on each path, each question and each
---       leaderboard matview raises 42501; the controls: service_role reads
---       all seven, and so does anon once granted (taken back right after);
---       43 role cases (pinned)
+--       PUBLIC's cover the nine matviews. Then the Attention Center's
+--       overdue count, public.attention_overdue_count(uuid) (ADR 0024 step
+--       21, last defined in 0087), from the catalog: one function of that
+--       name, its argument, result, language, volatility, security definer,
+--       set-returning and pinned search_path, each equal to the row
+--       before-0109.sql kept in pg_temp.pre_0109_functions, the same oid,
+--       and the definition before-0109.sql found, with no comment; execute
+--       for service_role only and nothing for PUBLIC. Then real refusals: as
+--       anon and as authenticated a select on each path, each question and
+--       each leaderboard matview, and a call of the overdue count, raise
+--       42501; the controls: service_role reads all seven and calls the
+--       function (one row), and so does anon once granted (taken back right
+--       after); 47 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -573,6 +581,85 @@ begin
 end
 $$;
 
+-- (0) the Attention Center's overdue count, public.attention_overdue_count(uuid)
+-- (ADR 0024 step 21), last defined in 0087, from the catalog: exactly one
+-- function of that name; its argument, result, language, volatility,
+-- security definer, set-returning and pinned search_path, each read here
+-- and equal to the row before-0109.sql kept (pg_temp.pre_0109_functions),
+-- and the same oid; kept is whether its definition must be the one
+-- before-0109.sql found (0087's, with no comment). Then its execute
+-- privilege: anon and authenticated may not call it, service_role may, and
+-- PUBLIC holds nothing.
+do $$
+declare
+  bad  text[] := '{}';
+  kept constant boolean := true;
+  n    bigint;
+  f    record;
+  p    record;
+  m    record;
+begin
+  if to_regclass('pg_temp.pre_0109_functions') is null then
+    raise exception 'assert-0109: (0) the function was not kept (before-0109.sql comes before this file)';
+  end if;
+  select count(*) into n from pg_proc pr
+   where pr.pronamespace = 'public'::regnamespace and pr.proname = 'attention_overdue_count';
+  if n <> 1 then
+    bad := bad || format('%s function(s) named public.attention_overdue_count, not 1', n);
+  end if;
+  select pr.oid as fn_oid, pg_get_function_identity_arguments(pr.oid) as args,
+         pg_get_function_result(pr.oid) as result, l.lanname::text as lang, pr.provolatile::text as volatile,
+         pr.prosecdef as secdef, pr.proretset as retset, array_to_string(pr.proconfig, ',') as config,
+         replace(pg_get_functiondef(pr.oid), chr(13), '') as def, obj_description(pr.oid, 'pg_proc') as note
+    into f
+    from pg_proc pr
+    join pg_language l on l.oid = pr.prolang
+   where pr.oid = to_regprocedure('public.attention_overdue_count(uuid)');
+  if f.fn_oid is null then
+    raise exception 'assert-0109: (0) public.attention_overdue_count(uuid) is missing';
+  end if;
+  select * into p from pg_temp.pre_0109_functions where name = 'attention_overdue_count';
+  if p.fn_oid is null then
+    raise exception 'assert-0109: (0) before-0109.sql kept no row for attention_overdue_count';
+  end if;
+
+  if concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config)
+     is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public' then
+    bad := bad || format('attention_overdue_count reads %s',
+                         concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config));
+  end if;
+  if (f.fn_oid, f.args, f.result, f.lang, f.volatile, f.secdef, f.retset, f.config)
+     is distinct from (p.fn_oid, p.args, p.result, p.lang, p.volatile, p.secdef, p.retset, p.config) then
+    bad := bad || format('attention_overdue_count: its oid or an attribute differs from the row before-0109.sql kept (%s)',
+                         concat_ws('|', p.fn_oid, p.args, p.result, p.lang, p.volatile, p.secdef::text, p.retset::text, p.config));
+  end if;
+  if kept then
+    if f.def is distinct from p.def then
+      bad := bad || 'attention_overdue_count: its definition is not the one before-0109.sql found'::text;
+    end if;
+    if f.note is not null then
+      bad := bad || format('attention_overdue_count carries a comment (none expected): %s', f.note);
+    end if;
+  end if;
+
+  for m in
+    select r.rol from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+     where has_function_privilege(r.rol, 'public.attention_overdue_count(uuid)', 'execute')
+           is distinct from (r.rol = 'service_role')
+  loop
+    bad := bad || format('attention_overdue_count: execute for %s differs from the expectation', m.rol);
+  end loop;
+  if exists (select 1 from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
+              where pr.oid = to_regprocedure('public.attention_overdue_count(uuid)') and x.grantee = 0) then
+    bad := bad || 'PUBLIC holds a privilege on attention_overdue_count'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
 -- (0) real refusals, as each API role, in a savepoint. One row of the log
 -- exists (written as postgres), so a read that passes reads it.
 insert into public.report_refresh_log (view_name, duration_ms, rows, error)
@@ -597,7 +684,8 @@ from (values
   ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
   ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false'),
-  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false')
+  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false'),
+  ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')')
 ) as s(what, stmt);
 reset role;
 
@@ -614,7 +702,8 @@ from (values
   ('select the question top-wrong matview', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview', 'select 1 from public.mv_leaderboard where false'),
   ('select the learner metrics matview', 'select 1 from public.mv_learner_metrics where false'),
-  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false')
+  ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false'),
+  ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')')
 ) as s(what, stmt);
 reset role;
 
@@ -632,7 +721,8 @@ from (values
   ('select the question top-wrong matview (control)', 'select 1 from public.mv_course_interaction_top_wrong where false'),
   ('select the leaderboard matview (control)', 'select 1 from public.mv_leaderboard where false'),
   ('select the learner metrics matview (control)', 'select 1 from public.mv_learner_metrics where false'),
-  ('select the product leaderboard matview (control)', 'select 1 from public.mv_product_leaderboard where false')
+  ('select the product leaderboard matview (control)', 'select 1 from public.mv_product_leaderboard where false'),
+  ('call the overdue count (control)', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')')
 ) as s(what, stmt);
 reset role;
 
@@ -702,14 +792,24 @@ from (values
 reset role;
 revoke select on public.mv_leaderboard, public.mv_learner_metrics, public.mv_product_leaderboard from anon;
 
+-- the control of the overdue count's 42501: once anon is granted execute
+-- (and it is taken back right after, as postgres), the call answers its one
+-- row
+grant execute on function public.attention_overdue_count(uuid) to anon;
+set local role anon;
+insert into pg_temp.r0109_roles
+values ('anon', 'call the overdue count, granted (control)', pg_temp.as_owner_state('select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')'));
+reset role;
+revoke execute on function public.attention_overdue_count(uuid) from anon;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 43 then
-    bad := bad || format('%s of the 43 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 47 then
+    bad := bad || format('%s of the 47 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -735,6 +835,8 @@ begin
       when 'anon/select the learner metrics matview, granted (control)' then 'no error, 0 row(s)'
       when 'service_role/select the product leaderboard matview (control)' then 'no error, 0 row(s)'
       when 'anon/select the product leaderboard matview, granted (control)' then 'no error, 0 row(s)'
+      when 'service_role/call the overdue count (control)' then 'no error, 1 row(s)'
+      when 'anon/call the overdue count, granted (control)' then 'no error, 1 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then
