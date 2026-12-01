@@ -578,7 +578,7 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   /** Each read P2-5 filters outside the launch page, by its scanner key; each must read `preview`. */
   const FIVE_B: Array<[string, string]> = [
     ["lib/scoring/attempt-kind.ts :: listFor :: preview", "item 5b: the list classifyAttempt scores (phase 3's writer replaces it)"],
-    ["app/api/scorm/[attemptId]/commit/route.ts :: POST :: preview", "item 5b: the commit route's path-completion read (phase 3's writer replaces it)"],
+    ["app/api/scorm/[attemptId]/commit/route.ts :: finishedPathsOf :: preview", "item 5b: the commit route's path-completion read (phase 3's writer replaces it)"],
     ["app/[org]/(learner)/courses/[courseId]/page.tsx :: CourseDetailPage :: preview", "item 4: the course page's own record ('Request another attempt' follows the attempt's context)"],
     ["lib/courses/learner-history.ts :: countLearnerAttempts :: preview", "item 4: the record-protection count, by context_kind"],
     ["app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: POST :: preview", "item 4: the restart's classes, by context_kind"],
