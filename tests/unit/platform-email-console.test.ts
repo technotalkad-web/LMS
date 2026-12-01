@@ -40,6 +40,17 @@
  *     "not known" with its reason, the last successful run "not known", and
  *     whether crons are scheduled here.
  *
+ * The tenant mail waiting list (migration 0118) on /super/email:
+ *   - the "Waiting list" block, from one summary call: for each organisation
+ *     with mail waiting or not sent, its name, the mail waiting (on hold or
+ *     not), when a hold ends, its oldest waiting mail and the mail not sent
+ *     in 24 hours, with what ended unconfirmed beside it; an organisation
+ *     with only sent mail is not listed; no address; its mark is mail_queue's;
+ *   - without 0118 one sentence that names the migration stands in its
+ *     place, and the page renders; a read that fails reads its own sentence,
+ *     with no database message. The summary answers as missing unless a case
+ *     sets it, so every other case runs on a database without 0118.
+ *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/platform-email-console.test.ts   (or npm run test:unit)
@@ -125,9 +136,10 @@ let stateWrites: Array<{ method: string; body: Record<string, unknown>; query: s
  */
 const DB_MESSAGE = "stub database message 0029";
 type Read = "ok" | "missing" | "fail";
-let page: { status: Read; statusRows: Array<Record<string, unknown>>; settings: Array<Record<string, unknown>>; jobs: Read; jobRows: Array<Record<string, unknown>>; beats: Array<Record<string, unknown>> | "fail"; orgs: Array<{ id: string; name: string }>; log: Array<Record<string, unknown>> };
+/** outbox: mail_outbox_summary's rows, or no 0118 (the default, so every other case runs without it), or another failure. */
+let page: { status: Read; statusRows: Array<Record<string, unknown>>; settings: Array<Record<string, unknown>>; jobs: Read; jobRows: Array<Record<string, unknown>>; beats: Array<Record<string, unknown>> | "fail"; orgs: Array<{ id: string; name: string }>; log: Array<Record<string, unknown>>; outbox: "missing" | "fail" | Array<Record<string, unknown>> };
 const freshPage = () => {
-  page = { status: "ok", statusRows: [], settings: [], jobs: "ok", jobRows: [], beats: [], orgs: [], log: [] };
+  page = { status: "ok", statusRows: [], settings: [], jobs: "ok", jobRows: [], beats: [], orgs: [], log: [], outbox: "missing" };
 };
 freshPage();
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -199,6 +211,11 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return json(page.jobRows);
   }
   if (p === "/rest/v1/ops_heartbeats") return page.beats === "fail" ? json({ code: "XX000", message: DB_MESSAGE }, 500) : json(page.beats);
+  if (p === "/rest/v1/rpc/mail_outbox_summary") {
+    if (page.outbox === "missing") return json({ code: "PGRST202", message: "Could not find the function public.mail_outbox_summary(p_batch, p_org) in the schema cache" }, 404);
+    if (page.outbox === "fail") return json({ code: "XX000", message: DB_MESSAGE }, 500);
+    return json(page.outbox);
+  }
   throw new Error(`stub: unexpected ${method} ${p}`);
 };
 const fresh = () => {
@@ -418,6 +435,56 @@ async function main() {
       fresh();
       page.log = [{ sent_at: "2026-11-21T10:05:00.000Z", event_type: "platform_reset_code", status: "suppressed", error_code: "test_domain" }];
       eq("…a row the reserved domains stopped is still shown", between(await render(), "Last send", "Sent in 24 hours").includes("test_domain"), true);
+
+      console.log("\n/super/email, rendered: the waiting list");
+      {
+        const ORG_B = "0a000000-0000-4000-8000-0000000000b2";
+        const ORG_C = "0a000000-0000-4000-8000-0000000000c3";
+        const QUEUE = (html: string) => between(html, "Waiting list", "Reminder jobs");
+        const UNREADABLE_QUEUE = "The waiting list could not be read just now. Reload the page to try again.";
+        const minsAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
+        const summaryRow = (org: string, over: Record<string, unknown> = {}) => ({ organization_id: org, pending: 0, on_hold: 0, sending: 0, oldest_pending_at: null, hold_ends_at: null, sent: 0, failed: 0, unconfirmed: 0, expired: 0, cancelled: 0, ...over });
+
+        fresh(); page.status = "missing"; page.jobs = "missing"; page.orgs = [{ id: ORG_ID, name: "Tenant A" }];
+        const no0118 = await render();
+        eq("without 0118: the page renders, and the block holds the sentence that names the migration, once, and no list",
+          [no0118.startsWith("ERROR PAGE"), no0118.includes("Reminder jobs"), count(no0118, hs.MAIL_QUEUE_NEEDS_0118), QUEUE(no0118).includes(hs.MAIL_QUEUE_NEEDS_0118), QUEUE(no0118).includes("<table"), QUEUE(no0118).includes("Tenant A")],
+          [false, true, 1, true, false, false]);
+        eq("…the sentence names the migration", hs.MAIL_QUEUE_NEEDS_0118.includes("0118"), true);
+        eq("…and the summary was read once, for every organisation", requests.filter((r) => r.path === "/rest/v1/rpc/mail_outbox_summary").map((r) => JSON.parse(r.body)), [{ p_org: null, p_batch: null }]);
+
+        fresh();
+        page.orgs = [{ id: ORG_ID, name: "Tenant A" }, { id: ORG_B, name: "Tenant B" }, { id: ORG_C, name: "Tenant C" }];
+        const holdEnds = new Date(Date.now() + 20 * 60_000).toISOString();
+        const oldest = minsAgo(90);
+        page.outbox = [
+          summaryRow(ORG_ID, { pending: 3, on_hold: 2, sending: 1, oldest_pending_at: oldest, hold_ends_at: holdEnds, sent: 40, failed: 1, expired: 1, cancelled: 1, unconfirmed: 2 }),
+          summaryRow(ORG_B, { failed: 1 }),
+          summaryRow(ORG_C, { sent: 12 }),
+        ];
+        const withRows = await render();
+        const block = QUEUE(withRows);
+        const rowOf = (name: string) => (block.match(new RegExp(`<tr[^>]*><td[^>]*>${name}</td>(.*?)</tr>`)) ?? [])[1]?.split(/<\/td>/).map((c) => c.replace(/<[^>]+>/g, "")).filter((c) => c.length > 0) ?? [];
+        const fmtd = (iso: string) => new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+        eq("with rows: a table, the mark warn (the oldest waiting mail is 90 minutes old), and no sentence that names the migration",
+          [block.includes("<table"), block.includes(">warn</span>"), withRows.includes(hs.MAIL_QUEUE_NEEDS_0118)], [true, true, false]);
+        eq("…an organisation with mail waiting: its name, waiting 6 (held and being sent included), the hold's end, its oldest, not sent 3 with the 2 unconfirmed beside it",
+          rowOf("Tenant A"), ["6", fmtd(holdEnds), fmtd(oldest), "3 (and 2 unconfirmed: they may have been sent)"]);
+        eq("…an organisation with only mail not sent: listed, nothing waiting, not on hold, no oldest", rowOf("Tenant B"), ["0", "not on hold", "none", "1"]);
+        eq("…an organisation with only sent mail is not listed", block.includes("Tenant C"), false);
+        eq("…no address in the block", block.includes("@"), false);
+
+        fresh(); page.orgs = [{ id: ORG_ID, name: "Tenant A" }]; page.outbox = [summaryRow(ORG_ID, { sent: 7 })];
+        const quiet = await render();
+        eq("only sent mail everywhere: the block says nothing waits, the mark ok, no table",
+          [QUEUE(quiet).includes("No organisation has mail waiting, or mail not sent in the last 24 hours."), QUEUE(quiet).includes(">ok</span>"), QUEUE(quiet).includes("<table")], [true, true, false]);
+
+        fresh(); page.orgs = [{ id: ORG_ID, name: "Tenant A" }]; page.outbox = "fail";
+        const unreadable = await render();
+        eq("a summary that cannot be read: its own sentence, no mark, no sentence that names the migration, no database message, no error page",
+          [QUEUE(unreadable).includes(UNREADABLE_QUEUE), QUEUE(unreadable).includes("</span>"), unreadable.includes(hs.MAIL_QUEUE_NEEDS_0118), unreadable.includes(DB_MESSAGE), unreadable.startsWith("ERROR PAGE")],
+          [true, false, false, false, false]);
+      }
 
       console.log("\n/super/email, rendered: the reminder jobs through the fixed sentences");
       const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
