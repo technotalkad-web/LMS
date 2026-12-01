@@ -363,3 +363,13 @@ Each file's header is the full rule; this is the cross-file summary.
   explained. The rehearsal covers staging's baseline as `0118-defaults`,
   `0118-no-defaults` and `0118-repaste`, and production's (no
   `completion_notices`) as `0118-without-0107`.
+
+  The staging sitting comes before the pull request that carries the code
+  is merged, because the Workers staging deploys `main` at once. After it,
+  on staging: lifecycle spec 79's opening check calls the three functions
+  and fails on any error, its waiting-list cases write and read
+  `mail_outbox`, and `email_checks.mail_queue` reads other than `unknown`.
+  Specs 62 and 80 count a mail still on the list as well as one in
+  `notification_log`, and read a missing table as holding none. What to
+  read once it is pasted, and the 30-day delete, are in `ops/RUNBOOK.md`
+  §6.3c.

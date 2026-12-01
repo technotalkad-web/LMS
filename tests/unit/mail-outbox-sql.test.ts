@@ -23,7 +23,10 @@
  *     read, and writes its log rows joined to the rows the update returned;
  *   - the before-check's two marker lines are there, once each, and its rows
  *     are named Q1 to Q13 in order; the rows that can read REFUSES are the
- *     facts the migration's section 0 refuses on.
+ *     facts the migration's section 0 refuses on;
+ *   - ops/RUNBOOK.md gives the 30-day delete of the migration's header word
+ *     for word, and no other delete or truncate of the table, and names the
+ *     reverse and the two fixed log lines it explains.
  *
  * Each check is a function that lists what is wrong; it runs on the files
  * as they are (nothing wrong) and on planted copies made in memory (each
@@ -34,6 +37,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { QUEUE_EVENTS, TENANT_EVENTS } from "../../lib/notifications/routing";
+import { QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT } from "../../lib/notifications/outbox";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -45,6 +49,7 @@ const root = path.resolve(__dirname, "../..");
 const read = (rel: string) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 const MIGRATION = "supabase/migrations/0118_mail_outbox.sql";
 const BEFORE_CHECK = "ops/0118-before-checks.sql";
+const RUNBOOK = "ops/RUNBOOK.md";
 
 /**
  * The events the waiting list admits: the code's QUEUE_EVENTS and
@@ -241,9 +246,31 @@ function beforeCheckFindings(check: string, sql: string): string[] {
   return out;
 }
 
+/**
+ * The runbook's part for the waiting list: the one delete of the migration's
+ * header (the 30-day statement) given word for word, no other delete and no
+ * truncate of the table, and the reverse and the two fixed log lines named.
+ */
+function runbookFindings(runbook: string, sql: string): string[] {
+  const out: string[] = [];
+  const at = /^begin;[ \t]*$/m.exec(sql);
+  const header = at ? sql.slice(0, at.index) : "";
+  const given = [...header.matchAll(/^--\s+(delete from public\.mail_outbox\b[^\n]*;)[ \t]*$/gm)].map((m) => m[1]);
+  if (given.length !== 1) return [`the migration's header gives ${given.length} deletes on mail_outbox`];
+  const deletes = [...runbook.matchAll(/delete\s+from\s+public\.mail_outbox\b[^;]*;/gi)].map((m) => m[0]);
+  if (deletes.length !== 1) out.push(`the runbook gives ${deletes.length} deletes on mail_outbox`);
+  else if (deletes[0] !== given[0]) out.push("the runbook's statement differs from the migration's");
+  if (/truncate\s+(table\s+)?(only\s+)?public\.mail_outbox\b/i.test(runbook)) out.push("the runbook truncates mail_outbox");
+  for (const name of ["ops/0118-reverse.sql", QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT]) {
+    if (!runbook.includes(name)) out.push(`the runbook does not name ${name}`);
+  }
+  return out;
+}
+
 /* ---------------- the files as they are ---------------- */
 const mig = read(MIGRATION);
 const before = read(BEFORE_CHECK);
+const runbook = read(RUNBOOK);
 
 console.log(`${MIGRATION}: the event check`);
 eq("no credential event, and exactly the twelve events of the waiting list", eventFindings(mig), []);
@@ -270,6 +297,10 @@ eq("each is one statement: for update skip locked, the status re-checked, the lo
 console.log(`\n${BEFORE_CHECK}: markers and rows`);
 eq("the markers once each, the rows Q1 to Q13 in order, and its REFUSES rows are section 0's refusals", beforeCheckFindings(before, mig), []);
 eq("…section 0 refuses on Q1 to Q11", sectionZeroRefusals(mig), Array.from({ length: 11 }, (_, i) => `Q${i + 1}`).sort());
+
+console.log(`\n${RUNBOOK}: the waiting list's part`);
+eq("the 30-day delete of the migration's header word for word and no other; the reverse and the two fixed log lines named", runbookFindings(runbook, mig), []);
+eq("…the two fixed log lines are mail_queue_capped and mail_outbox_retry_unwritten", [QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT], ["mail_queue_capped", "mail_outbox_retry_unwritten"]);
 
 /* ---------------- planted copies ---------------- */
 /** A copy of `text` with `from` replaced by `to` once; the test fails if `from` is not there. */
@@ -320,6 +351,21 @@ nonEmpty("a before-check row renamed",
   beforeCheckFindings(plant(before, "select 12, 'Q12'", "select 12, 'Q14'"), mig));
 nonEmpty("a refusing before-check row that section 0 does not refuse on",
   beforeCheckFindings(before, plant(mig, "v_refused := v_refused || 'Q5 public.reminder_state", "v_refused := v_refused || 'X5 public.reminder_state")));
+const RUNBOOK_DELETE = "delete from public.mail_outbox where status in ('sent', 'failed', 'unconfirmed', 'expired', 'cancelled') and finished_at < now() - interval '30 days';";
+nonEmpty("the runbook's delete with 3 days for 30",
+  runbookFindings(plant(runbook, RUNBOOK_DELETE, RUNBOOK_DELETE.replace("'30 days'", "'3 days'")), mig));
+nonEmpty("the runbook's delete without its status list",
+  runbookFindings(plant(runbook, RUNBOOK_DELETE, "delete from public.mail_outbox where finished_at < now() - interval '30 days';"), mig));
+nonEmpty("the runbook's delete left out",
+  runbookFindings(plant(runbook, RUNBOOK_DELETE, ""), mig));
+nonEmpty("a second delete on the table in the runbook",
+  runbookFindings(`${runbook}\n\`\`\`sql\ndelete from public.mail_outbox where status = 'sent';\n\`\`\`\n`, mig));
+nonEmpty("a truncate of the table in the runbook",
+  runbookFindings(`${runbook}\ntruncate table public.mail_outbox;\n`, mig));
+nonEmpty("the runbook without mail_outbox_retry_unwritten",
+  runbookFindings(runbook.split(RETRY_UNWRITTEN_EVENT).join("mail_outbox_retry"), mig));
+nonEmpty("the migration's header delete changed, the runbook not",
+  runbookFindings(runbook, plant(mig, "and finished_at < now() - interval '30 days';", "and finished_at < now() - interval '31 days';")));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
