@@ -57,7 +57,10 @@
  *            par_diff renamed, character for character, and its pinned count
  *            is BOTH_SIDED.individual (the control: a changed body is told
  *            apart).
- *       The loader's refusals for this pair are in (e).
+ *       The loader's refusals for this pair are in (e); a writer case reads
+ *       its own refusal, "an individual case is no writer case", before its
+ *       expect is read (three shapes: writer alone, writer with an
+ *       expect.writer, writer on the TypeScript side only).
  *
  * The launch pair runs in launch-context-facts.test.ts, as the record names
  * it (step 62).
@@ -715,7 +718,8 @@ console.log("\n(e) the loader's refusals (a minimal official file, written to a 
   }
 
   // Pair 5: a minimal individual file, its enrolment, call and expect edited
-  // one rule at a time
+  // one rule at a time; the last three entries are writer cases, each refused
+  // with the loader's own message before the expect check
   type IndividualCase = { name: string; given: Tables; call: Record<string, unknown>; expect: Record<string, unknown> };
   const individualBase = () => ({
     format: 1,
@@ -781,7 +785,15 @@ console.log("\n(e) the loader's refusals (a minimal official file, written to a 
     ["expect without done", (d) => { delete d.cases[0].expect.done; }, /missing done/],
     ["a call that names a context key", (d) => { d.cases[0].call.context_key = "individual"; },
       /call holds exactly user_id, course_id and pass_required/],
-    ["a writer case", (d) => { (d.cases[0] as Record<string, unknown>).writer = true; }, /writer/],
+    ["a writer case", (d) => { (d.cases[0] as Record<string, unknown>).writer = true; }, /an individual case is no writer case/],
+    ["a writer case that carries expect.writer", (d) => {
+      (d.cases[0] as Record<string, unknown>).writer = true;
+      d.cases[0].expect.writer = Object.fromEntries(FIELDS.writer.map((k: string) => [k, null]));
+    }, /an individual case is no writer case/],
+    ["a writer case on the TypeScript side only", (d) => {
+      (d.cases[0] as Record<string, unknown>).writer = true;
+      (d.cases[0] as Record<string, unknown>).sides = ["ts"];
+    }, /an individual case is no writer case/],
   ];
   for (const [what, edit, re] of individualRefusals) {
     const err = tryIndividual(`individual-${what.replace(/\W+/g, "-")}`, edit);

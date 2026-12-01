@@ -16,11 +16,12 @@
 // side is assert-0109.sql (5), because the view it reads,
 // v_individual_enrollment_status, arrives with 0109, so assert-0107-parity.sql
 // never loads it; its TypeScript side is context-parity.test.ts (h). An
-// individual case is no writer case; its call holds exactly user_id,
-// course_id and pass_required, and pass_required is the course's; it gives
-// exactly one course_assignments row, a released user row for the call's
-// learner and course that names its id, organization_id and due_at, with a
-// due date at or before 2001-01-01 (so overdue shows done on the SQL side)
+// individual case is no writer case (refused before its expect is read); its
+// call holds exactly user_id, course_id and pass_required, and pass_required
+// is the course's; it gives exactly one course_assignments row, a released
+// user row for the call's learner and course that names its id,
+// organization_id and due_at, with a due date at or before 2001-01-01 (so
+// overdue shows done on the SQL side)
 // that expect.due_at repeats; every attempt row that is completed or passed
 // names its completed_at; expect.status is one of the four words and
 // expect.done, expect.passed and expect.overdue are booleans; the world
@@ -335,7 +336,6 @@ function individualProblems(doc, c, file) {
   if (Object.keys(call).sort().join(",") !== "course_id,pass_required,user_id") {
     fail(`${name}: call holds exactly user_id, course_id and pass_required`);
   }
-  if (c.writer) fail(`${name}: an individual case is no writer case`);
   const course = [...(doc.world.courses ?? []), ...(c.given.courses ?? [])].find((x) => x.id === call.course_id);
   if (!course || typeof course.pass_required !== "boolean" || course.pass_required !== call.pass_required) {
     fail(`${name}: call.pass_required and the course's pass_required differ`);
@@ -435,6 +435,9 @@ export function loadCases(file) {
       call: resolve(c0.call, raw.ids, abs, `${name}.call`),
       expect: resolve(c0.expect, raw.ids, abs, `${name}.expect`),
     };
+    // Pair 5 has no writer case. Refused here, before the expect check, which
+    // would otherwise refuse the case first for its missing expect.writer.
+    if (raw.pair === "individual" && c.writer) throw new ParityFixtureError(abs, `${name}: an individual case is no writer case`);
     if (c.writer && !c.sides.includes("sql")) throw new ParityFixtureError(abs, `${name}: a writer case runs on the SQL side`);
     if (c.sides.length === 1) {
       const allowed = ONE_SIDED[raw.pair]?.[name];
