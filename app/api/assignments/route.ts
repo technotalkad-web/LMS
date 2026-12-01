@@ -403,7 +403,7 @@ export async function POST(request: Request) {
             direct_link: directLink,
             due_date: dueLine,
           },
-        }));
+        }), { deliver: "first_group" });
         return mailCounts(results, recipients.size - people.length);
       } catch (e) {
         console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "assignments", org_id: org.id, error: e instanceof Error ? e.name : "unknown" }));

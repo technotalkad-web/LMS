@@ -30,6 +30,7 @@ import {
 import { CATEGORY_LABEL, OUTCOME_LABEL, type TicketCategory, type TicketOutcome } from "@/lib/tickets/types";
 import { GRANT_EXPIRY_CHOICES } from "@/lib/attempts/constants";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
+import { MailProgress } from "../_components/mail-progress";
 
 export type TicketView = {
   id: string;
@@ -64,6 +65,9 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
   // What the last action's emails did (ADR 0029 rule T4). Shown at the top of
   // the page: a ticket closed by the action may leave the current view.
   const [mailNotice, setMailNotice] = useState<string | null>(null);
+  // An assignment's mail to the people on the ticket may wait on the
+  // waiting list: the page sends the rest of that batch.
+  const [mailBatch, setMailBatch] = useState<string | null>(null);
 
   const filtered =
     filter === "all" ? tickets
@@ -89,6 +93,7 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
       const requester = mailOutcomeWords(j.requester_email);
       const lines = [people && `Email to the people on the ticket: ${people}`, requester && `Email to the requester: ${requester}`].filter(Boolean);
       setMailNotice(lines.length > 0 ? lines.join(" ") : null);
+      if (j.email && !j.email.recipients_unreadable && j.email.batch_id) setMailBatch(j.email.batch_id);
       if (ticketId && j.closed === false) setOpenLine(ticketId, j.summary ?? "The action could not finish for everybody: the ticket stays open. Press the same action again.");
       router.refresh();
       return null;
@@ -138,6 +143,11 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
       {mailNotice && (
         <div role="status" className="mb-3 border border-line bg-paper text-ink rounded-xl px-3 py-2 text-sm">
           {mailNotice}
+        </div>
+      )}
+      {mailBatch && (
+        <div className="mb-3">
+          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the people on the ticket" />
         </div>
       )}
 

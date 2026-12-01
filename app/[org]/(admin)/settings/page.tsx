@@ -10,6 +10,8 @@ import { maskedConfig } from "@/lib/lrs/config";
 import { normalizeBackground, type DashboardBackground } from "@/lib/theme/dashboard-background";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { readTenantMailStatus, readingOf, readingSince, tenantDailyLimit } from "@/lib/notifications/smtp-state";
+import { readOutboxSummary } from "@/lib/notifications/outbox";
+import type { WaitingListView } from "./settings-client";
 
 export const dynamic = "force-dynamic";
 
@@ -177,10 +179,24 @@ export default async function SettingsPage({
   // The SMTP tab's reading (ADR 0029 section C): the state row and the
   // 24-hour count in one call (tenant_mail_status). Without migration 0114,
   // or when the call fails, the tab says the state is not known.
-  const status = await readTenantMailStatus(
-    createServiceClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, { auth: { persistSession: false } }),
-    org.id
-  );
+  const mailDb = createServiceClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, { auth: { persistSession: false } });
+  const status = await readTenantMailStatus(mailDb, org.id);
+  // The waiting list's numbers for the SMTP tab: one call of its summary.
+  // Without the list on this database the tab shows none of them.
+  const summary = await readOutboxSummary(mailDb, org.id);
+  const own = Array.isArray(summary) ? summary.find((r) => r.organization_id === org.id) ?? null : null;
+  const waitingList: WaitingListView =
+    summary === "missing"
+      ? { kind: "missing" }
+      : summary === "unreadable"
+        ? { kind: "unreadable" }
+        : {
+            kind: "ok",
+            waiting: own ? own.pending + own.on_hold + own.sending : 0,
+            onHoldUntil: own && own.on_hold > 0 ? own.hold_ends_at : null,
+            notSent24h: own ? own.failed + own.expired + own.cancelled : 0,
+            notConfirmed24h: own ? own.unconfirmed : 0,
+          };
   const settingsComplete = !!(settings.smtp_host && smtpRow?.smtp_port && settings.from_email);
   const mailState =
     status.kind === "ok"
@@ -216,6 +232,7 @@ export default async function SettingsPage({
         orgSlug={orgSlug}
         settings={settings}
         mailState={mailState}
+        waitingList={waitingList}
         templates={templates}
         orgName={org.name}
         workspace={workspace}

@@ -37,7 +37,8 @@
  * mail of a ticket included. The requester's room is held back with the
  * ticket's close (ADR 0029, note of 2026-11-24), so at every size a ticket
  * can name the requester is emailed: a large ticket emails 4 learners on a
- * grant and 11 on an assignment, and up to those sizes every learner. With
+ * grant and 10 on an assignment (11 before the waiting list's insert; 4
+ * with the list, the rest waiting), and up to those sizes every learner. With
  * no room left after all (by the count or by the clock), the requester's
  * mail is left, never read or attempted, and the answer says so (`left`);
  * two cases call actOnTicket with such a budget.
@@ -80,6 +81,21 @@
  * A learner's request for another attempt (POST /api/attempt-requests) and
  * a manager's new ticket (POST /api/tickets) mail up to 25 administrators;
  * each counts from its first call too, and stays within the 40.
+ *
+ * The waiting list (lib/notifications/outbox.ts). The assignment mails and
+ * the mail to administrators go onto the organisation's waiting list: an
+ * assignment's request then sends one claim of up to four (one, then
+ * three), and the mail to administrators is only queued. The world has no
+ * list by default (a database without migration 0118): there the request's
+ * first insert finds no list and the mail goes exactly as before. That
+ * insert is one call, so each such request makes one call more than before,
+ * pinned as "before, plus the one insert", and a request at the edge of its
+ * room mails one fewer (a ticket's assignment, the administrators of a
+ * manager's ticket). Each case that pins what an assignment or the
+ * administrators' mail sent runs again with the list present: every mail in
+ * one insert, at most four sent, the rest waiting, the answer counting them
+ * as waiting, and the request within 40. The bulk grant's mail does not use
+ * the list.
  *
  * No database, no network.
  *
@@ -205,6 +221,14 @@ const beforeFirstSend = () => {
   return i < 0 ? null : i;
 };
 const insertsInto = (table: string) => calls.filter((c) => c.table === table && c.method === "POST");
+/** The inserts into the waiting list: without it, the one that finds no list. */
+const listInserts = () => insertsInto("mail_outbox").length;
+/** The calls before the first send, less the waiting list's inserts. */
+const beforeFirstSendLessList = () => (beforeFirstSend() ?? -1) - calls.slice(0, beforeFirstSend() ?? 0).filter((c) => c.table === "mail_outbox").length;
+/** The sends made so far. */
+const sendCount = () => calls.filter((c) => c.path === "/functions/v1/send-smtp").length;
+/** The rows the waiting list holds now. */
+const waitingRows = () => world.outboxRows.filter((r) => r.status === "pending").length;
 const rowsOf = (cs: Call[]) => cs.flatMap((c) => (Array.isArray(c.body) ? (c.body as Row[]) : [c.body as Row]));
 /** A route's own calls: those before its mail part, whose first call is the service role's. */
 const ownCalls = () => {
@@ -342,6 +366,8 @@ async function main() {
       return { status: res.status, body: (await res.json()) as Row };
     };
     const named = (rows: Row[]) => [...new Set(rows.filter((r) => r.assignee_type === "user").map((r) => String(r.user_id)))].sort();
+    /** An answer's mail counts with the waiting list: emailed, not emailed, not confirmed, waiting, and whether a batch is named. */
+    const queuedCounts = (o: unknown) => { const x = (o ?? {}) as Row; return [x.emailed, x.not_emailed, x.not_confirmed, x.queued ?? null, typeof x.batch_id]; };
 
     console.log(`\nPOST /api/assignments: ${N} named learners`);
     {
@@ -356,9 +382,22 @@ async function main() {
       // title, the members that count, the addresses, the run's opening, the
       // template). Measured before: 7 + one insert per learner + 8 = 112 with
       // the middleware's call.
-      eq("the calls before the first send: 16, whatever the number of learners", beforeFirstSend(), 16);
+      eq("the calls before the first send: 16, whatever the number of learners, and the one insert that finds no waiting list", [beforeFirstSendLessList(), listInserts()], [16, 1]);
       const own = ownCalls();
       eq(`…the route's own calls before its mail part: 8, within ADMIN_REQUEST_OWN_CALLS (${ADMIN_REQUEST_OWN_CALLS})`, [own, own !== null && own <= ADMIN_REQUEST_OWN_CALLS], [8, true]);
+    }
+    {
+      // The same request with the waiting list present: the 16 before the
+      // first send become 19 (the insert, the claim, the claim's members
+      // read), every learner is queued in one insert, one claim of four is
+      // sent, and the answer counts the rest as waiting.
+      seed();
+      world.outbox = "present";
+      const r = await post(courseRoute, "http://lms.test/api/assignments", { courseId: COURSE, userIds: LEARNERS });
+      eq(`…with the waiting list: 200, ${N} assigned, all ${N} queued in one insert, four sent, ${N - 4} waiting, and the answer says so`,
+        [r.status, r.body.assigned, listInserts(), rowsOf(insertsInto("mail_outbox")).length, sendCount(), waitingRows(), queuedCounts(r.body.email)],
+        [200, N, 1, N, 4, N - 4, [4, 0, 0, N - 4, "string"]]);
+      eq("…19 calls before the first send, and the whole request within 40", [beforeFirstSend(), calls.length + MIDDLEWARE_CALLS <= 40], [19, true]);
     }
     {
       // The insert saved and its answer lost (the fetch failed after it was
@@ -400,7 +439,7 @@ async function main() {
       // members, the addresses, the run's opening, the template). Before: one
       // read per pair, one update per deactivated pair and one insert per
       // group row, 67 and 57.
-      eq("the calls before the first send: 21, whatever the number of pairs", beforeFirstSend(), 21);
+      eq("the calls before the first send: 21, whatever the number of pairs, and the one insert that finds no waiting list", [beforeFirstSendLessList(), listInserts()], [21, 1]);
       eq(`…the route's own calls before its mail part: 11, one more than ADMIN_REQUEST_OWN_CALLS (${ADMIN_REQUEST_OWN_CALLS}) assumes`, ownCalls(), 11);
     }
     {
@@ -449,9 +488,19 @@ async function main() {
       eq(`200, ${N} assigned, mail sent`, [r.status, r.body.assigned, ((r.body.email as Row | null)?.emailed as number) > 0], [200, N, true]);
       eq(`every row written: ${N} user rows, one for each learner named`, named(world.tables.learning_path_assignments), [...LEARNERS].sort());
       eq("…in one insert of every row", [insertsInto("learning_path_assignments").length, rowsOf(insertsInto("learning_path_assignments")).length], [1, N]);
-      eq("the calls before the first send: 16, as the course's (the path for the course)", beforeFirstSend(), 16);
+      eq("the calls before the first send: 16, as the course's (the path for the course), and the one insert that finds no waiting list", [beforeFirstSendLessList(), listInserts()], [16, 1]);
       const own = ownCalls();
       eq(`…the route's own calls before its mail part: 8, within ADMIN_REQUEST_OWN_CALLS (${ADMIN_REQUEST_OWN_CALLS})`, [own, own !== null && own <= ADMIN_REQUEST_OWN_CALLS], [8, true]);
+    }
+    {
+      // With the waiting list present, as the course's.
+      seed();
+      world.outbox = "present";
+      const r = await post(pathRoute, "http://lms.test/api/learning-path-assignments", { pathId: PATH, userIds: LEARNERS });
+      eq(`…with the waiting list: 200, ${N} assigned, all ${N} queued in one insert, four sent, ${N - 4} waiting, and the answer says so`,
+        [r.status, r.body.assigned, listInserts(), rowsOf(insertsInto("mail_outbox")).length, sendCount(), waitingRows(), queuedCounts(r.body.email)],
+        [200, N, 1, N, 4, N - 4, [4, 0, 0, N - 4, "string"]]);
+      eq("…19 calls before the first send, and the whole request within 40", [beforeFirstSend(), calls.length + MIDDLEWARE_CALLS <= 40], [19, true]);
     }
 
     console.log(`\nassignCourseDirect (a manager's ticket, "assign"): ${N} learners`);
@@ -466,7 +515,21 @@ async function main() {
       eq(`every row written: ${N} user rows`, named(world.tables.course_assignments), [...LEARNERS].sort());
       eq("…in one insert of every row", [insertsInto("course_assignments").length, rowsOf(insertsInto("course_assignments")).length], [1, N]);
       // The course, the rows already there, the one insert, the addresses, the run's opening and the template.
-      eq("the calls before the first send: 8, whatever the number of learners (one insert per learner before)", beforeFirstSend(), 8);
+      eq("the calls before the first send: 8, whatever the number of learners (one insert per learner before), and the one insert that finds no waiting list", [beforeFirstSendLessList(), listInserts()], [8, 1]);
+    }
+    {
+      // With the waiting list present: the 8 become 11 (the insert, the claim, its members read).
+      seed();
+      world.outbox = "present";
+      const out = await direct.assignCourseDirect(svc, {
+        orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "http://lms.test", assignedBy: ADMIN,
+        courseId: COURSE, userIds: LEARNERS, dueAt: null,
+      });
+      if ("error" in out) throw new Error(out.error);
+      eq(`…with the waiting list: every learner assigned, all ${N} queued in one insert, four sent, ${N - 4} waiting, and the outcome says so`,
+        [out.results.filter((x) => x.status === "assigned").length, listInserts(), rowsOf(insertsInto("mail_outbox")).length, sendCount(), waitingRows(), queuedCounts(out.email)],
+        [N, 1, N, 4, N - 4, [4, 0, 0, N - 4, "string"]]);
+      eq("…11 calls before the first send", beforeFirstSend(), 11);
     }
 
     console.log(`\ngrantExtraAttempts (a manager's ticket, "grant a retry"): ${N} learners`);
@@ -522,7 +585,8 @@ async function main() {
       return { status: r.status, email: counts(r.body.email), requester: counts(r.body.requester_email), learners: learnerSends(), requesterSent: requesterSends(), total: calls.length + MIDDLEWARE_CALLS };
     };
     /** Up to these many people a ticket's action emails every learner and the requester (ADR 0029, note of 2026-11-24, part 1). */
-    const EVERYBODY_UP_TO = { grant_retry: 4, assign: 11 } as const;
+    // An assignment's is 10 on a database without the waiting list: 11 before its one insert.
+    const EVERYBODY_UP_TO = { grant_retry: 4, assign: 10 } as const;
 
     // The learners' mail is sized on the calls really made before its run.
     // Over the stub, 20 calls before a grant's first send: the session, the
@@ -539,8 +603,11 @@ async function main() {
     // them (ADR 0029, note of 2026-11-24). So 4 and 11 learners are mailed,
     // and the requester is mailed last, in the same run. Before that hold
     // (cf34281) 6 and 15 learners were mailed and the requester was left
-    // from 5 people on a grant and from 12 on an assignment.
-    for (const [action, firstSend, mailed, total] of [["grant_retry", 20, 4, 37], ["assign", 13, 11, 37]] as const) {
+    // from 5 people on a grant and from 12 on an assignment. An assignment's
+    // mail now first tries the waiting list: on a database without it that
+    // is one insert more before the first send, so 10 learners are mailed
+    // (11 before it); the grant's mail does not use the list.
+    for (const [action, firstSend, listInsert, mailed, total] of [["grant_retry", 20, 0, 4, 37], ["assign", 13, 1, 10, 37]] as const) {
       console.log(`\nPOST /api/tickets/[id]/act, "${action}": a ticket naming ${N} learners`);
       seed({ attempts: action === "grant_retry", ticket: ticketRow(action === "grant_retry" ? "grant_retry" : "assign_content", LEARNERS) });
       const r = await actOn(action === "grant_retry" ? { action, expires_in_days: 30 } : { action });
@@ -552,7 +619,7 @@ async function main() {
         [200, N, true, [["closed", action === "grant_retry" ? "granted" : "assigned"]], 1]);
       eq(`the whole request, with the middleware's call: ${total} calls, within 40`, [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [total, true]);
       eq("…one run: the organisation's mail state read once", runsOpened(), 1);
-      eq(`…${firstSend} calls before the first send, as counted`, beforeFirstSend(), firstSend);
+      eq(`…${firstSend} calls before the first send, as counted${listInsert ? ", and the one insert that finds no waiting list" : ""}`, [beforeFirstSendLessList(), listInserts()], [firstSend, listInsert]);
       eq(`the learners: ${mailed} emailed, ${N - mailed} reported as not emailed`, [learnerSends(), ...counts(r.body.email)], [mailed, mailed, N - mailed, 0, null]);
       eq("the requester emailed, in the same run", [requesterSends(), ...counts(r.body.requester_email)], [1, 1, 0, 0, null]);
       eq("…the request's last calls are the requester's send and its log row", tail(2), ["send to manager@tenant.stub", "POST notification_log"]);
@@ -567,6 +634,37 @@ async function main() {
       const b = await actFor(action, LEARNERS.slice(0, all + 1));
       eq(`${all + 1} people: the requester emailed, exactly one learner left (not emailed), within 40`,
         [b.status, b.learners, b.email, b.requesterSent, b.requester, b.total <= 40], [200, all, [all, 1, 0, null], 1, [1, 0, 0, null], true]);
+    }
+
+    {
+      // A ticket's assignment with the waiting list present: every learner
+      // queued in one insert, one claim of four sent in the request, the
+      // rest waiting; the requester is still emailed, and the request stays
+      // within 40.
+      console.log(`\nPOST /api/tickets/[id]/act, "assign": a ticket naming ${N} learners, with the waiting list`);
+      seed({ ticket: ticketRow("assign_content", LEARNERS) });
+      world.outbox = "present";
+      const r = await actOn({ action: "assign" });
+      eq(`200, all ${N} assigned and the ticket closed; all queued in one insert, four learners emailed, ${N - 4} waiting, and the answer says so`,
+        [r.status, r.body.closed, closed(), listInserts(), rowsOf(insertsInto("mail_outbox")).length, learnerSends(), waitingRows(), queuedCounts(r.body.email)],
+        [200, true, [["closed", "assigned"]], 1, N, 4, N - 4, [4, 0, 0, N - 4, "string"]]);
+      eq("…the requester emailed in the same run, last; the whole request within 40",
+        [requesterSends(), counts(r.body.requester_email), runsOpened(), tail(2), calls.length + MIDDLEWARE_CALLS <= 40],
+        [1, [1, 0, 0, null], 1, ["send to manager@tenant.stub", "POST notification_log"], true]);
+    }
+    {
+      console.log(`\nPOST /api/tickets/[id]/act, "assign", with the waiting list: every size from 1 to ${MAX_TICKET_PEOPLE} people`);
+      const wrong: string[] = [];
+      for (let n = 1; n <= MAX_TICKET_PEOPLE; n++) {
+        seed({ ticket: ticketRow("assign_content", LEARNERS.slice(0, n)) });
+        world.outbox = "present";
+        const r = await actOn({ action: "assign" });
+        const sent = Math.min(n, 4);
+        const want = JSON.stringify([200, sent, sent === n ? [n, 0, 0, null, "undefined"] : [sent, 0, 0, n - sent, "string"], 1, [1, 0, 0, null], true]);
+        const got = JSON.stringify([r.status, learnerSends(), queuedCounts(r.body.email), requesterSends(), counts(r.body.requester_email), calls.length + MIDDLEWARE_CALLS <= 40]);
+        if (got !== want) wrong.push(`${n}: ${got}`);
+      }
+      eq("at every size: up to four learners emailed in the request and the rest waiting (no waiting count when none waits), the requester emailed, within 40", wrong, []);
     }
 
     // Every size a ticket can name (MAX_TICKET_PEOPLE), on both actions.
@@ -625,7 +723,8 @@ async function main() {
       }
     }
 
-    for (const [action, total] of [["grant_retry", 31], ["assign", 24]] as const) {
+    // An assignment's: 25, one more than before the waiting list's insert.
+    for (const [action, total] of [["grant_retry", 31], ["assign", 25]] as const) {
       console.log(`\nPOST /api/tickets/[id]/act, "${action}": a ticket naming one learner`);
       seed({ attempts: action === "grant_retry", ticket: ticketRow(action === "grant_retry" ? "grant_retry" : "assign_content", [LEARNERS[0]]) });
       const r = await actOn(action === "grant_retry" ? { action, expires_in_days: 30 } : { action });
@@ -1016,8 +1115,22 @@ async function main() {
       // attempts, the grants, the policy, the insert, attempts_used, the
       // name, the administrators that count 2, their addresses, the run's
       // opening 3: 17 before the first send.
-      eq("the whole request, with the middleware's call: 36 calls, within 40 (44 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [36, true]);
-      eq("…17 calls before the first send; 13 of the 25 administrators emailed, the rest left (19 before)", [beforeFirstSend(), adminSends()], [17, 13]);
+      // One more call than before the waiting list (36): its insert, which finds no list here.
+      eq("the whole request, with the middleware's call: 37 calls, within 40 (44 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [37, true]);
+      eq("…17 calls before the first send and the one insert that finds no waiting list; 13 of the 25 administrators emailed, the rest left (19 before)",
+        [beforeFirstSendLessList(), listInserts(), adminSends()], [17, 1, 13]);
+    }
+    {
+      // With the waiting list present the administrators' mail is only
+      // queued: no claim and no send in the learner's request.
+      const requestRoute = await import("../../app/api/attempt-requests/route");
+      seedAdmins();
+      world.outbox = "present";
+      const res = await requestRoute.POST(new Request("http://lms.test/api/attempt-requests", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ orgSlug: "tenant-a", courseId: COURSE, reason: "One more, please" }) }));
+      const body = (await res.json()) as Row;
+      eq("…with the waiting list: 200, the request saved; all 25 administrators queued in one insert, none emailed in the request, no claim; within 40",
+        [res.status, body.ok, listInserts(), rowsOf(insertsInto("mail_outbox")).length, waitingRows(), adminSends(), calls.filter((c) => c.table === "rpc/mail_outbox_claim").length, calls.length + MIDDLEWARE_CALLS <= 40],
+        [200, true, 1, 25, 25, 0, 0, true]);
     }
     const raiseTicket = async () => {
       const ticketsRoute = await import("../../app/api/tickets/route");
@@ -1027,9 +1140,12 @@ async function main() {
       }));
       return { status: res.status, body: (await res.json()) as Row };
     };
+    // The waiting list's insert, which finds no list here, is one call before
+    // the first send: one administrator fewer is emailed than before it (17
+    // and 16).
     for (const [label, others, total, first, mailed, before] of [
-      ["", 0, 37, 13, 17, "40 calls, 19 emailed"],
-      [", in an organisation of over 1,000 members (the hierarchy read in two pages)", 1_000, 37, 14, 16, "41 calls, 19 emailed"],
+      ["", 0, 37, 13, 16, "40 calls, 19 emailed"],
+      [", in an organisation of over 1,000 members (the hierarchy read in two pages)", 1_000, 37, 14, 15, "41 calls, 19 emailed"],
     ] as const) {
       console.log(`\nPOST /api/tickets: a manager raises a ticket naming ${MAX_TICKET_PEOPLE} people; 25 administrators${label}`);
       seedAdmins(others);
@@ -1040,7 +1156,14 @@ async function main() {
       // course, the names, the insert, the manager's own name, the
       // administrators, their addresses, the run's opening 3.
       eq(`the whole request, with the middleware's call: ${total} calls, within 40 (before: ${before})`, [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [total, true]);
-      eq(`…${first} calls before the first send; ${mailed} of the 25 administrators emailed, the rest left`, [beforeFirstSend(), adminSends()], [first, mailed]);
+      eq(`…${first} calls before the first send and the one insert that finds no waiting list; ${mailed} of the 25 administrators emailed, the rest left`,
+        [beforeFirstSendLessList(), listInserts(), adminSends()], [first, 1, mailed]);
+      seedAdmins(others);
+      world.outbox = "present";
+      const q = await raiseTicket();
+      eq("…with the waiting list: 200, the ticket saved; all 25 administrators queued in one insert, none emailed in the request, no claim; within 40",
+        [q.status, world.tables.help_tickets.length, listInserts(), rowsOf(insertsInto("mail_outbox")).length, waitingRows(), adminSends(), calls.filter((c) => c.table === "rpc/mail_outbox_claim").length, calls.length + MIDDLEWARE_CALLS <= 40],
+        [200, 1, 1, 25, 25, 0, 0, true]);
     }
   } finally {
     console.warn = realWarn;

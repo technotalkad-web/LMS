@@ -10,6 +10,7 @@ import { Settings as SettingsIcon, Mail, Palette, FileText } from "lucide-react"
 import { TabStrip, type Tab } from "@/components/admin";
 import { LearnerThemeSection } from "./learner-theme-section";
 import { DashboardBackgroundsSection } from "./dashboard-backgrounds-section";
+import { drainNowWords, type DrainNow } from "../_components/mail-progress";
 import type { DashboardBackground } from "@/lib/theme/dashboard-background";
 
 type Settings = {
@@ -86,6 +87,18 @@ export type MailState =
       routineStop: number;
     }
   | { known: false; reading: "not_configured" | "configured" | "healthy" | "failing" };
+
+/**
+ * The organisation's waiting list for the SMTP tab, from one read of its
+ * summary (lib/notifications/outbox.ts, readOutboxSummary): mail waiting to
+ * be sent (on hold or not), when a hold ends, and what ended without a send
+ * in the last 24 hours. "missing": no waiting list on this database, and the
+ * tab shows none of it.
+ */
+export type WaitingListView =
+  | { kind: "missing" }
+  | { kind: "unreadable" }
+  | { kind: "ok"; waiting: number; onHoldUntil: string | null; notSent24h: number; notConfirmed24h: number };
 
 /** What a Settings test answered (lib/notifications/send.ts, SettingsTestOutcome). */
 type TestOutcome = {
@@ -166,6 +179,7 @@ export function SettingsClient({
   orgSlug,
   settings,
   mailState,
+  waitingList = { kind: "missing" },
   templates,
   orgName,
   workspace,
@@ -177,6 +191,8 @@ export function SettingsClient({
   orgSlug: string;
   settings: Settings;
   mailState: MailState;
+  /** The waiting list's numbers for the SMTP tab; "missing" without the list. */
+  waitingList?: WaitingListView;
   templates: Tpl[];
   orgName: string;
   workspace: WorkspaceBranding;
@@ -223,7 +239,12 @@ export function SettingsClient({
         </div>
       )}
       {tab === "smtp" && (
-        <SmtpForm orgSlug={orgSlug} initial={settings} mailState={mailState} onSaved={() => router.refresh()} />
+        <div className="space-y-6">
+          <SmtpForm orgSlug={orgSlug} initial={settings} mailState={mailState} onSaved={() => router.refresh()} />
+          {waitingList.kind !== "missing" && (
+            <WaitingListBlock orgSlug={orgSlug} view={waitingList} onSent={() => router.refresh()} />
+          )}
+        </div>
       )}
       {tab === "branding" && (
         <BrandingPauseForm
@@ -242,6 +263,80 @@ export function SettingsClient({
         />
       )}
     </div>
+  );
+}
+
+/* ---------- SMTP: the waiting list ---------- */
+
+/**
+ * Mail waiting to be sent through this server: the numbers of one read of
+ * the waiting list, and a button that sends some of it now (the
+ * administrator's drain, with no batch: the organisation's oldest waiting
+ * mail first). The scheduled call sends it anyway; the button only does not
+ * wait for it.
+ */
+function WaitingListBlock({ orgSlug, view, onSent }: { orgSlug: string; view: Exclude<WaitingListView, { kind: "missing" }>; onSent: () => void }) {
+  const [sending, setSending] = useState(false);
+  const [said, setSaid] = useState<string | null>(null);
+
+  async function sendNow() {
+    setSending(true);
+    setSaid(null);
+    try {
+      const res = await fetch("/api/notifications/outbox/drain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ orgSlug }),
+      });
+      const j = (await res.json().catch(() => ({}))) as DrainNow & { error?: string };
+      setSaid(res.ok ? drainNowWords(j) : (j.error ?? "The waiting email could not be sent now; try again."));
+      if (res.ok) onSent();
+    } catch {
+      setSaid("The waiting email could not be sent now; try again.");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <section data-testid="smtp-waiting-list" className="border border-line rounded-lg bg-paper p-6 space-y-3">
+      <h2 className="serif text-2xl">Waiting email</h2>
+      <p className="text-xs text-muted -mt-1">
+        Email to many people waits here and is sent a few at a time through the server above.
+      </p>
+      {view.kind === "unreadable" ? (
+        <p className="text-sm text-amber-900">The waiting email could not be read; try again later.</p>
+      ) : (
+        <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+          <div>
+            <dt className="text-[11px] uppercase tracking-wider font-semibold text-muted">Waiting to be sent</dt>
+            <dd className="text-ink">{view.waiting}</dd>
+          </div>
+          <div>
+            <dt className="text-[11px] uppercase tracking-wider font-semibold text-muted">On hold until</dt>
+            <dd className="text-ink">{view.onHoldUntil ? new Date(view.onHoldUntil).toLocaleString() : "Not on hold"}</dd>
+          </div>
+          <div>
+            <dt className="text-[11px] uppercase tracking-wider font-semibold text-muted">Not sent in the last 24 hours</dt>
+            <dd className="text-ink">
+              {view.notSent24h}
+              {view.notConfirmed24h > 0 && <span className="text-muted"> (and {view.notConfirmed24h} not confirmed: they may still arrive)</span>}
+            </dd>
+          </div>
+        </dl>
+      )}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={sendNow}
+          disabled={sending}
+          className="px-4 py-2 border border-line rounded-lg text-sm hover:border-ink disabled:opacity-50"
+        >
+          {sending ? "Sending…" : "Send waiting email now"}
+        </button>
+        {said && <p role="status" className="text-sm text-ink">{said}</p>}
+      </div>
+    </section>
   );
 }
 

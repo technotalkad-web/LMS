@@ -21,6 +21,8 @@ import type {
 } from "./page";
 import { ThumbnailPicker } from "../_components/thumbnail-picker";
 import { QrCodeModal } from "../_components/qr-code-modal";
+import { MailProgress } from "../_components/mail-progress";
+import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
 import { IdChip } from "@/components/ui/id-chip";
 import { VisibilityRadio } from "../library/[courseId]/details-form";
 import { ScoringRulesCard } from "@/components/scoring/scoring-rules-card";
@@ -111,6 +113,11 @@ export function LearningPathsClient({
   const [newThumbnail, setNewThumbnail] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The last answer's batch on the waiting list: the page sends the rest of it.
+  const [mailBatch, setMailBatch] = useState<string | null>(null);
+  const followMail = (o: MailOutcomeAnswer | null | undefined) => {
+    if (o && !o.recipients_unreadable && o.batch_id) setMailBatch(o.batch_id);
+  };
 
   // Per-path interaction state
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -267,9 +274,10 @@ export function LearningPathsClient({
       return;
     }
     // ADR 0029 rule T4: the update mail, when it was asked for.
-    const added = (await res.json().catch(() => ({}))) as { email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
-    const said = mailWords(added.email);
+    const added = (await res.json().catch(() => ({}))) as { email?: MailOutcomeAnswer | null };
+    const said = mailOutcomeWords(added.email);
     if (said) toast.info(`Course added. ${said}`);
+    followMail(added.email);
     setPickedCourse((s) => ({ ...s, [pathId]: "" }));
     router.refresh();
   }
@@ -368,15 +376,16 @@ export function LearningPathsClient({
         dueAt,
       }),
     });
-    const j = (await res.json().catch(() => ({}))) as { error?: string; warnings?: string[]; email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
+    const j = (await res.json().catch(() => ({}))) as { error?: string; warnings?: string[]; email?: MailOutcomeAnswer | null };
     if (!res.ok) {
       toast.error(j.error ?? "Failed");
       return;
     }
     for (const w of j.warnings ?? []) toast.info(`Assigned. ${w}`);
     // ADR 0029 rule T4: how many learners were emailed, and how many not.
-    const said = mailWords(j.email);
+    const said = mailOutcomeWords(j.email);
     if (said) toast.info(`Assigned. ${said}`);
+    followMail(j.email);
     if (opts.scope) { setPickedVertical((s) => ({ ...s, [pathId]: "" })); setPickedDepartment((s) => ({ ...s, [pathId]: "" })); }
     if (opts.user) setPickedUser((s) => ({ ...s, [pathId]: "" }));
     if (opts.team) setPickedTeam((s) => ({ ...s, [pathId]: "" }));
@@ -401,9 +410,10 @@ export function LearningPathsClient({
       toast.error(j.error ?? "Failed");
       return;
     }
-    const done = (await res.json().catch(() => ({}))) as { email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
-    const said = mailWords(done.email);
+    const done = (await res.json().catch(() => ({}))) as { email?: MailOutcomeAnswer | null };
+    const said = mailOutcomeWords(done.email);
     if (said) toast.info(`Removed. ${said}`);
+    followMail(done.email);
     router.refresh();
   }
 
@@ -455,6 +465,12 @@ export function LearningPathsClient({
           accent="text-slate-500"
         />
       </KpiStrip>
+
+      {mailBatch && (
+        <div className="mb-6">
+          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the learners" />
+        </div>
+      )}
 
       {showCreate && (
         <Card className="mb-6">
@@ -1431,19 +1447,4 @@ function SequenceOption({
       </div>
     </button>
   );
-}
-
-/**
- * What an action's answer says of its mail (ADR 0029 rule T4): emailed and
- * not emailed, a timeout as "not confirmed" (rule T2), or nobody emailed
- * because the recipients could not be read. Null when there was no mail.
- */
-function mailWords(o: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null | undefined): string | null {
-  if (!o) return null;
-  if (o.recipients_unreadable) return "Nobody was emailed: the recipients could not be read. The change is saved; tell them another way or try again later.";
-  if (o.emailed + o.not_emailed + o.not_confirmed === 0) return null;
-  const parts = [`Emailed ${o.emailed}.`];
-  if (o.not_emailed > 0) parts.push(`Not emailed ${o.not_emailed}.`);
-  if (o.not_confirmed > 0) parts.push(`Not confirmed ${o.not_confirmed}: the mail may still arrive.`);
-  return parts.join(" ");
 }

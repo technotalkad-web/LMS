@@ -67,6 +67,11 @@
  *     end's reads (the organisation's waiting count and the batch's numbers)
  *     out of the drain's room, and with the middleware's call stays within
  *     40, with a batch named and without;
+ *   - an administrator's action that queues, run whole: an assignment of 97
+ *     (every learner queued, its one claim of four sent) and a broadcast to
+ *     50 at every size limit (what fits the request's size queued in three
+ *     inserts, the rest not emailed), each within 40 with the middleware's
+ *     call;
  *   - the public routes' job, each limit claimed before the
  *     send, makes at most 40 calls with the calls before its answer, on the
  *     four paths and on a platform owner's own code and link (over
@@ -81,7 +86,7 @@
  * Run:  npx tsx tests/unit/mail-budget.test.ts   (or npm run test:unit)
  */
 import Module from "node:module";
-import { ORG, OTHER_ORG, PLATFORM_ENV, SERVER_ROW_CAP, captureLogs, eq, finish, freshWorld, installStub, logRows, outbound, removeStub, requests, sends, stub as worldStub, world, type Row } from "./mail-world";
+import { ORG, OTHER_ORG, PLATFORM_ENV, SERVER_ROW_CAP, captureLogs, claims, eq, finish, freshWorld, installStub, logRows, outbound, outboxInserts, removeStub, requests, sends, stub as worldStub, world, type Row } from "./mail-world";
 import {
   ADMIN_REQUEST_OWN_CALLS,
   ALERT_CALL_COST,
@@ -104,6 +109,7 @@ import { WORKERS_SUBREQUEST_BUDGET } from "../../lib/integrations/webhook-hold";
 import { sendMany } from "../../lib/notifications/send";
 import { claimRoomCalls } from "../../lib/notifications/smtp-state";
 import { batchKey, drainOrg, drainWithRun, newBatchId, queueMail } from "../../lib/notifications/outbox";
+import { BROADCAST_BODY_MAX_BYTES, BROADCAST_LINK_MAX_BYTES, BROADCAST_SUBJECT_MAX_BYTES } from "../../lib/notifications/types";
 
 /** The administrator's route reads its session through next/headers: a signed-in administrator of ORG. */
 const DRAIN_ADMIN = { id: "0c000000-0000-4000-8000-0000000000a0", aud: "authenticated", role: "authenticated", email: "admin@example.test" };
@@ -256,6 +262,7 @@ async function main() {
 
     await waitingListSums();
     await drainRouteSums();
+    await adminActionSums();
   } finally {
     removeStub();
   }
@@ -468,6 +475,89 @@ async function drainRouteSums() {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+  }
+}
+
+/* ------------------------- an administrator's action that queues, run whole */
+
+/**
+ * An administrator's action with the waiting list present, run as the
+ * platform runs it: the request's own calls, the waiting list's inserts and
+ * its one claim of up to four, all on one request budget. Every call is
+ * counted here, the middleware's and the session's included.
+ */
+async function adminActionSums() {
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "stub-anon-key";
+  let authReads = 0;
+  const plainFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === "/auth/v1/user") {
+      authReads++;
+      return new Response(JSON.stringify(DRAIN_ADMIN), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return worldStub(input, init);
+  }) as typeof fetch;
+  const COURSE = "0d000000-0000-4000-8000-0000000000c1";
+  const seed = (n: number) => {
+    const list = people(n);
+    freshWorld({
+      outbox: "present",
+      members: [{ organization_id: ORG, user_id: DRAIN_ADMIN.id, role: "admin", status: "active" }, ...list.map((p) => ({ organization_id: ORG, user_id: p.id, role: "user", status: "active" }))],
+      profiles: Object.fromEntries(list.map((p) => [p.id, p.email])),
+      tables: {
+        courses: [{ id: COURSE, organization_id: ORG, title: "Course K", is_active: true }],
+        content_scopes: [],
+        course_assignments: [],
+        org_field_options: [],
+        org_groups: [],
+        gamification_settings: [],
+      },
+    });
+    authReads = 0;
+    return list;
+  };
+  const total = () => MIDDLEWARE_CALLS + authReads + requests.length;
+  try {
+    console.log("\nan administrator's action that queues, run whole: within 40 with the middleware's call");
+    {
+      const route = await import("../../app/api/assignments/route");
+      const list = seed(97);
+      const res = await route.POST(new Request("http://lms.test/api/assignments", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ orgSlug: "tenant-a", courseId: COURSE, userIds: list.map((p) => p.id) }) }));
+      const body = (await res.json()) as Row;
+      const email = (body.email ?? {}) as Row;
+      console.log(`  (an assignment of 97: ${total()} calls with the middleware's and the session's)`);
+      eq("an assignment of 97 that queues: 200, every learner queued, its one claim of four sent, within 40",
+        [res.status, world.outboxRows.length, (claims()[0]?.body as Row | undefined)?.p_limit, sends().length, email.emailed, email.queued, total() <= CALL_SUM_LIMIT],
+        [200, 97, 4, 4, 4, 93, true]);
+    }
+    {
+      // Every limit at its maximum: the text, the subject and three custom
+      // links with labels of 80. Each row is then about 15.4 KB: an insert
+      // (QUEUE_INSERT_MAX_BYTES) holds 16 of them and the request
+      // (QUEUE_REQUEST_MAX_BYTES) 33, in three inserts (16, 16 and 1); the
+      // other 17 are answered not emailed, with one mail_queue_capped line.
+      const route = await import("../../app/api/notifications/broadcast/route");
+      const list = seed(50);
+      const link = (n: number) => `https://example.test/${String(n)}${"a".repeat(BROADCAST_LINK_MAX_BYTES - "https://example.test/".length - 1)}`;
+      const { value: res, lines } = await captureLogs(() => route.POST(new Request("http://lms.test/api/notifications/broadcast", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          orgSlug: "tenant-a", audience: "users", user_ids: list.map((p) => p.id),
+          subject: "s".repeat(BROADCAST_SUBJECT_MAX_BYTES), body_md: "x".repeat(BROADCAST_BODY_MAX_BYTES),
+          buttons: [1, 2, 3].map((n) => ({ type: "custom", label: "L".repeat(80), url: link(n) })),
+        }),
+      })));
+      const body = (await res.json()) as Row;
+      const email = (body.email ?? {}) as Row;
+      console.log(`  (a broadcast to 50 at every size limit: ${world.outboxRows.length} queued in ${outboxInserts().length} inserts, ${String(email.not_emailed)} past the size limit, ${total()} calls)`);
+      eq("a broadcast to 50 at every size limit: 200; 33 queued in three inserts, four of them sent, 29 waiting, 17 past the size limit (not emailed, and failed), within 40",
+        [res.status, world.outboxRows.length, outboxInserts().map((q) => (q.body as Row[]).length), sends().length, email.emailed, email.queued, email.not_emailed, body.failed, total() <= CALL_SUM_LIMIT],
+        [200, 33, [16, 16, 1], 4, 4, 29, 17, 17, true]);
+      eq("…and one mail_queue_capped line", lines.filter((l) => l.includes("mail_queue_capped")).length, 1);
+    }
+  } finally {
+    globalThis.fetch = plainFetch;
   }
 }
 
