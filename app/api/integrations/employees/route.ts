@@ -22,6 +22,7 @@ import {
   employeeSyncDecision,
   findAccountByEmail,
   isAlreadyRegistered,
+  isLearnerRole,
   readMemberships,
   readPlatformOwnerIds,
 } from "@/lib/users/attach-guard";
@@ -42,10 +43,15 @@ import {
  *     closes the employee's open course launches in this organisation
  *     (ADR 0030 decision 4); if that fails the deactivation stands and the
  *     answer adds `tokens_expired: false`.
- *   - Integration-created accounts are always LEARNERS ('user'). The role
- *     is never set here: a new row gets 'user' and an existing row keeps
- *     its role. A row here with an administrator role (super_owner, owner
- *     or admin), of any status, is refused (403).
+ *   - The sync manages learner accounts only (ADR 0038, request 6, built on
+ *     its recommended answer). Integration-created accounts are always
+ *     LEARNERS ('user'). The role is never set here: a new row gets 'user'
+ *     and an existing learner row keeps its role. On PUT, a row here whose
+ *     role is not a learner role (super_owner, owner, admin, data_analyst or
+ *     any role added later), of any status, is refused (403) and nothing is
+ *     changed, whether the row is found by employee_id or, on create, the
+ *     account is found by its address. DELETE deactivates any row but an
+ *     administrator's (super_owner, owner or admin).
  *   - Create, for an account found by email (ADR 0038): it is linked only
  *     when it already has a row in this organisation, in no other, and no
  *     platform_owners row; otherwise the answer is 409
@@ -167,7 +173,9 @@ export async function PUT(request: Request) {
   if (exRes.error && /department/.test(exRes.error.message)) exRes = await exQ("user_id, role, business_vertical"); // pre-0096
   const existingRow = exRes.data as unknown;
   const existing = existingRow as { user_id: string; role: string; business_vertical?: string | null; department?: string | null } | null;
-  if (existing && ["super_owner", "owner", "admin"].includes(existing.role)) {
+  // The sync manages learner rows only: any other role here, of any status,
+  // is refused before anything is written (ADR 0038, request 6).
+  if (existing && !isLearnerRole(existing.role)) {
     return NextResponse.json(
       { error: "Admin accounts are not managed via the integration" },
       { status: 403 }
@@ -335,8 +343,8 @@ export async function PUT(request: Request) {
   }
   const foundId = lookup.account?.id ?? null;
   // ADR 0038: an account found by email is linked only when it is already a
-  // learner or data analyst member of this organisation and of no other, and
-  // not a platform owner. It keeps its role. Nothing is written before this.
+  // learner member of this organisation and of no other, and not a platform
+  // owner. It keeps its role. Nothing is written before this.
   let keepRole: string | null = null;
   if (foundId) {
     const [ties, owners] = await Promise.all([

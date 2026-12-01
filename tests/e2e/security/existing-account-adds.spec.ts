@@ -24,8 +24,8 @@ import {
  *   - the platform owner adds an existing account from the console, with a
  *     reason when it has no row in the organisation;
  *   - the employee sync links an account found by email only when it is a
- *     learner or data analyst member of the key's organisation and of no
- *     other, and not a platform owner;
+ *     learner member of the key's organisation and of no other, and not a
+ *     platform owner; a row whose role is not a learner role is refused;
  *   - the sign-in link serves learner accounts of the key's organisation
  *     only; any other tie answers as no member does.
  *
@@ -265,18 +265,24 @@ test.describe("existing accounts and organisations", () => {
         expect(r.status, r.text).toBe(409);
         expect(r.body.code).toBe(REFUSED_CODE);
       }
-      {
-        const r = await sync(ad.email);
+      for (const who of [ad, an]) {
+        const r = await sync(who.email);
         expect(r.status, r.text).toBe(403);
       }
-      const analyst = await sync(an.email);
-      expect(analyst.status, analyst.text).toBe(200);
+      {
+        // The update branch: a data analyst's own employee_id.
+        const res = await request.put("/api/integrations/employees", {
+          headers: { authorization: `Bearer ${key}` },
+          data: { employee_id: anId, first_name: "Sync" },
+        });
+        expect(res.status(), await res.text()).toBe(403);
+      }
 
       expect(await memberRow(orgA.id, mB.id)).toBeNull();
       expect(await memberRow(orgA.id, lb.id)).toMatchObject({ role: "user", employee_id: lbId });
       expect(await memberRow(orgA.id, po.id)).toMatchObject({ role: "user", employee_id: poId });
       expect(await memberRow(orgA.id, ad.id)).toMatchObject({ role: "admin", employee_id: adId });
-      expect(await memberRow(orgA.id, an.id)).toMatchObject({ role: "data_analyst", employee_id: analyst.employee_id });
+      expect(await memberRow(orgA.id, an.id)).toMatchObject({ role: "data_analyst", status: "active", employee_id: anId });
     } finally {
       await deleteAuthUser(po.id);
     }

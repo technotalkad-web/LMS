@@ -12,9 +12,11 @@
  *                                     earlier row of the file is refused too;
  *   P3  PUT /api/integrations/employees, create branch: an account found by
  *                                     email is linked only when it is a
- *                                     learner or data analyst member here and
- *                                     nowhere else, and not a platform owner;
- *                                     its role is kept;
+ *                                     learner member here and nowhere else,
+ *                                     and not a platform owner; its role is
+ *                                     kept. A row here whose role is not a
+ *                                     learner role is refused (403) in both
+ *                                     branches; DELETE deactivates it;
  *   P4  POST /api/invitations/accept  an existing account with no row here is
  *                                     refused; the invitation stays open;
  *   P5  POST /api/super/tenants/[id]/admins: the platform owner adds an
@@ -478,9 +480,38 @@ async function main() {
     }
     keyWorld();
     {
+      const before = JSON.stringify(memberOf(LIVE, ANALYST_HERE.id));
       const got = await create(ANALYST_HERE.email);
-      eq("P3, an account found by email with a data analyst row here only: 200, the row keeps role data_analyst",
-        [got.status, memberOf(LIVE, ANALYST_HERE.id)?.role, memberOf(LIVE, ANALYST_HERE.id)?.employee_id], [200, "data_analyst", "E-SYNC-NEW"]);
+      eq("P3, an account found by email with a data analyst row here only: 403, nothing written",
+        [got.status, got.body, sideEffects(), JSON.stringify(memberOf(LIVE, ANALYST_HERE.id)) === before],
+        [403, { error: "Admin accounts are not managed via the integration" }, NOTHING, true]);
+    }
+    keyWorld();
+    {
+      members = members.map((r) => (r.user_id === ANALYST_HERE.id ? { ...r, status: "inactive" } : r));
+      const before = JSON.stringify(members);
+      const got = await sync({ employee_id: "E-ANALYST", first_name: "Again", phone: "+910000000000" });
+      eq("P3, the update branch for a data analyst row: 403, nothing written",
+        [got.status, got.body, sideEffects(), JSON.stringify(members) === before, memberOf(LIVE, ANALYST_HERE.id)?.status],
+        [403, { error: "Admin accounts are not managed via the integration" }, NOTHING, true, "inactive"]);
+    }
+    keyWorld();
+    {
+      const got = await sync({ employee_id: "E-HERE", first_name: "Again" });
+      eq("…the update branch for a learner row: 200, updated", [got.status, got.body.action], [200, "updated"]);
+    }
+    keyWorld();
+    {
+      await new Promise((r) => setTimeout(r, 0));
+      requests = [];
+      const res = await employeesRoute.DELETE(new Request("http://lms.test/api/integrations/employees", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${API_KEY}` },
+        body: JSON.stringify({ employee_id: "E-ANALYST" }),
+      }));
+      const got = { status: res.status, body: (await res.json()) as Row };
+      eq("DELETE for a data analyst row: deactivated",
+        [got.status, got.body.action, memberOf(LIVE, ANALYST_HERE.id)?.status, memberOf(LIVE, ANALYST_HERE.id)?.role], [200, "deactivated", "inactive", "data_analyst"]);
     }
     keyWorld();
     {

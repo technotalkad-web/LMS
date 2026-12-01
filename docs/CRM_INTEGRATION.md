@@ -121,13 +121,17 @@ Rules your sync can rely on:
   the LMS admin if ever truly needed).
 - Created accounts are always **learners** with **no password** — they will
   only ever enter through your SSO handoff.
-- **Admin accounts are refused (403)**, whether the `employee_id` is one of
-  theirs or a new `employee_id` carries the address of an account that is a
-  Super Owner or an administrator in your organisation. Nothing is changed.
+- **The sync manages learner accounts only.** An upsert answers `403`
+  ("Admin accounts are not managed via the integration") for any account
+  whose role in your organisation is not a learner role (a Super Owner, an
+  administrator or a data analyst), whether the `employee_id` is one of
+  theirs or a new `employee_id` carries their address, and whatever the
+  status of their row. Nothing is changed. A `DELETE` deactivates a data
+  analyst's row as it does a learner's.
 - **An email that already has an LMS account** (at create, a new
-  `employee_id`): the account is linked only when it is already a member of
-  your organisation, as a learner or a data analyst, and of no other
-  organisation on the platform, and is not a platform owner's account. An
+  `employee_id`): the account is linked only when it is already a learner
+  member of your organisation, and of no other organisation on the
+  platform, and is not a platform owner's account. An
   existing member keeps their role. Any other existing account answers `409`
   with `"code": "platform_owner_must_add"`, and the platform owner adds such
   a person. If these checks cannot be read, the answer is `503` with
@@ -512,7 +516,8 @@ cache-refresh signal, the summary as truth.
 
 **Status codes:** `401` bad or revoked key, or the key of an organisation
 that has been deleted (the same answer) · `403` an account that is not a
-learner (sign-in link), or an administrator account (employee sync) ·
+learner (sign-in link and employees upsert), or an administrator account
+(employees DELETE) ·
 `409` `platform_owner_must_add` on employees create (the email belongs to an
 existing account that is not a learner member of this organisation only;
 the platform owner adds such a person) ·

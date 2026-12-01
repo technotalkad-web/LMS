@@ -15,7 +15,8 @@
  *     answers { ok: false }, never "no account"; isAlreadyRegistered reads
  *     the auth server's error code alone;
  *   - the pure rules: attachRefused (the interim rule of decision 1),
- *     employeeSyncDecision (lines 2 to 4 of the P3 table), isLearnerRole,
+ *     employeeSyncDecision (lines 2 to 4 of the P3 table: any role here
+ *     that is not a learner role answers admin_here), isLearnerRole,
  *     crmSignInRefused (line 5 of the P6 table) and otherOrganisationCount.
  *
  * supabase-js under a stubbed fetch. No database, no network.
@@ -275,7 +276,11 @@ async function main() {
       [{ kind: "refused" }, { kind: "refused" }]);
     eq("employeeSyncDecision: a platform owner with a learner row here: refused", g.employeeSyncDecision([R(HERE)], HERE, true), { kind: "refused" });
     eq("employeeSyncDecision: a learner row here only: allowed, keeping role user", g.employeeSyncDecision([R(HERE)], HERE, false), { kind: "allowed", keepRole: "user" });
-    eq("employeeSyncDecision: a data analyst row here only: allowed, keeping role data_analyst", g.employeeSyncDecision([R(HERE, "data_analyst")], HERE, false), { kind: "allowed", keepRole: "data_analyst" });
+    eq("employeeSyncDecision: a data analyst row here only: admin_here",
+      [g.employeeSyncDecision([R(HERE, "data_analyst")], HERE, false), g.employeeSyncDecision([R(HERE, "data_analyst", "inactive")], HERE, false)],
+      [{ kind: "admin_here" }, { kind: "admin_here" }]);
+    eq("…a role added later, here only: admin_here", g.employeeSyncDecision([R(HERE, "something_new")], HERE, false), { kind: "admin_here" });
+    eq("…a learner stored as member, here only: allowed, keeping role member", g.employeeSyncDecision([R(HERE, "member")], HERE, false), { kind: "allowed", keepRole: "member" });
 
     eq("isLearnerRole: user and member only",
       ["user", "member", "super_owner", "owner", "admin", "data_analyst", "something_new"].map((r) => g.isLearnerRole(r)),

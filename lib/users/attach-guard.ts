@@ -41,9 +41,6 @@ export const MIN_REASON_LENGTH = 10;
 export const AFTER_ADD_STEPS =
   "After a console add of an existing account: (1) add the person as Member first, whatever role was agreed; (2) the person sets a new password with Forgot password on the sign-in page, signs in, and signs out; (3) one hour after that sign-out, raise the role if a higher one was agreed. Until step 2 is done, treat the person as not yet added.";
 
-/** The roles of an organisation's administrators. */
-const ADMIN_ROLES_HERE = ["super_owner", "owner", "admin"];
-
 const isText = (v: unknown): v is string => typeof v === "string";
 
 /** One page of the auth server's account list. */
@@ -204,9 +201,10 @@ export type EmployeeSyncDecision =
 
 /**
  * P3, the employee sync, for an account found by email (lines 2 to 4 of the
- * P3 table): an administrator row here, of any status, answers admin_here;
- * no row here, a row in any other organisation or a platform_owners row
- * answers refused; otherwise the row here keeps its role.
+ * P3 table): a row here whose role is not a learner role (isLearnerRole), of
+ * any status, answers admin_here; no row here, a row in any other
+ * organisation or a platform_owners row answers refused; otherwise the
+ * learner row here keeps its role.
  */
 export function employeeSyncDecision(
   rows: MembershipRow[],
@@ -214,14 +212,14 @@ export function employeeSyncDecision(
   isPlatformOwner: boolean
 ): EmployeeSyncDecision {
   const here = rows.find((r) => r.organization_id === orgId);
-  if (here && ADMIN_ROLES_HERE.includes(here.role)) return { kind: "admin_here" };
+  if (here && !isLearnerRole(here.role)) return { kind: "admin_here" };
   if (!here || rows.some((r) => r.organization_id !== orgId) || isPlatformOwner) return { kind: "refused" };
   return { kind: "allowed", keepRole: here.role };
 }
 
 /**
- * P6: the learner roles, `user`, or `member` in older organisations. Any
- * other role, one added later included, is not a learner role until a
+ * P3 and P6: the learner roles, `user`, or `member` in older organisations.
+ * Any other role, one added later included, is not a learner role until a
  * record says otherwise.
  */
 export function isLearnerRole(role: string): boolean {
