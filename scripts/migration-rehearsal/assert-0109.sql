@@ -1,6 +1,6 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slice 1 of
+-- after its reverse and a third paste): what slices 1 and 3 of
 -- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; step 52) must have
 -- done.
 --   (0) the two objects, read again from outside the file: the table's
@@ -19,12 +19,17 @@
 --       mv_path_performance, from the catalog: the columns with their types,
 --       populated, the one unique index, the privilege matrix of the three
 --       API roles (maintain included) and PUBLIC's, the relations each
---       definition reads (pg_depend, an exact set each), and whether each is
+--       definition reads (pg_depend, an exact set each: the two path
+--       matviews read the path views and v_context_attempt_summary, the two
+--       course matviews what they read before 0109), and whether each is
 --       the object before-0109.sql found (its oid, kept in
---       pg_temp.pre_0109_matviews). Then real refusals: as anon and as
---       authenticated a select on each path matview raises 42501; the
---       controls: service_role reads both, and so does anon once granted
---       (taken back right after)
+--       pg_temp.pre_0109_matviews): the course matviews are, the path
+--       matviews are recreated. Neither path matview reads a column named
+--       status, pass_required or completed (the control: the path views
+--       have such columns), and each carries a comment that names step 21.
+--       Then real refusals: as anon and as authenticated a select on each
+--       path matview raises 42501; the controls: service_role reads both,
+--       and so does anon once granted (taken back right after)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -65,6 +70,16 @@
 --       completed_at. A control case with done and status flipped must
 --       report exactly those two fields. 25 cases (pinned), and nothing left
 --       behind.
+--   (6) the path report matviews count by the path's own rule (ADR 0024
+--       step 21): fixture paths PX, PY (two steps each) and PW (no step),
+--       learners whose rows separate a step done from the path's status,
+--       from the stored completion and from the Individual rule (a pass in
+--       the Individual product only, a granted retake that failed after a
+--       pass, a step done by its stored fact, a live retake on a path with a
+--       stored completion); after a plain refresh, the rows of PX, PY, PW
+--       and the seed's P1 and P2, four controls that must differ from the
+--       matviews, and over every path: the matviews agree with
+--       v_path_progress and with each other, with no null count
 -- The fixture rows have ids whose last group starts 000109; (5)'s rows are
 -- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -232,12 +247,12 @@ begin
       ('mv_path_enrollment_status', 'path_id',
        'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
        || 'refreshed_at timestamp with time zone',
-       '{courses,learning_path_courses,v_course_attempt_summary,v_path_enrollments_expanded}', true),
+       '{learning_path_courses,v_context_attempt_summary,v_path_progress}', false),
       ('mv_path_performance', 'path_id',
        'path_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
        || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '
        || 'overall_rating numeric, rating_count bigint, refreshed_at timestamp with time zone',
-       '{course_ratings,learning_path_courses,v_course_attempt_summary,v_path_enrollments_expanded}', true)
+       '{course_ratings,v_context_attempt_summary,v_path_step_status}', false)
     ) as t(name, key, cols, reads, kept)
   loop
     if not exists (select 1 from pg_class c
@@ -301,6 +316,31 @@ begin
                               to_regclass('public.mv_path_enrollment_status'), to_regclass('public.mv_path_performance'))
                 and x.grantee = 0) then
     bad := bad || 'PUBLIC holds a privilege on a report matview'::text;
+  end if;
+
+  -- neither path matview reads a column named status, pass_required or
+  -- completed (the control: the path views they read have such columns),
+  -- and each carries a comment that names step 21
+  for r in
+    select n.name, rc.relname::text as rel, a.attname::text as col
+      from unnest(array['mv_path_enrollment_status', 'mv_path_performance']) as n(name)
+      join pg_rewrite w on w.ev_class = to_regclass('public.' || n.name)
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+      join pg_class rc on rc.oid = d.refobjid
+      join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+     where a.attname in ('status', 'pass_required', 'completed')
+  loop
+    bad := bad || format('%s reads %s.%s', r.name, r.rel, r.col);
+  end loop;
+  if (select count(*) from pg_attribute a
+       where (a.attrelid = to_regclass('public.v_path_progress') and a.attname in ('status', 'completed'))
+          or (a.attrelid = to_regclass('public.v_path_step_status') and a.attname = 'pass_required')) <> 3 then
+    bad := bad || 'the control: v_path_progress has no status or completed, or v_path_step_status no pass_required'::text;
+  end if;
+  if coalesce(obj_description(to_regclass('public.mv_path_enrollment_status'), 'pg_class'), '') !~ 'step 21'
+     or coalesce(obj_description(to_regclass('public.mv_path_performance'), 'pg_class'), '') !~ 'step 21' then
+    bad := bad || 'a path matview carries no comment that names step 21'::text;
   end if;
 
   if cardinality(bad) > 0 then
@@ -1078,6 +1118,342 @@ begin
     raise exception 'assert-0109: (5) the parity rows were not all undone';
   end if;
   raise notice 'assert-0109: (5) parity, the SQL side: % Individual cases agree', n_ran;
+end
+$$;
+-- ---------------------------------------------------------------------------
+-- (6) the path report matviews count by the path's own rule (step 21)
+-- ---------------------------------------------------------------------------
+-- Courses S1 (a pass required) and S2 (none), one SCORM 1.2 version each;
+-- in Org A the paths PX and PY (S1 step 1, S2 step 2) and PW (no step);
+-- learners Q1 to Q11 on PX, R1 on PY and W1 on PW, each enrolled by a user
+-- row. Every attempt names its context; a completed row lasts one minute.
+--   Q1  two Individual rows, S1 and S2 passed; nothing in the path
+--   Q2  S1 passed; S2 completed with no verdict and no score
+--   Q3  S1 and S2 passed; a stored path completion
+--   Q4  S1 passed; S2 open
+--   Q5  S1 failed
+--   Q6  S1 failed, then the retake a grant names, open
+--   Q7  only reset rows: one open, one completed and passed
+--   Q8  no row
+--   Q9  S1 passed, then a granted retake that failed; S2 passed
+--   Q10 S1 completed with no verdict, done by its stored step fact; S2 passed
+--   Q11 S1 and S2 passed, then the S1 retake a grant names, open; a stored
+--       path completion
+--   R1  (PY) S1 passed; a stored path completion; nothing on S2
+--   W1  (PW) no row
+-- After a plain refresh of the two matviews, as postgres and inside this
+-- transaction, the rows of PX, PY, PW and the seed's P1 and P2 are asserted,
+-- and four controls must differ from the matviews: the path status (status
+-- is never read as done), the stored completion
+-- (v_path_progress.completed), the Individual rule of the earlier bodies,
+-- and a failed standing result read without the view's failed. Then, over
+-- every path: the two matviews agree with v_path_progress and with each
+-- other, and hold no null count.
+create function pg_temp.q_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001091100' || lpad(n::text, 2, '0'))
+$$;
+
+-- one attempt row, in the form of assert-0107-views.sql's att_0107v: p_kind
+-- is passed, failed, completed (no verdict), in_progress (open), abandoned
+-- (reset while open) or abandoned_passed (reset after it completed and
+-- passed); a row with a path names it and reads 'path', one without reads
+-- 'individual'
+create function pg_temp.att_0109p(p_n int, p_course int, p_user uuid, p_path uuid, p_kind text, p_minutes int,
+                                  p_score numeric) returns uuid
+language plpgsql as $$
+declare
+  v_id   uuid := pg_temp.id_0109('0001091500' || lpad(p_n::text, 2, '0'));
+  v_st   timestamptz := now() - make_interval(mins => p_minutes);
+  v_done boolean := p_kind in ('passed', 'failed', 'completed', 'abandoned_passed');
+begin
+  insert into public.course_attempts (id, course_version_id, user_id, organization_id, status, completion_status,
+                                      success_status, score, started_at, completed_at, context_kind, is_preview,
+                                      learning_path_id, launch_mode)
+  values (v_id, pg_temp.id_0109('0001091220' || lpad(p_course::text, 2, '0')), p_user,
+          '00000000-0000-0000-0000-00000000000a',
+          case when p_kind in ('passed', 'failed', 'completed', 'in_progress') then p_kind else 'abandoned' end,
+          case when v_done then 'completed' else 'in_progress' end,
+          case when p_kind in ('passed', 'abandoned_passed') then 'passed' when p_kind = 'failed' then 'failed'
+               else 'unknown' end,
+          p_score, v_st, case when v_done then v_st + interval '1 minute' end,
+          case when p_path is null then 'individual' else 'path' end, false, p_path, 'Normal');
+  return v_id;
+end
+$$;
+
+-- an approved grant, used by p_used (the retake), in the form of its
+-- grant_0107v
+create function pg_temp.grant_0109p(p_n int, p_course int, p_user uuid, p_used uuid) returns void
+language sql as $$
+  insert into public.attempt_requests (id, organization_id, course_id, user_id, status, decided_at, used_at,
+                                       used_attempt_id)
+  values (pg_temp.id_0109('0001091600' || lpad(p_n::text, 2, '0')), '00000000-0000-0000-0000-00000000000a',
+          pg_temp.id_0109('0001091200' || lpad(p_course::text, 2, '0')), p_user, 'approved',
+          now() - interval '6 hours', now() - interval '5 hours', p_used)
+$$;
+
+do $$
+declare
+  org constant uuid := '00000000-0000-0000-0000-00000000000a';
+  s1  constant uuid := pg_temp.id_0109('000109120001');
+  s2  constant uuid := pg_temp.id_0109('000109120002');
+  px  constant uuid := pg_temp.id_0109('000109130001');
+  py  constant uuid := pg_temp.id_0109('000109130002');
+  pw  constant uuid := pg_temp.id_0109('000109130003');
+  i   int;
+  a   uuid;
+begin
+  for i in 1..13 loop
+    -- a synthetic login name, not an address (profiles.email is not null)
+    insert into auth.users (id, email) values (pg_temp.q_0109(i), format('learner-q%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role) values (org, pg_temp.q_0109(i), 'user');
+  end loop;
+  insert into public.courses (id, organization_id, title, slug, pass_required) values
+    (s1, org, 'S1 (0109)', 's1-0109', true),
+    (s2, org, 'S2 (0109)', 's2-0109', false);
+  insert into public.course_packages (id, course_id, language, is_active) values
+    (pg_temp.id_0109('000109121001'), s1, null, true),
+    (pg_temp.id_0109('000109121002'), s2, null, true);
+  insert into public.course_versions (id, course_id, package_id, version_number, manifest_type, launch_url,
+                                      storage_prefix, manifest_data) values
+    (pg_temp.id_0109('000109122001'), s1, pg_temp.id_0109('000109121001'), 1, 'scorm12',
+     'index.html', 'courses/s1-0109/v1/', '{"title":"S1 (0109)"}'),
+    (pg_temp.id_0109('000109122002'), s2, pg_temp.id_0109('000109121002'), 1, 'scorm12',
+     'index.html', 'courses/s2-0109/v1/', '{"title":"S2 (0109)"}');
+  insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility) values
+    (px, org, 'PX (0109)', 'px-0109', true, 'private'),
+    (py, org, 'PY (0109)', 'py-0109', true, 'private'),
+    (pw, org, 'PW (0109)', 'pw-0109', true, 'private');
+  insert into public.learning_path_courses (path_id, course_id, step_number) values
+    (px, s1, 1), (px, s2, 2), (py, s1, 1), (py, s2, 2);
+  insert into public.learning_path_assignments (id, path_id, organization_id, assignee_type, user_id, assigned_by)
+  select pg_temp.id_0109('0001091400' || lpad(g.k::text, 2, '0')),
+         case when g.k <= 11 then px when g.k = 12 then py else pw end,
+         org, 'user', pg_temp.q_0109(g.k), '00000000-0000-0000-0000-0000000000a2'
+    from generate_series(1, 13) as g(k);
+
+  -- Q1: two Individual rows; nothing in the path
+  perform pg_temp.att_0109p(1, 1, pg_temp.q_0109(1), null, 'passed', 300, 0.9);
+  perform pg_temp.att_0109p(2, 2, pg_temp.q_0109(1), null, 'passed', 200, 0.9);
+  -- Q2: S1 passed; S2 completed with no verdict and no score
+  perform pg_temp.att_0109p(3, 1, pg_temp.q_0109(2), px, 'passed', 300, 0.8);
+  perform pg_temp.att_0109p(4, 2, pg_temp.q_0109(2), px, 'completed', 200, null);
+  -- Q3: both passed (and a stored path completion, below)
+  perform pg_temp.att_0109p(5, 1, pg_temp.q_0109(3), px, 'passed', 300, 0.9);
+  perform pg_temp.att_0109p(6, 2, pg_temp.q_0109(3), px, 'passed', 200, 0.7);
+  -- Q4: S1 passed; S2 open
+  perform pg_temp.att_0109p(7, 1, pg_temp.q_0109(4), px, 'passed', 300, 0.6);
+  perform pg_temp.att_0109p(8, 2, pg_temp.q_0109(4), px, 'in_progress', 60, null);
+  -- Q5: S1 failed
+  perform pg_temp.att_0109p(9, 1, pg_temp.q_0109(5), px, 'failed', 300, 0.2);
+  -- Q6: S1 failed, then the retake a grant names, open
+  perform pg_temp.att_0109p(10, 1, pg_temp.q_0109(6), px, 'failed', 300, 0.2);
+  a := pg_temp.att_0109p(11, 1, pg_temp.q_0109(6), px, 'in_progress', 60, null);
+  perform pg_temp.grant_0109p(1, 1, pg_temp.q_0109(6), a);
+  -- Q7: only reset rows, one open and one completed and passed
+  perform pg_temp.att_0109p(12, 1, pg_temp.q_0109(7), px, 'abandoned', 300, null);
+  perform pg_temp.att_0109p(13, 1, pg_temp.q_0109(7), px, 'abandoned_passed', 200, 1.0);
+  -- Q8: no row
+  -- Q9: S1 passed, then a granted retake that failed; S2 passed
+  perform pg_temp.att_0109p(14, 1, pg_temp.q_0109(9), px, 'passed', 300, 0.9);
+  a := pg_temp.att_0109p(15, 1, pg_temp.q_0109(9), px, 'failed', 200, 0.3);
+  perform pg_temp.grant_0109p(2, 1, pg_temp.q_0109(9), a);
+  perform pg_temp.att_0109p(16, 2, pg_temp.q_0109(9), px, 'passed', 100, 0.7);
+  -- Q10: S1 completed with no verdict, done by its stored step fact; S2 passed
+  a := pg_temp.att_0109p(17, 1, pg_temp.q_0109(10), px, 'completed', 300, null);
+  insert into public.learning_path_step_completions (id, organization_id, path_id, course_id, user_id, attempt_id,
+                                                     rule_pass_required)
+  values (pg_temp.id_0109('000109180001'), org, px, s1, pg_temp.q_0109(10), a, false);
+  perform pg_temp.att_0109p(18, 2, pg_temp.q_0109(10), px, 'passed', 200, 1.0);
+  -- Q11: both passed, then the S1 retake a grant names, open (and a stored
+  -- path completion, below)
+  perform pg_temp.att_0109p(19, 1, pg_temp.q_0109(11), px, 'passed', 300, 0.9);
+  perform pg_temp.att_0109p(20, 2, pg_temp.q_0109(11), px, 'passed', 200, 0.7);
+  a := pg_temp.att_0109p(21, 1, pg_temp.q_0109(11), px, 'in_progress', 60, null);
+  perform pg_temp.grant_0109p(3, 1, pg_temp.q_0109(11), a);
+  -- R1 on PY: S1 passed (and a stored path completion, below); nothing on S2
+  perform pg_temp.att_0109p(22, 1, pg_temp.q_0109(12), py, 'passed', 300, 0.9);
+
+  insert into public.learning_path_completions (id, organization_id, path_id, user_id, completed_at) values
+    (pg_temp.id_0109('000109170001'), org, px, pg_temp.q_0109(3), now() - interval '150 minutes'),
+    (pg_temp.id_0109('000109170002'), org, px, pg_temp.q_0109(11), now() - interval '150 minutes'),
+    (pg_temp.id_0109('000109170003'), org, py, pg_temp.q_0109(12), now() - interval '250 minutes');
+end
+$$;
+
+refresh materialized view public.mv_path_enrollment_status;
+refresh materialized view public.mv_path_performance;
+
+-- One path's rows, rendered: enrolled/completed/in_progress/not_started,
+-- and enrolled/completed/passed/failed with the rate (4 places), the score,
+-- the minutes and the rating; 'none' when the matview has no row.
+create function pg_temp.pst_0109(p uuid) returns text language sql stable as $$
+  select coalesce((select format('%s/%s/%s/%s', m.total_enrolled, m.completed, m.in_progress, m.not_started)
+                     from public.mv_path_enrollment_status m where m.path_id = p), 'none')
+$$;
+create function pg_temp.ppf_0109(p uuid) returns text language sql stable as $$
+  select coalesce((select format('%s/%s/%s/%s rate=%s score=%s time=%s rating=%s/%s', m.total_enrolled,
+                                 m.total_completed, m.total_passed, m.total_failed, round(m.completion_rate, 4),
+                                 coalesce(m.average_score::text, '-'), coalesce(m.average_time_minutes::text, '-'),
+                                 coalesce(m.overall_rating::text, '-'), m.rating_count)
+                     from public.mv_path_performance m where m.path_id = p), 'none')
+$$;
+
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+  n   bigint;
+  px  constant uuid := pg_temp.id_0109('000109130001');
+  py  constant uuid := pg_temp.id_0109('000109130002');
+  pw  constant uuid := pg_temp.id_0109('000109130003');
+  p1  constant uuid := '00000000-0000-0000-0000-000107050001';
+  p2  constant uuid := '00000000-0000-0000-0000-000107050002';
+  old_px_completed  bigint;
+  old_p2_not_started bigint;
+  old_p1_score      numeric;
+begin
+  for r in
+    select * from (values
+      ('PX', px, '11/5/3/3', '11/5/2/1 rate=0.4545 score=0.6125 time=1.67 rating=-/0'),
+      ('PY', py, '1/0/1/0', '1/0/0/0 rate=0.0000 score=0.9000 time=1.00 rating=-/0'),
+      ('PW (no step)', pw, 'none', 'none'),
+      ('P1 (the 0107 seed)', p1, '2/0/2/0', '2/0/0/0 rate=0.0000 score=0.9000 time=- rating=-/0'),
+      ('P2 (the 0107 seed)', p2, '1/0/1/0', '1/0/0/0 rate=0.0000 score=- time=- rating=-/0')
+    ) as t(what, path_id, want_status, want_perf)
+  loop
+    got := pg_temp.pst_0109(r.path_id);
+    if got is distinct from r.want_status then
+      bad := bad || format('%s, mv_path_enrollment_status: %s (expected %s)', r.what, got, r.want_status);
+    end if;
+    got := pg_temp.ppf_0109(r.path_id);
+    if got is distinct from r.want_perf then
+      bad := bad || format('%s, mv_path_performance: %s (expected %s)', r.what, got, r.want_perf);
+    end if;
+  end loop;
+
+  -- the path status control: done is never read from the status. On PX
+  -- one learner's path status reads completed (Q3; Q11's live retake reads
+  -- in_progress); the matview counts five.
+  select count(*) into n from public.v_path_progress where path_id = px and status = 'completed';
+  if n <> 1 or n = (select completed from public.mv_path_enrollment_status where path_id = px) then
+    bad := bad || format('the path status control: %s PX learner(s) read status completed (expected 1, and not the matview''s count)', n);
+  end if;
+
+  -- the stored completion control: completed is every current step done,
+  -- not the stored completion (v_path_progress.completed): two on PX, one
+  -- on PY, where the matview counts five and none
+  select count(*) into n from public.v_path_progress where path_id = px and completed;
+  if n <> 2 or n = (select completed from public.mv_path_enrollment_status where path_id = px) then
+    bad := bad || format('the stored completion control: %s PX learner(s) hold a stored completion (expected 2, and not the matview''s count)', n);
+  end if;
+  select count(*) into n from public.v_path_progress where path_id = py and completed;
+  if n <> 1 or n = (select completed from public.mv_path_enrollment_status where path_id = py) then
+    bad := bad || format('the stored completion control: %s PY learner(s) hold a stored completion (expected 1, and not the matview''s count)', n);
+  end if;
+
+  -- the earlier rule control: the counts are by context. The Individual
+  -- rule of the earlier bodies (0099's mv_path_enrollment_status and 0090's
+  -- mv_path_performance over v_course_attempt_summary, written here inline)
+  -- counts Q1 completed on PX, O not started on P2 and a P1 score of 0.95
+  with upp as (
+    select
+      pe.path_id,
+      pe.user_id,
+      pcc.total_courses,
+      count(distinct lpc.course_id) filter (
+        where case when coalesce(c.pass_required, false)
+                   then coalesce(s.official_status = 'passed', false)
+                   else s.ever_completed end
+      ) as completed_courses,
+      bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt
+    from public.v_path_enrollments_expanded pe
+    join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+    join (select path_id, count(*) as total_courses from public.learning_path_courses group by path_id) pcc
+      on pcc.path_id = pe.path_id
+    join public.courses c on c.id = lpc.course_id
+    left join public.v_course_attempt_summary s
+      on s.course_id = lpc.course_id and s.user_id = pe.user_id
+    where pe.path_id in (px, p2)
+    group by pe.path_id, pe.user_id, pcc.total_courses
+  )
+  select count(*) filter (where path_id = px and completed_courses >= total_courses),
+         count(*) filter (where path_id = p2 and not any_attempt)
+    into old_px_completed, old_p2_not_started
+    from upp;
+  select avg(u.user_avg_score)::numeric(5,4) into old_p1_score
+    from (select pe.user_id, avg(s.official_score) as user_avg_score
+            from public.v_path_enrollments_expanded pe
+            join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+            left join public.v_course_attempt_summary s
+              on s.course_id = lpc.course_id and s.user_id = pe.user_id
+           where pe.path_id = p1
+           group by pe.user_id) u;
+  if old_px_completed <> 1 or old_px_completed = (select completed from public.mv_path_enrollment_status where path_id = px) then
+    bad := bad || format('the earlier rule control: the earlier rule counts %s completed on PX (expected 1, and not the matview''s count)', old_px_completed);
+  end if;
+  if old_p2_not_started <> 1
+     or old_p2_not_started = (select not_started from public.mv_path_enrollment_status where path_id = p2)
+     or (select in_progress from public.mv_path_enrollment_status where path_id = p2) <> 1 then
+    bad := bad || format('the earlier rule control: the earlier rule counts %s not started on P2 (expected 1, where the matview reads 0 not started and 1 in progress)',
+                         old_p2_not_started);
+  end if;
+  if old_p1_score is distinct from 0.9500
+     or old_p1_score = (select average_score from public.mv_path_performance where path_id = p1) then
+    bad := bad || format('the earlier rule control: the earlier rule gives P1 the score %s (expected 0.9500, and not the matview''s)',
+                         coalesce(old_p1_score::text, 'null'));
+  end if;
+
+  -- the failed control: total_failed reads the view's failed. On PX two
+  -- learners have a step whose standing result is failed and not every step
+  -- done (Q5, and Q6 with a live retake); the matview counts one
+  select count(*) into n
+    from (select st.user_id
+            from public.v_path_step_status st
+           where st.path_id = px
+           group by st.user_id
+          having bool_or(coalesce(st.latest_result = 'failed', false))
+             and count(*) filter (where st.done) < count(*)) x;
+  if n <> 2 or n = (select total_failed from public.mv_path_performance where path_id = px) then
+    bad := bad || format('the failed control: %s PX learner(s) have a failed standing result and a step not done (expected 2, and not the matview''s count)', n);
+  end if;
+
+  -- every path: mv_path_enrollment_status holds exactly the paths of
+  -- v_path_progress with a step, each with their learners and those with
+  -- every step done
+  select count(*) into n
+    from public.mv_path_enrollment_status m
+    full join (select path_id, count(*) as enrolled,
+                      count(*) filter (where steps_done >= steps_total) as all_done
+                 from public.v_path_progress where steps_total > 0 group by path_id) v using (path_id)
+   where m.total_enrolled is distinct from v.enrolled or m.completed is distinct from v.all_done;
+  if n <> 0 then
+    bad := bad || format('%s path(s) where mv_path_enrollment_status and v_path_progress disagree', n);
+  end if;
+  -- the two matviews: the same paths, the same learners, and completed =
+  -- total_completed
+  select count(*) into n
+    from public.mv_path_enrollment_status e
+    full join public.mv_path_performance p using (path_id)
+   where e.total_enrolled is distinct from p.total_enrolled or e.completed is distinct from p.total_completed;
+  if n <> 0 then
+    bad := bad || format('%s path(s) where the two matviews disagree', n);
+  end if;
+  if exists (select 1 from public.mv_path_enrollment_status
+              where total_enrolled is null or completed is null or in_progress is null or not_started is null)
+     or exists (select 1 from public.mv_path_performance
+                 where total_enrolled is null or total_completed is null or total_passed is null
+                    or total_failed is null or completion_rate is null or rating_count is null) then
+    bad := bad || 'a matview row holds a null count'::text;
+  end if;
+  if (select count(*) from public.mv_path_enrollment_status) < 4 then
+    bad := bad || 'mv_path_enrollment_status holds fewer than four paths (the checks over every path read nothing)'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (6) %', array_to_string(bad, '; ');
+  end if;
 end
 $$;
 

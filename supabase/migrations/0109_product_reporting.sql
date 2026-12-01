@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 1 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 3 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT SLICE 1 HOLDS (one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1 and 3; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -26,8 +26,34 @@
 --      Individual status in four words (not_started, in_progress, completed,
 --      failed; step 52), passed, the official score, started_at,
 --      completed_at, due_at and overdue.
---   3. After-checks, in this file: they raise on any failure, which rolls
---      the whole file back.
+--   3. public.mv_path_enrollment_status and public.mv_path_performance,
+--      dropped and created again on the path's own rule (step 21): since
+--      0107 they counted Individual results for path learners (step 59).
+--      Every count is read in the path's context, 'path:' || path_id: a
+--      step's done is v_path_step_status.done (passed_ever, step 44);
+--      completed and total_completed count the learners whose every current
+--      step is done (v_path_progress.steps_done); in_progress and
+--      not_started read the live attempts of the path's key
+--      (v_context_attempt_summary.live_attempt_count); total_failed reads
+--      v_path_step_status.failed. No count reads v_path_progress.status.
+--      One row per path with at least one step, as before; same names,
+--      columns, column order, types and unique indexes. Select for
+--      service_role only.
+--   4. mv_course_enrollment_status (0099) and mv_course_performance (0090)
+--      are NOT recreated: their bodies do not change. Since 0107 the two
+--      views they read are the Individual product's (step 59), so they keep
+--      their definition, index, rows and privileges.
+--   5. After-checks, in this file (section 4): they read the catalog only
+--      and compare no row. So far they cover relations and no function:
+--      report_refresh_log, v_individual_enrollment_status,
+--      mv_path_enrollment_status and mv_path_performance. They raise on any
+--      failure, which rolls the whole file back.
+--
+-- completed in mv_path_enrollment_status (and total_completed in
+-- mv_path_performance) means every current step is done. It is not
+-- v_path_progress.completed, which says a stored completion exists (step
+-- 14): a step added later does not undo that one, and a path finished
+-- before 0107 has none (note N22).
 --
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
 --   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
@@ -44,20 +70,28 @@
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `create or
 -- replace view`, and the revoke and grant repeat cleanly; a second paste
--- changes nothing and keeps every row of report_refresh_log.
+-- changes nothing and keeps every row of report_refresh_log. The two path
+-- matviews are dropped and created again, so a second paste rebuilds their
+-- rows (the same rows, a new refreshed_at) and changes nothing else.
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
 -- stand).
 --
--- Row writes at paste: none.
+-- Row writes at paste: none in any table; the two path matviews are filled
+-- from the views at the paste (derived rows).
 --
 -- Locks (grows with each slice): slice 1 creates one table, its index and
 -- one view; creating the view takes ACCESS SHARE on the relations it reads
 -- until commit, which conflicts only with an ACCESS EXCLUSIVE lock. A second
 -- paste also takes ACCESS EXCLUSIVE briefly on report_refresh_log (row level
 -- security, the policy's drop and create) and on the view (create or replace
--- view), both covered by the 5 s lock_timeout.
+-- view), both covered by the 5 s lock_timeout. Slice 3 drops and creates two
+-- materialized views: ACCESS EXCLUSIVE on each until commit. Only the
+-- refresh function reads them; a refresh that holds one makes the paste
+-- wait up to 5 s and roll back. Creating them runs their queries once, with
+-- ACCESS SHARE on the tables the path views read; on staging about the time
+-- of the nightly refresh of these two views.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
 --
@@ -68,6 +102,10 @@
 -- every privilege revoked from public, anon, authenticated and service_role,
 -- then select granted to authenticated and service_role (the form of 0107's
 -- new views; authenticated reads it on the learner's session).
+-- mv_path_enrollment_status and mv_path_performance: every privilege
+-- revoked from public, anon, authenticated and service_role, then select
+-- granted to service_role (nothing for anon or authenticated, as 0049
+-- ordered).
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -81,20 +119,40 @@
 --          to_regclass('public.context_derive_log') as derive_log_still_there,
 --          to_regprocedure('public.sweep_completion_side_effects_timed(integer,integer)') as has_0112;
 --   (expected: null, null, null, not null)
+--   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
+--   select * from public.mv_path_enrollment_status order by path_id;
+--   select * from public.mv_path_performance order by path_id;
+--   (the numbers change at the paste: they move from Individual results to
+--   the path's own; the reverse script gives back select for service_role
+--   and nothing else)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 3 run
+-- AFTER the apply (grows with each slice): the after-checks of section 4 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
---          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view
+--          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
+--          has_table_privilege(r.rol, 'public.mv_path_enrollment_status', p.priv) as on_path_status,
+--          has_table_privilege(r.rol, 'public.mv_path_performance', p.priv) as on_path_performance
 --   from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
 --   cross join (values ('select'), ('insert'), ('update'), ('delete')) as p(priv);
---   (on_log true only for service_role select; on_view true only for select
---   by authenticated and service_role)
+--   (on_log, on_path_status and on_path_performance true only for
+--   service_role select; on_view true only for select by authenticated and
+--   service_role)
 --   select status, count(*) from public.v_individual_enrollment_status group by 1 order by 1;
+--   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
+--   select * from public.mv_path_enrollment_status order by path_id;
+--   select * from public.mv_path_performance order by path_id;
+--   select m.path_id, m.total_enrolled, m.completed, v.enrolled, v.all_done
+--     from public.mv_path_enrollment_status m
+--     full join (select path_id, count(*) as enrolled, count(*) filter (where steps_done >= steps_total) as all_done
+--                  from public.v_path_progress where steps_total > 0 group by path_id) v using (path_id)
+--    where m.total_enrolled is distinct from v.enrolled or m.completed is distinct from v.all_done;
+--   (expected: no row, right after the paste)
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
--- drops the view and the table; save report_refresh_log's rows first (its
--- header). A code rollback never needs it.
+-- restores mv_path_enrollment_status (0099) and mv_path_performance (0090)
+-- statement for statement, with select for service_role only, and drops the
+-- view and the table; save report_refresh_log's rows first (its header). A
+-- code rollback never needs it.
 
 begin;
 
@@ -115,9 +173,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 1 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 3 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 1 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 3 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -338,14 +396,144 @@ revoke all on public.v_individual_enrollment_status from public, anon, authentic
 grant select on public.v_individual_enrollment_status to authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
--- 3. After-checks (from the catalog; the paste handles no row)
+-- 3. The two path report matviews, on the path's own rule (step 21)
+-- ---------------------------------------------------------------------------
+-- mv_path_enrollment_status (last defined in 0099, section 3b) and
+-- mv_path_performance (last defined in 0090, section 4) read
+-- v_course_attempt_summary, which since 0107 is the Individual product's, so
+-- they counted Individual results for path learners (step 59). Both are
+-- recreated with the same names, columns, column order, types and unique
+-- indexes, and every count is read in the path's own context,
+-- 'path:' || path_id:
+--   total_enrolled           the path's enrolled learners (v_path_progress,
+--                            resp. v_path_step_status; both are driven by
+--                            v_path_enrollments_expanded)
+--   completed,               the learners whose every current step is done:
+--   total_completed,         a step's done is v_path_step_status.done
+--   completion_rate          (passed_ever, step 44), counted by
+--                            v_path_progress.steps_done
+--   in_progress              a live attempt of the path's key on a current
+--                            step (v_context_attempt_summary.live_attempt_count
+--                            above 0, the 0099 meaning) and not every step
+--                            done
+--   not_started              no live attempt of the path's key
+--   total_passed             every step's standing result is passed (0090's
+--                            meaning, on the path's key)
+--   total_failed             some step is failed (v_path_step_status.failed,
+--                            step 44) and not every step done
+--   average_score            the mean over learners of the mean of their
+--                            steps' standing scores (v_path_progress.path_score
+--                            by its definition)
+--   average_time_minutes     the time of the path's own attempts
+--                            (v_context_attempt_summary.total_time_seconds on
+--                            the path's key; 0090's expression)
+--   overall_rating,          ratings given on the path, as before
+--   rating_count
+-- No count reads v_path_progress.status or its completed column, and
+-- neither matview holds a pass rule of its own. A path with no step has no
+-- row, as before. A materialized view cannot be replaced in place, so each
+-- is dropped and created again; nothing depends on either, and no
+-- application code reads them (the refresh functions name them in dynamic
+-- SQL, which needs only the name and the unique index for its concurrent
+-- refresh). mv_course_enrollment_status (0099) and mv_course_performance
+-- (0090) are not recreated: their bodies do not change, and since 0107 the
+-- views they read are the Individual product's (step 59).
+drop materialized view if exists public.mv_path_enrollment_status;
+create materialized view public.mv_path_enrollment_status as
+with live as (
+  select
+    lpc.path_id,
+    s.user_id,
+    bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt
+  from public.learning_path_courses lpc
+  join public.v_context_attempt_summary s
+    on s.course_id = lpc.course_id
+   and s.context_key = 'path:' || lpc.path_id::text
+  group by lpc.path_id, s.user_id
+)
+select
+  p.path_id,
+  count(distinct p.user_id) as total_enrolled,
+  count(distinct p.user_id) filter (where p.steps_done >= p.steps_total) as completed,
+  count(distinct p.user_id) filter (
+    where coalesce(lv.any_attempt, false) and p.steps_done < p.steps_total
+  ) as in_progress,
+  count(distinct p.user_id) filter (where not coalesce(lv.any_attempt, false)) as not_started,
+  now() as refreshed_at
+from public.v_path_progress p
+left join live lv
+  on lv.path_id = p.path_id and lv.user_id = p.user_id
+where p.steps_total > 0
+group by p.path_id;
+create unique index mv_path_enrollment_status_idx
+  on public.mv_path_enrollment_status (path_id);
+comment on materialized view public.mv_path_enrollment_status is
+  'Per path with at least one step (ADR 0024 step 21): the enrolled learners, and how many have every current step done (completed), have a live attempt and not every step done (in_progress), or have no live attempt (not_started), all read in the path''s own context. A step''s done is v_path_step_status.done (passed_ever, step 44). completed is not v_path_progress.completed (a stored completion) and no count reads its status. Service role only.';
+revoke all on public.mv_path_enrollment_status from public, anon, authenticated, service_role;
+grant select on public.mv_path_enrollment_status to service_role;
+
+drop materialized view if exists public.mv_path_performance;
+create materialized view public.mv_path_performance as
+with path_user_summary as (
+  select
+    st.path_id,
+    st.user_id,
+    avg(st.latest_score) as user_avg_score,
+    sum(s.total_time_seconds) as user_total_time,
+    bool_and(coalesce(st.latest_result = 'passed', false)) as all_passed,
+    bool_or(st.failed) as any_failed,
+    count(*) filter (where st.done) as completed_courses,
+    count(*) as total_courses
+  from public.v_path_step_status st
+  left join public.v_context_attempt_summary s
+    on s.course_id = st.course_id
+   and s.user_id = st.user_id
+   and s.context_key = 'path:' || st.path_id::text
+  group by st.path_id, st.user_id
+),
+rating_agg as (
+  select path_id, avg(rating)::numeric(3,2) as average_rating, count(*) as rating_count
+  from public.course_ratings
+  where path_id is not null
+  group by path_id
+)
+select
+  pus.path_id,
+  count(distinct pus.user_id) as total_enrolled,
+  count(distinct case when pus.completed_courses >= pus.total_courses then pus.user_id end) as total_completed,
+  count(distinct case when pus.all_passed then pus.user_id end) as total_passed,
+  count(distinct case when pus.any_failed and pus.completed_courses < pus.total_courses then pus.user_id end) as total_failed,
+  case
+    when count(distinct pus.user_id) > 0
+    then (count(distinct case when pus.completed_courses >= pus.total_courses then pus.user_id end))::numeric
+         / count(distinct pus.user_id)
+    else 0
+  end as completion_rate,
+  avg(pus.user_avg_score)::numeric(5,4) as average_score,
+  (avg(nullif(pus.user_total_time, 0)) / 60.0)::numeric(10,2) as average_time_minutes,
+  coalesce(r.average_rating, null) as overall_rating,
+  coalesce(r.rating_count, 0) as rating_count,
+  now() as refreshed_at
+from path_user_summary pus
+left join rating_agg r on r.path_id = pus.path_id
+group by pus.path_id, r.average_rating, r.rating_count;
+create unique index mv_path_performance_idx
+  on public.mv_path_performance (path_id);
+comment on materialized view public.mv_path_performance is
+  'Per path with at least one step (ADR 0024 step 21): enrolled learners; those with every current step done (total_completed); those whose every step''s standing result is passed (total_passed); those with a failed step (v_path_step_status.failed, step 44) and not every step done (total_failed); the mean of the learners'' path scores; time from the path''s own attempts; ratings given on the path. Service role only.';
+revoke all on public.mv_path_performance from public, anon, authenticated, service_role;
+grant select on public.mv_path_performance to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 4. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
-  bad  text[] := '{}';
-  m    record;
-  v    text;
-  n    bigint;
+  bad   text[] := '{}';
+  m     record;
+  v     text;
+  n     bigint;
+  reads text[];
 begin
   -- both objects exist once, of their kind
   select count(*) into n from pg_class c
@@ -410,6 +598,102 @@ begin
   if v is distinct from 'course_id,user_id,organization_id,status,passed,official_score,started_at,completed_at,due_at,overdue' then
     bad := bad || format('public.v_individual_enrollment_status has the columns %s', coalesce(v, 'none'));
   end if;
+
+  -- the two path report matviews (section 3): one of each name, a filled
+  -- materialized view; its columns and types; exactly one index, unique,
+  -- valid, on path_id alone; it reads the path view and the context summary
+  -- and none of the earlier sources; it reads no column named status or
+  -- pass_required. No row is compared: a write between the create and this
+  -- check must never refuse the paste.
+  for m in
+    select * from (values
+      ('mv_path_enrollment_status', 'v_path_progress',
+       'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
+       || 'refreshed_at timestamp with time zone'),
+      ('mv_path_performance', 'v_path_step_status',
+       'path_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
+       || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '
+       || 'overall_rating numeric, rating_count bigint, refreshed_at timestamp with time zone')
+    ) as t(name, path_view, cols)
+  loop
+    select count(*) into n from pg_class c
+     where c.relnamespace = 'public'::regnamespace and c.relname = m.name;
+    if n <> 1 or not exists (select 1 from pg_class c
+                              where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('public.%s: %s relation(s) of that name, not one filled materialized view', m.name, n);
+      continue;
+    end if;
+
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.' || m.name) and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from m.cols then
+      bad := bad || format('public.%s has the columns %s', m.name, coalesce(v, 'none'));
+    end if;
+
+    select string_agg(format('%s|%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             i.indnatts, coalesce(a.attname::text, '?'),
+                             (i.indexprs is null and i.indpred is null)::text), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+      left join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0]
+     where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from format('%s_idx|true|true|1|path_id|true', m.name) then
+      bad := bad || format('public.%s: its indexes read %s, not the one unique index on path_id', m.name, coalesce(v, 'none'));
+    end if;
+
+    select coalesce(array_agg(distinct rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || m.name);
+    if not (reads @> array[m.path_view, 'v_context_attempt_summary']) then
+      bad := bad || format('public.%s does not read %s and v_context_attempt_summary', m.name, m.path_view);
+    end if;
+    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'v_path_enrollments_expanded', 'courses'] then
+      bad := bad || format('public.%s still reads an earlier source (it reads %s)', m.name, array_to_string(reads, ', '));
+    end if;
+
+    if exists (select 1 from pg_rewrite w
+                 join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                 and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                 join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                where w.ev_class = to_regclass('public.' || m.name) and a.attname in ('status', 'pass_required')) then
+      bad := bad || format('public.%s reads a column named status or pass_required', m.name);
+    end if;
+  end loop;
+
+  -- their privileges: the matrix, each privilege tested, true only for
+  -- service_role select; and from the ACL, by grantee (privilege names as
+  -- text): nothing for PUBLIC, anon or authenticated, and exactly SELECT for
+  -- service_role. Only these four grantees are judged.
+  for m in
+    select o.obj, r.rol, p.priv
+    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance')) as o(obj)
+    cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+    cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
+    where to_regclass(o.obj) is not null
+      and has_table_privilege(r.rol, o.obj, p.priv) is distinct from (p.priv = 'select' and r.rol = 'service_role')
+  loop
+    bad := bad || format('%s: %s %s differs from the expectation', m.obj, m.rol, m.priv);
+  end loop;
+  for m in
+    select o.obj, g.who,
+           (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+              from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+             where c.oid = to_regclass(o.obj)
+               and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                    else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance')) as o(obj)
+    cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    where to_regclass(o.obj) is not null
+  loop
+    if m.privs is distinct from (case when m.who = 'service_role' then 'SELECT' else '' end) then
+      bad := bad || format('%s: the ACL gives %s %s', m.obj, m.who, coalesce(nullif(m.privs, ''), 'nothing'));
+    end if;
+  end loop;
 
   if cardinality(bad) > 0 then
     raise exception '0109 after-check failed: %. Nothing changed.', array_to_string(bad, '; ')

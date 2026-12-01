@@ -16,7 +16,29 @@
  *       a table the migration itself creates, and no statement of the
  *       reverse script holds the word;
  *   (e) every `create ... public.X` of a table, view or materialized view in
- *       the migration is followed by a literal `grant ... on public.X to`.
+ *       the migration is followed by a literal `grant ... on public.X to`
+ *       (the two path matviews of ADR 0024 step 21 among them);
+ *   (f) the migration's drop and create materialized view statements name
+ *       exactly mv_path_enrollment_status and mv_path_performance, once
+ *       each, and no drop, create, create index, revoke, grant or comment
+ *       statement names mv_course_enrollment_status or
+ *       mv_course_performance (the two course matviews are left alone);
+ *   (g) each created matview is followed by one create unique index on it,
+ *       `revoke all on public.X from public, anon, authenticated,
+ *       service_role` and `grant select on public.X to service_role`, and
+ *       by no other grant on it;
+ *   (h) neither create materialized view statement holds the word status,
+ *       the word pass_required, `v_course_attempt_summary`,
+ *       `v_path_enrollments_expanded`, `public.courses` or `.completed`: a
+ *       step's done is the path view's, never the path's status or its
+ *       stored completion, and no matview holds a pass rule of its own;
+ *   (i) the reverse restores the earlier statements without a change: its
+ *       create materialized view and create unique index statements of
+ *       mv_path_enrollment_status equal 0099_postgrest_write_guards.sql's,
+ *       those of mv_path_performance equal
+ *       0090_official_status_everywhere.sql's (whitespace collapsed), and
+ *       its grants on each are the wide revoke and select for service_role
+ *       only.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -205,6 +227,126 @@ console.log("\n(e) literal grants");
     migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 2);
   const planted = statements(mig.replace(/^grant select on public\.v_individual_enrollment_status to [^;]*;$/m, ""));
   eq("control: the view without its grant is caught", ungranted(planted), ["v_individual_enrollment_status"]);
+  eq("the two path matviews are seen",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_path_/i.test(s)).length, 2);
+  const planted2 = statements(mig.replace(/^grant select on public\.mv_path_performance to [^;]*;$/m, ""));
+  eq("control: mv_path_performance without its grant is caught", ungranted(planted2), ["mv_path_performance"]);
+}
+
+/** One line of a statement, for a message. */
+const short = (s: string) => s.replace(/\s+/g, " ").slice(0, 90);
+const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
+const COURSE_MV = /\bmv_course_(?:enrollment_status|performance)\b/i;
+
+/** (f): "drop X" and "create X" for each drop and create materialized view statement. */
+const matviewDdl = (stmts: string[]) =>
+  stmts.flatMap((s) => {
+    const m = /^(drop|create)\s+materialized\s+view\s+(?:if\s+(?:not\s+)?exists\s+)?public\.(\w+)/i.exec(s);
+    return m ? [`${m[1].toLowerCase()} ${m[2].toLowerCase()}`] : [];
+  }).sort();
+
+/** (f): the drop, create, revoke, grant or comment statements that name a course matview. */
+const courseTouched = (stmts: string[]) =>
+  stmts.filter((s) => /^(drop|create|revoke|grant|comment)\b/i.test(s) && COURSE_MV.test(s)).map(short);
+
+/** (g): what each created matview lacks or holds beyond its index, its revoke and its one grant. */
+const matviewGrantProblems = (stmts: string[]) =>
+  stmts.flatMap((s, k) => {
+    const m = /^create\s+materialized\s+view\s+(?:if\s+not\s+exists\s+)?public\.(\w+)/i.exec(s);
+    if (!m) return [];
+    const x = m[1].toLowerCase();
+    const names = new RegExp(`\\bpublic\\.${x}\\b`, "i");
+    const after = stmts.slice(k + 1).filter((t) => names.test(t)).map((t) => collapse(t).toLowerCase());
+    const out: string[] = [];
+    const indexes = after.filter((t) => /^create (unique )?index /.test(t));
+    if (indexes.length !== 1 || !indexes[0].startsWith("create unique index ")) {
+      out.push(`${x}: ${indexes.length} index statement(s), not one create unique index`);
+    }
+    if (!after.includes(`revoke all on public.${x} from public, anon, authenticated, service_role`)) {
+      out.push(`${x}: no revoke of every privilege from public, anon, authenticated and service_role`);
+    }
+    const grants = after.filter((t) => /^grant /.test(t));
+    if (JSON.stringify(grants) !== JSON.stringify([`grant select on public.${x} to service_role`])) {
+      out.push(`${x}: its grants read ${JSON.stringify(grants)}`);
+    }
+    return out;
+  });
+
+/** (h): what a create materialized view statement holds that a path matview must not. */
+const matviewRuleProblems = (stmts: string[]) =>
+  stmts.filter((s) => /^create\s+materialized\s+view\b/i.test(s)).flatMap((s) => {
+    const name = /public\.(\w+)/i.exec(s)?.[1] ?? "?";
+    const hits: string[] = [];
+    if (/\bstatus\b/i.test(s)) hits.push("the word status");
+    if (/\bpass_required\b/i.test(s)) hits.push("the word pass_required");
+    for (const t of ["v_course_attempt_summary", "v_path_enrollments_expanded"]) {
+      if (new RegExp(`\\b${t}\\b`, "i").test(s)) hits.push(t);
+    }
+    if (/\bpublic\.courses\b/i.test(s)) hits.push("public.courses");
+    if (/\.completed\b/i.test(s)) hits.push(".completed");
+    return hits.map((h) => `${name}: ${h}`);
+  });
+
+/** (i): where the reverse's restored statements differ from the files they come from. */
+const SOURCES = [
+  ["mv_path_enrollment_status", "supabase/migrations/0099_postgrest_write_guards.sql"],
+  ["mv_path_performance", "supabase/migrations/0090_official_status_everywhere.sql"],
+] as const;
+const sourceStmts = new Map(SOURCES.map(([, f]) => [f, statements(read(f))]));
+const restoreProblems = (stmts: string[]) =>
+  SOURCES.flatMap(([x, file]) => {
+    const out: string[] = [];
+    const src = sourceStmts.get(file) ?? [];
+    for (const [what, re] of [
+      ["create materialized view", new RegExp(`^create\\s+materialized\\s+view\\s+public\\.${x}\\s`, "i")],
+      ["create unique index", new RegExp(`^create\\s+unique\\s+index\\s+\\w+\\s+on\\s+public\\.${x}\\s`, "i")],
+    ] as const) {
+      const want = src.filter((s) => re.test(s)).map(collapse);
+      const got = stmts.filter((s) => re.test(s)).map(collapse);
+      if (want.length !== 1) out.push(`${x}: ${path.basename(file)} holds ${want.length} ${what} statement(s)`);
+      if (JSON.stringify(got) !== JSON.stringify(want)) out.push(`${x}: the reverse's ${what} statement differs from ${path.basename(file)}'s`);
+    }
+    const names = new RegExp(`\\bpublic\\.${x}\\b`, "i");
+    const grants = stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && names.test(s)).map((s) => collapse(s).toLowerCase());
+    const want = [`revoke all on public.${x} from public, anon, authenticated, service_role`, `grant select on public.${x} to service_role`];
+    if (JSON.stringify(grants) !== JSON.stringify(want)) out.push(`${x}: the reverse's grants read ${JSON.stringify(grants)}`);
+    return out;
+  });
+
+console.log("\n(f) the matviews 0109 recreates");
+{
+  eq("drop and create materialized view name exactly the two path matviews, once each", matviewDdl(migStmts),
+    ["create mv_path_enrollment_status", "create mv_path_performance", "drop mv_path_enrollment_status", "drop mv_path_performance"]);
+  eq("no drop, create, create index, revoke, grant or comment statement names a course matview", courseTouched(migStmts), []);
+  const planted = statements(mig + "\ndrop materialized view if exists public.mv_course_performance;");
+  eq("control: a planted drop of mv_course_performance is caught",
+    [courseTouched(planted).length, matviewDdl(planted).includes("drop mv_course_performance")], [1, true]);
+}
+
+console.log("\n(g) the matviews' index and grants");
+{
+  eq("each created matview has one unique index, the wide revoke and select for service_role only",
+    matviewGrantProblems(migStmts), []);
+  const planted = statements(mig + "\ngrant select on public.mv_path_performance to authenticated;");
+  eq("control: a planted grant to authenticated is caught", matviewGrantProblems(planted).length, 1);
+}
+
+console.log("\n(h) no rule of their own in the matviews");
+{
+  eq("neither create materialized view statement holds status, pass_required, an earlier source or .completed",
+    matviewRuleProblems(migStmts), []);
+  const planted = statements(mig.replace("p.steps_done >= p.steps_total", "p.status = 'completed'"));
+  eq("control: completed read from the path's status is caught",
+    matviewRuleProblems(planted), ["mv_path_enrollment_status: the word status"]);
+  eq("control: the planted text was found", planted.join("\n") !== migStmts.join("\n"), true);
+}
+
+console.log("\n(i) the reverse restores the earlier statements");
+{
+  eq("the reverse's statements of the two path matviews equal 0099's and 0090's, with the wide revoke and select for service_role",
+    restoreProblems(revStmts), []);
+  const planted = statements(rev.replace(">=", ">"));
+  eq("control: '>=' changed to '>' in the reverse is reported", restoreProblems(planted).length > 0, true);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
