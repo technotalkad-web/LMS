@@ -4,16 +4,19 @@
 --   (1) The start state. grants-0107.sql stands in for a project's defaults
 --       with "grant select on all tables in schema public to anon,
 --       authenticated", which also reaches materialized views. 0049, 0090
---       and 0099 take that select from anon and authenticated on the four
---       course and path report matviews (select for service_role only), so
---       no project holds it; this file takes it back from the four.
---   (2) A check that each of the four now holds select for service_role and
+--       and 0099 take that select from anon and authenticated on the six
+--       report matviews (the four course and path matviews, and the two
+--       question matviews of 0031 and 0035, whose privileges 0049 states:
+--       select for service_role only), so no project holds it; this file
+--       takes it back from the six.
+--   (2) A check that each of the six now holds select for service_role and
 --       nothing else (the owner's entries left out); it raises
 --       'before-0109: ...' otherwise.
---   (3) The oids of the four, kept in the session's temporary table
---       pre_0109_matviews (as parity_cases is kept), so assert-0109.sql can
---       tell a matview left alone from one recreated. It is not in schema
---       public, so no fingerprint sees it.
+--   (3) The oids and the column lists of the six, kept in the session's
+--       temporary table pre_0109_matviews (as parity_cases is kept), so
+--       assert-0109.sql can tell a matview left alone from one recreated,
+--       and a column kept from one changed. It is not in schema public, so
+--       no fingerprint sees it.
 -- What the round trip then proves: from the privileges the migrations
 -- themselves state, 0109 and its reverse bring schema public back exactly.
 -- Privileges that a project's defaults, or this harness's stand-in grants,
@@ -22,7 +25,9 @@
 -- trigger do not apply to a materialized view, and maintain (Postgres 17 and
 -- later) allows only its upkeep, such as a refresh.
 revoke select on public.mv_course_enrollment_status, public.mv_path_enrollment_status,
-                 public.mv_course_performance, public.mv_path_performance from anon, authenticated;
+                 public.mv_course_performance, public.mv_path_performance,
+                 public.mv_course_interaction_breakdown, public.mv_course_interaction_top_wrong
+  from anon, authenticated;
 
 do $$
 declare
@@ -36,7 +41,8 @@ begin
               from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
              where c.oid = to_regclass('public.' || n.name) and x.grantee <> c.relowner) as acl
     from unnest(array['mv_course_enrollment_status', 'mv_path_enrollment_status',
-                      'mv_course_performance', 'mv_path_performance']) as n(name)
+                      'mv_course_performance', 'mv_path_performance',
+                      'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as n(name)
   loop
     if to_regclass('public.' || r.name) is null then
       bad := bad || format('public.%s is missing', r.name);
@@ -51,9 +57,13 @@ end
 $$;
 
 create temporary table pre_0109_matviews as
-select c.relname::text as name, c.oid as rel_oid
+select c.relname::text as name, c.oid as rel_oid,
+       (select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum)
+          from pg_attribute a
+         where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped) as cols
   from pg_class c
  where c.relnamespace = 'public'::regnamespace
    and c.relkind = 'm'
    and c.relname in ('mv_course_enrollment_status', 'mv_path_enrollment_status',
-                     'mv_course_performance', 'mv_path_performance');
+                     'mv_course_performance', 'mv_path_performance',
+                     'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong');

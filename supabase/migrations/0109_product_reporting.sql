@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 3 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 4 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1 and 3; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3 and 4; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -43,11 +43,25 @@
 --      are NOT recreated: their bodies do not change. Since 0107 the two
 --      views they read are the Individual product's (step 59), so they keep
 --      their definition, index, rows and privileges.
---   5. After-checks, in this file (section 4): they read the catalog only
+--   5. public.mv_course_interaction_breakdown and
+--      public.mv_course_interaction_top_wrong, dropped and created again per
+--      product kind (steps 21 and 49): one row per course, product kind and
+--      question (individual, path, journey), and one roll-up row per course
+--      and question with context_kind 'all', whose distinct learners are
+--      counted once across products and never summed, and whose top three
+--      wrong responses are ranked over all products' answers. Counted are
+--      the answered statements of attempts that are not revision visits
+--      (ADR 0014 step 2), not previews and not reset; an open attempt's
+--      answers count, and no enrolment is read. The earlier columns keep
+--      their names, types and order, and context_kind is the last column;
+--      the unique indexes keep their names and gain context_kind. Select for
+--      service_role only.
+--   6. After-checks, in this file (section 5): they read the catalog only
 --      and compare no row. So far they cover relations and no function:
 --      report_refresh_log, v_individual_enrollment_status,
---      mv_path_enrollment_status and mv_path_performance. They raise on any
---      failure, which rolls the whole file back.
+--      mv_path_enrollment_status, mv_path_performance,
+--      mv_course_interaction_breakdown and mv_course_interaction_top_wrong.
+--      They raise on any failure, which rolls the whole file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
 -- mv_path_performance) means every current step is done. It is not
@@ -57,9 +71,12 @@
 --
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
 --   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
---   on both staging deployments (the Workers staging and Cloud Run) and in
---   every open pull-request branch: each branch's e2e job runs its own code
---   against the staging database. Code first, then this file.
+--   on the Workers staging (the only deployed test environment, ADR 0037)
+--   and in every open pull-request branch: each branch's e2e job runs its
+--   own code against the staging database. Code first, then this file. The
+--   two question matviews are why the order is strict: a reader from before
+--   phase 7 lists each question once per product kind and once more for the
+--   roll-up.
 --   Production (recommended; the owner's answer pending): in the owner's
 --   sitting of step 74: 0105, 0106, 0107, 0112, the release tag, 0108, THIS
 --   FILE.
@@ -70,16 +87,17 @@
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `create or
 -- replace view`, and the revoke and grant repeat cleanly; a second paste
--- changes nothing and keeps every row of report_refresh_log. The two path
--- matviews are dropped and created again, so a second paste rebuilds their
--- rows (the same rows, a new refreshed_at) and changes nothing else.
+-- changes nothing and keeps every row of report_refresh_log. The four
+-- matviews (the two path and the two question matviews) are dropped and
+-- created again, so a second paste rebuilds their rows (the same rows, a new
+-- refreshed_at) and changes nothing else.
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
 -- stand).
 --
--- Row writes at paste: none in any table; the two path matviews are filled
--- from the views at the paste (derived rows).
+-- Row writes at paste: none in any table; the four matviews are filled at
+-- the paste (derived rows).
 --
 -- Locks (grows with each slice): slice 1 creates one table, its index and
 -- one view; creating the view takes ACCESS SHARE on the relations it reads
@@ -91,7 +109,12 @@
 -- refresh function reads them; a refresh that holds one makes the paste
 -- wait up to 5 s and roll back. Creating them runs their queries once, with
 -- ACCESS SHARE on the tables the path views read; on staging about the time
--- of the nightly refresh of these two views.
+-- of the nightly refresh of these two views. Slice 4 takes ACCESS EXCLUSIVE
+-- on the two question matviews until commit, and creating them scans
+-- public.xapi_statements twice inside the paste. Unlike the path matviews
+-- these two have page readers (the course Reports page and the course lens
+-- of Learner Analytics): a page read waits until the commit. Paste in the
+-- window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
 --
@@ -105,7 +128,10 @@
 -- mv_path_enrollment_status and mv_path_performance: every privilege
 -- revoked from public, anon, authenticated and service_role, then select
 -- granted to service_role (nothing for anon or authenticated, as 0049
--- ordered).
+-- ordered). mv_course_interaction_breakdown and
+-- mv_course_interaction_top_wrong: every privilege revoked from public,
+-- anon, authenticated and service_role, then select granted to service_role
+-- (0049's state).
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -119,24 +145,31 @@
 --          to_regclass('public.context_derive_log') as derive_log_still_there,
 --          to_regprocedure('public.sweep_completion_side_effects_timed(integer,integer)') as has_0112;
 --   (expected: null, null, null, not null)
---   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
+--   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance', 'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong');
 --   select * from public.mv_path_enrollment_status order by path_id;
 --   select * from public.mv_path_performance order by path_id;
 --   (the numbers change at the paste: they move from Individual results to
 --   the path's own; the reverse script gives back select for service_role
 --   and nothing else)
+--   select count(*) as rows, sum(total_responses) as answers from public.mv_course_interaction_breakdown;
+--   select count(*) from public.mv_course_interaction_top_wrong;
+--   select count(*) from public.xapi_statements where verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered');
+--   (the answers drop at the paste: previews, revision visits and reset
+--   attempts are no longer counted; and they split by product kind)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 4 run
+-- AFTER the apply (grows with each slice): the after-checks of section 5 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
 --          has_table_privilege(r.rol, 'public.mv_path_enrollment_status', p.priv) as on_path_status,
---          has_table_privilege(r.rol, 'public.mv_path_performance', p.priv) as on_path_performance
+--          has_table_privilege(r.rol, 'public.mv_path_performance', p.priv) as on_path_performance,
+--          has_table_privilege(r.rol, 'public.mv_course_interaction_breakdown', p.priv) as on_breakdown,
+--          has_table_privilege(r.rol, 'public.mv_course_interaction_top_wrong', p.priv) as on_top_wrong
 --   from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
 --   cross join (values ('select'), ('insert'), ('update'), ('delete')) as p(priv);
---   (on_log, on_path_status and on_path_performance true only for
---   service_role select; on_view true only for select by authenticated and
---   service_role)
+--   (on_log, on_path_status, on_path_performance, on_breakdown and
+--   on_top_wrong true only for service_role select; on_view true only for
+--   select by authenticated and service_role)
 --   select status, count(*) from public.v_individual_enrollment_status group by 1 order by 1;
 --   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
 --   select * from public.mv_path_enrollment_status order by path_id;
@@ -147,12 +180,24 @@
 --                  from public.v_path_progress where steps_total > 0 group by path_id) v using (path_id)
 --    where m.total_enrolled is distinct from v.enrolled or m.completed is distinct from v.all_done;
 --   (expected: no row, right after the paste)
+--   select context_kind, count(*) as rows, sum(total_responses) as answers from public.mv_course_interaction_breakdown group by 1 order by 1;
+--   select count(*) from (
+--     select course_id, interaction_id,
+--            sum(total_responses)   filter (where context_kind <> 'all') as kinds_total,
+--            max(total_responses)   filter (where context_kind = 'all')  as all_total,
+--            sum(distinct_learners) filter (where context_kind <> 'all') as kinds_learners,
+--            max(distinct_learners) filter (where context_kind <> 'all') as top_kind_learners,
+--            max(distinct_learners) filter (where context_kind = 'all')  as all_learners
+--       from public.mv_course_interaction_breakdown group by 1, 2) x
+--    where all_total is distinct from kinds_total or all_learners > kinds_learners or all_learners < top_kind_learners;
+--   (expected: 0)
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
--- restores mv_path_enrollment_status (0099) and mv_path_performance (0090)
--- statement for statement, with select for service_role only, and drops the
--- view and the table; save report_refresh_log's rows first (its header). A
--- code rollback never needs it.
+-- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
+-- mv_course_interaction_breakdown (0031) and mv_course_interaction_top_wrong
+-- (0035) statement for statement, with select for service_role only, and
+-- drops the view and the table; save report_refresh_log's rows first (its
+-- header). A code rollback never needs it.
 
 begin;
 
@@ -173,9 +218,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 3 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 4 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 3 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 4 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -525,7 +570,139 @@ revoke all on public.mv_path_performance from public, anon, authenticated, servi
 grant select on public.mv_path_performance to service_role;
 
 -- ---------------------------------------------------------------------------
--- 4. After-checks (from the catalog; the paste handles no row)
+-- 4. The two question matviews, per product kind (steps 21 and 49)
+-- ---------------------------------------------------------------------------
+-- mv_course_interaction_breakdown (last defined in 0031, section 6) and
+-- mv_course_interaction_top_wrong (last defined in 0035) counted every
+-- answered statement of every attempt, with no product kind. Both are
+-- recreated per product kind: one row per course, product kind and question
+-- (individual, path, journey), and one roll-up row per course and question
+-- with context_kind 'all', built in the same statement by grouping sets.
+-- The roll-up's distinct learners are counted once across products, never
+-- summed (step 49), and its top three wrong responses are ranked over all
+-- products' answers, never merged from the per-kind lists. A kind with no
+-- answer has no row. Counted are the answered statements of attempts that
+-- are not revision visits (ADR 0014 step 2), not previews and not reset
+-- (abandoned); an open attempt's answers count. Neither body reads an
+-- enrolment or a result of the attempt. The earlier columns keep their
+-- names, types and order, and context_kind is appended as the last column;
+-- the unique indexes keep their names and gain context_kind after
+-- course_id. The privileges are those 0049 states: select for service_role
+-- only. A materialized view cannot be replaced in place, so each is dropped
+-- and created again; nothing depends on either. The refresh functions name
+-- both in dynamic SQL, which needs only the name and the unique index for
+-- its concurrent refresh. The attempt's kind is aliased "kind" so that each
+-- group by names an input column only.
+drop materialized view if exists public.mv_course_interaction_breakdown;
+create materialized view public.mv_course_interaction_breakdown as
+with answered as (
+  select
+    cv.course_id,
+    ca.context_kind as kind,
+    s.raw->'object'->>'id' as interaction_id,
+    s.raw->'object'->'definition'->'name'->>'en-US' as interaction_label,
+    ca.user_id,
+    (s.raw->'result'->>'success')::boolean as success
+  from public.xapi_statements s
+  join public.course_attempts ca on ca.id = s.attempt_id
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where s.verb in (
+    'http://adlnet.gov/expapi/verbs/answered',
+    'answered'
+  )
+    and s.raw->'object'->>'id' is not null
+    and not ca.is_revision
+    and ca.context_kind <> 'preview'
+    and ca.status <> 'abandoned'
+)
+select
+  course_id,
+  interaction_id,
+  max(interaction_label) as interaction_label,
+  count(*) as total_responses,
+  count(distinct user_id) as distinct_learners,
+  count(*) filter (where success is true) as correct_count,
+  count(*) filter (where success is false) as incorrect_count,
+  case when count(*) > 0
+    then (count(*) filter (where success is true))::numeric / count(*)
+    else 0
+  end as correct_rate,
+  now() as refreshed_at,
+  case when grouping(kind) = 1 then 'all' else kind end as context_kind
+from answered
+group by grouping sets ((course_id, kind, interaction_id), (course_id, interaction_id));
+create unique index mv_course_interaction_breakdown_idx
+  on public.mv_course_interaction_breakdown (course_id, context_kind, interaction_id);
+comment on materialized view public.mv_course_interaction_breakdown is
+  'Per course, product kind and question (ADR 0024 steps 21 and 49): the answered statements, distinct learners, correct and incorrect answers of the question in the Individual product (individual), in learning paths (path) and in journeys (journey), and one roll-up row per course and question (context_kind = ''all'') whose distinct learners are counted once across products, never summed. Counted: answered statements of attempts that are not revision visits, not previews and not reset; an open attempt''s answers count. The label is the en-US name only. Service role only.';
+revoke all on public.mv_course_interaction_breakdown from public, anon, authenticated, service_role;
+grant select on public.mv_course_interaction_breakdown to service_role;
+
+drop materialized view if exists public.mv_course_interaction_top_wrong;
+create materialized view public.mv_course_interaction_top_wrong as
+with wrong_responses as (
+  select
+    cv.course_id,
+    ca.context_kind as kind,
+    s.raw->'object'->>'id'       as interaction_id,
+    s.raw->'result'->>'response' as response
+  from public.xapi_statements s
+  join public.course_attempts ca on ca.id = s.attempt_id
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where s.verb in (
+    'http://adlnet.gov/expapi/verbs/answered',
+    'answered'
+  )
+    and s.raw->'object'->>'id' is not null
+    and (s.raw->'result'->>'success')::boolean is false
+    and s.raw->'result'->>'response' is not null
+    and length(s.raw->'result'->>'response') > 0
+    and not ca.is_revision
+    and ca.context_kind <> 'preview'
+    and ca.status <> 'abandoned'
+),
+counted as (
+  select
+    course_id,
+    case when grouping(kind) = 1 then 'all' else kind end as context_kind,
+    interaction_id,
+    response,
+    count(*) as freq
+  from wrong_responses
+  group by grouping sets ((course_id, kind, interaction_id, response), (course_id, interaction_id, response))
+),
+ranked as (
+  select
+    course_id,
+    context_kind,
+    interaction_id,
+    response,
+    freq,
+    row_number() over (
+      partition by course_id, context_kind, interaction_id
+      order by freq desc, response asc
+    ) as rank
+  from counted
+)
+select
+  course_id,
+  interaction_id,
+  rank,
+  response,
+  freq,
+  now() as refreshed_at,
+  context_kind
+from ranked
+where rank <= 3;
+create unique index mv_course_interaction_top_wrong_idx
+  on public.mv_course_interaction_top_wrong (course_id, context_kind, interaction_id, rank);
+comment on materialized view public.mv_course_interaction_top_wrong is
+  'Per course, product kind and question (ADR 0024 steps 21 and 49): the three most frequent wrong responses (rank 1 to 3, by frequency, then by the response text), per product kind (individual, path, journey) and in one roll-up over the three (context_kind = ''all''), ranked over all products'' answers and not merged from the per-kind lists. The same attempts as mv_course_interaction_breakdown. Service role only.';
+revoke all on public.mv_course_interaction_top_wrong from public, anon, authenticated, service_role;
+grant select on public.mv_course_interaction_top_wrong to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 5. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -665,13 +842,96 @@ begin
     end if;
   end loop;
 
-  -- their privileges: the matrix, each privilege tested, true only for
-  -- service_role select; and from the ACL, by grantee (privilege names as
-  -- text): nothing for PUBLIC, anon or authenticated, and exactly SELECT for
-  -- service_role. Only these four grantees are judged.
+  -- the two question matviews (section 4): one of each name, a filled
+  -- materialized view; its columns and types, context_kind last; exactly one
+  -- index, unique, valid, on plain columns, whose key columns are course_id,
+  -- context_kind and interaction_id (and rank); it reads course_attempts,
+  -- course_versions and xapi_statements and nothing else; it reads the three
+  -- columns of the attempt rule (is_revision, context_kind and status of
+  -- course_attempts) and no column that says a result is done. No row is
+  -- compared.
+  for m in
+    select * from (values
+      ('mv_course_interaction_breakdown',
+       'course_id uuid, interaction_id text, interaction_label text, total_responses bigint, '
+       || 'distinct_learners bigint, correct_count bigint, incorrect_count bigint, correct_rate numeric, '
+       || 'refreshed_at timestamp with time zone, context_kind text',
+       'course_id,context_kind,interaction_id'),
+      ('mv_course_interaction_top_wrong',
+       'course_id uuid, interaction_id text, rank bigint, response text, freq bigint, '
+       || 'refreshed_at timestamp with time zone, context_kind text',
+       'course_id,context_kind,interaction_id,rank')
+    ) as t(name, cols, key)
+  loop
+    select count(*) into n from pg_class c
+     where c.relnamespace = 'public'::regnamespace and c.relname = m.name;
+    if n <> 1 or not exists (select 1 from pg_class c
+                              where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('public.%s: %s relation(s) of that name, not one filled materialized view', m.name, n);
+      continue;
+    end if;
+
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.' || m.name) and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from m.cols then
+      bad := bad || format('public.%s has the columns %s', m.name, coalesce(v, 'none'));
+    end if;
+
+    select string_agg(format('%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             (i.indexprs is null and i.indpred is null)::text,
+                             (select string_agg(pg_get_indexdef(i.indexrelid, g.k, false), ',' order by g.k)
+                                from generate_series(1, i.indnkeyatts) as g(k))), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+     where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from format('%s_idx|true|true|true|%s', m.name, m.key) then
+      bad := bad || format('public.%s: its indexes read %s, not the one unique index on %s', m.name, coalesce(v, 'none'), m.key);
+    end if;
+
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || m.name);
+    if reads is distinct from array['course_attempts', 'course_versions', 'xapi_statements'] then
+      bad := bad || format('public.%s reads %s, not exactly course_attempts, course_versions and xapi_statements',
+                           m.name, array_to_string(reads, ', '));
+    end if;
+
+    select count(distinct a.attname) into n
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+      join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+     where w.ev_class = to_regclass('public.' || m.name)
+       and d.refobjid = to_regclass('public.course_attempts')
+       and a.attname in ('is_revision', 'context_kind', 'status');
+    if n <> 3 then
+      bad := bad || format('public.%s reads %s of the three columns of the attempt rule (is_revision, context_kind, status)', m.name, n);
+    end if;
+
+    if exists (select 1 from pg_rewrite w
+                 join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                 and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                 join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                where w.ev_class = to_regclass('public.' || m.name)
+                  and d.refobjid = to_regclass('public.course_attempts')
+                  and a.attname in ('completion_status', 'success_status', 'completed_at', 'score')) then
+      bad := bad || format('public.%s reads a column that says a result is done', m.name);
+    end if;
+  end loop;
+
+  -- the privileges of the four matviews: the matrix, each privilege tested,
+  -- true only for service_role select; and from the ACL, by grantee
+  -- (privilege names as text): nothing for PUBLIC, anon or authenticated,
+  -- and exactly SELECT for service_role. Only these four grantees are judged.
   for m in
     select o.obj, r.rol, p.priv
-    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance')) as o(obj)
+    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
+                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong')) as o(obj)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
     where to_regclass(o.obj) is not null
@@ -686,7 +946,8 @@ begin
              where c.oid = to_regclass(o.obj)
                and x.grantee = case when g.who = 'PUBLIC' then 0::oid
                                     else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
-    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance')) as o(obj)
+    from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
+                 ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong')) as o(obj)
     cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
     where to_regclass(o.obj) is not null
   loop

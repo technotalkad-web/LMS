@@ -17,28 +17,45 @@
  *       reverse script holds the word;
  *   (e) every `create ... public.X` of a table, view or materialized view in
  *       the migration is followed by a literal `grant ... on public.X to`
- *       (the two path matviews of ADR 0024 step 21 among them);
+ *       (the two path and the two question matviews of ADR 0024 step 21
+ *       among them);
  *   (f) the migration's drop and create materialized view statements name
- *       exactly mv_path_enrollment_status and mv_path_performance, once
- *       each, and no drop, create, create index, revoke, grant or comment
- *       statement names mv_course_enrollment_status or
+ *       exactly mv_path_enrollment_status, mv_path_performance,
+ *       mv_course_interaction_breakdown and mv_course_interaction_top_wrong,
+ *       once each, and no drop, create, create index, revoke, grant or
+ *       comment statement names mv_course_enrollment_status or
  *       mv_course_performance (the two course matviews are left alone);
  *   (g) each created matview is followed by one create unique index on it,
  *       `revoke all on public.X from public, anon, authenticated,
  *       service_role` and `grant select on public.X to service_role`, and
  *       by no other grant on it;
- *   (h) neither create materialized view statement holds the word status,
- *       the word pass_required, `v_course_attempt_summary`,
+ *   (h) neither create materialized view statement of a path matview holds
+ *       the word status, the word pass_required, `v_course_attempt_summary`,
  *       `v_path_enrollments_expanded`, `public.courses` or `.completed`: a
  *       step's done is the path view's, never the path's status or its
- *       stored completion, and no matview holds a pass rule of its own;
+ *       stored completion, and no path matview holds a pass rule of its own
+ *       (exactly the two path statements are judged; the question matviews
+ *       read the attempt's status, rule (j));
  *   (i) the reverse restores the earlier statements without a change: its
  *       create materialized view and create unique index statements of
  *       mv_path_enrollment_status equal 0099_postgrest_write_guards.sql's,
  *       those of mv_path_performance equal
- *       0090_official_status_everywhere.sql's (whitespace collapsed), and
- *       its grants on each are the wide revoke and select for service_role
- *       only.
+ *       0090_official_status_everywhere.sql's, those of
+ *       mv_course_interaction_breakdown equal 0031_reports_foundation.sql's
+ *       and those of mv_course_interaction_top_wrong equal
+ *       0035_interaction_top_wrong.sql's (whitespace collapsed, `if not
+ *       exists` included where the source has it), and its grants on each
+ *       are the wide revoke and select for service_role only;
+ *   (j) the question matviews count by the official rule and read no
+ *       result (ADR 0024 steps 21 and 49; ADR 0014 step 2): each create
+ *       statement's verb filter is exactly ANSWERED_VERBS; it holds `not
+ *       ca.is_revision`, `ca.context_kind <> 'preview'` and `ca.status <>
+ *       'abandoned'`, and the word status only there; it builds the roll-up
+ *       row by grouping sets; it holds no completion_status,
+ *       success_status, completed_at, official_attempt_id, pass_required,
+ *       summary or enrolment view, and no `.done`; the breakdown's label is
+ *       the en-US name, and both select lists end with context_kind after
+ *       refreshed_at.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -49,6 +66,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { ANSWERED_VERBS } from "../../lib/interactions/labels";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -231,6 +249,11 @@ console.log("\n(e) literal grants");
     migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_path_/i.test(s)).length, 2);
   const planted2 = statements(mig.replace(/^grant select on public\.mv_path_performance to [^;]*;$/m, ""));
   eq("control: mv_path_performance without its grant is caught", ungranted(planted2), ["mv_path_performance"]);
+  eq("the two question matviews are seen",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_course_interaction_/i.test(s)).length, 2);
+  const planted3 = statements(mig.replace(/^grant select on public\.mv_course_interaction_top_wrong to [^;]*;$/m, ""));
+  eq("control: mv_course_interaction_top_wrong without its grant is caught", ungranted(planted3),
+    ["mv_course_interaction_top_wrong"]);
 }
 
 /** One line of a statement, for a message. */
@@ -272,9 +295,12 @@ const matviewGrantProblems = (stmts: string[]) =>
     return out;
   });
 
-/** (h): what a create materialized view statement holds that a path matview must not. */
+/** (h): the create materialized view statements of the path matviews. */
+const PATH_MV_CREATE = /^create\s+materialized\s+view\s+public\.mv_path_/i;
+
+/** (h): what a path matview's create materialized view statement holds that it must not. */
 const matviewRuleProblems = (stmts: string[]) =>
-  stmts.filter((s) => /^create\s+materialized\s+view\b/i.test(s)).flatMap((s) => {
+  stmts.filter((s) => PATH_MV_CREATE.test(s)).flatMap((s) => {
     const name = /public\.(\w+)/i.exec(s)?.[1] ?? "?";
     const hits: string[] = [];
     if (/\bstatus\b/i.test(s)) hits.push("the word status");
@@ -291,6 +317,8 @@ const matviewRuleProblems = (stmts: string[]) =>
 const SOURCES = [
   ["mv_path_enrollment_status", "supabase/migrations/0099_postgrest_write_guards.sql"],
   ["mv_path_performance", "supabase/migrations/0090_official_status_everywhere.sql"],
+  ["mv_course_interaction_breakdown", "supabase/migrations/0031_reports_foundation.sql"],
+  ["mv_course_interaction_top_wrong", "supabase/migrations/0035_interaction_top_wrong.sql"],
 ] as const;
 const sourceStmts = new Map(SOURCES.map(([, f]) => [f, statements(read(f))]));
 const restoreProblems = (stmts: string[]) =>
@@ -298,8 +326,8 @@ const restoreProblems = (stmts: string[]) =>
     const out: string[] = [];
     const src = sourceStmts.get(file) ?? [];
     for (const [what, re] of [
-      ["create materialized view", new RegExp(`^create\\s+materialized\\s+view\\s+public\\.${x}\\s`, "i")],
-      ["create unique index", new RegExp(`^create\\s+unique\\s+index\\s+\\w+\\s+on\\s+public\\.${x}\\s`, "i")],
+      ["create materialized view", new RegExp(`^create\\s+materialized\\s+view\\s+(?:if\\s+not\\s+exists\\s+)?public\\.${x}\\s`, "i")],
+      ["create unique index", new RegExp(`^create\\s+unique\\s+index\\s+(?:if\\s+not\\s+exists\\s+)?\\w+\\s+on\\s+public\\.${x}\\s`, "i")],
     ] as const) {
       const want = src.filter((s) => re.test(s)).map(collapse);
       const got = stmts.filter((s) => re.test(s)).map(collapse);
@@ -313,10 +341,68 @@ const restoreProblems = (stmts: string[]) =>
     return out;
   });
 
+/** (j): the create statements of the two question matviews, by name. */
+const QUESTION_MV_CREATE = /^create\s+materialized\s+view\s+public\.(mv_course_interaction_(?:breakdown|top_wrong))\s/i;
+const QUESTION_MVS = ["mv_course_interaction_breakdown", "mv_course_interaction_top_wrong"];
+const RULE_TERMS = ["not ca.is_revision", "ca.context_kind <> 'preview'", "ca.status <> 'abandoned'",
+  "grouping sets", "then 'all' else kind end as context_kind"];
+const NO_RESULT_TERMS = ["completion_status", "success_status", "completed_at", "official_attempt_id", "pass_required",
+  "v_course_attempt_summary", "v_context_attempt_summary", "v_course_enrollments_expanded", ".done"];
+const BREAKDOWN_LIST_HEAD = "course_id, interaction_id, max(interaction_label) as interaction_label, count(*) as total_responses,";
+const BREAKDOWN_LIST_TAIL = "now() as refreshed_at, case when grouping(kind) = 1 then 'all' else kind end as context_kind";
+const TOP_WRONG_LIST = "course_id, interaction_id, rank, response, freq, now() as refreshed_at, context_kind";
+
+/**
+ * (j): where a question matview's create statement (comments dropped,
+ * whitespace collapsed, lower case) leaves the official rule or reads a
+ * result.
+ */
+const questionRuleProblems = (stmts: string[]) => {
+  const found = stmts.flatMap((s) => {
+    const m = QUESTION_MV_CREATE.exec(s);
+    return m ? [[m[1].toLowerCase(), collapse(s).toLowerCase()] as const] : [];
+  });
+  const out: string[] = [];
+  if (JSON.stringify(found.map(([n]) => n)) !== JSON.stringify(QUESTION_MVS)) {
+    out.push(`the question matviews created: ${JSON.stringify(found.map(([n]) => n))}`);
+  }
+  for (const [name, s] of found) {
+    // the verb filter, read as tests/unit/lrs-profile-verbs.test.ts reads 0031's and 0035's
+    const verbs = (/where s\.verb in \(([^)]*)\)/.exec(s)?.[1] ?? "").split(",").map((v) => v.trim());
+    if (JSON.stringify(verbs) !== JSON.stringify(ANSWERED_VERBS.map((v) => `'${v}'`))) {
+      out.push(`${name}: the verb filter reads ${JSON.stringify(verbs)}`);
+    }
+    for (const t of RULE_TERMS) if (!s.includes(t)) out.push(`${name}: lacks "${t}"`);
+    const nStatus = (s.match(/\bstatus\b/g) ?? []).length;
+    if (nStatus !== 1) out.push(`${name}: the word status occurs ${nStatus} time(s)`);
+    for (const t of NO_RESULT_TERMS) if (s.includes(t)) out.push(`${name}: holds "${t}"`);
+    if (name === "mv_course_interaction_breakdown") {
+      const nLabel = s.split("->'name'->>'en-us'").length - 1;
+      if (nLabel !== 1) out.push(`${name}: the en-US name is read ${nLabel} time(s)`);
+      const list = /\) select (.*) from answered group by /.exec(s)?.[1] ?? "";
+      if (!list.startsWith(BREAKDOWN_LIST_HEAD) || !list.endsWith(BREAKDOWN_LIST_TAIL)) {
+        out.push(`${name}: its select list reads ${list}`);
+      }
+    } else {
+      const list = /\) select (.*) from ranked where rank <= 3$/.exec(s)?.[1] ?? "";
+      if (list !== TOP_WRONG_LIST) out.push(`${name}: its select list reads ${list}`);
+    }
+  }
+  return out;
+};
+
+/** (j): the migration's statements with one question matview's statement changed. */
+const plantInQuestion = (stmts: string[], name: string, from: string, to: string) =>
+  stmts.map((s) => (QUESTION_MV_CREATE.exec(s)?.[1].toLowerCase() === name ? s.replace(from, to) : s));
+
 console.log("\n(f) the matviews 0109 recreates");
 {
-  eq("drop and create materialized view name exactly the two path matviews, once each", matviewDdl(migStmts),
-    ["create mv_path_enrollment_status", "create mv_path_performance", "drop mv_path_enrollment_status", "drop mv_path_performance"]);
+  eq("drop and create materialized view name exactly the two path and the two question matviews, once each",
+    matviewDdl(migStmts),
+    ["create mv_course_interaction_breakdown", "create mv_course_interaction_top_wrong",
+      "create mv_path_enrollment_status", "create mv_path_performance",
+      "drop mv_course_interaction_breakdown", "drop mv_course_interaction_top_wrong",
+      "drop mv_path_enrollment_status", "drop mv_path_performance"]);
   eq("no drop, create, create index, revoke, grant or comment statement names a course matview", courseTouched(migStmts), []);
   const planted = statements(mig + "\ndrop materialized view if exists public.mv_course_performance;");
   eq("control: a planted drop of mv_course_performance is caught",
@@ -329,11 +415,20 @@ console.log("\n(g) the matviews' index and grants");
     matviewGrantProblems(migStmts), []);
   const planted = statements(mig + "\ngrant select on public.mv_path_performance to authenticated;");
   eq("control: a planted grant to authenticated is caught", matviewGrantProblems(planted).length, 1);
+  const planted2 = statements(mig + "\ngrant select on public.mv_course_interaction_breakdown to authenticated;");
+  eq("control: a planted grant on the question breakdown matview to authenticated is caught",
+    matviewGrantProblems(planted2), [
+      `mv_course_interaction_breakdown: its grants read ${JSON.stringify([
+        "grant select on public.mv_course_interaction_breakdown to service_role",
+        "grant select on public.mv_course_interaction_breakdown to authenticated",
+      ])}`,
+    ]);
 }
 
-console.log("\n(h) no rule of their own in the matviews");
+console.log("\n(h) no rule of their own in the path matviews");
 {
-  eq("neither create materialized view statement holds status, pass_required, an earlier source or .completed",
+  eq("exactly the two path matviews' create statements are judged", migStmts.filter((s) => PATH_MV_CREATE.test(s)).length, 2);
+  eq("neither path matview's create statement holds status, pass_required, an earlier source or .completed",
     matviewRuleProblems(migStmts), []);
   const planted = statements(mig.replace("p.steps_done >= p.steps_total", "p.status = 'completed'"));
   eq("control: completed read from the path's status is caught",
@@ -343,10 +438,32 @@ console.log("\n(h) no rule of their own in the matviews");
 
 console.log("\n(i) the reverse restores the earlier statements");
 {
-  eq("the reverse's statements of the two path matviews equal 0099's and 0090's, with the wide revoke and select for service_role",
+  eq("the reverse's statements of the two path matviews equal 0099's and 0090's, and of the two question matviews 0031's and 0035's, with the wide revoke and select for service_role",
     restoreProblems(revStmts), []);
   const planted = statements(rev.replace(">=", ">"));
   eq("control: '>=' changed to '>' in the reverse is reported", restoreProblems(planted).length > 0, true);
+  const planted2 = statements(rev.replace("group by course_id, interaction_id", "group by interaction_id, course_id"));
+  eq("control: the breakdown's group by reordered in the reverse is reported", restoreProblems(planted2),
+    ["mv_course_interaction_breakdown: the reverse's create materialized view statement differs from 0031_reports_foundation.sql's"]);
+}
+
+console.log("\n(j) the question matviews count by the official rule and read no result");
+{
+  eq("the two create statements keep the verb filter, the three rule terms, the roll-up, no result and the select lists",
+    questionRuleProblems(migStmts), []);
+  const planted = plantInQuestion(migStmts, "mv_course_interaction_breakdown", "and ca.status <> 'abandoned'",
+    "and ca.status <> 'abandoned'\n    and ca.completion_status = 'completed'");
+  eq("control: a completion test planted in the breakdown is caught", questionRuleProblems(planted),
+    ['mv_course_interaction_breakdown: holds "completion_status"']);
+  const planted2 = plantInQuestion(migStmts, "mv_course_interaction_top_wrong", "and not ca.is_revision", "");
+  eq("control: the top wrong responses without the revision filter are caught", questionRuleProblems(planted2),
+    ['mv_course_interaction_top_wrong: lacks "not ca.is_revision"']);
+  const planted3 = plantInQuestion(migStmts, "mv_course_interaction_breakdown", "where s.verb in (",
+    "where s.verb in (\n    'http://adlnet.gov/expapi/verbs/responded',");
+  eq("control: a third verb planted in the breakdown's filter is caught",
+    questionRuleProblems(planted3).map((p) => p.split(" reads ")[0]), ["mv_course_interaction_breakdown: the verb filter"]);
+  eq("control: the three planted texts were found",
+    [planted, planted2, planted3].map((p) => p.join("\n") !== migStmts.join("\n")), [true, true, true]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

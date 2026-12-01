@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 3 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 4 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -17,9 +17,13 @@
 --   (1) Refusals: none yet (nothing a drop or a restore could fail on); the
 --       block prints what of 0109 is present and which definition each path
 --       matview holds (0109's when it reads v_path_progress or
---       v_path_step_status, else the earlier one).
---   (2) Restores mv_path_enrollment_status from 0099 (section 3b) and
---       mv_path_performance from 0090 (section 4), each statement copied
+--       v_path_step_status, else the earlier one) and which definition each
+--       question matview holds (0109's when it has a column context_kind,
+--       else the earlier one).
+--   (2) Restores mv_path_enrollment_status from 0099 (section 3b),
+--       mv_path_performance from 0090 (section 4),
+--       mv_course_interaction_breakdown from 0031 (section 6) and
+--       mv_course_interaction_top_wrong from 0035, each statement copied
 --       without a change, with its unique index. When 0109 is whole, this
 --       part also restores 0112's bodies of refresh_report_views() and
 --       refresh_gamification_views() (never 0107's, never older ones), and
@@ -29,21 +33,24 @@
 --   (3) Drops every object 0109 creates, each `if exists`:
 --       v_individual_enrollment_status and report_refresh_log.
 --
--- RE-PASTE. Idempotent: a second paste drops and creates the same two
+-- RE-PASTE. Idempotent: a second paste drops and creates the same four
 -- matviews again and finds nothing else to drop.
 --
 -- Row writes: none but the rows of report_refresh_log, which go with the
--- table (save them first, above); the two restored matviews are filled from
--- the views at the paste (derived rows). Locks: ACCESS EXCLUSIVE on the two
--- dropped objects and on the two path matviews until commit; restoring the
--- matviews runs their queries once, with ACCESS SHARE on the relations they
--- read. lock_timeout 5 s: if a lock is not granted the whole script rolls
--- back; paste it again, clear of the staging crons and harness runs listed
--- in 0107's header.
+-- table (save them first, above); the four restored matviews are filled at
+-- the paste (derived rows). Locks: ACCESS EXCLUSIVE on the two dropped
+-- objects, on the two path matviews and on the two question matviews until
+-- commit; restoring the matviews runs their queries once, with ACCESS SHARE
+-- on the relations they read, and the two question matviews scan
+-- public.xapi_statements once each. The question matviews have page readers:
+-- a page read waits until the commit. lock_timeout 5 s: if a lock is not
+-- granted the whole script rolls back; paste it again, clear of the staging
+-- crons and harness runs listed in 0107's header.
 --
 -- Grants: the dropped objects take theirs with them. Each restored matview
 -- ends with select for service_role and nothing for public, anon or
--- authenticated, which is what 0099 and 0090 state. Privileges other than
+-- authenticated, which is what 0099 and 0090 state for the path matviews
+-- and 0049 for the question matviews. Privileges other than
 -- select that a project's default privileges gave anon or authenticated
 -- when the matview was first created are not given back: none of them reads
 -- the rows (insert, update, delete, truncate, references and trigger do not
@@ -83,12 +90,24 @@ begin
                            end), '; ' order by m.name)
     into v_defs
     from unnest(array['mv_path_enrollment_status', 'mv_path_performance']) as m(name);
+  select v_defs || '; ' || string_agg(format('%s holds %s', m.name,
+                                             case
+                                               when to_regclass('public.' || m.name) is null then 'no definition (absent)'
+                                               when exists (select 1 from pg_attribute a
+                                                             where a.attrelid = to_regclass('public.' || m.name)
+                                                               and a.attname = 'context_kind' and not a.attisdropped)
+                                                 then '0109''s definition'
+                                               else 'the earlier definition'
+                                             end), '; ' order by m.name)
+    into v_defs
+    from unnest(array['mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as m(name);
   raise notice '0109 reverse: present before the drops: %. %.', coalesce(v_names, 'nothing of 0109'), v_defs;
 end
 $$;
 
 -- ---------------------------------------------------------------------------
--- 2. Restores: the two path report matviews, from 0099 and 0090
+-- 2. Restores: the two path report matviews, from 0099 and 0090, and the two
+-- question matviews, from 0031 and 0035
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -183,6 +202,110 @@ create unique index mv_path_performance_idx
 revoke all on public.mv_path_performance from public, anon, authenticated, service_role;
 grant select on public.mv_path_performance to service_role;
 
+-- mv_course_interaction_breakdown: the 0031 statement (section 6) and its
+-- unique index, copied without a change, and mv_course_interaction_top_wrong:
+-- the 0035 statement and its unique index, copied without a change. Their
+-- "if not exists" is the source's own text and can skip nothing here,
+-- because the drop comes first in the same transaction. The privileges are
+-- those 0049 states: select for service_role only.
+drop materialized view if exists public.mv_course_interaction_breakdown;
+create materialized view if not exists public.mv_course_interaction_breakdown as
+with answered as (
+  select
+    cv.course_id,
+    -- The xAPI object id is the question/activity identifier the authoring
+    -- tool stamps. Used as the stable group key.
+    s.raw->'object'->>'id' as interaction_id,
+    s.raw->'object'->'definition'->'name'->>'en-US' as interaction_label,
+    ca.user_id,
+    (s.raw->'result'->>'success')::boolean as success,
+    s.raw->'result'->>'response' as response,
+    s.stored
+  from public.xapi_statements s
+  join public.course_attempts ca on ca.id = s.attempt_id
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where s.verb in (
+    'http://adlnet.gov/expapi/verbs/answered',
+    'answered'
+  )
+    and s.raw->'object'->>'id' is not null
+)
+select
+  course_id,
+  interaction_id,
+  max(interaction_label) as interaction_label,
+  count(*) as total_responses,
+  count(distinct user_id) as distinct_learners,
+  count(*) filter (where success is true) as correct_count,
+  count(*) filter (where success is false) as incorrect_count,
+  case when count(*) > 0
+    then (count(*) filter (where success is true))::numeric / count(*)
+    else 0
+  end as correct_rate,
+  now() as refreshed_at
+from answered
+group by course_id, interaction_id;
+create unique index if not exists mv_course_interaction_breakdown_idx
+  on public.mv_course_interaction_breakdown (course_id, interaction_id);
+revoke all on public.mv_course_interaction_breakdown from public, anon, authenticated, service_role;
+grant select on public.mv_course_interaction_breakdown to service_role;
+
+drop materialized view if exists public.mv_course_interaction_top_wrong;
+create materialized view if not exists public.mv_course_interaction_top_wrong as
+with wrong_responses as (
+  select
+    cv.course_id,
+    s.raw->'object'->>'id'       as interaction_id,
+    s.raw->'result'->>'response' as response
+  from public.xapi_statements s
+  join public.course_attempts ca on ca.id = s.attempt_id
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where s.verb in (
+    'http://adlnet.gov/expapi/verbs/answered',
+    'answered'
+  )
+    and s.raw->'object'->>'id' is not null
+    -- success must be explicitly false. NULL / missing means the AU
+    -- didn't report pass/fail (e.g. open-ended), so we can't classify.
+    and (s.raw->'result'->>'success')::boolean is false
+    and s.raw->'result'->>'response' is not null
+    and length(s.raw->'result'->>'response') > 0
+),
+counted as (
+  select
+    course_id,
+    interaction_id,
+    response,
+    count(*) as freq
+  from wrong_responses
+  group by course_id, interaction_id, response
+),
+ranked as (
+  select
+    course_id,
+    interaction_id,
+    response,
+    freq,
+    row_number() over (
+      partition by course_id, interaction_id
+      order by freq desc, response asc
+    ) as rank
+  from counted
+)
+select
+  course_id,
+  interaction_id,
+  rank,
+  response,
+  freq,
+  now() as refreshed_at
+from ranked
+where rank <= 3;
+create unique index if not exists mv_course_interaction_top_wrong_idx
+  on public.mv_course_interaction_top_wrong (course_id, interaction_id, rank);
+revoke all on public.mv_course_interaction_top_wrong from public, anon, authenticated, service_role;
+grant select on public.mv_course_interaction_top_wrong to service_role;
+
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
@@ -197,17 +320,16 @@ declare
   bad   text[] := '{}';
   m     record;
   reads text[];
+  v     text;
 begin
   if to_regclass('public.v_individual_enrollment_status') is not null
      or to_regclass('public.report_refresh_log') is not null then
     bad := bad || 'an object of 0109 is still present'::text;
   end if;
 
-  -- each path matview exists, is filled, holds the earlier definition (it
+  -- each path matview exists, is filled and holds the earlier definition (it
   -- reads v_path_enrollments_expanded and v_course_attempt_summary, not
-  -- v_path_progress or v_path_step_status), and among PUBLIC, anon,
-  -- authenticated and service_role only service_role holds a privilege:
-  -- select
+  -- v_path_progress or v_path_step_status)
   for m in select unnest(array['mv_path_enrollment_status', 'mv_path_performance']) as name loop
     if not exists (select 1 from pg_class c
                     where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
@@ -223,6 +345,47 @@ begin
     if not (reads @> array['v_path_enrollments_expanded', 'v_course_attempt_summary'])
        or reads && array['v_path_progress', 'v_path_step_status'] then
       bad := bad || format('public.%s reads %s, not the earlier definition', m.name, array_to_string(reads, ', '));
+    end if;
+  end loop;
+
+  -- each question matview exists, is filled and holds the earlier definition
+  -- (no column named context_kind; its one index is unique, valid, on plain
+  -- columns, keyed course_id and interaction_id, and rank for the top wrong
+  -- responses)
+  for m in
+    select * from (values
+      ('mv_course_interaction_breakdown', 'course_id,interaction_id'),
+      ('mv_course_interaction_top_wrong', 'course_id,interaction_id,rank')
+    ) as t(name, key)
+  loop
+    if not exists (select 1 from pg_class c
+                    where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('public.%s is not a filled materialized view', m.name);
+      continue;
+    end if;
+    if exists (select 1 from pg_attribute a
+                where a.attrelid = to_regclass('public.' || m.name) and a.attname = 'context_kind' and not a.attisdropped) then
+      bad := bad || format('public.%s has a column context_kind, not the earlier definition', m.name);
+    end if;
+    select string_agg(format('%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             (i.indexprs is null and i.indpred is null)::text,
+                             (select string_agg(pg_get_indexdef(i.indexrelid, g.k, false), ',' order by g.k)
+                                from generate_series(1, i.indnkeyatts) as g(k))), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+     where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from format('%s_idx|true|true|true|%s', m.name, m.key) then
+      bad := bad || format('public.%s: its indexes read %s, not the one unique index on %s', m.name, coalesce(v, 'none'), m.key);
+    end if;
+  end loop;
+
+  -- among PUBLIC, anon, authenticated and service_role only service_role
+  -- holds a privilege on each of the four matviews: select
+  for m in select unnest(array['mv_path_enrollment_status', 'mv_path_performance',
+                               'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong']) as name loop
+    if to_regclass('public.' || m.name) is null then
+      continue;
     end if;
     if exists (select 1
                  from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
