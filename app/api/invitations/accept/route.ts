@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
+import { createClient as createServiceClient, isAuthApiError, type AuthError, type SupabaseClient } from "@supabase/supabase-js";
 import { endImpersonationForSessionChange } from "@/lib/auth/impersonation";
 import { resolveOrgMembership } from "@/lib/auth/org-membership";
 
@@ -28,16 +28,23 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
  * change the row of a super owner or a legacy owner: the rule and the
  * answers of the edit route (app/api/users/[userId]/route.ts), with the
  * person who made the invitation as the one acting, read from a membership
- * that counts. A platform owner who made the invitation may do both too:
- * the console's invitation of a new organisation's first super owner is
- * made by a platform owner, who holds no row there. Both are checked
- * before anything is written. For a person
- * who already holds a row here, the invitation's role is written only after
- * the password test passes; a wrong password writes no role, leaves the
- * invitation open and answers 401.
+ * that counts. The console's invitation of a new organisation's first super
+ * owner is made by a platform owner, who holds no row there: a platform
+ * owner's invitation naming super_owner (never the legacy role owner)
+ * appoints only a person who holds no row in that organisation, at any
+ * status, and changes no row a person already holds. Each check runs
+ * before anything is written, and a read that fails writes nothing.
+ *
+ * For a person who already holds a row here, the invitation's role is
+ * written only after the password test passes. When it does not pass, no
+ * role is written, the invitation stays open, and the answer follows what
+ * the sign-in service says: 401 for a wrong password, 429 when it limits
+ * the rate, 503 when it gives no verdict.
  */
 const CHECK_UNREADABLE = "Could not check this invitation. Please try again.";
 const WRONG_PASSWORD = "The password didn't match your existing account. The invitation is still open; try again.";
+const TOO_MANY_TRIES = "Too many tries. Wait a minute and try again.";
+const PASSWORD_CHECK_UNAVAILABLE = "Could not check your password right now. Nothing was changed; try again.";
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
@@ -92,19 +99,40 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invitation expired" }, { status: 410 });
   }
 
-  // The invitation acts for the person who made it, read at most once.
-  let maker: Promise<boolean | "unreadable"> | null = null;
-  const madeBySuperOwner = () => (maker ??= makerIsSuperOwner(svc, invitation));
+  // The invitation acts for the person who made it; each read of that
+  // person is made at most once.
+  let superOwnerRead: Promise<boolean | "unreadable"> | null = null;
+  let platformOwnerRead: Promise<boolean | "unreadable"> | null = null;
+  const madeBySuperOwnerHere = () => (superOwnerRead ??= makerIsSuperOwnerHere(svc, invitation));
+  const madeByPlatformOwner = () => (platformOwnerRead ??= makerIsPlatformOwner(svc, invitation));
+  // Set when a platform owner's invitation appoints a super owner: it then
+  // applies only to a person who holds no row here.
+  let appointedByPlatformOwner = false;
   if (invitation.role === "super_owner" || invitation.role === "owner") {
-    const allowed = await madeBySuperOwner();
-    if (allowed === "unreadable") {
+    const superOwner = await madeBySuperOwnerHere();
+    if (superOwner === "unreadable") {
       return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
     }
-    if (!allowed) {
-      return NextResponse.json(
-        { error: "Only super owners can appoint other super owners" },
-        { status: 403 }
-      );
+    if (!superOwner) {
+      // The console's invitation of a new organisation's first super owner
+      // names super_owner, never the legacy role.
+      if (invitation.role !== "super_owner") {
+        return NextResponse.json(
+          { error: "Only super owners can appoint other super owners" },
+          { status: 403 }
+        );
+      }
+      const platformOwner = await madeByPlatformOwner();
+      if (platformOwner === "unreadable") {
+        return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
+      }
+      if (!platformOwner) {
+        return NextResponse.json(
+          { error: "Only super owners can appoint other super owners" },
+          { status: 403 }
+        );
+      }
+      appointedByPlatformOwner = true;
     }
   }
 
@@ -143,7 +171,8 @@ export async function POST(request: Request) {
     }
     heldRow = held.data as { role?: string } | null;
     if (heldRow?.role === "super_owner" || heldRow?.role === "owner") {
-      const allowed = await madeBySuperOwner();
+      // Only a super owner here changes the row of a super owner.
+      const allowed = await madeBySuperOwnerHere();
       if (allowed === "unreadable") {
         return NextResponse.json({ error: CHECK_UNREADABLE }, { status: 503 });
       }
@@ -153,6 +182,13 @@ export async function POST(request: Request) {
           { status: 403 }
         );
       }
+    } else if (heldRow && appointedByPlatformOwner) {
+      // A platform owner's invitation appoints only a person who holds no
+      // row here, whatever its status.
+      return NextResponse.json(
+        { error: "Only super owners can appoint other super owners" },
+        { status: 403 }
+      );
     }
     // Existing user: optionally update password and confirm email. We don't
     // overwrite an existing password without consent - just confirm the
@@ -205,15 +241,30 @@ export async function POST(request: Request) {
   // first, while its owner may still be signed in. Never throws.
   await endImpersonationForSessionChange();
   const supabase = await createClient();
-  const { error: signInError } = await supabase.auth.signInWithPassword({
-    email,
-    password,
-  });
+  let signInError: AuthError | null;
+  try {
+    ({ error: signInError } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    }));
+  } catch (e) {
+    if (!heldRow) throw e;
+    // No verdict on the password: no role is written and the invitation
+    // stays open.
+    return NextResponse.json({ error: PASSWORD_CHECK_UNAVAILABLE }, { status: 503 });
+  }
   if (signInError && heldRow) {
     // A person who already holds a row here: the invitation changes only
     // its role, and that waits for their password. No role is written and
     // the invitation stays open.
-    return NextResponse.json({ error: WRONG_PASSWORD }, { status: 401 });
+    const failure = signInFailure(signInError);
+    if (failure === "rate_limited") {
+      return NextResponse.json({ error: TOO_MANY_TRIES }, { status: 429 });
+    }
+    if (failure === "wrong_password") {
+      return NextResponse.json({ error: WRONG_PASSWORD }, { status: 401 });
+    }
+    return NextResponse.json({ error: PASSWORD_CHECK_UNAVAILABLE }, { status: 503 });
   }
   if (!signInError) {
     await svc
@@ -266,22 +317,32 @@ function organisationIsLive(invitation: { organizations?: unknown }): boolean {
 }
 
 /**
- * Whether the person who made the invitation may appoint a super owner
- * here: a super owner (or a legacy owner) of its organisation, from a
- * membership that counts, or a platform owner; "unreadable" when either
- * could not be read. An invitation that names no maker was made by no one
- * who may.
+ * Whether the person who made the invitation is a super owner (or a legacy
+ * owner) of its organisation, from a membership that counts; "unreadable"
+ * when that could not be read. An invitation that names no maker was made
+ * by no one who is.
  */
-async function makerIsSuperOwner(
+async function makerIsSuperOwnerHere(
   svc: SupabaseClient,
   invitation: { organization_id: string; invited_by?: string | null }
 ): Promise<boolean | "unreadable"> {
   if (!invitation.invited_by) return false;
   const maker = await resolveOrgMembership(svc, { id: invitation.organization_id }, invitation.invited_by);
   if (maker === "unreadable") return "unreadable";
-  if (maker !== "none" && (maker.role === "super_owner" || maker.role === "owner")) return true;
-  // The console's invitation for a new organisation is made by a platform
-  // owner, who holds no row here.
+  return maker !== "none" && (maker.role === "super_owner" || maker.role === "owner");
+}
+
+/**
+ * Whether the person who made the invitation is a platform owner: the
+ * console's invitation of a new organisation's first super owner is made by
+ * one, who holds no row there. "unreadable" when that could not be read; an
+ * invitation that names no maker was made by no one who is.
+ */
+async function makerIsPlatformOwner(
+  svc: SupabaseClient,
+  invitation: { invited_by?: string | null }
+): Promise<boolean | "unreadable"> {
+  if (!invitation.invited_by) return false;
   const { data, error } = await svc
     .from("platform_owners")
     .select("user_id")
@@ -289,4 +350,16 @@ async function makerIsSuperOwner(
     .maybeSingle();
   if (error) return "unreadable";
   return !!data;
+}
+
+/**
+ * What a failed password sign-in means: the service limits the rate (a 429,
+ * or the code over_request_rate_limit), the password is wrong (the code
+ * invalid_credentials, or a 400 with no code), or anything else, where the
+ * service gave no verdict on the password.
+ */
+function signInFailure(e: unknown): "rate_limited" | "wrong_password" | "unavailable" {
+  if (isAuthApiError(e) && (e.status === 429 || e.code === "over_request_rate_limit")) return "rate_limited";
+  if (isAuthApiError(e) && (e.code === "invalid_credentials" || (e.status === 400 && !e.code))) return "wrong_password";
+  return "unavailable";
 }
