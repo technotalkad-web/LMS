@@ -213,7 +213,7 @@ export const CRON_ERROR_WORDS = [
 export type CronErrorWord = (typeof CRON_ERROR_WORDS)[number];
 export type CronErrorCounts = Partial<Record<CronErrorWord, number>>;
 
-/** The counts of one run of a mail cron (reminders, journey-nudges). An unknown number is left undefined. */
+/** The counts of one run of a mail cron (reminders, journey-nudges, mail-drain). An unknown number is left undefined. */
 export type MailCronRun = {
   errors: CronErrorCounts;
   unreadableOrgs: number;
@@ -235,7 +235,7 @@ const DETAIL_COUNT_KEYS = ["failed_steps", "unreadable_orgs", "due", "sent", "fa
 const DETAIL_FLAG_KEYS = ["stopped_before_send", "left_complete", "no_0114"] as const;
 
 /**
- * Builds what reminders and journey-nudges return to the scheduler and what
+ * Builds what reminders, journey-nudges and mail-drain return to the scheduler and what
  * they store in their heartbeat (ADR 0029). The scheduler's copy is printed
  * in a public workflow log, so it is flat: numbers and booleans, including a
  * total of failed steps but not their kinds. The heartbeat copy adds

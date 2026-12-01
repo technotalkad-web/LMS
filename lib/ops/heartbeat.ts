@@ -20,7 +20,7 @@ import { carriedLastOk } from "./health-status";
  * (carriedLastOk), so the time of the last success survives a streak of
  * failures. A successful run skips that lookup and stores no last_ok_at,
  * since its own last_run_at already answers the question. Only the two mail
- * crons use it.
+ * crons and the waiting list's scheduled drain (mail-drain) use it.
  *
  * Fully fail-isolated: a missing table (migration 0050 not applied yet) or a
  * transient DB error must never break the cron itself — same contract as
@@ -35,7 +35,7 @@ function svc() {
 }
 
 export type HeartbeatOptions = {
-  /** Carry the last successful run into a failed run's detail (the two mail crons only). */
+  /** Carry the last successful run into a failed run's detail (the two mail crons and mail-drain only). */
   carryLastOk?: boolean;
 };
 

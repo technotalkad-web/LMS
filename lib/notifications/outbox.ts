@@ -692,6 +692,8 @@ function notReadyOf(run: MailRun): NotReadyWord | null {
 export type DrainReport = {
   /** No waiting list on this database: nothing was claimed. */
   no0118: boolean;
+  /** A run this call opened read no tenant_mail_status (no 0114): it sent by the fallback. */
+  no0114: boolean;
   claims: number;
   /** Rows claimed. */
   due: number;
@@ -758,7 +760,7 @@ export async function drainOrg(opts: {
   const b = opts.budget;
   const db = opts.db ?? svc();
   const report: DrainReport = {
-    no0118: false, claims: 0, due: 0, sent: 0, failed: 0, retried: 0, cancelled: 0, held: 0, progress: false,
+    no0118: false, no0114: false, claims: 0, due: 0, sent: 0, failed: 0, retried: 0, cancelled: 0, held: 0, progress: false,
     left: null, onHold: null, swept: { unconfirmed: 0, expired: 0 }, errors: {}, notReady: null, orgs: [], rows: [],
   };
   const runs = new Map<string, MailRun>();
@@ -839,6 +841,7 @@ export async function drainOrg(opts: {
   }
 
   for (const run of runs.values()) mergeErrors(report.errors, run.errors);
+  report.no0114 = [...runs.values()].some((r) => r.no0114);
   if (pageRun) report.notReady = notReadyOf(pageRun);
   return report;
 }
