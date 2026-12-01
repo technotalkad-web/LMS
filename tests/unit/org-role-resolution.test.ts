@@ -73,6 +73,7 @@ const READS: Record<string, Entry> = {
   "lib/auth/org-membership.ts#memberRead#1": { cls: "own-access", reason: "resolveOrgMembership: the caller's own row (role, status)" },
   "lib/auth/org-membership.ts#listCountingMemberships#1": { cls: "own-access", reason: "listCountingMemberships: the caller's own rows in every org (role, status)" },
   "lib/auth/org-membership.ts#countingMemberIds#1": { cls: "recipient", status: "query", reason: "countingMemberIds: an org's active members, the rule 10 recipient filter" },
+  "lib/auth/org-membership.ts#countingAmong#1": { cls: "recipient", status: "query", reason: "countingAmong: which of a few people (one claim of the waiting list) are active members that count, read again before their mail is sent" },
 
   // ---- own row, another purpose (OWN_OTHER) ----
   "app/api/scorm/[attemptId]/commit/route.ts#POST#1": { cls: "own-other", reason: "the learner's employee id for the CRM webhook, after the resolver let the commit in" },
