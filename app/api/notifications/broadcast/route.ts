@@ -8,6 +8,7 @@ import { mailCounts, sendMany } from "@/lib/notifications/send";
 import { ADMIN_REQUEST_OWN_CALLS, countCalls, gateSend, openRun, requestBudget, spendCalls } from "@/lib/notifications/smtp-state";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { assignedRecipientsStrict, teamMemberIdsStrict } from "@/lib/org/groups";
+import { BROADCAST_BODY_MAX_BYTES, BROADCAST_LINK_MAX_BYTES, BROADCAST_SUBJECT_MAX_BYTES, utf8ByteLength } from "@/lib/notifications/types";
 
 // Action-button types the admin can attach to a broadcast. Course/Path
 // types reference an org-scoped entity and are resolved to a deep link
@@ -47,9 +48,26 @@ const MAX_BUTTONS = 3;
  * loop stopped by the daily limit writes none), and answers 200 with
  * `paused: true`, the sentence BROADCAST_PAUSED as `message`, and the
  * counts of a broadcast that emailed nobody.
+ *
+ * The waiting list (lib/notifications/outbox.ts): the mail goes onto the
+ * organisation's waiting list and the first few are sent in this request;
+ * the page's drain and the scheduled call send the rest a few at a time.
+ * Without the list on the database the mail is sent as before. The answer's
+ * `failed` never counts a mail that waits: it is the recipients less those
+ * sent and those waiting. `queued` and `batch_id` are in the answer only when
+ * some mail waits, so the page can follow that batch.
+ *
+ * Size: a text above BROADCAST_BODY_MAX_BYTES, a subject above
+ * BROADCAST_SUBJECT_MAX_BYTES or a custom button's link above
+ * BROADCAST_LINK_MAX_BYTES (lib/notifications/types.ts, bytes of UTF-8)
+ * answers 400 after the guard and before any other read, and nothing is
+ * sent or queued.
  */
 const AUDIENCE_UNREADABLE = "Could not read who can receive this. Nothing was sent; try again.";
 const BROADCAST_PAUSED = "Email is paused for this organisation. Nothing was sent.";
+const BODY_TOO_LONG = `The message is too long: at most ${BROADCAST_BODY_MAX_BYTES} bytes (a letter outside English can take up to three). Nothing was sent.`;
+const SUBJECT_TOO_LONG = `The subject is too long: at most ${BROADCAST_SUBJECT_MAX_BYTES} bytes (a letter outside English can take up to three). Nothing was sent.`;
+const LINK_TOO_LONG = `A custom button's link is too long: at most ${BROADCAST_LINK_MAX_BYTES} bytes. Nothing was sent.`;
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
     orgSlug?: string;
@@ -92,6 +110,19 @@ export async function POST(request: Request) {
   const r = callerMem.role;
   const canWrite = r === "super_owner" || r === "owner" || r === "admin";
   if (!canWrite) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+
+  // The size limits, in bytes of UTF-8, before any other read.
+  if (utf8ByteLength(body.body_md) > BROADCAST_BODY_MAX_BYTES) {
+    return NextResponse.json({ error: BODY_TOO_LONG }, { status: 400 });
+  }
+  if (utf8ByteLength(body.subject) > BROADCAST_SUBJECT_MAX_BYTES) {
+    return NextResponse.json({ error: SUBJECT_TOO_LONG }, { status: 400 });
+  }
+  for (const btn of Array.isArray(body.buttons) ? body.buttons : []) {
+    if (btn?.type === "custom" && typeof btn.url === "string" && utf8ByteLength(btn.url.trim()) > BROADCAST_LINK_MAX_BYTES) {
+      return NextResponse.json({ error: LINK_TOO_LONG }, { status: 400 });
+    }
+  }
 
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -269,15 +300,18 @@ export async function POST(request: Request) {
       body_md: bodyMd,
       buttons: resolvedButtons.length > 0 ? resolvedButtons : undefined,
     },
-  }));
+  }), { deliver: "first_group" });
   const email = mailCounts(results, recipientIds.size - people.length);
   const sent = email.emailed;
-  const failed = recipientIds.size - sent;
+  // A mail that waits on the waiting list is neither sent nor failed.
+  const waiting = email.queued ?? 0;
+  const failed = recipientIds.size - sent - waiting;
 
   return NextResponse.json({
     sent,
     failed,
     total: recipientIds.size,
     email,
+    ...(email.queued !== undefined ? { queued: email.queued, batch_id: email.batch_id } : {}),
   });
 }

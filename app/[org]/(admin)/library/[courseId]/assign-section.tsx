@@ -8,6 +8,8 @@ import { useState } from "react";
 import { MemberCombobox } from "./member-combobox";
 import type { ScopeOptions } from "../../_components/scope-picker";
 import { describeScopes, scopesCover, type ContentScopes } from "@/lib/content/scopes";
+import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
+import { MailProgress } from "../../_components/mail-progress";
 
 export type AssignmentRow = {
   id: string;
@@ -92,6 +94,8 @@ export function AssignSection({
   const [selectedVertical, setSelectedVertical] = useState("");
   const [selectedDepartment, setSelectedDepartment] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
+  // The last answer's batch on the waiting list: the page sends the rest of it.
+  const [mailBatch, setMailBatch] = useState<string | null>(null);
   const [dueAt, setDueAt] = useState("");
   // datetime-local value; converted to ISO in the browser so the stored
   // instant matches the admin's local wall-clock choice.
@@ -120,7 +124,7 @@ export function AssignSection({
       body: JSON.stringify(body),
     });
     setBusy(false);
-    const j = (await res.json().catch(() => ({}))) as { error?: string; warnings?: string[]; email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
+    const j = (await res.json().catch(() => ({}))) as { error?: string; warnings?: string[]; email?: MailOutcomeAnswer | null };
     if (!res.ok) {
       setError(j.error ?? "Failed");
       return false;
@@ -128,8 +132,9 @@ export function AssignSection({
     // Decision 20: the assignment went through; the mapping mismatch is a warning.
     if (j.warnings?.length) setWarnings(j.warnings);
     // ADR 0029 rule T4: how many learners were emailed, and how many not.
-    const said = mailWords(j.email);
+    const said = mailOutcomeWords(j.email);
     if (said) toast.info(`Assigned. ${said}`);
+    if (j.email && !j.email.recipients_unreadable && j.email.batch_id) setMailBatch(j.email.batch_id);
     router.refresh();
     return true;
   }
@@ -165,9 +170,10 @@ export function AssignSection({
       toast.error(j.error ?? "Failed");
       return;
     }
-    const done = (await res.json().catch(() => ({}))) as { email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
-    const said = mailWords(done.email);
+    const done = (await res.json().catch(() => ({}))) as { email?: MailOutcomeAnswer | null };
+    const said = mailOutcomeWords(done.email);
     if (said) toast.info(`Removed. ${said}`);
+    if (done.email && !done.email.recipients_unreadable && done.email.batch_id) setMailBatch(done.email.batch_id);
     router.refresh();
   }
 
@@ -567,6 +573,11 @@ export function AssignSection({
       </div>
 
       {error && <p className="text-sm text-red-700 mt-2">{error}</p>}
+      {mailBatch && (
+        <div className="mt-2">
+          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the learners" />
+        </div>
+      )}
       {warnings.length > 0 && (
         <ul role="status" className="mt-2 space-y-1">
           {warnings.map((w) => (
@@ -576,19 +587,4 @@ export function AssignSection({
       )}
     </div>
   );
-}
-
-/**
- * What an action's answer says of its mail (ADR 0029 rule T4): emailed and
- * not emailed, a timeout as "not confirmed" (rule T2), or nobody emailed
- * because the recipients could not be read. Null when there was no mail.
- */
-function mailWords(o: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null | undefined): string | null {
-  if (!o) return null;
-  if (o.recipients_unreadable) return "Nobody was emailed: the recipients could not be read. The change is saved; tell them another way or try again later.";
-  if (o.emailed + o.not_emailed + o.not_confirmed === 0) return null;
-  const parts = [`Emailed ${o.emailed}.`];
-  if (o.not_emailed > 0) parts.push(`Not emailed ${o.not_emailed}.`);
-  if (o.not_confirmed > 0) parts.push(`Not confirmed ${o.not_confirmed}: the mail may still arrive.`);
-  return parts.join(" ");
 }

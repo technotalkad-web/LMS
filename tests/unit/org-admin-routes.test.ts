@@ -124,6 +124,8 @@ let deletedAway: "gone" | "fails" | null = null;
 let orgUpdate: "error" | "lost-reply" | "lost-reply-unreadable" | null = null;
 let orgSaved: Row | null = null;
 let orgUpdated = false;
+/** The waiting list (migration 0118): missing unless a case turns it on, as a database without it answers. */
+let outboxPresent = false;
 const unmatched: string[] = [];
 const isAdmin = () => role === "super_owner" || role === "owner" || role === "admin";
 
@@ -230,6 +232,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
 
   const session = h.get("apikey") !== SERVICE_KEY;
+  if (p === "/rest/v1/mail_outbox" && !outboxPresent) return json({ code: "PGRST205", message: "Could not find the table 'public.mail_outbox' in the schema cache" }, 404);
   // RLS on the admin-only tables: a non-admin session update / delete changes
   // no row and answers no error; an insert fails.
   if (method === "PATCH" || method === "DELETE") {
@@ -357,9 +360,10 @@ async function main() {
     const world = (o: {
       role?: string | null; otherRole?: string | null; signedIn?: boolean; zeroRows?: boolean; failRead?: string;
       failRole?: boolean; afterDelete?: "gone" | "fails"; orgUpdate?: "error" | "lost-reply" | "lost-reply-unreadable";
-      status?: string; orgDeleted?: boolean; failServiceRead?: string;
+      status?: string; orgDeleted?: boolean; failServiceRead?: string; outbox?: "present";
     }) => {
       requests = [];
+      outboxPresent = o.outbox === "present";
       role = o.role === undefined ? "user" : o.role;
       otherRole = o.otherRole ?? null;
       myStatus = o.status ?? "active";
@@ -605,6 +609,12 @@ async function main() {
         eq("DELETE /api/assignments/{id}, an org-wide row: the active members are told; the inactive and the suspended member are not",
           [out.status, mailed()], [200, ACTIVE]);
         eq("…from one read of the members that count", countingReads(), 1);
+        // The same with the waiting list present: this organisation has no
+        // SMTP settings, and its mail never waits on the list, so it is
+        // logged as without the list and nothing is queued.
+        const listed = await call(CALLS[4], { role: "admin", outbox: "present" });
+        eq("…with the waiting list: the same, and nothing queued (an organisation with no SMTP settings)",
+          [listed.status, mailed(), requests.filter((r) => r.path === "/rest/v1/mail_outbox").length], [200, ACTIVE, 0]);
       }
       {
         const out = await call(CALLS[5], { role: "admin" });

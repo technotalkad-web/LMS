@@ -74,3 +74,8 @@ export const BROADCAST_BODY_MAX_BYTES = 8000;
 export const BROADCAST_SUBJECT_MAX_BYTES = 300;
 /** A custom button's link. */
 export const BROADCAST_LINK_MAX_BYTES = 2000;
+
+/** A text's size in bytes of UTF-8, as the limits above measure it (the route and the page alike). */
+export function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}

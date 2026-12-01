@@ -18,6 +18,9 @@ import {
 } from "lucide-react";
 import { Card, KpiCard, KpiStrip } from "@/components/admin";
 import { mdToHtml } from "@/lib/notifications/templates";
+import { BROADCAST_BODY_MAX_BYTES, BROADCAST_LINK_MAX_BYTES, BROADCAST_SUBJECT_MAX_BYTES, utf8ByteLength } from "@/lib/notifications/types";
+import type { MailOutcomeAnswer } from "@/lib/actions/types";
+import { MailProgress } from "../_components/mail-progress";
 
 export type RecipientUser = { user_id: string; email: string };
 export type RecipientTeam = { id: string; name: string };
@@ -35,6 +38,21 @@ type ButtonRow =
 type ButtonType = ButtonRow["type"];
 
 const MAX_BUTTONS = 3;
+
+/**
+ * A text's size against its limit, in bytes of UTF-8 as the route measures
+ * it (a letter outside English can take up to three): shown as it is typed,
+ * and over the limit the broadcast is not sent.
+ */
+function SizeLine({ text, max, testId }: { text: string; max: number; testId: string }) {
+  const bytes = utf8ByteLength(text);
+  const over = bytes > max;
+  return (
+    <p data-testid={testId} className={`text-[11px] mt-1 ${over ? "text-red-700" : "text-muted"}`}>
+      {bytes} of {max} bytes{over ? ": too long to send. Shorten it." : ""}
+    </p>
+  );
+}
 
 const BUTTON_TYPE_LABELS: Record<ButtonType, string> = {
   course: "Course",
@@ -83,8 +101,12 @@ export function BroadcastClient({
   const [body, setBody] = useState("");
   const [buttons, setButtons] = useState<ButtonRow[]>([]);
   const [busy, setBusy] = useState(false);
-  /** The last broadcast's counts; `paused`: the organisation's email is paused, and the sentence says nothing was sent. */
-  const [result, setResult] = useState<{ sent: number; failed: number; total: number; notConfirmed: number; paused?: string } | null>(null);
+  /**
+   * The last broadcast's counts; `paused`: the organisation's email is paused,
+   * and the sentence says nothing was sent. `waiting`: mail on the waiting
+   * list, which the page goes on sending (`batchId`).
+   */
+  const [result, setResult] = useState<{ sent: number; failed: number; total: number; notConfirmed: number; waiting: number; batchId?: string; paused?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   function toggleUser(id: string) {
@@ -124,7 +146,7 @@ export function BroadcastClient({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!subject.trim() || !body.trim()) return;
+    if (!subject.trim() || !body.trim() || tooLarge) return;
     setBusy(true); setError(null); setResult(null);
     const payload: Record<string, unknown> = { orgSlug, subject, body_md: body, audience };
     if (audience === "team") payload.team_id = teamId;
@@ -139,16 +161,18 @@ export function BroadcastClient({
       body: JSON.stringify(payload),
     });
     setBusy(false);
-    const j = (await res.json().catch(() => ({}))) as { sent?: number; failed?: number; total?: number; error?: string; paused?: boolean; message?: string; email?: { recipients_unreadable: true } | { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number } | null };
+    const j = (await res.json().catch(() => ({}))) as { sent?: number; failed?: number; total?: number; queued?: number; batch_id?: string; error?: string; paused?: boolean; message?: string; email?: MailOutcomeAnswer | null };
     if (!res.ok) { setError(j.error ?? "Send failed"); return; }
     // ADR 0029: under the organisation's pause nothing is sent; the draft is kept.
     if (j.paused) {
-      setResult({ sent: 0, failed: j.total ?? 0, total: j.total ?? 0, notConfirmed: 0, paused: j.message ?? "Email is paused for this organisation. Nothing was sent." });
+      setResult({ sent: 0, failed: j.total ?? 0, total: j.total ?? 0, notConfirmed: 0, waiting: 0, paused: j.message ?? "Email is paused for this organisation. Nothing was sent." });
       return;
     }
     // ADR 0029 rule T4: emailed and not emailed; a timeout is "not confirmed" (rule T2).
     const notConfirmed = j.email && !j.email.recipients_unreadable ? j.email.not_confirmed : 0;
-    setResult({ sent: j.sent ?? 0, failed: Math.max(0, (j.failed ?? 0) - notConfirmed), total: j.total ?? 0, notConfirmed });
+    // The waiting list: `failed` already leaves out the mail that waits.
+    const waiting = j.queued ?? 0;
+    setResult({ sent: j.sent ?? 0, failed: Math.max(0, (j.failed ?? 0) - notConfirmed), total: j.total ?? 0, notConfirmed, waiting, ...(waiting > 0 && j.batch_id ? { batchId: j.batch_id } : {}) });
     setSubject(""); setBody(""); setButtons([]);
     router.refresh();
   }
@@ -162,7 +186,13 @@ export function BroadcastClient({
     return users.filter((u) => u.email.toLowerCase().includes(q));
   }, [users, userQuery]);
 
-  const disabled = busy || !subject.trim() || !body.trim() ||
+  // The route's limits, counted as the text is typed: over any of them the broadcast is not sent.
+  const tooLarge =
+    utf8ByteLength(body) > BROADCAST_BODY_MAX_BYTES ||
+    utf8ByteLength(subject) > BROADCAST_SUBJECT_MAX_BYTES ||
+    buttons.some((b) => b.type === "custom" && utf8ByteLength(b.url.trim()) > BROADCAST_LINK_MAX_BYTES);
+
+  const disabled = busy || !subject.trim() || !body.trim() || tooLarge ||
     (audience === "team" && !teamId) ||
     (audience === "course" && !courseId) ||
     (audience === "path" && !pathId) ||
@@ -180,11 +210,19 @@ export function BroadcastClient({
           <KpiStrip>
             <KpiCard label="Recipients" value={result.total} />
             <KpiCard label="Sent" value={result.sent} accent="text-emerald-600" icon={<CheckCircle2 className="w-4 h-4" />} />
+            {result.waiting > 0 && (
+              <KpiCard label="Waiting (sent a few at a time)" value={result.waiting} accent="text-amber-600" icon={<Send className="w-4 h-4" />} />
+            )}
             <KpiCard label="Not emailed" value={result.failed} accent={result.failed > 0 ? "text-red-600" : undefined} icon={<AlertTriangle className="w-4 h-4" />} />
             {result.notConfirmed > 0 && (
               <KpiCard label="Not confirmed (may still arrive)" value={result.notConfirmed} accent="text-amber-600" icon={<AlertTriangle className="w-4 h-4" />} />
             )}
           </KpiStrip>
+          {result.batchId && (
+            <div className="mt-3">
+              <MailProgress key={result.batchId} orgSlug={orgSlug} batchId={result.batchId} label="This broadcast" />
+            </div>
+          )}
         </Card>
       )}
 
@@ -270,11 +308,13 @@ export function BroadcastClient({
           <div>
             <label className="block text-[10px] sm:text-[11px] font-semibold tracking-wider text-muted uppercase mb-2">Subject</label>
             <input type="text" required value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Quarterly compliance refresher available now" className="w-full px-3 py-2.5 border border-line rounded-xl bg-canvas outline-none focus:border-ink focus:ring-2 focus:ring-ink/10 text-sm" />
+            <SizeLine text={subject} max={BROADCAST_SUBJECT_MAX_BYTES} testId="broadcast-subject-size" />
           </div>
 
           <div>
             <label className="block text-[10px] sm:text-[11px] font-semibold tracking-wider text-muted uppercase mb-2">Message (Markdown)</label>
             <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={8} placeholder="Write your message... use **bold**, _italic_, and [links](https://example.com)." className="w-full px-3 py-2.5 border border-line rounded-xl bg-canvas outline-none focus:border-ink focus:ring-2 focus:ring-ink/10 font-mono text-xs" />
+            <SizeLine text={body} max={BROADCAST_BODY_MAX_BYTES} testId="broadcast-body-size" />
           </div>
 
           <div>
@@ -331,7 +371,12 @@ export function BroadcastClient({
                           </div>
                         )}
                         {btn.type === "custom" && (
-                          <input type="url" value={btn.url} onChange={(e) => updateButton(idx, { url: e.target.value })} placeholder="https://example.com/..." className="w-full px-2 py-1.5 border border-line rounded-lg bg-paper text-xs outline-none focus:border-ink" />
+                          <>
+                            <input type="url" value={btn.url} onChange={(e) => updateButton(idx, { url: e.target.value })} placeholder="https://example.com/..." className="w-full px-2 py-1.5 border border-line rounded-lg bg-paper text-xs outline-none focus:border-ink" />
+                            {utf8ByteLength(btn.url.trim()) > BROADCAST_LINK_MAX_BYTES && (
+                              <SizeLine text={btn.url.trim()} max={BROADCAST_LINK_MAX_BYTES} testId="broadcast-link-size" />
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
