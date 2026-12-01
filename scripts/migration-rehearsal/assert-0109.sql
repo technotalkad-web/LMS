@@ -126,6 +126,22 @@
 --       roll-up merged from the per-kind lists, and the earlier top-wrong
 --       body. Over every row: the roll-up agrees with the kinds, a recount
 --       from the base tables agrees by kind, and the ranks run from 1
+--   (8) the leaderboard matviews read each product's own results (ADR 0024
+--       steps 21 and 35): two assignments (S on C2, J on C1) and nine points
+--       rows (F3 opted out), then a plain and a concurrent refresh of
+--       mv_leaderboard, mv_learner_metrics and mv_product_leaderboard; their
+--       rows on the seed and the fixtures of (1), (2) and (6): a path score
+--       is averaged; two contexts of one course give two scores and one
+--       course; a result in another product, a reset result, a journey
+--       result and a staff preview complete nothing; a fail on a course that
+--       requires a pass still counts; a completion with no score counts and
+--       adds no score; a live granted retake keeps the standing result; a
+--       granted retake that failed is the result; an opted-out learner has
+--       no rank. The 0073 bodies, written inline, give the same
+--       courses_assigned on every row and the same points, streak and rank
+--       columns, and differ where the section says; mv_product_leaderboard
+--       equals a recount of v_context_attempt_summary, and its roll-up rows
+--       (the zero uuid) equal their instances
 -- The fixture rows have ids whose last group starts 000109; (5)'s rows are
 -- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -2090,5 +2106,761 @@ begin
   end if;
 end
 $$;
+
+-- ---------------------------------------------------------------------------
+-- (8) the leaderboard matviews read each product's own results (steps 21 and
+-- 35)
+-- ---------------------------------------------------------------------------
+-- On the 0107 seed and the fixtures of sections (1), (2) and (6), with two
+-- assignments (S on C2, J on C1) and nine points rows (I, P, B, J, Q1, Q9,
+-- F10 and F7, and F3 opted out) written here: after a plain and then a
+-- concurrent refresh of mv_leaderboard, mv_learner_metrics and
+-- mv_product_leaderboard, as postgres and inside this transaction, their
+-- rows are asserted. What they pin: a path score is averaged (P, Q2); two
+-- contexts of one course give two scores and one course (B); a result in
+-- another product completes nothing (Q1: two Individual passes, enrolled by
+-- the path only); a reset result completes nothing (F7, Q7); a journey
+-- result and a staff preview complete nothing (J on C1, S on C2); a fail on
+-- a course that requires a pass still counts (F10, Q5); a completion with no
+-- score counts and adds no score (F4, S, Q10); a live granted retake keeps
+-- the standing result (F1, F11, Q6, Q11); a granted retake that failed is
+-- the result (Q9); an opted-out learner has no rank (F3). The 0073 bodies,
+-- written inline into two temporary tables before the refresh, give the
+-- same courses_assigned on every row and the same points, streak and rank
+-- columns, and differ where this section says. mv_product_leaderboard
+-- equals a recount of the summary, and its roll-up rows equal their
+-- instances. Org A = ...0a; C1, C2 and K the seed's courses; CN and CR the
+-- courses of section (2); S1 and S2, PX, PY and PW the courses and paths of
+-- section (6); P1 and P2 the seed's paths.
+
+create function pg_temp.f_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001090100' || lpad(n::text, 2, '0'))
+$$;
+
+-- the seed is as this section expects
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  org constant uuid := '00000000-0000-0000-0000-00000000000a';
+begin
+  -- the seven courses are active
+  select string_agg(right(x::text, 12), ',' order by x) into got
+    from unnest(array['00000000-0000-0000-0000-0000000000c1', '00000000-0000-0000-0000-0000000000c2',
+                      '00000000-0000-0000-0000-000107040001']::uuid[]
+                || array[pg_temp.id_0109('000109030001'), pg_temp.id_0109('000109030002'),
+                         pg_temp.id_0109('000109120001'), pg_temp.id_0109('000109120002')]) as x
+   where not coalesce((select c.is_active from public.courses c where c.id = x), false);
+  if got is not null then
+    bad := bad || format('courses not active: %s', got);
+  end if;
+  -- Org A allows opting out (no settings row counts as allowing it)
+  if coalesce((select g.allow_opt_out from public.gamification_settings g where g.organization_id = org), true)
+     is not true then
+    bad := bad || 'Org A does not allow opting out'::text;
+  end if;
+
+  -- the enrolling rows of the named learners, read with the ent of the new
+  -- mv_learner_metrics written inline: (learner, course, context_key)
+  with ent as (
+    select c.organization_id, e.course_id, e.user_id, 'individual'::text as context_key
+    from public.v_course_enrollments_expanded e
+    join public.courses c on c.id = e.course_id and c.is_active
+    union
+    select c.organization_id, lpc.course_id, pe.user_id, 'path:' || pe.path_id::text
+    from public.v_path_enrollments_expanded pe
+    join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+    join public.courses c on c.id = lpc.course_id and c.is_active
+  ),
+  want as (
+    select pg_temp.id_0109(t.u) as u, pg_temp.id_0109(t.course) as course,
+           case when t.path is null then 'individual' else 'path:' || pg_temp.id_0109(t.path)::text end as ctx
+      from (values
+        ('000107010001', '0000000000c1', null), ('000107010001', '0000000000c2', null),                    -- I
+        ('000107010002', '0000000000c1', '000107050001'), ('000107010002', '0000000000c2', '000107050001'), -- P
+        ('000107010003', '0000000000c1', null), ('000107010003', '0000000000c1', '000107050001'),
+        ('000107010003', '0000000000c2', '000107050001'),                                                  -- B
+        ('000107010005', '000107040001', '000107050002'),                                                  -- O
+        ('000107010006', '000107040001', null)                                                             -- S
+      ) as t(u, course, path)
+    union all
+    select pg_temp.f_0109(g.f),
+           pg_temp.id_0109(case when g.f in (3, 4, 10, 11, 12) then '000109030002' else '000109030001' end),
+           'individual'
+      from generate_series(1, 12) as g(f)
+    union all
+    select pg_temp.q_0109(g.k), pg_temp.id_0109(c.course),
+           'path:' || pg_temp.id_0109(case when g.k = 12 then '000109130002' else '000109130001' end)::text
+      from generate_series(1, 12) as g(k)
+      cross join (values ('000109120001'), ('000109120002')) as c(course)
+  ),
+  named as (
+    select distinct w.u from want w
+    union select pg_temp.id_0109('000107010004')   -- J
+    union select pg_temp.q_0109(13)                -- W1
+  ),
+  have as (
+    select ent.user_id as u, ent.course_id as course, ent.context_key as ctx
+      from ent
+     where ent.organization_id = org and ent.user_id in (select n.u from named n)
+  )
+  select string_agg(format('%s %s %s %s', d.side, right(d.u::text, 12), right(d.course::text, 12), d.ctx), '; '
+                    order by d.side, d.u, d.course, d.ctx)
+    into got
+    from ((select 'extra' as side, h.u, h.course, h.ctx from have h
+           except select 'extra', w.u, w.course, w.ctx from want w)
+          union all
+          (select 'missing' as side, w.u, w.course, w.ctx from want w
+           except select 'missing', h.u, h.course, h.ctx from have h)) d;
+  if got is not null then
+    bad := bad || format('the enrolling rows differ: %s', got);
+  end if;
+
+  -- mv_product_leaderboard was filled at the paste, before these fixtures
+  if exists (select 1 from public.mv_product_leaderboard m
+              where m.instance_id in (pg_temp.id_0109('000109030001'), pg_temp.id_0109('000109030002'),
+                                      pg_temp.id_0109('000109120001'), pg_temp.id_0109('000109120002'),
+                                      pg_temp.id_0109('000109130001'), pg_temp.id_0109('000109130002'))) then
+    bad := bad || 'mv_product_leaderboard already names a fixture course or path'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) the seed is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- two assignments (user rows, no due date): S on C2, J on C1
+insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, assigned_by, due_at)
+values (pg_temp.id_0109('000109200001'), '00000000-0000-0000-0000-0000000000c2', '00000000-0000-0000-0000-00000000000a',
+        'user', '00000000-0000-0000-0000-000107010006', '00000000-0000-0000-0000-0000000000a2', null),
+       (pg_temp.id_0109('000109200002'), '00000000-0000-0000-0000-0000000000c1', '00000000-0000-0000-0000-00000000000a',
+        'user', '00000000-0000-0000-0000-000107010004', '00000000-0000-0000-0000-0000000000a2', null);
+
+-- nine points rows of Org A: (learner, total_xp, courses_completed, opted_out)
+insert into public.user_gamification (organization_id, user_id, total_xp, courses_completed, opted_out)
+select '00000000-0000-0000-0000-00000000000a', t.u, t.xp, t.done, t.opted
+  from (values
+    ('00000000-0000-0000-0000-000107010001'::uuid, 55, 1, false),   -- I
+    ('00000000-0000-0000-0000-000107010002'::uuid, 40, 0, false),   -- P
+    ('00000000-0000-0000-0000-000107010003'::uuid, 30, 0, false),   -- B
+    ('00000000-0000-0000-0000-000107010004'::uuid, 20, 0, false),   -- J
+    (pg_temp.q_0109(1), 10, 0, false),                              -- Q1
+    (pg_temp.q_0109(9), 9, 0, false),                               -- Q9
+    (pg_temp.f_0109(10), 8, 0, false),                              -- F10
+    (pg_temp.f_0109(7), 7, 0, false),                               -- F7
+    (pg_temp.f_0109(3), 6, 0, true)                                 -- F3, opted out
+  ) as t(u, xp, done, opted)
+on conflict (organization_id, user_id) do update
+  set total_xp = excluded.total_xp, courses_completed = excluded.courses_completed, opted_out = excluded.opted_out;
+
+-- the Org A points rows whose learner has an official score in an
+-- Individual or path context are exactly these seven: I, P, B, Q1, Q9, F10
+-- and F3
+do $$
+declare
+  got  text;
+  want text;
+  org  constant uuid := '00000000-0000-0000-0000-00000000000a';
+begin
+  select string_agg(right(ug.user_id::text, 12), ',' order by ug.user_id) into got
+    from public.user_gamification ug
+   where ug.organization_id = org
+     and exists (select 1 from public.v_context_attempt_summary s
+                   join public.courses c on c.id = s.course_id
+                  where s.user_id = ug.user_id and c.organization_id = org
+                    and s.context_kind in ('individual', 'path') and s.official_score is not null);
+  select string_agg(right(x::text, 12), ',' order by x) into want
+    from unnest(array['00000000-0000-0000-0000-000107010001', '00000000-0000-0000-0000-000107010002',
+                      '00000000-0000-0000-0000-000107010003']::uuid[]
+                || array[pg_temp.q_0109(1), pg_temp.q_0109(9), pg_temp.f_0109(10), pg_temp.f_0109(3)]) as x;
+  if got is distinct from want then
+    raise exception 'assert-0109: (8) the seed is not as this section expects: the Org A points rows with an official score are % (expected %)',
+      coalesce(got, 'none'), want;
+  end if;
+end
+$$;
+
+-- the 0073 bodies, written inline and copied without a change, before any
+-- refresh (both read the transaction's now(), as the matviews do)
+create temporary table old_0109_lb as
+with settings as (
+  select organization_id, allow_opt_out from public.gamification_settings
+),
+xp_windows as (
+  select e.organization_id, e.user_id,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '30 days'), 0) as xp_30d,
+    coalesce(sum(e.xp) filter (where e.created_at >= now() - interval '60 days'
+                                 and e.created_at <  now() - interval '30 days'), 0) as xp_prev_30d,
+    count(*) filter (where e.rule = 'daily_activity'
+                       and e.created_at >= now() - interval '30 days') as active_days_30d,
+    max(e.created_at) as last_event_at
+  from public.xp_events e
+  group by 1, 2
+),
+scores as (
+  -- Official score per completed course, scoped to the course's own org.
+  select c.organization_id, s.user_id,
+    avg(s.official_score) filter (where s.ever_completed) as avg_score
+  from public.v_course_attempt_summary s
+  join public.courses c on c.id = s.course_id
+  group by 1, 2
+),
+badge_counts as (
+  select organization_id, user_id, count(*) as badges_count
+  from public.user_badges where revoked_at is null
+  group by 1, 2
+),
+base as (
+  select
+    ug.organization_id, ug.user_id,
+    p.first_name, p.last_name, p.email, p.avatar_url,
+    ug.total_xp, ug.current_level, ug.current_streak_days, ug.longest_streak_days,
+    ug.courses_completed,
+    coalesce(b.badges_count, 0) as badges_count,
+    coalesce(w.xp_30d, 0) as xp_30d,
+    coalesce(w.xp_prev_30d, 0) as xp_prev_30d,
+    coalesce(w.active_days_30d, 0) as active_days_30d,
+    sc.avg_score,
+    w.last_event_at,
+    (ug.opted_out and coalesce(s.allow_opt_out, true)) as hidden
+  from public.user_gamification ug
+  join public.profiles p on p.id = ug.user_id
+  left join settings s on s.organization_id = ug.organization_id
+  left join xp_windows w
+    on w.organization_id = ug.organization_id and w.user_id = ug.user_id
+  left join scores sc
+    on sc.organization_id = ug.organization_id and sc.user_id = ug.user_id
+  left join badge_counts b
+    on b.organization_id = ug.organization_id and b.user_id = ug.user_id
+)
+select
+  base.*,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by total_xp desc, courses_completed desc, last_event_at asc nulls last, user_id)
+  end as rank_overall,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by active_days_30d desc, xp_30d desc, user_id)
+  end as rank_most_active,
+  case when hidden or avg_score is null then null else
+    rank() over (partition by organization_id, hidden, (avg_score is null)
+      order by avg_score desc nulls last, courses_completed desc, user_id)
+  end as rank_highest_scorer,
+  case when hidden or xp_prev_30d < 50 then null else
+    rank() over (partition by organization_id, hidden, (xp_prev_30d >= 50)
+      order by (xp_30d - xp_prev_30d) desc, xp_30d desc, user_id)
+  end as rank_most_improved,
+  case when hidden then null else
+    rank() over (partition by organization_id, hidden
+      order by current_streak_days desc, longest_streak_days desc, user_id)
+  end as rank_longest_streak,
+  now() as refreshed_at
+from base;
+
+create temporary table old_0109_lm as
+with ent as (
+  select c.organization_id, e.course_id, e.user_id
+  from public.v_course_enrollments_expanded e
+  join public.courses c on c.id = e.course_id and c.is_active
+  union
+  select c.organization_id, lpc.course_id, pe.user_id
+  from public.v_path_enrollments_expanded pe
+  join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+  join public.courses c on c.id = lpc.course_id and c.is_active
+),
+done as (
+  select distinct cv.course_id, ca.user_id
+  from public.course_attempts ca
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where ca.completion_status = 'completed' or ca.success_status = 'passed'
+)
+select
+  om.organization_id,
+  om.user_id,
+  count(distinct ent.course_id)::int as courses_assigned,
+  count(distinct ent.course_id) filter (where d.user_id is not null)::int as courses_completed,
+  avg(s.official_score) filter (where s.official_score is not null)::numeric(6, 4) as avg_score,
+  now() as refreshed_at
+from public.organization_members om
+left join ent
+  on ent.organization_id = om.organization_id and ent.user_id = om.user_id
+left join done d
+  on d.user_id = om.user_id and d.course_id = ent.course_id
+left join public.v_course_attempt_summary s
+  on s.user_id = om.user_id and s.course_id = ent.course_id
+group by om.organization_id, om.user_id;
+
+-- a plain refresh, then a concurrent one on the unique indexes
+refresh materialized view public.mv_leaderboard;
+refresh materialized view public.mv_learner_metrics;
+refresh materialized view public.mv_product_leaderboard;
+refresh materialized view concurrently public.mv_leaderboard;
+refresh materialized view concurrently public.mv_learner_metrics;
+refresh materialized view concurrently public.mv_product_leaderboard;
+
+-- One learner's mv_learner_metrics row in Org A, rendered
+-- assigned/completed/avg_score; 'none' when the matview has no row.
+create function pg_temp.lm_0109(p_user uuid) returns text language sql stable as $$
+  select coalesce((select format('%s/%s/%s', m.courses_assigned, m.courses_completed, coalesce(m.avg_score::text, '-'))
+                     from public.mv_learner_metrics m
+                    where m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.user_id = p_user), 'none')
+$$;
+-- One learner's mv_leaderboard row in Org A, rendered; 'none' when the
+-- matview has no row.
+create function pg_temp.lb_0109(p_user uuid) returns text language sql stable as $$
+  select coalesce((select format('avg=%s hidden=%s rank=%s', coalesce(round(m.avg_score, 4)::text, '-'), m.hidden::text,
+                                 coalesce(m.rank_highest_scorer::text, '-'))
+                     from public.mv_leaderboard m
+                    where m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.user_id = p_user), 'none')
+$$;
+-- One instance of mv_product_leaderboard, rendered: each learner's
+-- completions and mean score, ordered by learner; 'none' when it has no row.
+create function pg_temp.plb_0109(p_kind text, p_instance uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s:%s/%s', right(m.user_id::text, 8), m.completions, coalesce(m.avg_score::text, '-')),
+                             ' ' order by m.user_id), 'none')
+    from public.mv_product_leaderboard m
+   where m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.context_kind = p_kind and m.instance_id = p_instance
+$$;
+-- One learner's row of one instance (or of the roll-up, the zero uuid).
+create function pg_temp.plb1_0109(p_kind text, p_instance uuid, p_user uuid) returns text language sql stable as $$
+  select coalesce((select format('%s/%s', m.completions, coalesce(m.avg_score::text, '-'))
+                     from public.mv_product_leaderboard m
+                    where m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.context_kind = p_kind
+                      and m.instance_id = p_instance and m.user_id = p_user), 'none')
+$$;
+
+-- mv_learner_metrics, row by row
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+begin
+  for r in
+    select * from (values
+      ('I', '00000000-0000-0000-0000-000107010001'::uuid, '2/1/0.9000'),
+      ('P', '00000000-0000-0000-0000-000107010002'::uuid, '2/1/0.8000'),
+      ('B', '00000000-0000-0000-0000-000107010003'::uuid, '2/1/0.9750'),
+      ('O', '00000000-0000-0000-0000-000107010005'::uuid, '1/0/-'),
+      ('S', '00000000-0000-0000-0000-000107010006'::uuid, '2/1/-'),
+      ('J', '00000000-0000-0000-0000-000107010004'::uuid, '1/0/-'),
+      ('F1', pg_temp.f_0109(1), '1/1/0.9000'),
+      ('F2', pg_temp.f_0109(2), '1/1/0.2000'),
+      ('F3', pg_temp.f_0109(3), '1/1/0.8000'),
+      ('F4', pg_temp.f_0109(4), '1/1/-'),
+      ('F5', pg_temp.f_0109(5), '1/1/-'),
+      ('F6', pg_temp.f_0109(6), '1/0/-'),
+      ('F7', pg_temp.f_0109(7), '1/0/-'),
+      ('F8', pg_temp.f_0109(8), '1/0/-'),
+      ('F9', pg_temp.f_0109(9), '1/1/0.9000'),
+      ('F10', pg_temp.f_0109(10), '1/1/0.2000'),
+      ('F11', pg_temp.f_0109(11), '1/1/0.2000'),
+      ('F12', pg_temp.f_0109(12), '1/1/0.9000'),
+      ('Q1', pg_temp.q_0109(1), '2/0/-'),
+      ('Q2', pg_temp.q_0109(2), '2/2/0.8000'),
+      ('Q3', pg_temp.q_0109(3), '2/2/0.8000'),
+      ('Q4', pg_temp.q_0109(4), '2/1/0.6000'),
+      ('Q5', pg_temp.q_0109(5), '2/1/0.2000'),
+      ('Q6', pg_temp.q_0109(6), '2/1/0.2000'),
+      ('Q7', pg_temp.q_0109(7), '2/0/-'),
+      ('Q8', pg_temp.q_0109(8), '2/0/-'),
+      ('Q9', pg_temp.q_0109(9), '2/2/0.5000'),
+      ('Q10', pg_temp.q_0109(10), '2/2/1.0000'),
+      ('Q11', pg_temp.q_0109(11), '2/2/0.8000'),
+      ('R1', pg_temp.q_0109(12), '2/1/0.9000'),
+      ('W1', pg_temp.q_0109(13), '0/0/-')
+    ) as t(who, usr, want)
+  loop
+    got := pg_temp.lm_0109(r.usr);
+    if got is distinct from r.want then
+      bad := bad || format('mv_learner_metrics, %s: %s (expected %s)', r.who, got, r.want);
+    end if;
+  end loop;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- mv_learner_metrics against the 0073 body
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  n   bigint;
+begin
+  -- the same (organization_id, user_id) set, and courses_assigned equal on
+  -- every row (the control: at least 30 rows are assigned a course)
+  select count(*) into n
+    from public.mv_learner_metrics m
+    full join pg_temp.old_0109_lm o on o.organization_id = m.organization_id and o.user_id = m.user_id
+   where m.user_id is null or o.user_id is null or m.courses_assigned is distinct from o.courses_assigned;
+  if n <> 0 then
+    bad := bad || format('%s row(s) where the learner set or courses_assigned differs from the 0073 body', n);
+  end if;
+  if (select count(*) from public.mv_learner_metrics where courses_assigned > 0) < 30 then
+    bad := bad || 'fewer than 30 rows are assigned a course (the control of the comparison above)'::text;
+  end if;
+
+  -- courses_completed, earlier and now; where no number is given, the two
+  -- must be equal
+  for r in
+    select t.who, t.old_n, t.new_n, o.courses_completed as got_old, m.courses_completed as got_new
+      from (values
+        ('F7', pg_temp.f_0109(7), 1, 0), ('Q1', pg_temp.q_0109(1), 2, 0), ('Q7', pg_temp.q_0109(7), 1, 0),
+        ('S', '00000000-0000-0000-0000-000107010006'::uuid, 2, 1), ('J', '00000000-0000-0000-0000-000107010004'::uuid, 1, 0),
+        ('I', '00000000-0000-0000-0000-000107010001'::uuid, null, null),
+        ('P', '00000000-0000-0000-0000-000107010002'::uuid, null, null),
+        ('B', '00000000-0000-0000-0000-000107010003'::uuid, null, null),
+        ('F1', pg_temp.f_0109(1), null, null), ('F10', pg_temp.f_0109(10), null, null),
+        ('Q2', pg_temp.q_0109(2), null, null), ('Q5', pg_temp.q_0109(5), null, null),
+        ('Q9', pg_temp.q_0109(9), null, null), ('R1', pg_temp.q_0109(12), null, null)
+      ) as t(who, usr, old_n, new_n)
+      left join pg_temp.old_0109_lm o
+        on o.organization_id = '00000000-0000-0000-0000-00000000000a' and o.user_id = t.usr
+      left join public.mv_learner_metrics m
+        on m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.user_id = t.usr
+  loop
+    if r.old_n is null then
+      if r.got_old is null or r.got_old is distinct from r.got_new then
+        bad := bad || format('courses_completed of %s: %s earlier, %s now (expected equal)', r.who,
+                             coalesce(r.got_old::text, 'none'), coalesce(r.got_new::text, 'none'));
+      end if;
+    elsif r.got_old is distinct from r.old_n or r.got_new is distinct from r.new_n then
+      bad := bad || format('courses_completed of %s: %s earlier, %s now (expected %s and %s)', r.who,
+                           coalesce(r.got_old::text, 'none'), coalesce(r.got_new::text, 'none'), r.old_n, r.new_n);
+    end if;
+  end loop;
+
+  -- avg_score, earlier and now
+  for r in
+    select t.who, t.want, coalesce(o.avg_score::text, '-') || ' ' || coalesce(m.avg_score::text, '-') as got
+      from (values
+        ('P', '00000000-0000-0000-0000-000107010002'::uuid, '- 0.8000'),
+        ('B', '00000000-0000-0000-0000-000107010003'::uuid, '0.9500 0.9750'),
+        ('Q1', pg_temp.q_0109(1), '0.9000 -'),
+        ('Q9', pg_temp.q_0109(9), '- 0.5000')
+      ) as t(who, usr, want)
+      left join pg_temp.old_0109_lm o
+        on o.organization_id = '00000000-0000-0000-0000-00000000000a' and o.user_id = t.usr
+      left join public.mv_learner_metrics m
+        on m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.user_id = t.usr
+  loop
+    if r.got is distinct from r.want then
+      bad := bad || format('avg_score of %s, earlier and now: %s (expected %s)', r.who, r.got, r.want);
+    end if;
+  end loop;
+
+  -- over every row: completed is at most assigned, and no count is null
+  if exists (select 1 from public.mv_learner_metrics
+              where courses_assigned is null or courses_completed is null or courses_completed > courses_assigned) then
+    bad := bad || 'a row of mv_learner_metrics has a null count or more completed than assigned'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- mv_leaderboard, row by row and against the 0073 body
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+  n   bigint;
+begin
+  for r in
+    select * from (values
+      ('B', '00000000-0000-0000-0000-000107010003'::uuid, 'avg=0.9750 hidden=false rank=1'),
+      ('I', '00000000-0000-0000-0000-000107010001'::uuid, 'avg=0.9000 hidden=false rank=2'),
+      ('Q1', pg_temp.q_0109(1), 'avg=0.9000 hidden=false rank=3'),
+      ('P', '00000000-0000-0000-0000-000107010002'::uuid, 'avg=0.8000 hidden=false rank=4'),
+      ('Q9', pg_temp.q_0109(9), 'avg=0.5000 hidden=false rank=5'),
+      ('F10', pg_temp.f_0109(10), 'avg=0.2000 hidden=false rank=6'),
+      ('J', '00000000-0000-0000-0000-000107010004'::uuid, 'avg=- hidden=false rank=-'),
+      ('F7', pg_temp.f_0109(7), 'avg=- hidden=false rank=-'),
+      ('F3', pg_temp.f_0109(3), 'avg=0.8000 hidden=true rank=-')
+    ) as t(who, usr, want)
+  loop
+    got := pg_temp.lb_0109(r.usr);
+    if got is distinct from r.want then
+      bad := bad || format('mv_leaderboard, %s: %s (expected %s)', r.who, got, r.want);
+    end if;
+  end loop;
+
+  -- the same (organization_id, user_id) set, and on every row every column
+  -- but avg_score and rank_highest_scorer equal (refreshed_at included: both
+  -- read the transaction's now())
+  select count(*) into n
+    from public.mv_leaderboard m
+    full join pg_temp.old_0109_lb o on o.organization_id = m.organization_id and o.user_id = m.user_id
+   where m.user_id is null or o.user_id is null
+      or (m.first_name, m.last_name, m.email, m.avatar_url, m.total_xp, m.current_level, m.current_streak_days,
+          m.longest_streak_days, m.courses_completed, m.badges_count, m.xp_30d, m.xp_prev_30d, m.active_days_30d,
+          m.last_event_at, m.hidden, m.rank_overall, m.rank_most_active, m.rank_most_improved, m.rank_longest_streak,
+          m.refreshed_at)
+         is distinct from
+         (o.first_name, o.last_name, o.email, o.avatar_url, o.total_xp, o.current_level, o.current_streak_days,
+          o.longest_streak_days, o.courses_completed, o.badges_count, o.xp_30d, o.xp_prev_30d, o.active_days_30d,
+          o.last_event_at, o.hidden, o.rank_overall, o.rank_most_active, o.rank_most_improved, o.rank_longest_streak,
+          o.refreshed_at);
+  if n <> 0 then
+    bad := bad || format('%s row(s) where mv_leaderboard differs from the 0073 body outside avg_score and rank_highest_scorer', n);
+  end if;
+  if (select count(*) from public.mv_leaderboard where organization_id = '00000000-0000-0000-0000-00000000000a') < 9 then
+    bad := bad || 'mv_leaderboard holds fewer than nine Org A rows (the control of the comparison above)'::text;
+  end if;
+
+  -- avg_score and rank_highest_scorer, earlier and now; where no avg_score
+  -- is given, the two must be equal
+  for r in
+    select t.who, t.want_avg, t.want_rank,
+           coalesce(round(o.avg_score, 4)::text, '-') || ' ' || coalesce(round(m.avg_score, 4)::text, '-') as got_avg,
+           coalesce(o.rank_highest_scorer::text, '-') || ' ' || coalesce(m.rank_highest_scorer::text, '-') as got_rank,
+           o.avg_score as old_avg, m.avg_score as new_avg, o.user_id as old_u, m.user_id as new_u
+      from (values
+        ('B', '00000000-0000-0000-0000-000107010003'::uuid, '0.9500 0.9750', null),
+        ('P', '00000000-0000-0000-0000-000107010002'::uuid, '- 0.8000', '- 4'),
+        ('Q9', pg_temp.q_0109(9), '- 0.5000', '- 5'),
+        ('F10', pg_temp.f_0109(10), null, '4 6'),
+        ('I', '00000000-0000-0000-0000-000107010001'::uuid, null, null),
+        ('Q1', pg_temp.q_0109(1), null, null),
+        ('F3', pg_temp.f_0109(3), null, null),
+        ('J', '00000000-0000-0000-0000-000107010004'::uuid, null, null),
+        ('F7', pg_temp.f_0109(7), null, null)
+      ) as t(who, usr, want_avg, want_rank)
+      left join pg_temp.old_0109_lb o
+        on o.organization_id = '00000000-0000-0000-0000-00000000000a' and o.user_id = t.usr
+      left join public.mv_leaderboard m
+        on m.organization_id = '00000000-0000-0000-0000-00000000000a' and m.user_id = t.usr
+  loop
+    if r.old_u is null or r.new_u is null then
+      bad := bad || format('%s has no row in the 0073 body or in mv_leaderboard', r.who);
+    elsif r.want_avg is null and r.old_avg is distinct from r.new_avg then
+      bad := bad || format('avg_score of %s, earlier and now: %s (expected equal)', r.who, r.got_avg);
+    elsif r.want_avg is not null and r.got_avg is distinct from r.want_avg then
+      bad := bad || format('avg_score of %s, earlier and now: %s (expected %s)', r.who, r.got_avg, r.want_avg);
+    end if;
+    if r.want_rank is not null and r.got_rank is distinct from r.want_rank then
+      bad := bad || format('rank_highest_scorer of %s, earlier and now: %s (expected %s)', r.who, r.got_rank, r.want_rank);
+    end if;
+  end loop;
+
+  -- the control, journeys excluded: J has a journey row with an official
+  -- score of 0.7, and J's avg_score is null
+  if not exists (select 1 from public.v_context_attempt_summary s
+                  where s.user_id = '00000000-0000-0000-0000-000107010004' and s.context_kind = 'journey'
+                    and s.official_score = 0.7)
+     or (select m.avg_score from public.mv_leaderboard m
+          where m.organization_id = '00000000-0000-0000-0000-00000000000a'
+            and m.user_id = '00000000-0000-0000-0000-000107010004') is not null then
+    bad := bad || 'the journey control: J has no journey row with an official score of 0.7, or J has an avg_score'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- mv_product_leaderboard, row by row
+do $$
+declare
+  bad  text[] := '{}';
+  r    record;
+  got  text;
+  zero constant uuid := '00000000-0000-0000-0000-000000000000';
+  c1   constant uuid := '00000000-0000-0000-0000-0000000000c1';
+  k    constant uuid := '00000000-0000-0000-0000-000107040001';
+  p1   constant uuid := '00000000-0000-0000-0000-000107050001';
+  p2   constant uuid := '00000000-0000-0000-0000-000107050002';
+  li   constant uuid := '00000000-0000-0000-0000-000107010001';
+  lp   constant uuid := '00000000-0000-0000-0000-000107010002';
+  lb   constant uuid := '00000000-0000-0000-0000-000107010003';
+  lj   constant uuid := '00000000-0000-0000-0000-000107010004';
+  lo   constant uuid := '00000000-0000-0000-0000-000107010005';
+  ls   constant uuid := '00000000-0000-0000-0000-000107010006';
+begin
+  -- every learner's row on the six fixture instances
+  for r in
+    select * from (values
+      ('individual, CN', 'individual', pg_temp.id_0109('000109030001'),
+       '09010001:1/0.9000 09010002:1/0.2000 09010005:1/- 09010009:1/0.9000'),
+      ('individual, CR', 'individual', pg_temp.id_0109('000109030002'),
+       '09010003:1/0.8000 09010004:1/- 09010010:1/0.2000 09010011:1/0.2000 09010012:1/0.9000'),
+      ('individual, S1', 'individual', pg_temp.id_0109('000109120001'), '09110001:1/0.9000'),
+      ('individual, S2', 'individual', pg_temp.id_0109('000109120002'), '09110001:1/0.9000'),
+      ('path, PX', 'path', pg_temp.id_0109('000109130001'),
+       '09110002:2/0.8000 09110003:2/0.8000 09110004:1/0.6000 09110005:1/0.2000 09110006:1/0.2000 '
+       || '09110009:2/0.5000 09110010:2/1.0000 09110011:2/0.8000'),
+      ('path, PY', 'path', pg_temp.id_0109('000109130002'), '09110012:1/0.9000'),
+      ('path, PW', 'path', pg_temp.id_0109('000109130003'), 'none'),
+      ('path, P2', 'path', p2, 'none')
+    ) as t(what, kind, inst, want)
+  loop
+    got := pg_temp.plb_0109(r.kind, r.inst);
+    if got is distinct from r.want then
+      bad := bad || format('mv_product_leaderboard, %s: %s (expected %s)', r.what, got, r.want);
+    end if;
+  end loop;
+
+  -- named rows on the seed's instances, and the roll-up rows (the zero uuid)
+  for r in
+    select * from (values
+      ('individual C1, I', 'individual', c1, li, '1/0.9000'),
+      ('individual C1, P', 'individual', c1, lp, '1/-'),
+      ('individual C1, B', 'individual', c1, lb, '1/0.9500'),
+      ('individual K, S', 'individual', k, ls, '1/-'),
+      ('path P1, P', 'path', p1, lp, '1/0.8000'),
+      ('path P1, B', 'path', p1, lb, '1/1.0000'),
+      ('individual roll-up, I', 'individual', zero, li, '1/0.9000'),
+      ('individual roll-up, P', 'individual', zero, lp, '1/-'),
+      ('individual roll-up, B', 'individual', zero, lb, '1/0.9500'),
+      ('individual roll-up, S', 'individual', zero, ls, '1/-'),
+      ('individual roll-up, F1', 'individual', zero, pg_temp.f_0109(1), '1/0.9000'),
+      ('individual roll-up, F10', 'individual', zero, pg_temp.f_0109(10), '1/0.2000'),
+      ('individual roll-up, Q1', 'individual', zero, pg_temp.q_0109(1), '2/0.9000'),
+      ('path roll-up, P', 'path', zero, lp, '1/0.8000'),
+      ('path roll-up, B', 'path', zero, lb, '1/1.0000'),
+      ('path roll-up, Q2', 'path', zero, pg_temp.q_0109(2), '2/0.8000'),
+      ('path roll-up, Q9', 'path', zero, pg_temp.q_0109(9), '2/0.5000'),
+      ('path roll-up, R1', 'path', zero, pg_temp.q_0109(12), '1/0.9000')
+    ) as t(what, kind, inst, usr, want)
+  loop
+    got := pg_temp.plb1_0109(r.kind, r.inst, r.usr);
+    if got is distinct from r.want then
+      bad := bad || format('mv_product_leaderboard, %s: %s (expected %s)', r.what, got, r.want);
+    end if;
+  end loop;
+
+  -- no row of any kind for J, O, F6, F7, F8, Q7, Q8 or W1; no path row for
+  -- Q1 or S; no Individual row for Q2
+  select string_agg(distinct right(m.user_id::text, 12) || ' ' || m.context_kind, ', ') into got
+    from public.mv_product_leaderboard m
+   where m.user_id in (lj, lo, pg_temp.f_0109(6), pg_temp.f_0109(7), pg_temp.f_0109(8), pg_temp.q_0109(7),
+                       pg_temp.q_0109(8), pg_temp.q_0109(13))
+      or (m.context_kind = 'path' and m.user_id in (pg_temp.q_0109(1), ls))
+      or (m.context_kind = 'individual' and m.user_id = pg_temp.q_0109(2));
+  if got is not null then
+    bad := bad || format('rows that must not exist: %s', got);
+  end if;
+
+  -- per kind on the six fixture instances: individual 11 rows and 11
+  -- completions (CN 4, CR 5, S1 1, S2 1); path 9 rows and 14 completions
+  -- (PX 8 rows and 13, PY 1 and 1)
+  select string_agg(format('%s %s/%s', x.what, x.n, x.c), '; ' order by x.what) into got
+    from (select case m.instance_id
+                   when pg_temp.id_0109('000109030001') then 'CN' when pg_temp.id_0109('000109030002') then 'CR'
+                   when pg_temp.id_0109('000109120001') then 'S1' when pg_temp.id_0109('000109120002') then 'S2'
+                   when pg_temp.id_0109('000109130001') then 'PX' else 'PY' end as what,
+                 count(*) as n, sum(m.completions) as c
+            from public.mv_product_leaderboard m
+           where (m.context_kind = 'individual'
+                  and m.instance_id in (pg_temp.id_0109('000109030001'), pg_temp.id_0109('000109030002'),
+                                        pg_temp.id_0109('000109120001'), pg_temp.id_0109('000109120002')))
+              or (m.context_kind = 'path'
+                  and m.instance_id in (pg_temp.id_0109('000109130001'), pg_temp.id_0109('000109130002')))
+           group by 1) x;
+  if got is distinct from 'CN 4/4; CR 5/5; PX 8/13; PY 1/1; S1 1/1; S2 1/1' then
+    bad := bad || format('the fixture instances read %s (expected CN 4/4; CR 5/5; PX 8/13; PY 1/1; S1 1/1; S2 1/1)',
+                         coalesce(got, 'none'));
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- mv_product_leaderboard over every row: a recount of the summary
+do $$
+declare
+  bad  text[] := '{}';
+  n    bigint;
+  ni   bigint;
+  np   bigint;
+  ri   bigint;
+  rp   bigint;
+  zero constant uuid := '00000000-0000-0000-0000-000000000000';
+begin
+  if exists (select 1 from public.mv_product_leaderboard
+              where context_kind is null or context_kind not in ('individual', 'path')
+                 or organization_id is null or instance_id is null or user_id is null
+                 or completions is null or refreshed_at is null or completions < 1) then
+    bad := bad || 'a row has another kind than individual or path, a null column other than avg_score, or no completion'::text;
+  end if;
+
+  create temporary table rc_0109 as
+  select c.organization_id, s.context_kind as kind,
+         case when s.context_kind = 'path' then s.learning_path_id else s.course_id end as instance,
+         s.user_id, s.official_score
+    from public.v_context_attempt_summary s
+    join public.courses c on c.id = s.course_id
+    join public.organization_members om on om.organization_id = c.organization_id and om.user_id = s.user_id
+   where s.context_kind in ('individual', 'path') and s.official_attempt_id is not null;
+
+  -- the instance rows equal the recount by (organisation, kind, instance,
+  -- learner): completions and the mean score at four places
+  select count(*) into n
+    from (select * from public.mv_product_leaderboard where instance_id <> zero) m
+    full join (select organization_id, kind, instance, user_id, count(*) as n, round(avg(official_score), 4) as a
+                 from pg_temp.rc_0109 group by 1, 2, 3, 4) r
+      on r.organization_id = m.organization_id and r.kind = m.context_kind and r.instance = m.instance_id
+     and r.user_id = m.user_id
+   where m.user_id is null or r.user_id is null or m.completions <> r.n or m.avg_score is distinct from r.a;
+  if n <> 0 then
+    bad := bad || format('%s instance row(s) differ from the recount of the summary', n);
+  end if;
+
+  -- one roll-up row per (organisation, kind, learner) with an instance row,
+  -- none alone; its completions are the sum of the instance rows, its mean
+  -- the recount's over all the learner's rows of the kind
+  select count(*) into n
+    from (select organization_id, context_kind, user_id, sum(completions) as n
+            from public.mv_product_leaderboard where instance_id <> zero group by 1, 2, 3) i
+    full join (select organization_id, context_kind, user_id, count(*) as k, max(completions) as n, max(avg_score) as a
+                 from public.mv_product_leaderboard where instance_id = zero group by 1, 2, 3) u
+      on u.organization_id = i.organization_id and u.context_kind = i.context_kind and u.user_id = i.user_id
+    left join (select organization_id, kind, user_id, round(avg(official_score), 4) as a
+                 from pg_temp.rc_0109 group by 1, 2, 3) ra
+      on ra.organization_id = coalesce(i.organization_id, u.organization_id)
+     and ra.kind = coalesce(i.context_kind, u.context_kind) and ra.user_id = coalesce(i.user_id, u.user_id)
+   where i.user_id is null or u.user_id is null or u.k <> 1 or u.n <> i.n or u.a is distinct from ra.a;
+  if n <> 0 then
+    bad := bad || format('%s (organisation, kind, learner) group(s) whose roll-up row differs from its instance rows', n);
+  end if;
+
+  -- by kind, the instance rows' completions sum to the recount's rows (the
+  -- control: both kinds hold rows, and the summary holds a journey row with
+  -- an official attempt, which no row of the matview counts)
+  select coalesce(sum(completions) filter (where context_kind = 'individual'), 0),
+         coalesce(sum(completions) filter (where context_kind = 'path'), 0)
+    into ni, np
+    from public.mv_product_leaderboard where instance_id <> zero;
+  select count(*) filter (where kind = 'individual'), count(*) filter (where kind = 'path')
+    into ri, rp
+    from pg_temp.rc_0109;
+  if ni <> ri or np <> rp or ni = 0 or np = 0 then
+    bad := bad || format('by kind, the completions read individual %s and path %s, the recount %s and %s (expected equal and above 0)',
+                         ni, np, ri, rp);
+  end if;
+  if not exists (select 1 from public.v_context_attempt_summary s
+                  where s.context_kind = 'journey' and s.official_attempt_id is not null) then
+    bad := bad || 'the control: the summary holds no journey row with an official attempt'::text;
+  end if;
+
+  drop table pg_temp.rc_0109;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (8) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+drop table pg_temp.old_0109_lb;
+drop table pg_temp.old_0109_lm;
 
 rollback;
