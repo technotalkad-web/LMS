@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { MailOutcomeAnswer } from "@/lib/actions/types";
 
 /**
  * The progress of one batch of mail on the organisation's waiting list
@@ -16,6 +17,10 @@ import { useEffect, useState } from "react";
  * closes (the component unmounts and its call is aborted). Every stop but
  * `done` shows one fixed sentence, STOPPED_WORDS: the scheduled call sends
  * the rest, so nothing is lost when the page stops.
+ *
+ * A page that keeps the batch in its own state sets it with batchAfterAnswer
+ * at every answer and marks it ended from `onEnd`: a later answer with no
+ * batch then clears a line that has ended, and keeps one still sending.
  */
 
 /** The page sends for at most ten minutes. */
@@ -107,8 +112,34 @@ export function progressWords(c: BatchCounts): string {
   return parts.join(" ");
 }
 
-export function MailProgress({ orgSlug, batchId, label = "Email" }: { orgSlug: string; batchId: string; label?: string }) {
+/** The batch a page's progress line shows, and whether its loop has ended (done or stopped). */
+export type ShownBatch = { id: string; ended: boolean };
+
+/** An action's answer's batch on the waiting list; null for no outcome, recipients that could not be read, or no batch. */
+export function batchOfAnswer(o: MailOutcomeAnswer | null | undefined): string | null {
+  return o && !o.recipients_unreadable && o.batch_id ? o.batch_id : null;
+}
+
+/**
+ * The progress line after an answer: an answer with a batch shows that
+ * batch; one with none clears a line that has ended and keeps a line still
+ * sending (unmounting it would stop its loop), the same object, so the page
+ * does not render it again.
+ */
+export function batchAfterAnswer(shown: ShownBatch | null, answered: string | null): ShownBatch | null {
+  if (answered) return { id: answered, ended: false };
+  return shown && !shown.ended ? shown : null;
+}
+
+/** `onEnd`: called once when the loop ends done or stopped (not when the page closes). */
+export function MailProgress({ orgSlug, batchId, label = "Email", onEnd }: { orgSlug: string; batchId: string; label?: string; onEnd?: () => void }) {
   const [view, setView] = useState<{ counts: BatchCounts | null; stage: ProgressStage }>({ counts: null, stage: "sending" });
+  // The latest onEnd, kept out of the loop's dependencies: a new callback at
+  // each render of the page must not stop and start the loop again.
+  const onEndRef = useRef(onEnd);
+  useEffect(() => {
+    onEndRef.current = onEnd;
+  });
 
   useEffect(() => {
     const aborter = new AbortController();
@@ -118,6 +149,8 @@ export function MailProgress({ orgSlug, batchId, label = "Email" }: { orgSlug: s
       // An answer without numbers keeps the last ones shown.
       show: (counts, stage) => setView((v) => ({ counts: counts ?? v.counts, stage })),
       closed: () => closed,
+    }).then((end) => {
+      if (!closed && (end === "done" || end === "stopped")) onEndRef.current?.();
     });
     return () => {
       closed = true;

@@ -21,7 +21,7 @@ import type {
 } from "./page";
 import { ThumbnailPicker } from "../_components/thumbnail-picker";
 import { QrCodeModal } from "../_components/qr-code-modal";
-import { MailProgress } from "../_components/mail-progress";
+import { MailProgress, batchAfterAnswer, batchOfAnswer, type ShownBatch } from "../_components/mail-progress";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
 import { IdChip } from "@/components/ui/id-chip";
 import { VisibilityRadio } from "../library/[courseId]/details-form";
@@ -114,10 +114,12 @@ export function LearningPathsClient({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The last answer's batch on the waiting list: the page sends the rest of it.
-  const [mailBatch, setMailBatch] = useState<string | null>(null);
+  // A later answer with no batch clears the line once it has ended.
+  const [mailBatch, setMailBatch] = useState<ShownBatch | null>(null);
   const followMail = (o: MailOutcomeAnswer | null | undefined) => {
-    if (o && !o.recipients_unreadable && o.batch_id) setMailBatch(o.batch_id);
+    setMailBatch((shown) => batchAfterAnswer(shown, batchOfAnswer(o)));
   };
+  const endMail = (id: string) => setMailBatch((b) => (b && b.id === id ? { ...b, ended: true } : b));
 
   // Per-path interaction state
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -468,7 +470,7 @@ export function LearningPathsClient({
 
       {mailBatch && (
         <div className="mb-6">
-          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the learners" />
+          <MailProgress key={mailBatch.id} orgSlug={orgSlug} batchId={mailBatch.id} label="Email to the learners" onEnd={() => endMail(mailBatch.id)} />
         </div>
       )}
 

@@ -9,7 +9,7 @@ import { MemberCombobox } from "./member-combobox";
 import type { ScopeOptions } from "../../_components/scope-picker";
 import { describeScopes, scopesCover, type ContentScopes } from "@/lib/content/scopes";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
-import { MailProgress } from "../../_components/mail-progress";
+import { MailProgress, batchAfterAnswer, batchOfAnswer, type ShownBatch } from "../../_components/mail-progress";
 
 export type AssignmentRow = {
   id: string;
@@ -95,7 +95,9 @@ export function AssignSection({
   const [selectedDepartment, setSelectedDepartment] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
   // The last answer's batch on the waiting list: the page sends the rest of it.
-  const [mailBatch, setMailBatch] = useState<string | null>(null);
+  // A later answer with no batch clears the line once it has ended.
+  const [mailBatch, setMailBatch] = useState<ShownBatch | null>(null);
+  const endMail = (id: string) => setMailBatch((b) => (b && b.id === id ? { ...b, ended: true } : b));
   const [dueAt, setDueAt] = useState("");
   // datetime-local value; converted to ISO in the browser so the stored
   // instant matches the admin's local wall-clock choice.
@@ -134,7 +136,7 @@ export function AssignSection({
     // ADR 0029 rule T4: how many learners were emailed, and how many not.
     const said = mailOutcomeWords(j.email);
     if (said) toast.info(`Assigned. ${said}`);
-    if (j.email && !j.email.recipients_unreadable && j.email.batch_id) setMailBatch(j.email.batch_id);
+    setMailBatch((shown) => batchAfterAnswer(shown, batchOfAnswer(j.email)));
     router.refresh();
     return true;
   }
@@ -173,7 +175,7 @@ export function AssignSection({
     const done = (await res.json().catch(() => ({}))) as { email?: MailOutcomeAnswer | null };
     const said = mailOutcomeWords(done.email);
     if (said) toast.info(`Removed. ${said}`);
-    if (done.email && !done.email.recipients_unreadable && done.email.batch_id) setMailBatch(done.email.batch_id);
+    setMailBatch((shown) => batchAfterAnswer(shown, batchOfAnswer(done.email)));
     router.refresh();
   }
 
@@ -575,7 +577,7 @@ export function AssignSection({
       {error && <p className="text-sm text-red-700 mt-2">{error}</p>}
       {mailBatch && (
         <div className="mt-2">
-          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the learners" />
+          <MailProgress key={mailBatch.id} orgSlug={orgSlug} batchId={mailBatch.id} label="Email to the learners" onEnd={() => endMail(mailBatch.id)} />
         </div>
       )}
       {warnings.length > 0 && (
