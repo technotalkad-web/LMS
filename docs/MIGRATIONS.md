@@ -331,7 +331,8 @@ Each file's header is the full rule; this is the cross-file summary.
   `completion_notices` (0107) only where that table exists, so it pastes on
   a database without 0107, and it does not need 0114. Paste it **ahead of**
   the code that uses it (code that comes first finds no list and sends as
-  it did before the list). Rows finished more than 30 days ago are deleted
+  it did before the list, less the one call each queueing action spends to
+  find that out). Rows finished more than 30 days ago are deleted
   by hand with the statement in the file's header. Reverse with
   `ops/0118-reverse.sql` once the code is rolled back, or with the owner
   told in plain words that mail still waiting will not be sent; it drops the

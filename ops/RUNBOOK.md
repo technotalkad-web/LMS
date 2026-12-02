@@ -486,11 +486,24 @@ daily limit and the alert of §6.3b all hold as written there.
   Each writes one `failed` row in `notification_log`. When a row ends its
   address and its text are emptied; its `notification_log` row holds the
   address, as for any mail.
+- **Mail the list did not take.** When the insert that queues mail does not
+  succeed, the action's answer counts those mails as not emailed. Where no
+  administrator reads the answer (completion mail, and the mail to
+  administrators from a learner's request), each such mail also gets one
+  `failed` row in `notification_log` with the error `queue_unwritable`, so
+  it shows with the organisation's other unsent mail. After the platform's
+  limit on calls no row can be written; the log line below is then its only
+  record.
+- **A row this build cannot read.** A waiting row whose event this build
+  does not know ends `cancelled` with the code `unreadable`, unsent, with one
+  `failed` row whose error is `queue_unreadable`. It means a newer build
+  queued it: send the row's id to the architect.
 
 **Reading it.**
 - `email_checks.mail_queue` (with the secret only, never under `checks`, so
   the unauthenticated status never moves for it): across organisations
-  `organisations_waiting`, `waiting`, `on_hold`, `oldest_waiting_min`, and
+  `organisations_waiting`, `waiting`, `sending`, `on_hold`,
+  `oldest_waiting_min`, and
   over 24 hours `failed_24h`, `unconfirmed_24h`, `expired_24h` and
   `cancelled_24h`. It reads `warn` when the oldest waiting mail, on hold or
   not, is older than 60 minutes, or when any mail expired or ended
@@ -512,6 +525,28 @@ daily limit and the alert of §6.3b all hold as written there.
   `queue_expired`) name who was not emailed, for the organisation's
   administrator. Unconfirmed mail may have been delivered and is never sent
   again.
+- **`sending`.** Rows a call has claimed and not yet ended; above 0 only for
+  the seconds a call takes. `oldest_waiting_min` counts waiting rows, so a
+  claim that was cut off does not age there: its rows read `sending` until
+  the next claim on the database, by any organisation's drain, ends them
+  `unconfirmed`, and the check then reads `warn`. With the schedule running
+  that is within minutes. Where no schedule runs, a `sending` still above 0
+  ten minutes later is a cut-off claim: one drain call ends it (Settings →
+  SMTP → "Send waiting email now" in any organisation, or one scheduled call
+  started by hand).
+- **The scheduled call's `left` and `on_hold`.** They are what its last
+  claim read, plus the rows it handed back after that claim without a hold.
+  When a call's last act put an organisation on hold (`held` 1 or more) and
+  it had no room for another claim, that organisation's waiting rows are
+  still counted in `left` and not yet in `on_hold`. So a `left` above 0
+  beside `held` 1 or more can be 0 in truth; the next call's numbers are
+  exact. A `left` of 0 is always exact when `left_complete` is true.
+- **The codes on an ended row** (`mail_outbox.error_code`): `rejected` on
+  `failed`; `timeout` or `unknown` on `unconfirmed` when a send was tried;
+  `queue_unconfirmed` on `unconfirmed` and `queue_expired` on `expired` when
+  a claim ended a row it found past its lock or its life; `paused`,
+  `not_configured`, `not_member` or `unreadable` on `cancelled`; none on
+  `sent`. Words only, never a mail server's message or an address.
 
 **The manual dispatch on production.** Until the schedule line for
 `/api/cron/mail-drain` is in `.github/workflows/cron.yml`, waiting mail on
@@ -523,7 +558,11 @@ and booleans only (among them `ok`, `failed_steps`, `due`, `sent`, `failed`,
 sends at most one due tenant alert. `"no_0118":true` means production has no 0118
 yet: nothing waits and the code sends as before. The schedule line is added
 in its own pull request, once the route is live on production and one such
-call has answered 200 with `"no_0118":false`. On staging the call is
+call has answered 200 with `"no_0118":false` and `"left_complete":true` in
+the same line. `no_0118` is learnt from a claim: a call in which no claim
+answered (an alert took its room, or its own step failed) prints
+`"left_complete":false`, and its `"no_0118":false` then says nothing about
+the database; run the call again. On staging the call is
 `node scripts/staging-cron-post.mjs mail-drain --once` (only with `--once`).
 
 **The 30-day delete.** Rows finished more than 30 days ago are deleted by the
@@ -546,7 +585,10 @@ deployed it does no harm: the code finds no list and sends as before. The
 `notification_log` rows stay.
 
 **Without 0118** (a deploy ahead of the paste, or after the reverse): no mail
-waits and every action sends as it did before the list; `mail_queue` reads
+waits and every action sends as it did before the list, except that an
+action that would queue spends one call finding no list (so at the very
+edge of a request's room one mail fewer goes in that request, reported as
+not emailed); `mail_queue` reads
 `unknown` with `no_0118: true`; `/super/email` shows one line naming
 migration 0118; the scheduled drain answers 200 with `no_0118: true` (an
 alert that is due still goes); the page's drain answers done. Once 0118 is on
@@ -568,6 +610,22 @@ address or a text):
   `mail_queue` shows; they were never sent. Repeated lines mean the
   finishing call fails: check the database and send the lines to the
   architect.
+- `mail_queue_unwritable`: the list did not take mail an action gave it (an
+  insert did not succeed, or did not answer a row it was sent). It carries
+  the organisation's id, the batch id, a code (`call_limit` for the
+  platform's limit on calls, `not_returned`, or the database's error code),
+  `queued` and `unwritable`. Seen once, the action's answer has already said
+  how many were not emailed. Seen again and again, check the database and
+  send the lines to the architect.
+- `completion_mail_not_queued`: a completion mail the list did not take. It
+  carries the attempt's id, a code and a count. The learner's result is
+  stored all the same.
+- `mail_outbox_claim_failed`: a claim did not answer. It carries the
+  organisation's id when the call named one, and the database's error code.
+  The call stops and nothing was claimed.
+- `mail_outbox_finish_failed`: a finishing call did not answer. It carries
+  the organisation's id and the database's error code. The call stops; its
+  rows stay `sending` and end `unconfirmed` at the next claim.
 
 ### 6.4 RLS audit FAILED (P2, security)
 - Usually a **new org-scoped table with RLS on and zero policies** — the audit can't certify isolation (not necessarily a leak: policy-less = deny-all). Fix: migration adding `for select using (is_org_admin(organization_id))`-style policies; apply to staging (audit runs against staging live) then prod. *(Lived: 0044 → fixed by 0045.)*

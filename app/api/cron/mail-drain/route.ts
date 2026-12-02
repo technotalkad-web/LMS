@@ -33,13 +33,17 @@ import { buildMailCronDetail, type CronErrorCounts, type CronErrorWord } from "@
  *     organisation, after this call, and left_complete true. When no claim
  *     answered (the call's own failed step, or no room for a claim after the
  *     alert) the number is not known: left is left out and left_complete is
- *     false;
+ *     false. After a call whose last act put an organisation on hold with
+ *     no claim after it, left still counts that organisation's waiting rows
+ *     and on_hold does not yet: left is then an upper bound, and the next
+ *     call's numbers are exact;
  *   - at the answer's top level only (the heartbeat keeps the counts above):
  *     retried (rows handed back to waiting), cancelled, on_hold (rows on
  *     hold, every organisation; left out when no claim answered), held
  *     (organisations this call put on hold), alert (1 when it sent one),
  *     progress (it sent an alert, or ended, finished or held any row) and
- *     no_0118.
+ *     no_0118. It is learnt from a claim, so it is proven false only beside
+ *     left_complete true.
  * It answers 200 on a clean run and 500 on its own failed step: a read or
  * write of the waiting list, the alert step, settings or a state that could
  * not be read, a members read, the platform's limit on calls. A tenant's

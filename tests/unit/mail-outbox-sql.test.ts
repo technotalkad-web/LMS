@@ -26,7 +26,7 @@
  *     facts the migration's section 0 refuses on;
  *   - ops/RUNBOOK.md gives the 30-day delete of the migration's header word
  *     for word, and no other delete or truncate of the table, and names the
- *     reverse and the two fixed log lines it explains.
+ *     reverse and the six fixed log lines it explains.
  *
  * Each check is a function that lists what is wrong; it runs on the files
  * as they are (nothing wrong) and on planted copies made in memory (each
@@ -37,7 +37,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { QUEUE_EVENTS, TENANT_EVENTS } from "../../lib/notifications/routing";
-import { QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT } from "../../lib/notifications/outbox";
+import { CLAIM_FAILED_EVENT, FINISH_FAILED_EVENT, QUEUE_CAPPED_EVENT, QUEUE_UNWRITABLE_EVENT, RETRY_UNWRITTEN_EVENT } from "../../lib/notifications/outbox";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -249,7 +249,9 @@ function beforeCheckFindings(check: string, sql: string): string[] {
 /**
  * The runbook's part for the waiting list: the one delete of the migration's
  * header (the 30-day statement) given word for word, no other delete and no
- * truncate of the table, and the reverse and the two fixed log lines named.
+ * truncate of the table, and the reverse and the six fixed log lines named
+ * (completion_mail_not_queued is written as text: a route file exports only
+ * its handlers).
  */
 function runbookFindings(runbook: string, sql: string): string[] {
   const out: string[] = [];
@@ -261,7 +263,15 @@ function runbookFindings(runbook: string, sql: string): string[] {
   if (deletes.length !== 1) out.push(`the runbook gives ${deletes.length} deletes on mail_outbox`);
   else if (deletes[0] !== given[0]) out.push("the runbook's statement differs from the migration's");
   if (/truncate\s+(table\s+)?(only\s+)?public\.mail_outbox\b/i.test(runbook)) out.push("the runbook truncates mail_outbox");
-  for (const name of ["ops/0118-reverse.sql", QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT]) {
+  for (const name of [
+    "ops/0118-reverse.sql",
+    QUEUE_CAPPED_EVENT,
+    RETRY_UNWRITTEN_EVENT,
+    QUEUE_UNWRITABLE_EVENT,
+    CLAIM_FAILED_EVENT,
+    FINISH_FAILED_EVENT,
+    "completion_mail_not_queued",
+  ]) {
     if (!runbook.includes(name)) out.push(`the runbook does not name ${name}`);
   }
   return out;
@@ -299,8 +309,10 @@ eq("the markers once each, the rows Q1 to Q13 in order, and its REFUSES rows are
 eq("…section 0 refuses on Q1 to Q11", sectionZeroRefusals(mig), Array.from({ length: 11 }, (_, i) => `Q${i + 1}`).sort());
 
 console.log(`\n${RUNBOOK}: the waiting list's part`);
-eq("the 30-day delete of the migration's header word for word and no other; the reverse and the two fixed log lines named", runbookFindings(runbook, mig), []);
-eq("…the two fixed log lines are mail_queue_capped and mail_outbox_retry_unwritten", [QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT], ["mail_queue_capped", "mail_outbox_retry_unwritten"]);
+eq("the 30-day delete of the migration's header word for word and no other; the reverse and the six fixed log lines named", runbookFindings(runbook, mig), []);
+eq("…the five fixed log lines of outbox.ts are mail_queue_capped, mail_outbox_retry_unwritten, mail_queue_unwritable, mail_outbox_claim_failed and mail_outbox_finish_failed",
+  [QUEUE_CAPPED_EVENT, RETRY_UNWRITTEN_EVENT, QUEUE_UNWRITABLE_EVENT, CLAIM_FAILED_EVENT, FINISH_FAILED_EVENT],
+  ["mail_queue_capped", "mail_outbox_retry_unwritten", "mail_queue_unwritable", "mail_outbox_claim_failed", "mail_outbox_finish_failed"]);
 
 /* ---------------- planted copies ---------------- */
 /** A copy of `text` with `from` replaced by `to` once; the test fails if `from` is not there. */
@@ -364,6 +376,8 @@ nonEmpty("a truncate of the table in the runbook",
   runbookFindings(`${runbook}\ntruncate table public.mail_outbox;\n`, mig));
 nonEmpty("the runbook without mail_outbox_retry_unwritten",
   runbookFindings(runbook.split(RETRY_UNWRITTEN_EVENT).join("mail_outbox_retry"), mig));
+nonEmpty("the runbook without completion_mail_not_queued",
+  runbookFindings(runbook.split("completion_mail_not_queued").join("completion_mail"), mig));
 nonEmpty("the migration's header delete changed, the runbook not",
   runbookFindings(runbook, plant(mig, "and finished_at < now() - interval '30 days';", "and finished_at < now() - interval '31 days';")));
 
