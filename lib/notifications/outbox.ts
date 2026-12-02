@@ -96,6 +96,8 @@ export const MAIL_LIFE_MS = 24 * 3_600_000;
 
 /** The fixed error of a mail the waiting list did not take. */
 export const QUEUE_UNWRITABLE = "queue_unwritable";
+/** The fixed error of the log row of a waiting row this build cannot read as mail (a newer build queued it). */
+export const QUEUE_UNREADABLE = "queue_unreadable";
 /** The text of a mail past the request's size limit or room. */
 export const QUEUE_LEFT_TEXT = "Left: the request had no room to queue this mail.";
 /** The text of a mail left because the platform refused the request's outbound calls. */
@@ -565,8 +567,15 @@ async function sendClaim(run: MailRun, raws: Array<Record<string, unknown>>, mod
     const c = claimedOf(run, raw);
     if (c) items.push(c);
     else if (typeof raw.id === "string") {
-      // A row this code cannot send (an event it does not know, or no values): it ends, unsent, with no row of mail.
-      add({ id: raw.id, batchId: typeof raw.batch_id === "string" ? raw.batch_id : null, outcome: "cancelled", errorCode: "unreadable", result: null }, { id: raw.id, outcome: "cancelled", error_code: "unreadable" });
+      // A row this code cannot send (an event it does not know, or no values): it ends, unsent, with one failed
+      // log row (queue_unreadable) under the subject it was queued with, and counts as cancelled.
+      const log = (raw.payload as { log?: { subject?: unknown } } | null)?.log;
+      const subject = log && typeof log === "object" && typeof log.subject === "string" ? log.subject : null;
+      add(
+        { id: raw.id, batchId: typeof raw.batch_id === "string" ? raw.batch_id : null, outcome: "cancelled", errorCode: "unreadable", result: null },
+        { id: raw.id, outcome: "cancelled", error_code: "unreadable", log: { status: "failed", error: QUEUE_UNREADABLE, subject, context: null } }
+      );
+      report.cancelled++;
     }
   }
 
