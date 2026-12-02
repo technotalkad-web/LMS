@@ -24,6 +24,9 @@
  *   - the mail to administrators (queue_only): queued, none sent, no claim;
  *     without the list, sent as before;
  *   - the words a page shows: "Waiting n: they go out a few at a time.";
+ *   - the progress line across answers (batchOfAnswer, batchAfterAnswer): a
+ *     later answer with no batch clears a line that has ended and keeps one
+ *     still sending; an answer with a batch replaces it;
  *   - the page's loop (MailProgress's followBatch): it calls again after an
  *     answer that made progress, and stops at done, at not_ready, at
  *     progress false, at an answer that is not 200, at ten minutes, or when
@@ -41,7 +44,7 @@ import { createClient } from "@supabase/supabase-js";
 import { ORG, SUPABASE, eq, finish, freshWorld, installStub, outboxInserts, claims, removeStub, requests, sends, stub as worldStub, world, type Row } from "./mail-world";
 import { BROADCAST_BODY_MAX_BYTES, BROADCAST_LINK_MAX_BYTES, BROADCAST_SUBJECT_MAX_BYTES, utf8ByteLength } from "../../lib/notifications/types";
 import { mailOutcomeWords } from "../../lib/actions/types";
-import { MAX_RUN_MS, STOPPED_WORDS, drainNowWords, followBatch, progressWords, type DrainAnswer, type ProgressStage } from "../../app/[org]/(admin)/_components/mail-progress";
+import { MAX_RUN_MS, STOPPED_WORDS, batchAfterAnswer, batchOfAnswer, drainNowWords, followBatch, progressWords, type DrainAnswer, type ProgressStage } from "../../app/[org]/(admin)/_components/mail-progress";
 
 const ADMIN = { id: "0c000000-0000-4000-8000-0000000000a0", aud: "authenticated", role: "authenticated", email: "admin@example.test" };
 const SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r", token_type: "bearer", expires_in: 3600, expires_at: 4102444800, user: ADMIN });
@@ -308,6 +311,26 @@ function words() {
   eq("…and with nothing unsent", progressWords({ total: 10, sent: 10, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 }), "Emailed 10 of 10.");
 }
 
+/* ------------------------------------------------------------- the progress line across answers */
+
+function batchLine() {
+  console.log("\nthe progress line across answers: an ended line clears at the next answer with no batch, a line still sending is kept");
+  eq("batchOfAnswer: the answer's batch id; null for no outcome, for recipients that could not be read, and for an answer with no batch",
+    [
+      batchOfAnswer({ recipients_unreadable: false, emailed: 4, not_emailed: 0, not_confirmed: 0, queued: 116, batch_id: "b1" }),
+      batchOfAnswer(null),
+      batchOfAnswer(undefined),
+      batchOfAnswer({ recipients_unreadable: true }),
+      batchOfAnswer({ recipients_unreadable: false, emailed: 1, not_emailed: 0, not_confirmed: 0 }),
+    ],
+    ["b1", null, null, null, null]);
+  eq("batchAfterAnswer: a batch answered is shown, sending", batchAfterAnswer({ id: "b1", ended: true }, "b2"), { id: "b2", ended: false });
+  eq("…none answered and nothing shown: nothing", batchAfterAnswer(null, null), null);
+  const sending = { id: "b1", ended: false };
+  eq("…none answered and a line still sending: kept as it is", batchAfterAnswer(sending, null) === sending, true);
+  eq("…none answered and a line that has ended: cleared", batchAfterAnswer({ id: "b1", ended: true }, null), null);
+}
+
 /* ------------------------------------------------------------- the page's loop */
 
 async function pageLoop() {
@@ -386,6 +409,7 @@ async function main() {
     await otherLoops();
     await adminMail();
     words();
+    batchLine();
     await pageLoop();
     smtpTabWords();
   } finally {

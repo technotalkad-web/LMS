@@ -30,7 +30,7 @@ import {
 import { CATEGORY_LABEL, OUTCOME_LABEL, type TicketCategory, type TicketOutcome } from "@/lib/tickets/types";
 import { GRANT_EXPIRY_CHOICES } from "@/lib/attempts/constants";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
-import { MailProgress } from "../_components/mail-progress";
+import { MailProgress, batchAfterAnswer, batchOfAnswer, type ShownBatch } from "../_components/mail-progress";
 
 export type TicketView = {
   id: string;
@@ -66,8 +66,10 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
   // the page: a ticket closed by the action may leave the current view.
   const [mailNotice, setMailNotice] = useState<string | null>(null);
   // An assignment's mail to the people on the ticket may wait on the
-  // waiting list: the page sends the rest of that batch.
-  const [mailBatch, setMailBatch] = useState<string | null>(null);
+  // waiting list: the page sends the rest of that batch. A later answer with
+  // no batch clears the line once it has ended.
+  const [mailBatch, setMailBatch] = useState<ShownBatch | null>(null);
+  const endMail = (id: string) => setMailBatch((b) => (b && b.id === id ? { ...b, ended: true } : b));
 
   const filtered =
     filter === "all" ? tickets
@@ -93,7 +95,7 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
       const requester = mailOutcomeWords(j.requester_email);
       const lines = [people && `Email to the people on the ticket: ${people}`, requester && `Email to the requester: ${requester}`].filter(Boolean);
       setMailNotice(lines.length > 0 ? lines.join(" ") : null);
-      if (j.email && !j.email.recipients_unreadable && j.email.batch_id) setMailBatch(j.email.batch_id);
+      setMailBatch((shown) => batchAfterAnswer(shown, batchOfAnswer(j.email)));
       if (ticketId && j.closed === false) setOpenLine(ticketId, j.summary ?? "The action could not finish for everybody: the ticket stays open. Press the same action again.");
       router.refresh();
       return null;
@@ -147,7 +149,7 @@ export function TicketsInbox({ tickets, orgSlug, orgName }: { tickets: TicketVie
       )}
       {mailBatch && (
         <div className="mb-3">
-          <MailProgress key={mailBatch} orgSlug={orgSlug} batchId={mailBatch} label="Email to the people on the ticket" />
+          <MailProgress key={mailBatch.id} orgSlug={orgSlug} batchId={mailBatch.id} label="Email to the people on the ticket" onEnd={() => endMail(mailBatch.id)} />
         </div>
       )}
 
