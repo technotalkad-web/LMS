@@ -75,6 +75,8 @@
  *     hold or not, is older than 60 minutes, or when mail expired or ended
  *     unconfirmed in 24 hours; unknown without the function or when the
  *     read fails; never fail; the overall status takes it at warn at most;
+ *     its counts show the rows being sent (claimed, not yet ended) apart,
+ *     and such rows give no oldest age;
  *   - the route: mail_queue from one summary call, under email_checks with
  *     the secret only, never under checks, never read without the secret;
  *     ok, warn and unknown, and the unauthenticated status never moves; the
@@ -424,7 +426,9 @@ console.log("\nmail_queue: the tenant mail waiting list (never fail)");
   const row = (over: Partial<MailQueueRow> = {}): MailQueueRow => ({ pending: 0, on_hold: 0, sending: 0, oldest_pending_at: null, failed: 0, unconfirmed: 0, expired: 0, cancelled: 0, ...over });
   const mq = (input: MailQueueRow[] | "missing" | "unreadable") => classifyMailQueue(input, NOW);
   eq("its age line is 60 minutes, and the email check leaves out daily_limit and queue_expired only", [MAIL_QUEUE_OLDEST_WARN_MIN, [...EMAIL_CHECK_NOT_COUNTED_ERRORS]], [60, ["daily_limit", "queue_expired"]]);
-  eq("no organisation with rows → ok, every count 0 and no oldest age", mq([]), { status: "ok", counts: { organisations_waiting: 0, waiting: 0, on_hold: 0, oldest_waiting_min: null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 } });
+  eq("no organisation with rows → ok, every count 0 and no oldest age", mq([]), { status: "ok", counts: { organisations_waiting: 0, waiting: 0, sending: 0, on_hold: 0, oldest_waiting_min: null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 } });
+  eq("rows being sent and nothing else → ok: waiting and sending count them, and no oldest age (a claimed row does not age there)",
+    mq([row({ sending: 4 })]), { status: "ok", counts: { organisations_waiting: 1, waiting: 4, sending: 4, on_hold: 0, oldest_waiting_min: null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 } });
   eq("mail waiting exactly 60 minutes → ok; 61 → warn", [mq([row({ pending: 3, oldest_pending_at: ago(60) })]).status, mq([row({ pending: 3, oldest_pending_at: ago(61) })]).status], ["ok", "warn"]);
   eq("mail on hold only, its oldest 90 minutes → warn (held or not)", mq([row({ on_hold: 2, oldest_pending_at: ago(90) })]).status, "warn");
   eq("one organisation's fresh mail beside another's old mail → warn (any organisation)", mq([row({ pending: 1, oldest_pending_at: ago(5) }), row({ pending: 1, oldest_pending_at: ago(120) })]).status, "warn");
@@ -437,8 +441,8 @@ console.log("\nmail_queue: the tenant mail waiting list (never fail)");
     row({ on_hold: 4, oldest_pending_at: ago(200), expired: 2, cancelled: 1 }),
     row({ unconfirmed: 3 }),
   ]);
-  eq("the counts: organisations waiting, waiting (held included), held, the oldest age over every organisation, and the four ended counts",
-    many, { status: "warn", counts: { organisations_waiting: 2, waiting: 8, on_hold: 4, oldest_waiting_min: 200, failed_24h: 1, unconfirmed_24h: 3, expired_24h: 2, cancelled_24h: 1 } });
+  eq("the counts: organisations waiting, waiting (held and being sent included), being sent, held, the oldest age over every organisation, and the four ended counts",
+    many, { status: "warn", counts: { organisations_waiting: 2, waiting: 8, sending: 1, on_hold: 4, oldest_waiting_min: 200, failed_24h: 1, unconfirmed_24h: 3, expired_24h: 2, cancelled_24h: 1 } });
   eq("never fail, whatever the rows say", [mq([row({ pending: 999, oldest_pending_at: ago(99999), expired: 999, unconfirmed: 999 })]).status, mq([row({ pending: -1, oldest_pending_at: "garbage" })]).status], ["warn", "ok"]);
   eq("overallStatus: mailQueue warn → warn, unknown → ok, ok → ok, never degraded", [op({ mailQueue: "warn" }), op({ mailQueue: "unknown" }), op({ mailQueue: "ok" })], ["warn", "ok", "ok"]);
   eq("…db fail → down, and the rules of before without it", [op({ db: "fail", mailQueue: "warn" }), op({ crons: "fail", mailQueue: "ok" }), op({})], ["down", "degraded", "ok"]);
@@ -868,7 +872,7 @@ async function routeTests() {
         [queueOf(ok.body).status, ok.body.status], ["ok", "ok"]);
       eq("…the detail holds counts and one age only: no organisation's id",
         [queueOf(ok.body).detail, JSON.stringify(queueOf(ok.body)).includes(ORG_A)],
-        [{ organisations_waiting: 1, waiting: 4, on_hold: 0, oldest_waiting_min: 10, failed_24h: 1, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 1, no_0118: false }, false]);
+        [{ organisations_waiting: 1, waiting: 4, sending: 1, on_hold: 0, oldest_waiting_min: 10, failed_24h: 1, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 1, no_0118: false }, false]);
 
       arrange(); outboxSummary = [summaryRow(ORG_A, { on_hold: 2, oldest_pending_at: minutesAgo(61), hold_ends_at: minutesAgo(-20) })];
       const held = await call(true);
