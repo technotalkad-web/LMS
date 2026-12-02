@@ -458,6 +458,47 @@ async function holds() {
     eq("…within the call's limit, counted equals made", [b.calls <= cronBudget().callLimit, b.calls - spent], [true, requests.length]);
   }
   {
+    // The same, its hand-back's finishing call failing once: the second finishing call of the call.
+    await twoOrgs(null, false);
+    let n = 0;
+    world.outboxFails = (w) => w === "finish" && ++n === 2;
+    const spent = 17;
+    const b = cronBudget({ spent });
+    const { value: r, lines } = await captureLogs(() => scheduledDrain(b));
+    eq("…its hand-back's finishing call fails once: it is tried again at once, and its rows wait again, counted as retried",
+      [finishes().length, statusesOf(OTHER_ORG), lines.filter((l) => l.includes(RETRY_UNWRITTEN_EVENT)).length, r.errors.queue ?? 0, r.retried, r.left],
+      [3, ["pending", "pending", "pending", "pending"], 0, 0, 2, 4]);
+    eq("…within the call's limit, counted equals made", [b.calls <= cronBudget().callLimit, b.calls - spent], [true, requests.length]);
+  }
+  {
+    // The same, its hand-back's finishing call failing twice.
+    await twoOrgs(null, false);
+    let n = 0;
+    world.outboxFails = (w) => w === "finish" && (++n === 2 || n === 3);
+    const spent = 17;
+    const b = cronBudget({ spent });
+    const { value: r, lines } = await captureLogs(() => scheduledDrain(b));
+    const unwritten = lines.filter((l) => l.includes(RETRY_UNWRITTEN_EVENT));
+    const line = unwritten[0] ? JSON.parse(unwritten[0]) : {};
+    eq("…its hand-back's finishing call fails twice: its rows stay sending, one line with the organisation and the count, queue counted once",
+      [finishes().length, statusesOf(OTHER_ORG), unwritten.length, line.org_id, line.count, unwritten[0]?.includes("@") ?? true, r.errors.queue ?? 0],
+      [3, ["sending", "sending", "pending", "pending"], 1, OTHER_ORG, 2, false, 1]);
+    eq("…the rows are in neither retried nor left (left is what the claim read)", [r.retried, r.left], [0, 2]);
+    eq("…within the call's limit, counted equals made", [b.calls <= cronBudget().callLimit, b.calls - spent], [true, requests.length]);
+  }
+  {
+    // The same, its hand-back's finishing call refused for the platform's limit on calls.
+    await twoOrgs(null, false);
+    let n = 0;
+    world.outboxFails = (w) => (w === "finish" && ++n === 2 ? "Too many subrequests." : false);
+    const spent = 17;
+    const b = cronBudget({ spent });
+    const r = await scheduledDrain(b);
+    eq("…its hand-back's finishing call meets the platform's limit: not tried again, call_limit counted, the rows in neither retried nor left",
+      [finishes().length, statusesOf(OTHER_ORG), r.errors.call_limit ?? 0, r.retried, r.left], [2, ["sending", "sending", "pending", "pending"], 1, 0, 2]);
+    eq("…within the call's limit, counted equals made", [b.calls <= cronBudget().callLimit, b.calls - spent], [true, requests.length]);
+  }
+  {
     // 333 sent, the routine line at 337: a claim of four meets it exactly, with no mail refused.
     await queued(6, { sent24h: 333 });
     const r = await scheduledDrain();

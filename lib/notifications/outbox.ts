@@ -810,15 +810,28 @@ export async function drainOrg(opts: {
       // Room to open the run and send at least one of the rows; else they wait again at once.
       if (!hasRoom(b, MAIL_CALL_COSTS.open + claimRoomCalls(1, true) - MAIL_CALL_COSTS.claim)) {
         const back = answer.rows.filter((r) => typeof r.id === "string").map((r) => ({ id: r.id as string, outcome: "retry" as const }));
-        spendCalls(b, 1);
-        try {
-          const { error } = await db.rpc("mail_outbox_finish", { p_results: back, p_hold_org: null, p_hold_minutes: null });
-          if (error) countError(report.errors, "queue");
-        } catch {
+        const handBack = async (): Promise<"ok" | "failed" | "call_limit"> => {
+          spendCalls(b, 1);
+          try {
+            const { error } = await db.rpc("mail_outbox_finish", { p_results: back, p_hold_org: null, p_hold_minutes: null });
+            if (!error) return "ok";
+            return isCallLimitMessage(error.message) ? "call_limit" : "failed";
+          } catch (e) {
+            return isCallLimitMessage(errorText(e)) ? "call_limit" : "failed";
+          }
+        };
+        let handed = await handBack();
+        // Nothing was sent: the hand-back is tried once more at once, as a claim's is.
+        if (handed === "failed" && hasRoom(b, 1)) handed = await handBack();
+        if (handed === "ok") {
+          report.retried += back.length;
+          report.left = (report.left ?? 0) + back.length;
+        } else {
+          // The rows stay sending, so they neither wait again nor count as left; the next claim ends them unconfirmed.
+          if (handed === "call_limit") onCallLimit(null)();
           countError(report.errors, "queue");
+          console.warn(JSON.stringify({ event: RETRY_UNWRITTEN_EVENT, org_id: answer.org, count: back.length }));
         }
-        report.retried += back.length;
-        report.left = (report.left ?? 0) + back.length;
         break;
       }
       run = await open(answer.org);
