@@ -39,7 +39,8 @@
  * nothing is sent or awaited after it; the same attempt's mail is queued
  * once; no completion notice is read or stamped by the route; without the
  * list the mail is sent there, last, as before; an insert that fails sends
- * nothing and logs the attempt's id and a code, never an address; a mail the
+ * nothing, logs the attempt's id and a code, never an address, and writes
+ * one failed log row for each mail (queue_unwritable) in one insert; a mail the
  * run's gate refuses (no SMTP set up, a pause, unreadable settings) is not
  * queued and gets the rows and alert marks it gets without the list, with no
  * send.
@@ -566,8 +567,11 @@ async function main() {
 
       outbox = "fails";
       const f = await run(PASSING, true, fresh(), {});
-      eq("an insert that fails for another reason: 200 with the commit's values, nothing sent, no log row",
-        [f.status, f.body, inserts().length, sendCalls(), logWrites().length], [200, DONE, 1, 0, 0]);
+      const logRequests = requests.filter((x) => x.path === "/rest/v1/notification_log" && x.method === "POST");
+      const notTaken = logRequests.flatMap((x) => [JSON.parse(x.body)].flat() as Row[]);
+      eq("an insert that fails for another reason: 200 with the commit's values, nothing sent, and one log request with a failed row for each mail, queue_unwritable",
+        [f.status, f.body, inserts().length, sendCalls(), logRequests.length, notTaken.map((r) => [r.event_type, r.status, r.error])],
+        [200, DONE, 1, 0, 1, [["asset_completion", "failed", "queue_unwritable"], ["path_completion", "failed", "queue_unwritable"]]]);
       eq("…one line with the attempt's id and a code, and no line names an address",
         [f.lines.filter((l) => l.event === "completion_mail_not_queued"), logs.some((l) => l.includes("learner@example.test"))],
         [[{ event: "completion_mail_not_queued", attempt_id: "a1", code: "queue_unwritable", count: 2 }], false]);
