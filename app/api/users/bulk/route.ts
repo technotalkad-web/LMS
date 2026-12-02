@@ -78,6 +78,8 @@ type ResultRow = {
 
 /** The existing accounts could not be read: nothing was made (ADR 0029, stage 2's one rule). */
 const ACCOUNTS_UNREADABLE = "Could not read the existing accounts. Nothing was changed; try again.";
+/** Who holds a super owner role here could not be read, so the rule could not be checked: no row was written. */
+const ROLES_UNREADABLE = "Could not read the roles held in this organisation. Nothing was changed; try again.";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_LMS_ROLES = ["user", "data_analyst", "admin", "super_owner"] as const;
 const VALID_STATUSES = ["active", "inactive", "suspended"] as const;
@@ -161,6 +163,24 @@ export async function POST(request: Request) {
   const userIdByEmail = new Map<string, string>();
   for (const u of listed.data.users) {
     if (u.email) userIdByEmail.set(u.email.toLowerCase(), u.id);
+  }
+
+  // Only a super owner (or a legacy owner) may change the row of a super
+  // owner or a legacy owner here: the rule of the edit route
+  // (app/api/users/[userId]/route.ts). For any other caller, the people who
+  // hold those roles are read once, before any row; a failed read writes no
+  // row.
+  const superOwnerIds = new Set<string>();
+  if (!isSuperOwner) {
+    const { data: held, error: heldErr } = await svc
+      .from("organization_members")
+      .select("user_id")
+      .eq("organization_id", org.id)
+      .in("role", ["super_owner", "owner"]);
+    if (heldErr) {
+      return NextResponse.json({ error: ROLES_UNREADABLE }, { status: 503 });
+    }
+    for (const m of (held ?? []) as Array<{ user_id: string }>) superOwnerIds.add(m.user_id);
   }
 
   // ---- Master-data governance (migration 0055), one load for all rows ----
@@ -334,6 +354,18 @@ export async function POST(request: Request) {
         email,
         status: "skipped",
         message: "only super owners can grant super_owner",
+      });
+      continue;
+    }
+    // A super owner's row: refused as the edit route refuses it, before
+    // anything is written for this person; the other rows go on.
+    const heldId = userIdByEmail.get(email);
+    if (heldId && superOwnerIds.has(heldId)) {
+      results.push({
+        row: rowNum,
+        email,
+        status: "skipped",
+        message: "Only super owners can modify another super owner",
       });
       continue;
     }

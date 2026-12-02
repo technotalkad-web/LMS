@@ -70,6 +70,8 @@ type CreateUserBody = {
 
 /** The existing accounts could not be read: nothing was made (ADR 0029, stage 2's one rule). */
 const ACCOUNTS_UNREADABLE = "Could not read the existing accounts. Nothing was changed; try again.";
+/** The person's row here could not be read, so the super owner rule could not be checked: nothing was written. */
+const ROLES_UNREADABLE = "Could not read the roles held in this organisation. Nothing was changed; try again.";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_LMS_ROLES = ["user", "data_analyst", "admin", "super_owner"] as const;
 const VALID_STATUSES = ["active", "inactive", "suspended"] as const;
@@ -328,6 +330,29 @@ export async function POST(request: Request) {
       );
     }
     managerWarnings = messagesOf(recheck.warnings);
+  }
+
+  // Only a super owner (or a legacy owner) may change the row of a super
+  // owner or a legacy owner here: the rule and the answer of the edit route
+  // (app/api/users/[userId]/route.ts). Read before anything is written for
+  // this person; a failed read writes nothing.
+  if (found && cr !== "super_owner" && cr !== "owner") {
+    const { data: heldRow, error: heldErr } = await svc
+      .from("organization_members")
+      .select("role")
+      .eq("organization_id", org.id)
+      .eq("user_id", authUserId)
+      .maybeSingle();
+    if (heldErr) {
+      return NextResponse.json({ error: ROLES_UNREADABLE }, { status: 503 });
+    }
+    const heldRole = (heldRow as { role?: string } | null)?.role;
+    if (heldRole === "super_owner" || heldRole === "owner") {
+      return NextResponse.json(
+        { error: "Only super owners can modify another super owner" },
+        { status: 403 }
+      );
+    }
   }
 
   // ---- Upsert the profile (global, per-user) ----

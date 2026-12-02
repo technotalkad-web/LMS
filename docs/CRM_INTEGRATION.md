@@ -121,6 +121,11 @@ Rules your sync can rely on:
   the LMS admin if ever truly needed).
 - Created accounts are always **learners** with **no password** — they will
   only ever enter through your SSO handoff.
+- **Admin accounts are refused (403)**, whether the `employee_id` is one of
+  theirs or a new `employee_id` carries the address of an account that is a
+  Super Owner or an administrator in your organisation. Nothing is changed.
+  If the LMS could not read that account's role, the answer is `503` and
+  nothing is changed: retry.
 - `GET /api/integrations/employees?employee_id=…` reads a record back for
   reconciliation.
 
@@ -506,7 +511,8 @@ through an identity provider gets no link) · `400` validation
 `503` `grants_unreadable` on `learner-summary` and `progress` (the records
 behind an official result could not be read; retry) · `503`
 `account_lookup_unavailable` on `sso-link` (the account could not be read
-and no link was minted; retry).
+and no link was minted; retry) · `503` on the `employees` PUT (the role an
+existing account holds could not be read and nothing was changed; retry).
 `warnings: []` on success responses = applied with noted skips.
 
 ## 5. Security model
