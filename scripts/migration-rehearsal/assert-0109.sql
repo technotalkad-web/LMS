@@ -214,6 +214,34 @@
 --       Over every organisation, a random uuid and null: one row, a count
 --       between the largest arm and the sum of the arms, and latest_due
 --       null exactly when the count is 0
+--   (10) learner feedback, per product context (ADR 0024 steps 21 and 50):
+--       responded statements on the 0107 seed's attempts of every kind and
+--       on two more contexts (a second path PF of C1, a second journey day
+--       of J's enrolment), each with its own stored time; every row of the
+--       view, the rows and is_latest rows per context and per kind, and the
+--       figures of each product, compared whole: feedback given in a path
+--       or a journey no longer replaces the Individual answer; a granted
+--       retake still replaces the first answer inside its own context; two
+--       paths are two contexts; one learner with the course on two journey
+--       days counts once per day; an open attempt counts; a revision row,
+--       two previews and a reset row count nowhere; the same question id on
+--       two courses stays apart; both verb spellings count; an unanswered
+--       item is its own bucket; a comment is bucketed as __text__; the
+--       wording is the newest of the product. An unknown kind, no kind, the
+--       kind all or preview, or a path or journey with no instance or
+--       another one answers no row; individual does not read the instance;
+--       the one-argument form equals the Individual figures row for row.
+--       Four controls must differ from the new objects: 0106's partition
+--       written inline (7 counted rows where the view marks 12, and other
+--       figures), the comment read of the course page before phase 7 (3
+--       comments, the path's among them, under an Individual total of 2),
+--       the products never merged (fb1's learners sum to 8 over the four
+--       products, where 0106's rule gives 4), and the three statements on
+--       open attempts, each counted. Over every row the product columns are
+--       the attempt's and each group of course, learner, question and
+--       context has one is_latest row; over every product the figures
+--       recount from the view. As service_role (granted the tables the view
+--       reads) the view and the one-argument form read the same rows
 -- The fixture rows have ids whose last group starts 000109; (5)'s rows are
 -- the parity file's, ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -4042,5 +4070,575 @@ begin
   end if;
 end
 $$;
+
+-- ---------------------------------------------------------------------------
+-- (10) learner feedback, per product context (steps 21 and 50)
+-- ---------------------------------------------------------------------------
+-- Responded statements on the 0107 seed's attempts of every kind (learners
+-- I, P, B, J and S; courses C1 and C2), and on two more contexts: a second
+-- path PF of course C1 (B, completed) and a second journey day of J's
+-- enrolment EJ (day 3, course C1 again, open). Question fb1 is a likert
+-- item, fb2 a written comment; every statement carries its own stored time,
+-- so the newest of each group is fixed. Then every row of the view, the
+-- figures of each product, the arguments that answer no row, four controls
+-- that must differ from the new objects, and over every row and every
+-- product the view and the figures agree. Feedback given in a path or a
+-- journey no longer replaces the Individual answer; a granted retake still
+-- replaces the first answer inside its own context; two paths are two
+-- contexts; one learner with the course on two journey days counts once per
+-- day; an open attempt counts; a revision row, two previews and a reset row
+-- count nowhere; the same question id on two courses stays apart; both verb
+-- spellings count; an unanswered item is its own bucket; a comment is
+-- bucketed as __text__; the wording is the newest of the product.
+
+-- the seed is as this section expects, and section (7) left one feedback
+-- statement
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+  p1  constant uuid := pg_temp.id_0109('000107050001');
+  ej  constant uuid := pg_temp.id_0109('000107063001');
+  d1  constant uuid := pg_temp.id_0109('000107061001');
+begin
+  select string_agg(format('%s %s %s %s %s %s', right(v.course_id::text, 2), right(v.user_id::text, 6), v.interaction_id,
+                           v.response, v.context_kind, v.is_latest), '; ')
+    into got
+    from public.v_course_feedback_responses v;
+  if got is distinct from 'c2 010001 urn:0109:f1 likert_3 individual t' then
+    bad := bad || format('the view reads %s (expected the one statement of section (7))', coalesce(got, 'no row'));
+  end if;
+  -- (attempt, learner, course, context_kind, context_key, is_revision,
+  -- is_preview, status); a null is not checked
+  for r in
+    select t.*, ca.user_id, cv.course_id, ca.context_kind, ca.context_key, ca.is_revision, ca.is_preview, ca.status
+      from (values
+        ('000107070001', '000107010001', 'c1', 'individual', 'individual', false, false, 'passed'),
+        ('000107070003', '000107010001', 'c1', 'individual', null, true, false, null),
+        ('000107070006', '000107010002', 'c1', 'individual', 'individual', false, false, 'completed'),
+        ('000107070007', '000107010003', 'c1', 'individual', 'individual', false, false, 'passed'),
+        ('000107070010', '000107010003', 'c1', 'individual', 'individual', false, false, 'in_progress'),
+        ('000107070004', '000107010002', 'c1', 'path', 'path:' || p1, false, false, 'passed'),
+        ('000107070008', '000107010003', 'c1', 'path', 'path:' || p1, false, false, 'passed'),
+        ('000107070005', '000107010002', 'c2', 'path', 'path:' || p1, false, false, 'in_progress'),
+        ('000107070009', '000107010003', 'c2', 'path', null, false, false, 'abandoned'),
+        ('000107070011', '000107010004', 'c1', 'journey', 'journey:' || ej || ':' || d1, false, false, 'passed'),
+        ('000107070014', '000107010006', 'c1', 'preview', null, null, true, null),
+        ('000107070016', '000107010006', 'c1', 'preview', null, null, true, null)
+      ) as t(att, usr, course, kind, ckey, rev, prev, st)
+      left join public.course_attempts ca on ca.id = pg_temp.id_0109(t.att)
+      left join public.course_versions cv on cv.id = ca.course_version_id
+  loop
+    if r.user_id is distinct from pg_temp.id_0109(r.usr)
+       or right(r.course_id::text, 2) is distinct from r.course
+       or r.context_kind is distinct from r.kind
+       or (r.ckey is not null and r.context_key is distinct from r.ckey)
+       or (r.rev is not null and r.is_revision is distinct from r.rev)
+       or r.is_preview is distinct from r.prev
+       or (r.st is not null and r.status is distinct from r.st) then
+      bad := bad || format('attempt %s reads %s %s %s %s %s %s %s', r.att, coalesce(right(r.user_id::text, 12), 'none'),
+                           coalesce(right(r.course_id::text, 2), '-'), coalesce(r.context_kind, '-'),
+                           coalesce(r.context_key, '-'), coalesce(r.is_revision::text, '-'),
+                           coalesce(r.is_preview::text, '-'), coalesce(r.status, '-'));
+    end if;
+  end loop;
+  if not exists (select 1 from public.journey_enrollments e
+                  where e.id = ej and e.user_id = pg_temp.id_0109('000107010004')
+                    and e.program_id = pg_temp.id_0109('000107060001')
+                    and e.organization_id = '00000000-0000-0000-0000-00000000000a') then
+    bad := bad || 'EJ is not J''s enrolment in program JP in Org A'::text;
+  end if;
+  if not exists (select 1 from public.journey_days d
+                  where d.id = pg_temp.id_0109('000107061003') and d.program_id = pg_temp.id_0109('000107060001')
+                    and d.day_number = 3 and d.course_id = '00000000-0000-0000-0000-0000000000c1') then
+    bad := bad || 'D3 is not day 3 of JP with course C1'::text;
+  end if;
+  if exists (select 1 from public.learning_paths where id = pg_temp.id_0109('000109500001'))
+     or exists (select 1 from public.course_attempts
+                 where id in (pg_temp.id_0109('000109510001'), pg_temp.id_0109('000109510002'))) then
+    bad := bad || 'the path PF or the attempt APF or AJ3 exists already'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (10) the seed is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- the fixtures: a second path PF holding C1, B's completed attempt in it,
+-- and J's open attempt on day 3 of the enrolment EJ (C1 again)
+insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility) values
+  (pg_temp.id_0109('000109500001'), '00000000-0000-0000-0000-00000000000a', 'PF (0109)', 'pf-0109', true, 'private');
+insert into public.learning_path_courses (path_id, course_id, step_number) values
+  (pg_temp.id_0109('000109500001'), '00000000-0000-0000-0000-0000000000c1', 1);
+insert into public.course_attempts
+  (id, course_version_id, user_id, organization_id, status, completion_status, success_status, score,
+   started_at, completed_at, context_kind, learning_path_id, journey_enrollment_id, journey_day,
+   journey_day_id, journey_version_id, is_preview, preview_kind, preview_run_id, is_revision)
+values
+  (pg_temp.id_0109('000109510001'), pg_temp.id_0109('0000000000e1'), pg_temp.id_0109('000107010003'),
+   '00000000-0000-0000-0000-00000000000a', 'completed', 'completed', 'unknown', null,
+   now() - interval '2 hours', now() - interval '2 hours' + interval '5 minutes', 'path',
+   pg_temp.id_0109('000109500001'), null, null, null, null, false, null, null, false),
+  (pg_temp.id_0109('000109510002'), pg_temp.id_0109('0000000000e1'), pg_temp.id_0109('000107010004'),
+   '00000000-0000-0000-0000-00000000000a', 'in_progress', 'in_progress', 'unknown', null,
+   now() - interval '1 hour', null, 'journey', null, pg_temp.id_0109('000107063001'), 3,
+   pg_temp.id_0109('000107061003'), null, false, null, null, false);
+
+-- one responded statement in the A.1 engine's shape, as assert-0106.sql's
+-- pg_temp.responded writes it, with the object id passed whole, the verb
+-- spelling passed (the column and the raw verb id), the stored time
+-- passed, the question's wording passed or 'Question <id>', and the likert
+-- scale for a likert item. A null response is an item left blank: no
+-- result.response, the unanswered extension true.
+create function pg_temp.fb_0109(p_attempt uuid, p_question text, p_type text, p_response text, p_stored timestamptz,
+                                p_wording text default null,
+                                p_verb text default 'http://adlnet.gov/expapi/verbs/responded') returns void
+language sql as $$
+  insert into public.xapi_statements (attempt_id, statement_id, verb, stored, raw)
+  values (
+    p_attempt, gen_random_uuid(), p_verb, p_stored,
+    jsonb_build_object(
+      'verb', jsonb_build_object('id', p_verb),
+      'object', jsonb_build_object(
+        'id', p_question,
+        'objectType', 'Activity',
+        'definition', jsonb_build_object(
+          'type', 'http://adlnet.gov/expapi/activities/cmi.interaction',
+          'interactionType', p_type,
+          'name', jsonb_build_object('en-US', 'Slide ' || split_part(p_question, ':', 3)),
+          'description', jsonb_build_object('en-US', coalesce(p_wording, 'Question ' || split_part(p_question, ':', 3)))
+        ) || case when p_type = 'likert' then jsonb_build_object('scale', jsonb_build_array(
+               jsonb_build_object('id', 'likert_0', 'description', jsonb_build_object('en-US', 'Not Applicable')),
+               jsonb_build_object('id', 'likert_1', 'description', jsonb_build_object('en-US', 'Strongly Disagree')),
+               jsonb_build_object('id', 'likert_2', 'description', jsonb_build_object('en-US', 'Disagree')),
+               jsonb_build_object('id', 'likert_3', 'description', jsonb_build_object('en-US', 'Agree')),
+               jsonb_build_object('id', 'likert_4', 'description', jsonb_build_object('en-US', 'Strongly Agree'))))
+             else '{}'::jsonb end),
+      'result', case
+        when p_response is null then jsonb_build_object(
+          'extensions', jsonb_build_object('https://ambak.com/xapi/ext/question/unanswered', true))
+        else jsonb_build_object(
+          'response', p_response,
+          'extensions', jsonb_build_object('https://e-learning-engine/extensions/raw-response', p_response))
+      end,
+      'context', jsonb_build_object('registration', p_attempt),
+      'timestamp', to_char(p_stored at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')));
+$$;
+
+do $$
+declare
+  fb1 constant text := 'urn:0109:fb1';
+  fb2 constant text := 'urn:0109:fb2';
+  n0  bigint;
+begin
+  select count(*) into n0 from public.xapi_statements;
+  -- C1, fb1 (likert)
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070001'), fb1, 'likert', 'likert_3', '2000-03-01 00:01:00+00');  -- I, Individual
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070007'), fb1, 'likert', 'likert_4', '2000-03-01 00:02:00+00');  -- B, Individual, the first answer
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070010'), fb1, 'likert', 'likert_1', '2000-03-01 00:10:00+00',
+                          'Question fb1, individual wording');                                                    -- B, the live granted retake, open
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070004'), fb1, 'likert', 'likert_2', '2000-03-01 00:03:00+00');  -- P, path P1
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070008'), fb1, 'likert', 'likert_2', '2000-03-01 00:04:00+00',
+                          'Question fb1, path wording');                                                          -- B, path P1
+  perform pg_temp.fb_0109(pg_temp.id_0109('000109510001'), fb1, 'likert', 'likert_0', '2000-03-01 00:05:00+00');  -- B, path PF
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070011'), fb1, 'likert', 'likert_4', '2000-03-01 00:06:00+00');  -- J, journey day 1
+  perform pg_temp.fb_0109(pg_temp.id_0109('000109510002'), fb1, 'likert', 'likert_1', '2000-03-01 00:07:00+00');  -- J, journey day 3, open
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070006'), fb1, 'likert', 'likert_3', '2000-03-01 00:08:00+00');  -- P, the deleted path's row: Individual
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070003'), fb1, 'likert', 'EXCLUDED-REVISION', '2000-03-01 00:20:00+00'); -- I's revision row: out
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070014'), fb1, 'likert', 'EXCLUDED-PREVIEW', '2000-03-01 00:21:00+00');  -- S, a preview with a path tag: out
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070016'), fb1, 'likert', 'EXCLUDED-PREVIEW', '2000-03-01 00:22:00+00');  -- S, a preview with a journey tag: out
+  -- C1, fb2 (a written comment)
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070001'), fb2, 'long-fill-in', 'i-individual', '2000-03-01 00:11:00+00'); -- I, Individual
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070008'), fb2, 'long-fill-in', 'b-path', '2000-03-01 00:12:00+00');       -- B, path P1
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070011'), fb2, 'long-fill-in', null, '2000-03-01 00:13:00+00');           -- J, journey day 1, left blank
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070007'), fb2, 'long-fill-in', 'b-first', '2000-03-01 00:14:00+00');      -- B, Individual, the first answer
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070010'), fb2, 'long-fill-in', 'b-second', '2000-03-01 00:15:00+00');     -- B, the live granted retake
+  -- C2, fb1 (the same question id on another course)
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070009'), fb1, 'likert', 'EXCLUDED-RESET', '2000-03-01 00:23:00+00');     -- B, path P1, reset: out
+  perform pg_temp.fb_0109(pg_temp.id_0109('000107070005'), fb1, 'likert', 'likert_3', '2000-03-01 00:16:00+00',
+                          null, 'responded');                                                                     -- P, path P1, open; the bare verb
+  if (select count(*) from public.xapi_statements) - n0 <> 19 then
+    raise exception 'assert-0109: (10) % statements were written (expected 19)',
+      (select count(*) from public.xapi_statements) - n0;
+  end if;
+end
+$$;
+
+-- One course's rows of the view, rendered: the attempt (its id's last six
+-- characters), the question, the response, the kind, the path and the
+-- program (last six characters) and is_latest, in stored order
+create function pg_temp.fbv_0109(p_course uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s %s %s %s %s %s %s', right(v.attempt_id::text, 6), split_part(v.interaction_id, ':', 3),
+                                    coalesce(v.response, '-'), v.context_kind, coalesce(right(v.learning_path_id::text, 6), '-'),
+                                    coalesce(right(v.journey_program_id::text, 6), '-'), v.is_latest),
+                             '; ' order by v.stored, v.statement_row_id), 'none')
+    from public.v_course_feedback_responses v
+   where v.course_id = p_course
+$$;
+
+-- One call of the three-argument form, rendered: question, bucket,
+-- learners/responses; 'none' when it answers no row
+create function pg_temp.fbs_0109(p_course uuid, p_kind text, p_instance uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s %s %s/%s', split_part(f.interaction_id, ':', 3), coalesce(f.response, '-'),
+                                    f.learners, f.responses),
+                             '; ' order by f.interaction_id collate "C", f.response collate "C" nulls last), 'none')
+    from public.course_feedback_summary(p_course, p_kind, p_instance) f
+$$;
+
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+  n   bigint;
+  c1  constant uuid := '00000000-0000-0000-0000-0000000000c1';
+  c2  constant uuid := '00000000-0000-0000-0000-0000000000c2';
+  p1  constant uuid := pg_temp.id_0109('000107050001');
+  pf  constant uuid := pg_temp.id_0109('000109500001');
+  jp  constant uuid := pg_temp.id_0109('000107060001');
+  je  constant uuid := pg_temp.id_0109('000107060002');
+  ej  constant uuid := pg_temp.id_0109('000107063001');
+  d1  constant uuid := pg_temp.id_0109('000107061001');
+  d3  constant uuid := pg_temp.id_0109('000107061003');
+begin
+  -- the view, every row
+  got := pg_temp.fbv_0109(c1);
+  if got is distinct from '070001 fb1 likert_3 individual - - t; 070007 fb1 likert_4 individual - - f; '
+                          || '070004 fb1 likert_2 path 050001 - t; 070008 fb1 likert_2 path 050001 - t; '
+                          || '510001 fb1 likert_0 path 500001 - t; 070011 fb1 likert_4 journey - 060001 t; '
+                          || '510002 fb1 likert_1 journey - 060001 t; 070006 fb1 likert_3 individual - - t; '
+                          || '070010 fb1 likert_1 individual - - t; 070001 fb2 i-individual individual - - t; '
+                          || '070008 fb2 b-path path 050001 - t; 070011 fb2 - journey - 060001 t; '
+                          || '070007 fb2 b-first individual - - f; 070010 fb2 b-second individual - - t' then
+    bad := bad || format('C1 rows: %s', got);
+  end if;
+  got := pg_temp.fbv_0109(c2);
+  if got is distinct from '070005 fb1 likert_3 path 050001 - t; 070002 f1 likert_3 individual - - t' then
+    bad := bad || format('C2 rows: %s', got);
+  end if;
+  select count(*) into n from public.v_course_feedback_responses;
+  if n <> 16 then
+    bad := bad || format('the view holds %s rows (expected 16)', n);
+  end if;
+  if exists (select 1 from public.v_course_feedback_responses where response like 'EXCLUDED-%' or context_kind = 'preview') then
+    bad := bad || 'a revision, preview or reset row is in the view'::text;
+  end if;
+
+  -- rows / is_latest rows per context on C1, per kind on C1, per kind over the view
+  for r in
+    select t.ckey, t.want, coalesce((select format('%s/%s', count(*), count(*) filter (where v.is_latest))
+                                       from public.v_course_feedback_responses v
+                                      where v.course_id = c1 and v.context_key = t.ckey), '0/0') as got
+      from (values ('individual', '7/5'), ('path:' || p1, '3/3'), ('path:' || pf, '1/1'),
+                   ('journey:' || ej || ':' || d1, '2/2'), ('journey:' || ej || ':' || d3, '1/1')) as t(ckey, want)
+  loop
+    if r.got is distinct from r.want then
+      bad := bad || format('C1 context %s: %s (expected %s)', r.ckey, r.got, r.want);
+    end if;
+  end loop;
+  select count(distinct v.context_key) into n from public.v_course_feedback_responses v where v.course_id = c1;
+  if n <> 5 then
+    bad := bad || format('C1 holds %s contexts (expected 5)', n);
+  end if;
+  select string_agg(format('%s %s/%s', k.context_kind, k.rows, k.latest), '; ' order by k.context_kind) into got
+    from (select v.context_kind, count(*) as rows, count(*) filter (where v.is_latest) as latest
+            from public.v_course_feedback_responses v where v.course_id = c1 group by 1) k;
+  if got is distinct from 'individual 7/5; journey 3/3; path 4/4' then
+    bad := bad || format('C1 by kind: %s', coalesce(got, 'none'));
+  end if;
+  select string_agg(format('%s %s/%s', k.context_kind, k.rows, k.latest), '; ' order by k.context_kind) into got
+    from (select v.context_kind, count(*) as rows, count(*) filter (where v.is_latest) as latest
+            from public.v_course_feedback_responses v group by 1) k;
+  if got is distinct from 'individual 8/6; journey 3/3; path 5/5' then
+    bad := bad || format('the view by kind: %s', coalesce(got, 'none'));
+  end if;
+
+  -- the figures of each product
+  for r in
+    select t.what, t.want, pg_temp.fbs_0109(t.course, t.kind, t.inst) as got
+      from (values
+        ('C1 individual', c1, 'individual', null::uuid, 'fb1 likert_1 1/4; fb1 likert_3 2/4; fb2 __text__ 2/3'),
+        ('C1 path P1', c1, 'path', p1, 'fb1 likert_2 2/2; fb2 __text__ 1/1'),
+        ('C1 path PF', c1, 'path', pf, 'fb1 likert_0 1/1'),
+        ('C1 journey JP', c1, 'journey', jp, 'fb1 likert_1 1/2; fb1 likert_4 1/2; fb2 - 1/1'),
+        ('C2 individual', c2, 'individual', null::uuid, 'f1 likert_3 1/1'),
+        ('C2 path P1', c2, 'path', p1, 'fb1 likert_3 1/1'),
+        ('C2 journey JP', c2, 'journey', jp, 'none')
+      ) as t(what, course, kind, inst, want)
+  loop
+    if r.got is distinct from r.want then
+      bad := bad || format('%s: %s (expected %s)', r.what, r.got, r.want);
+    end if;
+  end loop;
+
+  -- the one-argument form is the Individual figures, row for row, all
+  -- twelve columns, both ways
+  for r in select unnest(array[c1, c2]) as course loop
+    select count(*) into n from (
+      (select * from public.course_feedback_summary(r.course)
+       except all
+       select * from public.course_feedback_summary(r.course, 'individual', null))
+      union all
+      (select * from public.course_feedback_summary(r.course, 'individual', null)
+       except all
+       select * from public.course_feedback_summary(r.course))) x;
+    if n <> 0 then
+      bad := bad || format('course %s: the one-argument form differs from the Individual figures in %s row(s)',
+                           right(r.course::text, 2), n);
+    end if;
+  end loop;
+  if (select count(*) from public.course_feedback_summary(c1)) <> 3 then
+    bad := bad || 'the one-argument form on C1 does not answer 3 rows'::text;
+  end if;
+  if not exists (select 1 from public.course_feedback_summary(c1, 'individual', null) f
+                  where f.interaction_id = 'urn:0109:fb1' and f.response = 'likert_3'
+                    and f.first_at = '2000-03-01 00:01:00+00'::timestamptz
+                    and f.last_at = '2000-03-01 00:08:00+00'::timestamptz) then
+    bad := bad || 'C1 individual: fb1 likert_3 is not first at 00:01 and last at 00:08'::text;
+  end if;
+  if (select string_agg(distinct f.question->>'en-US', ',') from public.course_feedback_summary(c1, 'individual', null) f
+       where f.interaction_id = 'urn:0109:fb1') is distinct from 'Question fb1, individual wording'
+     or (select string_agg(distinct f.question->>'en-US', ',') from public.course_feedback_summary(c1, 'path', p1) f
+          where f.interaction_id = 'urn:0109:fb1') is distinct from 'Question fb1, path wording' then
+    bad := bad || 'the fb1 wording is not the newest of each product'::text;
+  end if;
+  if (select string_agg(f.interaction_type, ',') from public.course_feedback_summary(c2, 'individual', null) f)
+     is distinct from 'other' then
+    bad := bad || 'the C2 Individual row''s interaction_type is not other'::text;
+  end if;
+
+  -- the arguments that answer no row, and the instance not read for
+  -- individual
+  for r in
+    select t.what, (select count(*) from public.course_feedback_summary(t.course, t.kind, t.inst)) as rows
+      from (values
+        ('journey with the program JE', c1, 'journey', je),
+        ('journey with no instance', c1, 'journey', null::uuid),
+        ('path with no instance', c1, 'path', null::uuid),
+        ('path with a program id', c1, 'path', jp),
+        ('the kind all', c1, 'all', null::uuid),
+        ('no kind', c1, null::text, null::uuid),
+        ('the kind preview', c1, 'preview', null::uuid),
+        ('a random course', gen_random_uuid(), 'individual', null::uuid)
+      ) as t(what, course, kind, inst)
+  loop
+    if r.rows <> 0 then
+      bad := bad || format('%s answers %s row(s), not none', r.what, r.rows);
+    end if;
+  end loop;
+  if pg_temp.fbs_0109(c1, 'individual', p1) is distinct from pg_temp.fbs_0109(c1, 'individual', null) then
+    bad := bad || 'individual with an instance differs from individual without one'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (10) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- four controls, each must hold and differ from the new objects
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  n   bigint;
+  n2  bigint;
+  c1  constant uuid := '00000000-0000-0000-0000-0000000000c1';
+  p1  constant uuid := pg_temp.id_0109('000107050001');
+  pf  constant uuid := pg_temp.id_0109('000109500001');
+  jp  constant uuid := pg_temp.id_0109('000107060001');
+begin
+  -- 0106's rule written inline over the view's C1 rows (newest per course,
+  -- learner and question, every product merged): 7 counted rows where the
+  -- view marks 12, and figures that differ from the Individual figures
+  select count(*) filter (where o.rn = 1), count(*) filter (where o.is_latest) into n, n2
+    from (select v.is_latest,
+                 row_number() over (partition by v.course_id, v.user_id, v.interaction_id
+                                    order by v.stored desc, v.statement_row_id desc) as rn
+            from public.v_course_feedback_responses v where v.course_id = c1) o;
+  if n <> 7 or n2 <> 12 then
+    bad := bad || format('0106''s rule counts %s rows and the view marks %s (expected 7 and 12)', n, n2);
+  end if;
+  with e as (
+    select v.*, row_number() over (partition by v.course_id, v.user_id, v.interaction_id
+                                   order by v.stored desc, v.statement_row_id desc) = 1 as old_latest
+      from public.v_course_feedback_responses v where v.course_id = c1
+  ),
+  totals as (select e.interaction_id, count(*) as responses from e group by 1),
+  latest as (
+    select e.interaction_id,
+           case when e.response is null then null
+                when e.interaction_type in ('long-fill-in', 'fill-in') then '__text__'
+                else e.response end as bucket
+      from e where e.old_latest
+  )
+  select string_agg(format('%s %s %s/%s', split_part(g.interaction_id, ':', 3), coalesce(g.bucket, '-'), g.learners,
+                           g.responses), '; ' order by g.interaction_id collate "C", g.bucket collate "C" nulls last)
+    into got
+    from (select l.interaction_id, l.bucket, count(*) as learners, t.responses
+            from latest l join totals t on t.interaction_id = l.interaction_id
+           group by l.interaction_id, l.bucket, t.responses) g;
+  if got is distinct from 'fb1 likert_1 2/9; fb1 likert_3 2/9; fb2 __text__ 2/5; fb2 - 1/5' then
+    bad := bad || format('0106''s figures written inline read %s', coalesce(got, 'none'));
+  elsif got = pg_temp.fbs_0109(c1, 'individual', null) then
+    bad := bad || '0106''s figures written inline equal the Individual figures'::text;
+  end if;
+
+  -- the comment read of the course page before phase 7 on the new view: 3
+  -- comments, the path's among them, under an Individual total of 2; with
+  -- the Individual kind named it reads 2
+  select count(*), count(*) filter (where v.response = 'b-path') into n, n2
+    from public.v_course_feedback_responses v
+   where v.course_id = c1 and v.interaction_type in ('long-fill-in', 'fill-in') and v.response is not null and v.is_latest;
+  if n <> 3 or n2 <> 1 then
+    bad := bad || format('the comment read finds %s comment(s), %s of them the path''s (expected 3 and 1)', n, n2);
+  end if;
+  if (select f.learners from public.course_feedback_summary(c1, 'individual', null) f
+       where f.interaction_id = 'urn:0109:fb2' and f.response = '__text__') is distinct from 2::bigint then
+    bad := bad || 'the Individual comment total is not 2'::text;
+  end if;
+  select count(*) into n
+    from public.v_course_feedback_responses v
+   where v.course_id = c1 and v.interaction_type in ('long-fill-in', 'fill-in') and v.response is not null and v.is_latest
+     and v.context_kind = 'individual';
+  if n <> 2 then
+    bad := bad || format('the comment read of the Individual kind finds %s (expected 2)', n);
+  end if;
+
+  -- the kinds are never merged: on C1 fb1 the learners of the four
+  -- products sum to the is_latest rows of fb1, 8; 0106's rule gives 4
+  select coalesce(sum(f.learners), 0) into n
+    from (select * from public.course_feedback_summary(c1, 'individual', null)
+          union all select * from public.course_feedback_summary(c1, 'path', p1)
+          union all select * from public.course_feedback_summary(c1, 'path', pf)
+          union all select * from public.course_feedback_summary(c1, 'journey', jp)) f
+   where f.interaction_id = 'urn:0109:fb1';
+  select count(*) into n2 from public.v_course_feedback_responses v
+   where v.course_id = c1 and v.interaction_id = 'urn:0109:fb1' and v.is_latest;
+  if n <> 8 or n2 <> 8 then
+    bad := bad || format('fb1 on C1: the products'' learners sum to %s and the view marks %s (expected 8 and 8)', n, n2);
+  end if;
+  select count(*) into n
+    from (select row_number() over (partition by v.user_id order by v.stored desc, v.statement_row_id desc) as rn
+            from public.v_course_feedback_responses v
+           where v.course_id = c1 and v.interaction_id = 'urn:0109:fb1') o
+   where o.rn = 1;
+  if n <> 4 then
+    bad := bad || format('0106''s rule gives %s fb1 learners on C1 (expected 4)', n);
+  end if;
+
+  -- an open attempt counts: the three open attempts' statements are each
+  -- the newest of their context
+  select count(*) into n
+    from public.v_course_feedback_responses v
+    join public.course_attempts ca on ca.id = v.attempt_id
+   where ca.status = 'in_progress' and v.is_latest and v.stored in ('2000-03-01 00:10:00+00', '2000-03-01 00:07:00+00',
+                                                                    '2000-03-01 00:16:00+00');
+  if n <> 3 then
+    bad := bad || format('%s of the three statements on open attempts are counted (expected 3)', n);
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (10) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- over every row of the view, and over every product the view holds
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  n   bigint;
+  k   int := 0;
+begin
+  for r in
+    select v.statement_row_id, v.context_kind, v.context_key, v.learning_path_id, v.journey_program_id,
+           ca.context_kind as a_kind, ca.context_key as a_key, ca.learning_path_id as a_path, je.program_id as a_prog
+      from public.v_course_feedback_responses v
+      join public.course_attempts ca on ca.id = v.attempt_id
+      left join public.journey_enrollments je on je.id = ca.journey_enrollment_id
+     where v.context_kind not in ('individual', 'path', 'journey')
+        or v.context_kind is distinct from ca.context_kind or v.context_key is distinct from ca.context_key
+        or (v.learning_path_id is not null) <> (v.context_kind = 'path')
+        or v.learning_path_id is distinct from ca.learning_path_id
+        or (v.journey_program_id is not null) <> (v.context_kind = 'journey')
+        or v.journey_program_id is distinct from je.program_id
+  loop
+    bad := bad || format('row %s reads %s %s %s %s (its attempt %s %s %s %s)', r.statement_row_id, r.context_kind,
+                         r.context_key, coalesce(r.learning_path_id::text, '-'), coalesce(r.journey_program_id::text, '-'),
+                         r.a_kind, r.a_key, coalesce(r.a_path::text, '-'), coalesce(r.a_prog::text, '-'));
+  end loop;
+  select count(*) into n
+    from (select 1 from public.v_course_feedback_responses v
+           group by v.course_id, v.user_id, v.interaction_id, v.context_key
+          having count(*) filter (where v.is_latest) <> 1) x;
+  if n <> 0 then
+    bad := bad || format('%s group(s) of course, learner, question and context hold not exactly one is_latest row', n);
+  end if;
+
+  for r in
+    select l.course_id, l.kind, l.inst,
+           (select coalesce(sum(f.learners), 0) from public.course_feedback_summary(l.course_id, l.kind, l.inst) f) as learners,
+           (select count(*) from public.v_course_feedback_responses v
+             where v.course_id = l.course_id and v.context_kind = l.kind and v.is_latest
+               and (l.kind = 'individual' or coalesce(v.learning_path_id, v.journey_program_id) = l.inst)) as latest_rows,
+           (select count(*) from (
+              select f.interaction_id, max(f.responses) as responses
+                from public.course_feedback_summary(l.course_id, l.kind, l.inst) f group by 1) q
+             where q.responses is distinct from (
+               select count(*) from public.v_course_feedback_responses v
+                where v.course_id = l.course_id and v.context_kind = l.kind and v.interaction_id = q.interaction_id
+                  and (l.kind = 'individual' or coalesce(v.learning_path_id, v.journey_program_id) = l.inst))) as bad_questions
+      from (select distinct v.course_id, v.context_kind as kind,
+                   case v.context_kind when 'path' then v.learning_path_id when 'journey' then v.journey_program_id end as inst
+              from public.v_course_feedback_responses v) l
+  loop
+    k := k + 1;
+    if r.learners <> r.latest_rows or r.bad_questions <> 0 then
+      bad := bad || format('course %s, %s %s: learners %s for %s is_latest rows, %s question(s) whose responses differ',
+                           right(r.course_id::text, 2), r.kind, coalesce(right(r.inst::text, 6), '-'), r.learners,
+                           r.latest_rows, r.bad_questions);
+    end if;
+  end loop;
+  if k < 6 then
+    bad := bad || format('only %s products were judged (expected at least 6)', k);
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (10) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- as the reader's role: service_role, with select on the seven tables the
+-- view reads (the shim's service_role holds no table right; a real
+-- project's reads every table), reads the same rows
+savepoint s10;
+grant usage on schema public to service_role;
+grant select on public.xapi_statements, public.course_attempts, public.course_versions, public.course_packages,
+                public.profiles, public.organization_members, public.journey_enrollments to service_role;
+set local role service_role;
+do $$
+declare
+  n bigint;
+begin
+  select count(*) into n from public.v_course_feedback_responses where course_id = '00000000-0000-0000-0000-0000000000c1';
+  if n <> 14 then
+    raise exception 'assert-0109: (10) as service_role the view reads % row(s) on C1 (expected 14)', n;
+  end if;
+  select count(*) into n from public.course_feedback_summary('00000000-0000-0000-0000-0000000000c1');
+  if n <> 3 then
+    raise exception 'assert-0109: (10) as service_role the one-argument form answers % row(s) on C1 (expected 3)', n;
+  end if;
+end
+$$;
+reset role;
+rollback to savepoint s10;
+
+drop function pg_temp.fbv_0109(uuid);
+drop function pg_temp.fbs_0109(uuid, text, uuid);
+drop function pg_temp.fb_0109(uuid, text, text, text, timestamptz, text, text);
 
 rollback;
