@@ -1,8 +1,8 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1, 3, 4, 5 and 6 of
--- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49 and 52)
--- must have done.
+-- after its reverse and a third paste): what slices 1, 3, 4, 5, 6 and 7 of
+-- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
+-- 52) must have done.
 --   (0) the two objects, read again from outside the file: the table's
 --       columns, defaults, index, comment, row level security and its one
 --       deny-all policy; the view's ten columns, security_invoker and
@@ -69,31 +69,49 @@
 --       learning_path_assignments, completion_status and success_status;
 --       execute for service_role only and nothing for PUBLIC. Then the
 --       Learner feedback view, public.v_course_feedback_responses (ADR 0024
---       step 21, last defined in 0106, ADR 0021), from the catalog: one view
---       of that name, security_invoker, its 25 columns by name and with
---       their types, equal to the list before-0109.sql kept in
---       pg_temp.pre_0109_views; the object and the definition
---       before-0109.sql found, with 0106's comment, reading exactly
---       course_attempts, course_packages, course_versions,
---       organization_members, profiles and xapi_statements; the privilege
---       matrix of the three API roles (maintain included) true only for
---       service_role select, and nothing for PUBLIC. Then its summary,
---       public.course_feedback_summary(uuid) (0106), in the same way as the
---       overdue count: the only function of that name, its argument,
---       result, language, volatility, security invoker, set-returning and
---       pinned search_path, no argument default, the same oid, and the
---       definition and comment before-0109.sql found; execute for
---       service_role only and nothing for PUBLIC. Then real refusals: as
---       anon and as authenticated a select on each path, each question and
---       each leaderboard matview and on the feedback view, and a call of
---       the overdue count and of the feedback summary, raise 42501; the
---       controls: service_role reads all seven and calls the function (one
---       row), and so does anon once granted (taken back right after);
---       service_role, granted select on the tables the view reads and on
---       journey_enrollments (the shim's service_role holds no table right),
---       selects the feedback view and calls its summary (no row yet), and
---       with the view's select or the summary's execute taken back each
---       raises 42501; 55 role cases (pinned)
+--       steps 21 and 50, last defined in 0106, ADR 0021), from the catalog:
+--       one view of that name, security_invoker, its 25 earlier columns by
+--       name and with their types, equal to the list before-0109.sql kept in
+--       pg_temp.pre_0109_views, with context_kind, context_key,
+--       learning_path_id and journey_program_id appended (text, text, uuid,
+--       uuid); a definition other than the one before-0109.sql found
+--       (replaced in place; its oid is not compared, as the reverse drops
+--       and creates it), a comment that names ADR 0024 step 21 and ADR
+--       0021, reading exactly course_attempts, course_packages,
+--       course_versions, journey_enrollments, organization_members,
+--       profiles and xapi_statements; of course_attempts it reads
+--       context_key, context_kind, is_preview, is_revision,
+--       learning_path_id and status, and none of completion_status,
+--       success_status, completed_at and score (the control:
+--       course_attempts has those four columns); the privilege matrix of
+--       the three API roles (maintain included) true only for service_role
+--       select, and nothing for PUBLIC. Then its summary: exactly two
+--       functions named course_feedback_summary; the one taking uuid (0106)
+--       with its argument, result, language, volatility, security invoker,
+--       set-returning and pinned search_path equal to the row
+--       before-0109.sql kept, no argument default, the same oid (replaced in
+--       place), a definition other than the one kept, a comment that names
+--       the Individual product and step 21, a body (comments dropped) that
+--       calls the three-argument form with individual and does not read the
+--       view; the one taking uuid, text and uuid new (no row kept), with the
+--       same result and attributes, no argument default, a comment that
+--       names step 21, and a body that reads the view's is_latest rows by
+--       product and names none of course_attempts, xapi_statements,
+--       row_number, completion_status and success_status; execute for
+--       service_role only on both and nothing for PUBLIC. Then real
+--       refusals: as anon and as authenticated a select on each path, each
+--       question and each leaderboard matview and on the feedback view, and
+--       a call of the overdue count and of both forms of the feedback
+--       summary, raise 42501; the controls: service_role reads all seven
+--       and calls the function (one row), and so does anon once granted
+--       (taken back right after); service_role, granted select on the tables
+--       the view reads (the shim's service_role holds no table right),
+--       selects the feedback view and calls both forms of its summary (no
+--       row yet on C1); with the view's select, the one-argument form's
+--       execute or the three-argument form's execute taken back (each given
+--       back right after) the call raises 42501, and so does the
+--       one-argument form alone with the three-argument form's execute
+--       taken back; 60 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -731,17 +749,29 @@ $$;
 
 -- (0) the Learner feedback view, public.v_course_feedback_responses (ADR
 -- 0024 step 21), last defined in 0106 (ADR 0021), from the catalog: one
--- relation of that name, a view, security_invoker; its 25 columns by name
--- and with their types, equal to the list before-0109.sql kept
+-- relation of that name, a view, security_invoker; its 25 earlier columns
+-- by name and with their types, equal to the list before-0109.sql kept
 -- (pg_temp.pre_0109_views); kept is whether it must be the object and the
 -- definition before-0109.sql found, with 0106's comment, reading exactly
--- the six relations of 0106. Then its privileges: the matrix of the three
--- API roles (maintain included) is true only for service_role select, and
--- PUBLIC holds nothing.
+-- the six relations of 0106, or 0109's, replaced in place: the 25 columns
+-- kept with context_kind, context_key, learning_path_id and
+-- journey_program_id appended, a definition other than the one kept, a
+-- comment that names ADR 0024 step 21 and ADR 0021, reading exactly those
+-- six relations and journey_enrollments; of course_attempts it reads
+-- context_key, context_kind, learning_path_id, is_revision, is_preview and
+-- status, and none of completion_status, success_status, completed_at and
+-- score (the control: course_attempts has those four columns). Its oid is
+-- not compared then: 0109 replaces the view in place, and the reverse drops
+-- and creates it before this file runs again. Then its privileges: the
+-- matrix of the three API roles (maintain included) is true only for
+-- service_role select, and PUBLIC holds nothing.
 do $$
 declare
   bad  text[] := '{}';
-  kept constant boolean := true;
+  kept constant boolean := false;
+  more constant text := case when kept then '' else ', context_kind, context_key, learning_path_id, journey_program_id' end;
+  more_typed constant text := case when kept then ''
+                                   else ', context_kind text, context_key text, learning_path_id uuid, journey_program_id uuid' end;
   n    bigint;
   v    text;
   p    record;
@@ -772,13 +802,13 @@ begin
   if v is distinct from 'statement_row_id, statement_id, attempt_id, user_id, organization_id, course_id, '
                         || 'course_version_id, package_id, slot_language, slot_display_name, email, first_name, '
                         || 'last_name, employee_id, stored, responded_at, interaction_id, interaction_type, question, '
-                        || 'question_name, scale, choices, response, unanswered, is_latest' then
+                        || 'question_name, scale, choices, response, unanswered, is_latest' || more then
     bad := bad || format('v_course_feedback_responses column names: %s', coalesce(v, 'none'));
   end if;
   select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
     from pg_attribute a
    where a.attrelid = to_regclass('public.v_course_feedback_responses') and a.attnum > 0 and not a.attisdropped;
-  if v is distinct from p.cols then
+  if v is distinct from p.cols || more_typed then
     bad := bad || format('v_course_feedback_responses columns: %s (before 0109: %s)', coalesce(v, 'none'), coalesce(p.cols, 'none'));
   end if;
   if v is distinct from 'statement_row_id uuid, statement_id uuid, attempt_id uuid, user_id uuid, organization_id uuid, '
@@ -786,7 +816,7 @@ begin
                         || 'slot_display_name text, email text, first_name text, last_name text, employee_id text, '
                         || 'stored timestamp with time zone, responded_at text, interaction_id text, '
                         || 'interaction_type text, question jsonb, question_name jsonb, scale jsonb, choices jsonb, '
-                        || 'response text, unanswered boolean, is_latest boolean' then
+                        || 'response text, unanswered boolean, is_latest boolean' || more_typed then
     bad := bad || format('v_course_feedback_responses columns and types: %s', coalesce(v, 'none'));
   end if;
 
@@ -809,6 +839,41 @@ begin
      where w.ev_class = to_regclass('public.v_course_feedback_responses');
     if v is distinct from '{course_attempts,course_packages,course_versions,organization_members,profiles,xapi_statements}' then
       bad := bad || format('v_course_feedback_responses reads %s (expected the six relations of 0106)', v);
+    end if;
+  else
+    if replace(pg_get_viewdef(to_regclass('public.v_course_feedback_responses'), true), chr(13), '') is not distinct from p.def then
+      bad := bad || 'v_course_feedback_responses: its definition is still the one before-0109.sql found'::text;
+    end if;
+    if coalesce(obj_description(to_regclass('public.v_course_feedback_responses'), 'pg_class'), '') !~ 'ADR 0024 step 21\M'
+       or coalesce(obj_description(to_regclass('public.v_course_feedback_responses'), 'pg_class'), '') !~ 'ADR 0021\M' then
+      bad := bad || 'v_course_feedback_responses carries no comment that names ADR 0024 step 21 and ADR 0021'::text;
+    end if;
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.v_course_feedback_responses');
+    if v is distinct from '{course_attempts,course_packages,course_versions,journey_enrollments,organization_members,profiles,xapi_statements}' then
+      bad := bad || format('v_course_feedback_responses reads %s (expected the six relations of 0106 and journey_enrollments)', v);
+    end if;
+    select coalesce(string_agg(distinct a.attname::text, ',' order by a.attname::text), '') into v
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+      join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+     where w.ev_class = to_regclass('public.v_course_feedback_responses')
+       and d.refobjid = to_regclass('public.course_attempts')
+       and a.attname in ('context_key', 'context_kind', 'learning_path_id', 'is_revision', 'is_preview', 'status',
+                         'completion_status', 'success_status', 'completed_at', 'score');
+    if v is distinct from 'context_key,context_kind,is_preview,is_revision,learning_path_id,status' then
+      bad := bad || format('v_course_feedback_responses reads course_attempts.{%s} (expected context_key, context_kind, '
+                           || 'is_preview, is_revision, learning_path_id and status, and no column that says a result is done)', v);
+    end if;
+    if (select count(*) from pg_attribute a
+         where a.attrelid = to_regclass('public.course_attempts') and not a.attisdropped
+           and a.attname in ('completion_status', 'success_status', 'completed_at', 'score')) <> 4 then
+      bad := bad || 'the control: course_attempts lacks completion_status, success_status, completed_at or score'::text;
     end if;
   end if;
 
@@ -834,19 +899,29 @@ end
 $$;
 
 -- (0) the Learner feedback summary, public.course_feedback_summary (ADR 0024
--- step 21), last defined in 0106 (ADR 0021), from the catalog: exactly one
--- function of that name, taking uuid; its argument, result, language,
--- volatility, security invoker, set-returning and pinned search_path, each
--- read here and equal to the row before-0109.sql kept
--- (pg_temp.pre_0109_functions), no argument default, and the same oid;
--- kept is whether its definition must be the one before-0109.sql found,
--- with 0106's comment. Then its execute privilege: anon and authenticated
--- may not call it, service_role may, and PUBLIC holds nothing.
+-- step 21), last defined in 0106 (ADR 0021), from the catalog: the form
+-- taking uuid, its argument, result, language, volatility, security
+-- invoker, set-returning and pinned search_path, each read here and equal
+-- to the row before-0109.sql kept (pg_temp.pre_0109_functions), no argument
+-- default, and the same oid; kept is whether it must be the only function
+-- of that name, with the definition and comment before-0109.sql found, or
+-- 0109's: two functions of that name; the one-argument form replaced in
+-- place, its definition other than the one kept, its comment naming the
+-- Individual product and step 21, its body (comments dropped) calling the
+-- three-argument form with individual and not reading the view; the
+-- three-argument form new (no row kept), with the same result and
+-- attributes, no argument default, a comment that names step 21, and a
+-- body that reads the view's is_latest rows by product and holds no rule
+-- of its own. Then the execute privilege of each form: anon and
+-- authenticated may not call it, service_role may, and PUBLIC holds
+-- nothing.
 do $$
 declare
   bad  text[] := '{}';
-  kept constant boolean := true;
+  kept constant boolean := false;
+  forms constant int := case when kept then 1 else 2 end;
   n    bigint;
+  src  text;
   f    record;
   p    record;
   m    record;
@@ -856,8 +931,8 @@ begin
   end if;
   select count(*) into n from pg_proc pr
    where pr.pronamespace = 'public'::regnamespace and pr.proname = 'course_feedback_summary';
-  if n <> 1 then
-    bad := bad || format('%s function(s) named public.course_feedback_summary, not 1', n);
+  if n <> forms then
+    bad := bad || format('%s function(s) named public.course_feedback_summary, not %s', n, forms);
   end if;
   select pr.oid as fn_oid, pg_get_function_identity_arguments(pr.oid) as args,
          pg_get_function_result(pr.oid) as result, l.lanname::text as lang, pr.provolatile::text as volatile,
@@ -900,18 +975,74 @@ begin
     if coalesce(f.note, '') not like 'Learner feedback figures per question and bucket for one course (ADR 0021)%' then
       bad := bad || format('course_feedback_summary(uuid) does not carry the comment of 0106: %s', coalesce(f.note, 'none'));
     end if;
+  else
+    if f.def is not distinct from p.def then
+      bad := bad || 'course_feedback_summary(uuid): its definition is still the one before-0109.sql found'::text;
+    end if;
+    if coalesce(f.note, '') !~ '\mIndividual\M' or coalesce(f.note, '') !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || format('course_feedback_summary(uuid) carries no comment that names the Individual product and step 21: %s',
+                           coalesce(f.note, 'none'));
+    end if;
+    select regexp_replace(regexp_replace(pr.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into src
+      from pg_proc pr where pr.oid = f.fn_oid;
+    if src !~ 'course_feedback_summary\s*\(\s*p_course_id\s*,\s*''individual''' or src ~ '\mv_course_feedback_responses\M' then
+      bad := bad || 'course_feedback_summary(uuid) does not call the three-argument form with individual, or reads the view itself'::text;
+    end if;
+
+    -- the three-argument form, new
+    select pr.oid as fn_oid, pg_get_function_identity_arguments(pr.oid) as args,
+           pg_get_function_result(pr.oid) as result, l.lanname::text as lang, pr.provolatile::text as volatile,
+           pr.prosecdef as secdef, pr.proretset as retset, array_to_string(pr.proconfig, ',') as config,
+           obj_description(pr.oid, 'pg_proc') as note, pr.pronargdefaults as ndefaults
+      into f
+      from pg_proc pr
+      join pg_language l on l.oid = pr.prolang
+     where pr.oid = to_regprocedure('public.course_feedback_summary(uuid,text,uuid)');
+    if f.fn_oid is null then
+      raise exception 'assert-0109: (0) public.course_feedback_summary(uuid, text, uuid) is missing';
+    end if;
+    if exists (select 1 from pg_temp.pre_0109_functions where name = 'course_feedback_summary' and args <> 'p_course_id uuid') then
+      bad := bad || 'before-0109.sql kept a second row for course_feedback_summary (the three-argument form existed before 0109)'::text;
+    end if;
+    if concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config)
+       is distinct from 'p_course_id uuid, p_context_kind text, p_instance_id uuid|TABLE(interaction_id text, '
+                        || 'interaction_type text, response text, learners bigint, responses bigint, '
+                        || 'first_at timestamp with time zone, last_at timestamp with time zone, question jsonb, '
+                        || 'question_name jsonb, scale jsonb, choices jsonb, slot_languages text[])'
+                        || '|sql|s|false|true|search_path=public' then
+      bad := bad || format('course_feedback_summary(uuid, text, uuid) reads %s',
+                           concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config));
+    end if;
+    if f.ndefaults <> 0 then
+      bad := bad || format('course_feedback_summary(uuid, text, uuid) has %s argument default(s), not 0', f.ndefaults);
+    end if;
+    if coalesce(f.note, '') !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || 'course_feedback_summary(uuid, text, uuid) carries no comment that names step 21'::text;
+    end if;
+    select regexp_replace(regexp_replace(pr.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into src
+      from pg_proc pr where pr.oid = f.fn_oid;
+    if not (src ~ '\mv_course_feedback_responses\M' and src ~ '\mis_latest\M' and src ~ '\mcontext_kind\M'
+            and src ~ '\mlearning_path_id\M' and src ~ '\mjourney_program_id\M') then
+      bad := bad || 'course_feedback_summary(uuid, text, uuid) does not read the view''s is_latest rows by product'::text;
+    end if;
+    if src ~ '\m(course_attempts|xapi_statements|row_number|completion_status|success_status)\M' then
+      bad := bad || 'course_feedback_summary(uuid, text, uuid) holds a rule of its own, not the view''s'::text;
+    end if;
   end if;
 
   for m in
-    select r.rol from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
-     where has_function_privilege(r.rol, 'public.course_feedback_summary(uuid)', 'execute')
-           is distinct from (r.rol = 'service_role')
+    select s.sig, r.rol
+      from (values ('public.course_feedback_summary(uuid)'), ('public.course_feedback_summary(uuid,text,uuid)')) as s(sig)
+      cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+     where to_regprocedure(s.sig) is not null
+       and has_function_privilege(r.rol, s.sig, 'execute') is distinct from (r.rol = 'service_role')
   loop
-    bad := bad || format('course_feedback_summary(uuid): execute for %s differs from the expectation', m.rol);
+    bad := bad || format('%s: execute for %s differs from the expectation', m.sig, m.rol);
   end loop;
   if exists (select 1 from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
-              where pr.oid = to_regprocedure('public.course_feedback_summary(uuid)') and x.grantee = 0) then
-    bad := bad || 'PUBLIC holds a privilege on course_feedback_summary(uuid)'::text;
+              where pr.pronamespace = 'public'::regnamespace and pr.proname = 'course_feedback_summary'
+                and x.grantee = 0) then
+    bad := bad || 'PUBLIC holds a privilege on a function named course_feedback_summary'::text;
   end if;
 
   if cardinality(bad) > 0 then
@@ -947,7 +1078,8 @@ from (values
   ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false'),
   ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')'),
   ('select the feedback view', 'select 1 from public.v_course_feedback_responses where false'),
-  ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')')
+  ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
+  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)')
 ) as s(what, stmt);
 reset role;
 
@@ -967,7 +1099,8 @@ from (values
   ('select the product leaderboard matview', 'select 1 from public.mv_product_leaderboard where false'),
   ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')'),
   ('select the feedback view', 'select 1 from public.v_course_feedback_responses where false'),
-  ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')')
+  ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
+  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)')
 ) as s(what, stmt);
 reset role;
 
@@ -1082,7 +1215,8 @@ insert into pg_temp.r0109_roles
 select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
 from (values
   ('select the feedback view (control)', 'select 1 from public.v_course_feedback_responses where false'),
-  ('call the feedback summary (control)', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')')
+  ('call the feedback summary (control)', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
+  ('call the feedback summary by product (control)', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)')
 ) as s(what, stmt);
 reset role;
 revoke select on public.v_course_feedback_responses from service_role;
@@ -1099,6 +1233,19 @@ values ('service_role', 'call the feedback summary, execute taken back (control)
         pg_temp.as_owner_state('select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'));
 reset role;
 grant execute on function public.course_feedback_summary(uuid) to service_role;
+-- with execute on the three-argument form taken back (and given back right
+-- after), both forms raise 42501: the one-argument form is security
+-- invoker and opens nothing by itself
+revoke execute on function public.course_feedback_summary(uuid, text, uuid) from service_role;
+set local role service_role;
+insert into pg_temp.r0109_roles
+select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('call the feedback summary by product, execute taken back (control)', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)'),
+  ('call the one-argument form alone', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')')
+) as s(what, stmt);
+reset role;
+grant execute on function public.course_feedback_summary(uuid, text, uuid) to service_role;
 
 do $$
 declare
@@ -1106,8 +1253,8 @@ declare
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 55 then
-    bad := bad || format('%s of the 55 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 60 then
+    bad := bad || format('%s of the 60 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -1137,6 +1284,7 @@ begin
       when 'anon/call the overdue count, granted (control)' then 'no error, 1 row(s)'
       when 'service_role/select the feedback view (control)' then 'no error, 0 row(s)'
       when 'service_role/call the feedback summary (control)' then 'no error, 0 row(s)'
+      when 'service_role/call the feedback summary by product (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then

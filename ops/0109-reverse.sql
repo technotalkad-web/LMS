@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 6 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 7 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -21,9 +21,12 @@
 --       question matview holds (0109's when it has a column context_kind,
 --       else the earlier one), which definition each leaderboard matview
 --       holds (0109's when it reads v_context_attempt_summary, else the
---       earlier one) and which definition attention_overdue_count(uuid)
+--       earlier one), which definition attention_overdue_count(uuid)
 --       holds (0109's when its body reads v_individual_enrollment_status,
---       else the earlier one).
+--       else the earlier one), which definition v_course_feedback_responses
+--       holds (0109's when it has a column context_kind, else the earlier
+--       one), and whether course_feedback_summary(uuid, text, uuid) is
+--       present.
 --   (2) Restores mv_path_enrollment_status from 0099 (section 3b),
 --       mv_path_performance from 0090 (section 4),
 --       mv_course_interaction_breakdown from 0031 (section 6),
@@ -32,20 +35,25 @@
 --       without a change, with its unique index; and
 --       attention_overdue_count(uuid) from 0087, the statement and its two
 --       grants copied without a change, with its comment set back to null,
---       before part (3) drops the view the 0109 body reads. When 0109 is
+--       before part (3) drops the view the 0109 body reads. It drops
+--       v_course_feedback_responses and creates it from 0106, and restores
+--       course_feedback_summary(uuid) from 0106, each statement, comment and
+--       grant copied without a change. When 0109 is
 --       whole, this part also restores 0112's bodies of refresh_report_views()
 --       and refresh_gamification_views() (never 0107's, never older ones), and
 --       the definitions each other object 0109 recreates had on a database
 --       at 0107 + 0112 + 0108 (from the 0099, 0090, 0031, 0035, 0073, 0087
 --       and 0106 bodies), with their grants.
 --   (3) Drops every object 0109 creates, each `if exists`:
---       mv_product_leaderboard, v_individual_enrollment_status and
---       report_refresh_log.
+--       course_feedback_summary(uuid, text, uuid), mv_product_leaderboard,
+--       v_individual_enrollment_status and report_refresh_log.
 --
 -- RE-PASTE. Idempotent: a second paste drops and creates the same six
 -- matviews again and finds nothing else to drop. It replaces
 -- attention_overdue_count(uuid) again with the same statement, grants and
--- null comment.
+-- null comment. It drops and creates v_course_feedback_responses again and
+-- replaces course_feedback_summary(uuid) again with the same statements,
+-- comments and grants.
 --
 -- Row writes: none but the rows of report_refresh_log, which go with the
 -- table (save them first, above); the six restored matviews are filled at
@@ -59,7 +67,9 @@
 -- the Verticals board and the dashboard strip, whose get_my_gamification
 -- reads mv_leaderboard on every dashboard load): a read waits until the
 -- commit, and a 15-minute refresh that holds one makes the paste wait up to
--- 5 s and roll back. lock_timeout 5 s: if a lock is not granted the whole
+-- 5 s and roll back. ACCESS EXCLUSIVE on v_course_feedback_responses from
+-- its drop to the commit; a read of the Learner feedback section waits.
+-- lock_timeout 5 s: if a lock is not granted the whole
 -- script rolls back; paste it again, clear of the staging crons and harness
 -- runs listed in 0107's header.
 --
@@ -79,6 +89,9 @@
 -- is not given back; the service role only reads them.
 -- attention_overdue_count(uuid) ends with execute for service_role and
 -- nothing for public, anon or authenticated, which is what 0087 states.
+-- v_course_feedback_responses ends with select for service_role and
+-- course_feedback_summary(uuid) with execute for service_role, and nothing
+-- for public, anon or authenticated on either, which is what 0106 states.
 
 begin;
 
@@ -94,8 +107,8 @@ declare
 begin
   select string_agg(r, ', ' order by r) into v_names
     from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
-                      'public.mv_product_leaderboard']) r
-   where to_regclass(r) is not null;
+                      'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)']) r
+   where case when r like '%(%' then to_regprocedure(r) is not null else to_regclass(r) is not null end;
   select string_agg(format('%s holds %s', m.name,
                            case
                              when to_regclass('public.' || m.name) is null then 'no definition (absent)'
@@ -150,6 +163,17 @@ begin
                                     else 'the earlier definition'
                                   end)
     into v_defs;
+  select v_defs || '; ' || format('v_course_feedback_responses holds %s',
+                                  case
+                                    when to_regclass('public.v_course_feedback_responses') is null
+                                      then 'no definition (absent)'
+                                    when exists (select 1 from pg_attribute a
+                                                  where a.attrelid = to_regclass('public.v_course_feedback_responses')
+                                                    and a.attname = 'context_kind' and not a.attisdropped)
+                                      then '0109''s definition'
+                                    else 'the earlier definition'
+                                  end)
+    into v_defs;
   raise notice '0109 reverse: present before the drops: %. %.', coalesce(v_names, 'nothing of 0109'), v_defs;
 end
 $$;
@@ -157,7 +181,8 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 2. Restores: the two path report matviews, from 0099 and 0090, the two
 -- question matviews, from 0031 and 0035, the two leaderboard matviews, from
--- 0073, and the Attention Center's overdue count, from 0087
+-- 0073, the Attention Center's overdue count, from 0087, and the Learner
+-- feedback view and its summary, from 0106
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -528,9 +553,154 @@ revoke all on function public.attention_overdue_count(uuid) from public, anon, a
 grant execute on function public.attention_overdue_count(uuid) to service_role;
 comment on function public.attention_overdue_count(uuid) is null;
 
+-- v_course_feedback_responses and course_feedback_summary(uuid): 0106's
+-- statements, comments and grants, copied without a change (the round trip
+-- compares the view's definition and the function's stored body, so the
+-- copy keeps every character and line break). The view is dropped first:
+-- a view cannot lose columns, so a create or replace cannot take back the
+-- four 0109 appended. No object depends on it (the functions' bodies are
+-- text). It comes before the function, because the restored body is
+-- checked against the view when it is created. The three-argument form,
+-- whose body reads 0109's columns, is dropped in part 3.
+drop view if exists public.v_course_feedback_responses;
+
+create or replace view public.v_course_feedback_responses with (security_invoker = on) as
+select
+  s.id                                                   as statement_row_id,
+  s.statement_id,
+  s.attempt_id,
+  ca.user_id,
+  ca.organization_id,
+  cv.course_id,
+  ca.course_version_id,
+  cv.package_id,
+  cp.language                                            as slot_language,
+  cp.display_name                                        as slot_display_name,
+  p.email,
+  p.first_name,
+  p.last_name,
+  m.employee_id,
+  s.stored,
+  nullif(s.raw->>'timestamp', '')                        as responded_at,
+  s.raw->'object'->>'id'                                 as interaction_id,
+  s.raw->'object'->'definition'->>'interactionType'      as interaction_type,
+  s.raw->'object'->'definition'->'description'           as question,
+  s.raw->'object'->'definition'->'name'                  as question_name,
+  s.raw->'object'->'definition'->'scale'                 as scale,
+  s.raw->'object'->'definition'->'choices'               as choices,
+  s.raw->'result'->>'response'                           as response,
+  coalesce(
+    s.raw->'result'->'extensions'->'https://ambak.com/xapi/ext/question/unanswered' = to_jsonb(true),
+    false)                                               as unanswered,
+  row_number() over (
+    partition by cv.course_id, ca.user_id, s.raw->'object'->>'id'
+    order by s.stored desc, s.id desc
+  ) = 1                                                  as is_latest
+from public.xapi_statements s
+join public.course_attempts ca on ca.id = s.attempt_id
+join public.course_versions cv on cv.id = ca.course_version_id
+left join public.course_packages cp on cp.id = cv.package_id
+left join public.profiles p on p.id = ca.user_id
+left join public.organization_members m
+  on m.organization_id = ca.organization_id and m.user_id = ca.user_id
+where s.verb in ('http://adlnet.gov/expapi/verbs/responded', 'responded')
+  and s.raw->'object'->>'id' is not null
+  and ca.is_revision = false
+  and ca.is_preview = false
+  and ca.status is distinct from 'abandoned';
+
+alter view public.v_course_feedback_responses set (security_invoker = on);
+
+comment on view public.v_course_feedback_responses is
+  'Eligible learner feedback statements with the learner''s profile (ADR 0021): read by the service role only, behind canManage; never written.';
+
+revoke all on public.v_course_feedback_responses from public, anon, authenticated, service_role;
+grant select on public.v_course_feedback_responses to service_role;
+
+create or replace function public.course_feedback_summary(p_course_id uuid)
+returns table (
+  interaction_id   text,
+  interaction_type text,
+  response         text,
+  learners         bigint,
+  responses        bigint,
+  first_at         timestamptz,
+  last_at          timestamptz,
+  question         jsonb,
+  question_name    jsonb,
+  scale            jsonb,
+  choices          jsonb,
+  slot_languages   text[]
+)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  with eligible as (
+    select v.*
+    from public.v_course_feedback_responses v
+    where v.course_id = p_course_id
+  ),
+  totals as (
+    select e.interaction_id, count(*) as responses
+    from eligible e
+    group by e.interaction_id
+  ),
+  newest as (
+    select distinct on (e.interaction_id)
+      e.interaction_id, e.question, e.question_name, e.scale, e.choices
+    from eligible e
+    order by e.interaction_id, e.stored desc, e.statement_row_id desc
+  ),
+  latest as (
+    select
+      e.interaction_id,
+      coalesce(e.interaction_type, 'other') as interaction_type,
+      case
+        when e.response is null then null
+        when e.interaction_type in ('long-fill-in', 'fill-in') then '__text__'
+        else e.response
+      end as bucket,
+      e.user_id,
+      e.stored,
+      e.slot_language
+    from eligible e
+    where e.is_latest
+  )
+  select
+    l.interaction_id,
+    l.interaction_type,
+    l.bucket                                    as response,
+    count(*)::bigint                            as learners,
+    t.responses::bigint                         as responses,
+    min(l.stored)                               as first_at,
+    max(l.stored)                               as last_at,
+    n.question,
+    n.question_name,
+    n.scale,
+    n.choices,
+    coalesce(
+      array_agg(distinct l.slot_language) filter (where l.slot_language is not null),
+      '{}'::text[])                             as slot_languages
+  from latest l
+  join totals t on t.interaction_id = l.interaction_id
+  join newest n on n.interaction_id = l.interaction_id
+  group by l.interaction_id, l.interaction_type, l.bucket, t.responses,
+           n.question, n.question_name, n.scale, n.choices
+  order by l.interaction_id, l.bucket;
+$$;
+
+comment on function public.course_feedback_summary(uuid) is
+  'Learner feedback figures per question and bucket for one course (ADR 0021); service role only, behind canManage; KIVO comments (long-fill-in, fill-in) are bucketed as __text__, never carried as text.';
+
+revoke all on function public.course_feedback_summary(uuid) from public, anon, authenticated, service_role;
+grant execute on function public.course_feedback_summary(uuid) to service_role;
+
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
+drop function if exists public.course_feedback_summary(uuid, text, uuid);
 drop materialized view if exists public.mv_product_leaderboard;
 drop view if exists public.v_individual_enrollment_status;
 drop table if exists public.report_refresh_log;
@@ -691,6 +861,71 @@ begin
       bad := bad || format('public.%s: its privileges for PUBLIC, anon, authenticated and service_role are not select for service_role only', m.name);
     end if;
   end loop;
+
+  -- the feedback view holds the earlier definition (25 columns, no column
+  -- context_kind), is security_invoker, and among PUBLIC, anon,
+  -- authenticated and service_role only service_role holds a privilege on
+  -- it: select; exactly one function named course_feedback_summary remains,
+  -- taking uuid: its body reads the view, it carries 0106's comment, and
+  -- among the same four only service_role holds a privilege on it: execute
+  if to_regclass('public.v_course_feedback_responses') is null then
+    bad := bad || 'public.v_course_feedback_responses is missing'::text;
+  else
+    if (select count(*) from pg_attribute a
+         where a.attrelid = to_regclass('public.v_course_feedback_responses') and a.attnum > 0 and not a.attisdropped) <> 25
+       or exists (select 1 from pg_attribute a
+                   where a.attrelid = to_regclass('public.v_course_feedback_responses') and a.attname = 'context_kind'
+                     and not a.attisdropped) then
+      bad := bad || 'public.v_course_feedback_responses does not hold the earlier definition (25 columns, no context_kind)'::text;
+    end if;
+    if not exists (select 1 from pg_class c, unnest(c.reloptions) o
+                    where c.oid = to_regclass('public.v_course_feedback_responses')
+                      and o in ('security_invoker=on', 'security_invoker=true')) then
+      bad := bad || 'public.v_course_feedback_responses is not security_invoker'::text;
+    end if;
+    if exists (select 1
+                 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+                where c.oid = to_regclass('public.v_course_feedback_responses')
+                  and (x.grantee = 0
+                       or x.grantee in (select ro.oid from pg_roles ro where ro.rolname in ('anon', 'authenticated'))
+                       or (x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                           and x.privilege_type <> 'SELECT')))
+       or not exists (select 1
+                        from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+                       where c.oid = to_regclass('public.v_course_feedback_responses')
+                         and x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                         and x.privilege_type = 'SELECT') then
+      bad := bad || 'public.v_course_feedback_responses: its privileges for PUBLIC, anon, authenticated and service_role are not select for service_role only'::text;
+    end if;
+  end if;
+  if (select count(*) from pg_proc p
+       where p.pronamespace = 'public'::regnamespace and p.proname = 'course_feedback_summary') <> 1
+     or to_regprocedure('public.course_feedback_summary(uuid)') is null then
+    bad := bad || 'public.course_feedback_summary: not exactly the one function taking uuid'::text;
+  else
+    select p.prosrc into v from pg_proc p where p.oid = to_regprocedure('public.course_feedback_summary(uuid)');
+    if position('v_course_feedback_responses' in v) = 0 then
+      bad := bad || 'public.course_feedback_summary(uuid) does not hold the earlier definition'::text;
+    end if;
+    if coalesce(obj_description(to_regprocedure('public.course_feedback_summary(uuid)'), 'pg_proc'), '')
+       not like 'Learner feedback figures per question and bucket for one course (ADR 0021)%' then
+      bad := bad || 'public.course_feedback_summary(uuid) does not carry the earlier comment'::text;
+    end if;
+    if exists (select 1
+                 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                where p.oid = to_regprocedure('public.course_feedback_summary(uuid)')
+                  and (x.grantee = 0
+                       or x.grantee in (select ro.oid from pg_roles ro where ro.rolname in ('anon', 'authenticated'))
+                       or (x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                           and x.privilege_type <> 'EXECUTE')))
+       or not exists (select 1
+                        from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                       where p.oid = to_regprocedure('public.course_feedback_summary(uuid)')
+                         and x.grantee in (select ro.oid from pg_roles ro where ro.rolname = 'service_role')
+                         and x.privilege_type = 'EXECUTE') then
+      bad := bad || 'public.course_feedback_summary(uuid): its privileges for PUBLIC, anon, authenticated and service_role are not execute for service_role only'::text;
+    end if;
+  end if;
 
   if cardinality(bad) > 0 then
     raise exception '0109 reverse after-check failed: %. Nothing changed.', array_to_string(bad, '; ');

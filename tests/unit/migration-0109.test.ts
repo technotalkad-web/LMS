@@ -18,7 +18,7 @@
  *   (e) every `create ... public.X` of a table, view or materialized view in
  *       the migration is followed by a literal `grant ... on public.X to`
  *       (the two path, the two question and the three leaderboard matviews
- *       of ADR 0024 step 21 among them);
+ *       of ADR 0024 step 21 among them, and the Learner feedback view);
  *   (f) the migration's drop and create materialized view statements name
  *       exactly mv_path_enrollment_status, mv_path_performance,
  *       mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
@@ -97,7 +97,29 @@
  *   (m) the journey deadlines the rehearsal pins are the TypeScript twin's:
  *       dateOfDay (lib/journey/journey.ts) gives the six deadline days the
  *       overdue count's journey arm must give, and assert-0109.sql holds the
- *       end of each of those days in Asia/Kolkata, `'<day> 18:30:00+00'`.
+ *       end of each of those days in Asia/Kolkata, `'<day> 18:30:00+00'`;
+ *   (n) the Learner feedback view and its summary keep 0106's form and
+ *       count per product context (ADR 0024 steps 21 and 50; ADR 0021): the
+ *       migration holds one `create or replace view
+ *       public.v_course_feedback_responses` statement and no drop of it,
+ *       equal to 0106's (whitespace collapsed) once its three changes are
+ *       cut (context_key at the end of the partition, the four appended
+ *       columns, the join to journey_enrollments); its verb filter is
+ *       exactly RESPONDED_VERBS, the word status occurs once, and it names
+ *       no completion, success, official result, pass rule, summary view or
+ *       `.done`; its grant and revoke statements equal 0106's. It holds two
+ *       `create or replace function public.course_feedback_summary(`
+ *       statements, the three-argument one first with no default, and no
+ *       drop of the function; the three-argument form's text from `returns
+ *       table (` to `as $$` equals 0106's, and its body equals 0106's once
+ *       the product filter is cut; the one-argument form's text up to `as
+ *       $$` equals 0106's, and its body is one call of the three-argument
+ *       form with individual, with no view and no `--`; the grants of both
+ *       forms are 0106's two. The reverse's create view statement equals
+ *       0106's and follows the drop of the view, its create function
+ *       statement equals 0106's raw text exactly and follows the view, its
+ *       comments and grants equal 0106's, and it drops the three-argument
+ *       form.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -109,6 +131,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ANSWERED_VERBS } from "../../lib/interactions/labels";
+import { RESPONDED_VERBS } from "../../lib/interactions/feedback";
 import { dateOfDay } from "../../lib/journey/journey";
 
 let pass = 0, fail = 0;
@@ -284,10 +307,12 @@ console.log("\n(d) policy statements");
 console.log("\n(e) literal grants");
 {
   eq("every created table or view has a grant after it", ungranted(migStmts), []);
-  eq("both relations are seen",
-    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 2);
+  eq("the three relations are seen",
+    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 3);
   const planted = statements(mig.replace(/^grant select on public\.v_individual_enrollment_status to [^;]*;$/m, ""));
   eq("control: the view without its grant is caught", ungranted(planted), ["v_individual_enrollment_status"]);
+  const plantedFb = statements(mig.replace(/^grant select on public\.v_course_feedback_responses to [^;]*;$/m, ""));
+  eq("control: the feedback view without its grant is caught", ungranted(plantedFb), ["v_course_feedback_responses"]);
   eq("the two path matviews are seen",
     migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_path_/i.test(s)).length, 2);
   const planted2 = statements(mig.replace(/^grant select on public\.mv_path_performance to [^;]*;$/m, ""));
@@ -781,6 +806,182 @@ console.log("\n(m) the journey deadlines the rehearsal pins are the TypeScript t
   const later = dateOfDay(s0, d0 + 1, k0);
   eq(`control: the end of ${later}, a day later than JA's deadline, is in no literal of assert-0109.sql`,
     ASSERT.includes(`'${later} 18:30:00+00'`), false);
+}
+
+/** (n): the Learner feedback view and its summary, read from the files (0106 and 0109). */
+const raw0106 = read("supabase/migrations/0106_learner_feedback.sql");
+const stmts0106 = statements(raw0106);
+const FB_VIEW = "public.v_course_feedback_responses";
+const FB_VIEW_CREATE = /^create\s+or\s+replace\s+view\s+public\.v_course_feedback_responses\s/i;
+const FB_VIEW_DROP = "drop view if exists public.v_course_feedback_responses";
+const FB_FN_CREATE = /^create\s+or\s+replace\s+function\s+public\.course_feedback_summary\(/i;
+const FB_FN_CREATE_RAW = /create\s+or\s+replace\s+function\s+public\.course_feedback_summary\(/gi;
+const FB_THREE_ARGS = "(p_course_id uuid, p_context_kind text, p_instance_id uuid)";
+const FB_PARTITION = "partition by cv.course_id, ca.user_id, s.raw->'object'->>'id', ca.context_key";
+/** The three cuts that turn the migration's view statement (collapsed) back into 0106's. */
+const FB_VIEW_CUTS: [string, string][] = [
+  [", ca.context_kind, ca.context_key, ca.learning_path_id, je.program_id as journey_program_id", ""],
+  [" left join public.journey_enrollments je on je.id = ca.journey_enrollment_id", ""],
+  [FB_PARTITION + " order by", "partition by cv.course_id, ca.user_id, s.raw->'object'->>'id' order by"],
+];
+/** The filter the three-argument form adds to 0106's body, collapsed. */
+const FB_FILTER = " and v.context_kind = p_context_kind and (p_context_kind = 'individual' or (p_context_kind = 'path' "
+  + "and v.learning_path_id = p_instance_id) or (p_context_kind = 'journey' and v.journey_program_id = p_instance_id))";
+const FB_WRAPPER_BODY = "select f.interaction_id, f.interaction_type, f.response, f.learners, f.responses, f.first_at, "
+  + "f.last_at, f.question, f.question_name, f.scale, f.choices, f.slot_languages from "
+  + "public.course_feedback_summary(p_course_id, 'individual', null::uuid) f order by f.interaction_id, f.response;";
+const FB_NOT_IN_VIEW = ["completion_status", "success_status", "completed_at", "official_attempt_id", "pass_required",
+  "v_course_attempt_summary", "v_context_attempt_summary", "v_individual_enrollment_status", ".done"];
+
+/** (n): every raw create statement of the summary in a file, from its first word to its closing "$$", in order. */
+const rawFbStatements = (sql: string) => {
+  const out: string[] = [];
+  for (const m of sql.matchAll(FB_FN_CREATE_RAW)) {
+    const head = sql.indexOf("as $$", m.index);
+    const close = head < 0 ? -1 : sql.indexOf("$$", head + "as $$".length);
+    if (close >= 0) out.push(sql.slice(m.index, close + 2));
+  }
+  return out;
+};
+/** (n): the text from "returns table (" to "as $$". */
+const fnSignatureTail = (st: string) => st.slice(st.indexOf("returns table ("), st.indexOf("as $$") + "as $$".length);
+const FB_FN_PREFIX = "create or replace function public.course_feedback_summary";
+const isThreeArg = (st: string) => st.startsWith(FB_FN_PREFIX + "(p_course_id uuid, p_context_kind ");
+/** (n): the grant and revoke statements naming a target, collapsed and lower case. */
+const grantsOn = (stmts: string[], re: RegExp) =>
+  stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && re.test(s)).map((s) => collapse(s).toLowerCase());
+const VIEW_GRANT_RE = /\bpublic\.v_course_feedback_responses\b/i;
+const ONE_ARG_GRANT_RE = /\bpublic\.course_feedback_summary\(uuid\)/i;
+const THREE_ARG_GRANT_RE = /\bpublic\.course_feedback_summary\(uuid, text, uuid\)/i;
+const VIEW_0106 = stmts0106.filter((s) => FB_VIEW_CREATE.test(s));
+const FN_0106 = rawFbStatements(raw0106);
+const VIEW_GRANTS_0106 = grantsOn(stmts0106, VIEW_GRANT_RE);
+const FN_GRANTS_0106 = grantsOn(stmts0106, ONE_ARG_GRANT_RE);
+const COMMENTS_0106 = stmts0106.filter((s) => /^comment\s+on\s+(view\s+public\.v_course_feedback_responses|function\s+public\.course_feedback_summary\(uuid\))\s/i.test(s));
+
+/** (n): where the migration's feedback view or its two summary forms leave 0106's form or count otherwise than per product context. */
+const feedbackProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql);
+  const views = stmts.filter((s) => FB_VIEW_CREATE.test(s));
+  if (views.length !== 1) out.push(`${views.length} create or replace view statement(s) of the feedback view`);
+  if (stmts.some((s) => /^drop\s+view\b/i.test(s) && /\bv_course_feedback_responses\b/i.test(s))) {
+    out.push("a drop view statement names the feedback view");
+  }
+  if (views.length === 1 && VIEW_0106.length === 1) {
+    const s = collapse(views[0]);
+    let cut = s;
+    for (const [from, to] of FB_VIEW_CUTS) cut = cut.replace(from, to);
+    if (cut !== collapse(VIEW_0106[0])) out.push("the view statement with its three changes cut differs from 0106's");
+    const verbs = (/where s\.verb in \(([^)]*)\)/.exec(s)?.[1] ?? "").split(",").map((x) => x.trim());
+    if (JSON.stringify(verbs) !== JSON.stringify(RESPONDED_VERBS.map((x) => `'${x}'`))) {
+      out.push(`the view's verb filter reads ${JSON.stringify(verbs)}`);
+    }
+    if (!s.includes(FB_PARTITION)) out.push(`the view lacks "${FB_PARTITION}"`);
+    const low = s.toLowerCase();
+    const nStatus = (low.match(/\bstatus\b/g) ?? []).length;
+    if (nStatus !== 1) out.push(`the word status occurs ${nStatus} time(s) in the view`);
+    for (const t of FB_NOT_IN_VIEW) if (low.includes(t)) out.push(`the view holds "${t}"`);
+  }
+  const vg = grantsOn(stmts, VIEW_GRANT_RE);
+  if (JSON.stringify(vg) !== JSON.stringify(VIEW_GRANTS_0106)) out.push(`the view's grants read ${JSON.stringify(vg)}`);
+
+  const fns = stmts.filter((s) => FB_FN_CREATE.test(s));
+  if (fns.length !== 2) out.push(`${fns.length} create or replace function statement(s) of the summary`);
+  if (stmts.some((s) => /^drop\s+function\b/i.test(s) && /\bcourse_feedback_summary\b/i.test(s))) {
+    out.push("a drop function statement names the summary");
+  }
+  const raws = rawFbStatements(sql);
+  if (FN_0106.length !== 1) return [...out, `0106 holds ${FN_0106.length} create statement(s) of the summary`];
+  const src = FN_0106[0];
+  if (raws.length !== 2 || !isThreeArg(raws[0]) || isThreeArg(raws[1])) {
+    out.push("the three-argument form does not come first, followed by the one-argument form");
+  } else {
+    const [three, one] = raws;
+    if (!three.startsWith(FB_FN_PREFIX + FB_THREE_ARGS)) out.push(`the three-argument form's head does not name ${FB_THREE_ARGS}`);
+    if (/\bdefault\b/i.test(fnHead(three))) out.push("the three-argument form's head holds a default");
+    if (fnSignatureTail(three) !== fnSignatureTail(src)) out.push("the three-argument form's text from returns table to as $$ differs from 0106's");
+    if (collapse(fnBody(three)).replace(FB_FILTER, "") !== collapse(fnBody(src))) {
+      out.push("the three-argument body with its filter cut differs from 0106's body");
+    }
+    if (!collapse(fnBody(three)).includes(FB_FILTER)) out.push("the three-argument body lacks the product filter");
+    if (fnHead(one) !== fnHead(src)) out.push("the one-argument form's text up to as $$ differs from 0106's");
+    if (collapse(fnBody(one)) !== FB_WRAPPER_BODY) out.push("the one-argument body is not the call of the three-argument form with individual");
+    if (fnBody(one).includes("v_course_feedback_responses")) out.push("the one-argument body reads the view");
+    if (fnBody(one).includes("--")) out.push('the one-argument body holds "--"');
+  }
+  const g1 = grantsOn(stmts, ONE_ARG_GRANT_RE);
+  if (JSON.stringify(g1) !== JSON.stringify(FN_GRANTS_0106)) out.push(`the one-argument grants read ${JSON.stringify(g1)}`);
+  const g3 = grantsOn(stmts, THREE_ARG_GRANT_RE);
+  const want3 = FN_GRANTS_0106.map((g) => g.replace("course_feedback_summary(uuid)", "course_feedback_summary(uuid, text, uuid)"));
+  if (JSON.stringify(g3) !== JSON.stringify(want3)) out.push(`the three-argument grants read ${JSON.stringify(g3)}`);
+  return out;
+};
+
+/** (n): where the reverse's restore of the feedback view and summary leaves 0106's text or its order. */
+const reverseFeedbackProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql);
+  const views = stmts.filter((s) => FB_VIEW_CREATE.test(s));
+  if (views.length !== 1 || VIEW_0106.length !== 1 || collapse(views[0]) !== collapse(VIEW_0106[0])) {
+    out.push("the reverse's create view statement differs from 0106's");
+  }
+  const raws = rawFbStatements(sql);
+  if (raws.length !== 1 || FN_0106.length !== 1 || raws[0] !== FN_0106[0]) {
+    out.push("the reverse's create function statement differs from 0106's");
+  }
+  const comments = stmts.filter((s) => /^comment\s+on\s+(view\s+public\.v_course_feedback_responses|function\s+public\.course_feedback_summary\()/i.test(s));
+  if (JSON.stringify(comments) !== JSON.stringify(COMMENTS_0106)) out.push("the reverse's comment statements differ from 0106's");
+  const vg = grantsOn(stmts, VIEW_GRANT_RE);
+  if (JSON.stringify(vg) !== JSON.stringify(VIEW_GRANTS_0106)) out.push(`the reverse's view grants read ${JSON.stringify(vg)}`);
+  const g1 = grantsOn(stmts, ONE_ARG_GRANT_RE);
+  if (JSON.stringify(g1) !== JSON.stringify(FN_GRANTS_0106)) out.push(`the reverse's function grants read ${JSON.stringify(g1)}`);
+  if (!stmts.includes("drop function if exists public.course_feedback_summary(uuid, text, uuid)")) {
+    out.push("the reverse does not drop the three-argument form");
+  }
+  const drop = stmts.indexOf(FB_VIEW_DROP);
+  const create = stmts.findIndex((s) => FB_VIEW_CREATE.test(s));
+  const fn = stmts.findIndex((s) => FB_FN_CREATE.test(s));
+  if (drop < 0 || create < 0 || fn < 0 || !(drop < create && create < fn)) {
+    out.push("the order is not drop view, create view, create function");
+  }
+  return out;
+};
+
+console.log("\n(n) the feedback view and its summary keep 0106's form and count per product context");
+{
+  eq("0106 holds one create statement of the view and of the summary, two grants on each and two comments",
+    [VIEW_0106.length, FN_0106.length, VIEW_GRANTS_0106.length, FN_GRANTS_0106.length, COMMENTS_0106.length], [1, 1, 2, 2, 2]);
+  eq("the migration's view and both summary forms keep 0106's form, its rule and its grants, and count per product context",
+    feedbackProblems(mig), []);
+  eq("the reverse restores 0106's view, function, comments and grants, drops the three-argument form, in that order",
+    reverseFeedbackProblems(rev), []);
+  const p1 = mig.replace(FB_PARTITION, "partition by cv.course_id, ca.user_id, s.raw->'object'->>'id'");
+  eq("control: ', ca.context_key' removed from the partition is caught", feedbackProblems(p1),
+    [`the view lacks "${FB_PARTITION}"`]);
+  const p2 = mig.replace("p_context_kind text, p_instance_id uuid)", "p_context_kind text, p_instance_id uuid default null)");
+  eq("control: a default added to p_instance_id is caught", feedbackProblems(p2),
+    [`the three-argument form's head does not name ${FB_THREE_ARGS}`, "the three-argument form's head holds a default"]);
+  const p3 = mig.replace("from public.course_feedback_summary(p_course_id, 'individual', null::uuid) f",
+    "from public.v_course_feedback_responses f");
+  eq("control: the one-argument body reading the view directly is caught", feedbackProblems(p3),
+    ["the one-argument body is not the call of the three-argument form with individual", "the one-argument body reads the view"]);
+  const p4 = mig.replace("  and ca.status is distinct from 'abandoned';",
+    "  and ca.status is distinct from 'abandoned'\n  and ca.completion_status = 'completed';");
+  eq("control: a completion test planted in the view is caught", feedbackProblems(p4),
+    ["the view statement with its three changes cut differs from 0106's", 'the view holds "completion_status"']);
+  const p5 = mig + "\ngrant select on public.v_course_feedback_responses to authenticated;";
+  eq("control: a planted grant of select on the view to authenticated is caught", feedbackProblems(p5),
+    [`the view's grants read ${JSON.stringify([...VIEW_GRANTS_0106, "grant select on public.v_course_feedback_responses to authenticated"])}`]);
+  const p6 = rev.replace("    from eligible e\n    where e.is_latest", "    from eligible e\n      where e.is_latest");
+  eq("control: one line of the reverse's function body re-indented is caught", reverseFeedbackProblems(p6),
+    ["the reverse's create function statement differs from 0106's"]);
+  const fnRaw = rawFbStatements(rev)[0] ?? "";
+  const p7 = fnRaw === "" ? rev : rev.replace(fnRaw + ";", "").replace(FB_VIEW_DROP + ";", () => fnRaw + ";\n" + FB_VIEW_DROP + ";");
+  eq("control: the reverse with the function restore moved before the drop of the view is caught",
+    reverseFeedbackProblems(p7), ["the order is not drop view, create view, create function"]);
+  eq("control: the seven planted texts were found",
+    [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== mig, p5 !== mig, p6 !== rev, p7 !== rev], [true, true, true, true, true, true, true]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

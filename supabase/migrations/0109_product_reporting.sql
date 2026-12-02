@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 6 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 7 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5 and 6; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5, 6 and 7; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -82,14 +82,31 @@
 --      timezone; latest_due is the latest due moment among them. It reads
 --      no attempt row itself. The same signature, columns, attributes and
 --      grants as 0087 (execute for service_role only).
---   8. After-checks, in this file (section 7): they read the catalog only
---      and compare no row. They cover the nine relations and one function,
---      attention_overdue_count(uuid). The relations: report_refresh_log,
+--   8. public.v_course_feedback_responses, last defined in 0106 (ADR 0021),
+--      replaced in place (steps 21 and 50, decision D12): is_latest marks a
+--      learner's newest response to a question within one product context
+--      (course, learner, question and context_key; 0106 decided it per
+--      course, learner and question, so feedback given in a path replaced
+--      the Individual feedback), and context_kind, context_key,
+--      learning_path_id and journey_program_id are appended after its 25
+--      earlier columns, which keep their names, types and order. The
+--      eligibility rule is 0106's and lives only in the view.
+--      public.course_feedback_summary(uuid, text, uuid), new: the figures of
+--      one course in one product (individual, a learning path, a journey
+--      program), counted from the view's is_latest rows, with no rule of its
+--      own and no argument default. public.course_feedback_summary(uuid)
+--      keeps its signature and result and answers the Individual product
+--      through it. Select on the view and execute on both forms for
+--      service_role only, 0106's statements restated.
+--   9. After-checks, in this file (section 8): they read the catalog only
+--      and compare no row. They cover ten relations and three functions:
+--      attention_overdue_count(uuid) and the two forms of
+--      course_feedback_summary. The relations: report_refresh_log,
 --      v_individual_enrollment_status, mv_path_enrollment_status,
 --      mv_path_performance, mv_course_interaction_breakdown,
---      mv_course_interaction_top_wrong, mv_leaderboard, mv_learner_metrics
---      and mv_product_leaderboard. They raise on any failure, which rolls
---      the whole file back.
+--      mv_course_interaction_top_wrong, mv_leaderboard, mv_learner_metrics,
+--      mv_product_leaderboard and v_course_feedback_responses. They raise on
+--      any failure, which rolls the whole file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
 -- mv_path_performance) means every current step is done. It is not
@@ -109,6 +126,13 @@
 -- once, because its key holds the count. On a database with no journey
 -- enrolment the journey arm adds nothing.
 --
+-- The Learner feedback figures change at the paste:
+-- course_feedback_summary(uuid) answers the Individual product only, and a
+-- learner's newest answer is counted once per product context. Feedback
+-- given inside a learning path or a journey is read through the
+-- three-argument form. A reader from before phase 7 lists the comments of
+-- every product under the course with no label.
+--
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
 --   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
 --   on the Workers staging (the only deployed test environment, ADR 0037)
@@ -116,7 +140,7 @@
 --   own code against the staging database. Code first, then this file. The
 --   two question matviews are why the order is strict: a reader from before
 --   phase 7 lists each question once per product kind and once more for the
---   roll-up.
+--   roll-up. The feedback view is the second reason the order is strict.
 --   Production (recommended; the owner's answer pending): in the owner's
 --   sitting of step 74: 0105, 0106, 0107, 0112, the release tag, 0108, THIS
 --   FILE.
@@ -135,7 +159,8 @@
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
--- stand).
+-- stand). 0106 pasted after this file stops with an error and changes
+-- nothing: a view cannot lose columns.
 --
 -- Row writes at paste: none in any table; the seven matviews are filled at
 -- the paste (derived rows).
@@ -163,7 +188,10 @@
 -- 5 s and rolls back. Paste between two refresh runs. Creating the three
 -- matviews reads v_context_attempt_summary three times inside the paste.
 -- Slice 6 replaces one function in place and locks no table. A call that
--- began before the commit ends on the earlier body.
+-- began before the commit ends on the earlier body. Slice 7 replaces one
+-- view and one function in place and creates one function. It takes ACCESS
+-- EXCLUSIVE on v_course_feedback_responses for the replace and reads no
+-- row; a read of the Learner feedback section waits until the commit.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -186,7 +214,12 @@
 -- authenticated and service_role, then select granted to service_role
 -- (0073's state for the first two). attention_overdue_count(uuid): execute
 -- revoked from public, anon and authenticated and granted to service_role,
--- 0087's two statements restated.
+-- 0087's two statements restated. v_course_feedback_responses: every
+-- privilege revoked from public, anon, authenticated and service_role, then
+-- select granted to service_role. Both forms of course_feedback_summary:
+-- every privilege revoked from public, anon, authenticated and
+-- service_role, then execute granted to service_role (0106's statements
+-- restated).
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -221,8 +254,14 @@
 --   select o.id, o.slug, a.overdue_count, a.latest_due from public.organizations o cross join lateral public.attention_overdue_count(o.id) a where a.overdue_count > 0 order by o.slug;
 --   (the earlier count: learner and course pairs)
 --   select p.proacl from pg_proc p where p.oid = 'public.attention_overdue_count(uuid)'::regprocedure;
+--   select c.relacl from pg_class c where c.oid = 'public.v_course_feedback_responses'::regclass;
+--   select p.oid::regprocedure, p.proacl from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname = 'course_feedback_summary';
+--   (expected: one row)
+--   select count(*) as rows, count(*) filter (where is_latest) as counted, count(distinct course_id) as courses from public.v_course_feedback_responses;
+--   select ca.context_kind, count(*) as rows, count(distinct v.course_id) as courses from public.v_course_feedback_responses v join public.course_attempts ca on ca.id = v.attempt_id group by 1 order by 1;
+--   (the path and journey rows leave the course's own figures at the paste)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 7 run
+-- AFTER the apply (grows with each slice): the after-checks of section 8 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
@@ -306,6 +345,13 @@
 --   order by 2, 1;
 --   (per organisation the function's count is at least the larger of these
 --   two arms and at most their sum plus the journey arm's learners)
+--   select context_kind, count(*) as rows, count(*) filter (where is_latest) as counted, count(distinct course_id) as courses from public.v_course_feedback_responses group by 1 order by 1;
+--   (rows in total equal the earlier rows; counted is at least the earlier
+--   counted)
+--   select count(*) from public.v_course_feedback_responses v where v.context_kind not in ('individual', 'path', 'journey') or (v.context_kind = 'path') <> (v.learning_path_id is not null) or (v.context_kind = 'journey') <> (v.journey_program_id is not null);
+--   (expected: 0)
+--   select r.rol, has_table_privilege(r.rol, 'public.v_course_feedback_responses', 'select') as on_view, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid)', 'execute') as on_one, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid, text, uuid)', 'execute') as on_three from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   (true only for service_role)
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
@@ -313,9 +359,14 @@
 -- (0035), mv_leaderboard and mv_learner_metrics (0073) statement for
 -- statement, with select for service_role only, and
 -- attention_overdue_count(uuid) (0087) statement for statement, with
--- execute for service_role only and its comment removed, and drops
--- mv_product_leaderboard, the view and the table; save report_refresh_log's
--- rows first (its header). A code rollback never needs it.
+-- execute for service_role only and its comment removed. It also drops
+-- v_course_feedback_responses and creates it from 0106 (a view cannot lose
+-- columns), restores course_feedback_summary(uuid) from 0106 statement for
+-- statement, with its comment and with execute for service_role only, and
+-- drops course_feedback_summary(uuid, text, uuid). It drops
+-- mv_product_leaderboard, v_individual_enrollment_status and the table;
+-- save report_refresh_log's rows first (its header). A code rollback never
+-- needs it.
 
 begin;
 
@@ -336,9 +387,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 6 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 7 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 6 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 7 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -1108,7 +1159,213 @@ revoke all on function public.attention_overdue_count(uuid) from public, anon, a
 grant execute on function public.attention_overdue_count(uuid) to service_role;
 
 -- ---------------------------------------------------------------------------
--- 7. After-checks (from the catalog; the paste handles no row)
+-- 7. Learner feedback, per product (steps 21 and 50, decision D12)
+-- ---------------------------------------------------------------------------
+-- public.v_course_feedback_responses and public.course_feedback_summary(uuid)
+-- were last defined in 0106 (ADR 0021). There a learner's newest response
+-- was decided per course, learner and question, so feedback given in a
+-- learning path replaced the same learner's Individual feedback on the
+-- course. Now is_latest is decided per course, learner, question and
+-- context_key, and four columns name the product: context_kind,
+-- context_key, learning_path_id (the attempt's) and journey_program_id (the
+-- program of the attempt's journey enrolment); the last two are null
+-- outside their kind. The eligibility rule is 0106's, unchanged, and lives
+-- only in the view: no staff preview, no revision visit, no reset attempt,
+-- and the verb filter of 0106's partial index. The view is replaced in
+-- place: its 25 earlier columns keep their names, types and order, and the
+-- four are appended.
+-- course_feedback_summary(uuid, text, uuid) is 0106's body with only its
+-- filter extended: it holds no rule of its own and counts the view's
+-- is_latest rows. p_context_kind is individual, path or journey. For
+-- individual p_instance_id is not read; for path it is the learning path;
+-- for journey it is the journey program. Any other kind (a null one
+-- included), or a path or journey with a null instance, answers no row and
+-- raises nothing: there is no figure across products. In a journey learners
+-- counts once per enrolment and day, because a journey's context_key is
+-- one per enrolment and day.
+-- course_feedback_summary(uuid) keeps its signature and result and answers
+-- the Individual product: its body is the three-argument form called with
+-- individual. No argument has a default, so the one-argument call stays
+-- unambiguous. Nothing here reads a result or whether an enrolment is
+-- active: an open attempt's feedback counts (ADR 0021). The three-argument
+-- form is created before the one-argument form, because a SQL function's
+-- body is checked when it is created. The bodies hold no comment.
+create or replace view public.v_course_feedback_responses with (security_invoker = on) as
+select
+  s.id                                                   as statement_row_id,
+  s.statement_id,
+  s.attempt_id,
+  ca.user_id,
+  ca.organization_id,
+  cv.course_id,
+  ca.course_version_id,
+  cv.package_id,
+  cp.language                                            as slot_language,
+  cp.display_name                                        as slot_display_name,
+  p.email,
+  p.first_name,
+  p.last_name,
+  m.employee_id,
+  s.stored,
+  nullif(s.raw->>'timestamp', '')                        as responded_at,
+  s.raw->'object'->>'id'                                 as interaction_id,
+  s.raw->'object'->'definition'->>'interactionType'      as interaction_type,
+  s.raw->'object'->'definition'->'description'           as question,
+  s.raw->'object'->'definition'->'name'                  as question_name,
+  s.raw->'object'->'definition'->'scale'                 as scale,
+  s.raw->'object'->'definition'->'choices'               as choices,
+  s.raw->'result'->>'response'                           as response,
+  coalesce(
+    s.raw->'result'->'extensions'->'https://ambak.com/xapi/ext/question/unanswered' = to_jsonb(true),
+    false)                                               as unanswered,
+  row_number() over (
+    partition by cv.course_id, ca.user_id, s.raw->'object'->>'id', ca.context_key
+    order by s.stored desc, s.id desc
+  ) = 1                                                  as is_latest,
+  ca.context_kind,
+  ca.context_key,
+  ca.learning_path_id,
+  je.program_id                                          as journey_program_id
+from public.xapi_statements s
+join public.course_attempts ca on ca.id = s.attempt_id
+join public.course_versions cv on cv.id = ca.course_version_id
+left join public.course_packages cp on cp.id = cv.package_id
+left join public.profiles p on p.id = ca.user_id
+left join public.organization_members m
+  on m.organization_id = ca.organization_id and m.user_id = ca.user_id
+left join public.journey_enrollments je on je.id = ca.journey_enrollment_id
+where s.verb in ('http://adlnet.gov/expapi/verbs/responded', 'responded')
+  and s.raw->'object'->>'id' is not null
+  and ca.is_revision = false
+  and ca.is_preview = false
+  and ca.status is distinct from 'abandoned';
+
+alter view public.v_course_feedback_responses set (security_invoker = on);
+
+comment on view public.v_course_feedback_responses is
+  'Eligible learner feedback statements with the learner''s profile (ADR 0021), per product context (ADR 0024 step 21, decision D12): is_latest marks the learner''s newest response to a question on the course within one context (context_key); context_kind, context_key, learning_path_id and journey_program_id name the product. Read by the service role only, behind canManage; never written.';
+
+revoke all on public.v_course_feedback_responses from public, anon, authenticated, service_role;
+grant select on public.v_course_feedback_responses to service_role;
+
+create or replace function public.course_feedback_summary(p_course_id uuid, p_context_kind text, p_instance_id uuid)
+returns table (
+  interaction_id   text,
+  interaction_type text,
+  response         text,
+  learners         bigint,
+  responses        bigint,
+  first_at         timestamptz,
+  last_at          timestamptz,
+  question         jsonb,
+  question_name    jsonb,
+  scale            jsonb,
+  choices          jsonb,
+  slot_languages   text[]
+)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  with eligible as (
+    select v.*
+    from public.v_course_feedback_responses v
+    where v.course_id = p_course_id
+      and v.context_kind = p_context_kind
+      and (p_context_kind = 'individual'
+           or (p_context_kind = 'path' and v.learning_path_id = p_instance_id)
+           or (p_context_kind = 'journey' and v.journey_program_id = p_instance_id))
+  ),
+  totals as (
+    select e.interaction_id, count(*) as responses
+    from eligible e
+    group by e.interaction_id
+  ),
+  newest as (
+    select distinct on (e.interaction_id)
+      e.interaction_id, e.question, e.question_name, e.scale, e.choices
+    from eligible e
+    order by e.interaction_id, e.stored desc, e.statement_row_id desc
+  ),
+  latest as (
+    select
+      e.interaction_id,
+      coalesce(e.interaction_type, 'other') as interaction_type,
+      case
+        when e.response is null then null
+        when e.interaction_type in ('long-fill-in', 'fill-in') then '__text__'
+        else e.response
+      end as bucket,
+      e.user_id,
+      e.stored,
+      e.slot_language
+    from eligible e
+    where e.is_latest
+  )
+  select
+    l.interaction_id,
+    l.interaction_type,
+    l.bucket                                    as response,
+    count(*)::bigint                            as learners,
+    t.responses::bigint                         as responses,
+    min(l.stored)                               as first_at,
+    max(l.stored)                               as last_at,
+    n.question,
+    n.question_name,
+    n.scale,
+    n.choices,
+    coalesce(
+      array_agg(distinct l.slot_language) filter (where l.slot_language is not null),
+      '{}'::text[])                             as slot_languages
+  from latest l
+  join totals t on t.interaction_id = l.interaction_id
+  join newest n on n.interaction_id = l.interaction_id
+  group by l.interaction_id, l.interaction_type, l.bucket, t.responses,
+           n.question, n.question_name, n.scale, n.choices
+  order by l.interaction_id, l.bucket;
+$$;
+
+comment on function public.course_feedback_summary(uuid, text, uuid) is
+  'Learner feedback figures per question and bucket for one course in one product (ADR 0024 step 21, decision D12; the figures of ADR 0021). p_context_kind is individual, path or journey; p_instance_id is the learning path or the journey program and is not read for individual. Any other kind, or a path or journey with no instance, answers no row. learners counts the rows the view marks is_latest in the bucket: one per learner in the Individual product and in a path, and one per learner, enrolment and day in a journey. Service role only, behind canManage.';
+
+revoke all on function public.course_feedback_summary(uuid, text, uuid) from public, anon, authenticated, service_role;
+grant execute on function public.course_feedback_summary(uuid, text, uuid) to service_role;
+
+create or replace function public.course_feedback_summary(p_course_id uuid)
+returns table (
+  interaction_id   text,
+  interaction_type text,
+  response         text,
+  learners         bigint,
+  responses        bigint,
+  first_at         timestamptz,
+  last_at          timestamptz,
+  question         jsonb,
+  question_name    jsonb,
+  scale            jsonb,
+  choices          jsonb,
+  slot_languages   text[]
+)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  select f.interaction_id, f.interaction_type, f.response, f.learners, f.responses, f.first_at, f.last_at,
+         f.question, f.question_name, f.scale, f.choices, f.slot_languages
+  from public.course_feedback_summary(p_course_id, 'individual', null::uuid) f
+  order by f.interaction_id, f.response;
+$$;
+
+comment on function public.course_feedback_summary(uuid) is
+  'Learner feedback figures per question and bucket for one course in the Individual product (ADR 0021; ADR 0024 step 21): the three-argument form called with individual. Service role only, behind canManage; KIVO comments (long-fill-in, fill-in) are bucketed as __text__, never carried as text.';
+
+revoke all on function public.course_feedback_summary(uuid) from public, anon, authenticated, service_role;
+grant execute on function public.course_feedback_summary(uuid) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 8. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -1506,6 +1763,175 @@ begin
     loop
       if m.privs is distinct from (case when m.who = 'service_role' then 'EXECUTE' else '' end) then
         bad := bad || format('public.attention_overdue_count: the ACL gives %s %s', m.who, coalesce(nullif(m.privs, ''), 'nothing'));
+      end if;
+    end loop;
+  end if;
+
+  -- the Learner feedback view (section 7): one relation of that name, a
+  -- view, security_invoker; its columns are 0106's 25 in their order, then
+  -- context_kind, context_key, learning_path_id and journey_program_id with
+  -- their types; it reads exactly course_attempts, course_packages,
+  -- course_versions, journey_enrollments, organization_members, profiles
+  -- and xapi_statements; of course_attempts it reads context_key,
+  -- context_kind, learning_path_id, is_revision, is_preview and status (0106's
+  -- rule and the product context) and no column that says a result is done;
+  -- select for service_role only, from the matrix and from the ACL (only
+  -- PUBLIC, anon, authenticated and service_role are judged). No row is read.
+  select count(*) into n from pg_class c
+   where c.relnamespace = 'public'::regnamespace and c.relname = 'v_course_feedback_responses';
+  if n <> 1 or not exists (select 1 from pg_class c
+                            where c.oid = to_regclass('public.v_course_feedback_responses') and c.relkind = 'v') then
+    bad := bad || format('public.v_course_feedback_responses: %s relation(s) of that name, not one view', n);
+  else
+    if not exists (select 1 from pg_class c, unnest(c.reloptions) o
+                    where c.oid = to_regclass('public.v_course_feedback_responses')
+                      and o in ('security_invoker=on', 'security_invoker=true')) then
+      bad := bad || 'public.v_course_feedback_responses is not security_invoker'::text;
+    end if;
+    select string_agg(a.attname, ',' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.v_course_feedback_responses') and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from 'statement_row_id,statement_id,attempt_id,user_id,organization_id,course_id,course_version_id,'
+                          || 'package_id,slot_language,slot_display_name,email,first_name,last_name,employee_id,stored,'
+                          || 'responded_at,interaction_id,interaction_type,question,question_name,scale,choices,response,'
+                          || 'unanswered,is_latest,context_kind,context_key,learning_path_id,journey_program_id' then
+      bad := bad || format('public.v_course_feedback_responses has the columns %s', coalesce(v, 'none'));
+    end if;
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.v_course_feedback_responses') and not a.attisdropped
+       and a.attname in ('context_kind', 'context_key', 'learning_path_id', 'journey_program_id');
+    if v is distinct from 'context_kind text, context_key text, learning_path_id uuid, journey_program_id uuid' then
+      bad := bad || format('public.v_course_feedback_responses: its product columns read %s', coalesce(v, 'none'));
+    end if;
+
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.v_course_feedback_responses');
+    if reads is distinct from array['course_attempts', 'course_packages', 'course_versions', 'journey_enrollments',
+                                    'organization_members', 'profiles', 'xapi_statements'] then
+      bad := bad || format('public.v_course_feedback_responses reads %s, not exactly the seven relations',
+                           array_to_string(reads, ', '));
+    end if;
+
+    select count(distinct a.attname) into n
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+      join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+     where w.ev_class = to_regclass('public.v_course_feedback_responses')
+       and d.refobjid = to_regclass('public.course_attempts')
+       and a.attname in ('context_key', 'context_kind', 'learning_path_id', 'is_revision', 'is_preview', 'status');
+    if n <> 6 then
+      bad := bad || format('public.v_course_feedback_responses reads %s of context_key, context_kind, learning_path_id, is_revision, is_preview and status of course_attempts', n);
+    end if;
+    if exists (select 1 from pg_rewrite w
+                 join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                 and d.refclassid = 'pg_class'::regclass and d.refobjsubid > 0
+                 join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                where w.ev_class = to_regclass('public.v_course_feedback_responses')
+                  and d.refobjid = to_regclass('public.course_attempts')
+                  and a.attname in ('completion_status', 'success_status', 'completed_at', 'score')) then
+      bad := bad || 'public.v_course_feedback_responses reads a column that says a result is done'::text;
+    end if;
+
+    for m in
+      select r.rol, p.priv
+      from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+      cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
+      where has_table_privilege(r.rol, 'public.v_course_feedback_responses', p.priv)
+            is distinct from (p.priv = 'select' and r.rol = 'service_role')
+    loop
+      bad := bad || format('public.v_course_feedback_responses: %s %s differs from the expectation', m.rol, m.priv);
+    end loop;
+    for m in
+      select g.who,
+             (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+                from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+               where c.oid = to_regclass('public.v_course_feedback_responses')
+                 and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                      else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+        from (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    loop
+      if m.privs is distinct from (case when m.who = 'service_role' then 'SELECT' else '' end) then
+        bad := bad || format('public.v_course_feedback_responses: the ACL gives %s %s', m.who, coalesce(nullif(m.privs, ''), 'nothing'));
+      end if;
+    end loop;
+  end if;
+
+  -- the two forms of the feedback summary (section 7): exactly two
+  -- functions of that name, one taking uuid and one taking uuid, text and
+  -- uuid; each with 0106's result, language, volatility, security invoker,
+  -- set-returning and pinned search_path, and no argument default; the
+  -- one-argument body (comments dropped) calls the three-argument form with
+  -- individual and does not read the view; the three-argument body reads the
+  -- view's is_latest rows by product and holds no rule of its own (no
+  -- attempt, no statement, no row_number, no completion or success column);
+  -- execute for service_role only on both, from the matrix and from the ACL.
+  -- No call.
+  select count(*) into n from pg_proc p
+   where p.pronamespace = 'public'::regnamespace and p.proname = 'course_feedback_summary';
+  if n <> 2 or to_regprocedure('public.course_feedback_summary(uuid)') is null
+     or to_regprocedure('public.course_feedback_summary(uuid,text,uuid)') is null then
+    bad := bad || format('public.course_feedback_summary: %s function(s) of that name, not the two forms (uuid) and (uuid, text, uuid)', n);
+  else
+    for m in
+      select * from (values
+        ('public.course_feedback_summary(uuid)', 'p_course_id uuid'),
+        ('public.course_feedback_summary(uuid,text,uuid)', 'p_course_id uuid, p_context_kind text, p_instance_id uuid')
+      ) as t(sig, args)
+    loop
+      select concat_ws('|', pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname,
+                       p.provolatile, p.prosecdef::text, p.proretset::text, array_to_string(p.proconfig, ','),
+                       p.pronargdefaults)
+        into v
+        from pg_proc p
+        join pg_language l on l.oid = p.prolang
+       where p.oid = to_regprocedure(m.sig);
+      if v is distinct from m.args || '|TABLE(interaction_id text, interaction_type text, response text, learners bigint, '
+                            || 'responses bigint, first_at timestamp with time zone, last_at timestamp with time zone, '
+                            || 'question jsonb, question_name jsonb, scale jsonb, choices jsonb, slot_languages text[])'
+                            || '|sql|s|false|true|search_path=public|0' then
+        bad := bad || format('%s reads %s, not the signature and attributes of 0106 with no argument default', m.sig, coalesce(v, 'none'));
+      end if;
+      select string_agg(r.rol, ', ' order by r.rol) into v
+        from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+       where has_function_privilege(r.rol, m.sig, 'execute') is distinct from (r.rol = 'service_role');
+      if v is not null then
+        bad := bad || format('%s: execute for %s differs from the expectation', m.sig, v);
+      end if;
+    end loop;
+
+    select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
+      from pg_proc p where p.oid = to_regprocedure('public.course_feedback_summary(uuid)');
+    if v !~ 'course_feedback_summary\s*\(\s*p_course_id\s*,\s*''individual''' or v ~ '\mv_course_feedback_responses\M' then
+      bad := bad || 'public.course_feedback_summary(uuid) does not call the three-argument form with individual, or reads the view itself'::text;
+    end if;
+    select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
+      from pg_proc p where p.oid = to_regprocedure('public.course_feedback_summary(uuid,text,uuid)');
+    if not (v ~ '\mv_course_feedback_responses\M' and v ~ '\mis_latest\M' and v ~ '\mcontext_kind\M'
+            and v ~ '\mlearning_path_id\M' and v ~ '\mjourney_program_id\M') then
+      bad := bad || 'public.course_feedback_summary(uuid, text, uuid) does not read the view''s is_latest rows by product'::text;
+    end if;
+    if v ~ '\m(course_attempts|xapi_statements|row_number|completion_status|success_status)\M' then
+      bad := bad || 'public.course_feedback_summary(uuid, text, uuid) holds a rule of its own, not the view''s'::text;
+    end if;
+
+    for m in
+      select s.sig, g.who,
+             (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+                from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+               where p.oid = to_regprocedure(s.sig)
+                 and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                      else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+        from (values ('public.course_feedback_summary(uuid)'), ('public.course_feedback_summary(uuid,text,uuid)')) as s(sig)
+        cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    loop
+      if m.privs is distinct from (case when m.who = 'service_role' then 'EXECUTE' else '' end) then
+        bad := bad || format('%s: the ACL gives %s %s', m.sig, m.who, coalesce(nullif(m.privs, ''), 'nothing'));
       end if;
     end loop;
   end if;
