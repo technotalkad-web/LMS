@@ -25,12 +25,21 @@
  *       computeJourneyState() and resumableDayIdsFor() (step 45; N14, N18);
  *       every column of journey_credit_state's answer and finished. Phase 1
  *       held these cases on a dated pending list; phase 2 (P2-4) runs them
- *       and the list is gone (N17, contract A14).
+ *       and the list is gone (N17, contract A14). Each case's state block
+ *       (ADR 0024 phase 7), which assert-0109.sql (12) compares with
+ *       journey_enrollment_state, is compared field by field with
+ *       computeJourneyState's answer at the file's now, blocked_failed's two
+ *       inputs from contextResult() on the open day (journeyBlockInputsOf);
+ *       the clock guard: every case's state is the same at the file's now
+ *       and at 2999-12-31, so the database's later clock reads it too; the
+ *       control: a state block with pct changed is reported on that field.
  *   (d) the files themselves: the five load, and the projection lists the
  *       loader enforces are the ones this test compares;
  *   (e) the loader refuses a file that could let a side pass by omission or
  *       disagree with the database's clock (a minimal file in a temporary
- *       folder, edited one rule at a time);
+ *       folder, edited one rule at a time), and a state block outside the
+ *       journey pair, or a journey case whose state block is missing or
+ *       lacks a field;
  *   (f) the key twin: contextKeyOf() built from each fixture row's kind and
  *       tags gives the context_key the row names, which the SQL side compares
  *       with the generated column (contract 1.1);
@@ -111,6 +120,8 @@ type ParityCase = {
   given: Tables;
   call: Record<string, unknown>;
   expect: Record<string, unknown>;
+  /** The journey pair's state block (ADR 0024 phase 7); absent elsewhere. */
+  state?: Record<string, unknown>;
 };
 type ParityDoc = { pair: string; now: string; world: Tables; cases: ParityCase[] };
 
@@ -314,12 +325,52 @@ function runPath(doc: ParityDoc, c: ParityCase): string[] {
 // day_ids, computeJourneyState() on those day numbers and the version's course
 // days, and resumableDayIdsFor() over the enrolment's attempts. The SQL side
 // is journey_credit_state() with finished = required_days > 0 and next_day is
-// null (assert-0107-parity.sql (P3)). The phase 1 dated list that held these
+// null (assert-0107-parity.sql (P3)), and journey_enrollment_state() for the
+// state block (assert-0109.sql (12)). The phase 1 dated list that held these
 // cases pending (N17) is gone: phase 2 runs them here. Each case that reaches
 // the comparison records the fields it compared, so the run below can prove
-// every both-sided case was compared on every SQL field.
+// every both-sided case was compared on every SQL field and every state field.
+//
+// The state block holds what computeJourneyState answers for the case at the
+// file's now (ADR 0024 step 45): the same answer at
+// 2999-12-31, so the database's later clock reads it too (the clock guard
+// below). blocked_failed's two inputs come from journeyBlockInputsOf, a small
+// pure mapper kept in this test: contextResult() on the open day's context
+// and course with the day's resolved rule (the day's own boolean in the
+// pinned version, else the course's); the day's official result failed when
+// its status is failed and it is not done, and an unused journey grant is
+// contextResult's unusedGrant.
+const JOURNEY_STATE_FIELDS = ["days_total", "allowed_day", "current_day", "today_unlocked", "openable_day",
+  "pending_days", "behind_days", "days_remaining", "pct", "blocked_failed"];
 const journeyCompared = new Map<string, string[]>();
-function runJourney(doc: ParityDoc, c: ParityCase): string[] {
+const stateCompared = new Map<string, string[]>();
+function journeyBlockInputsOf(doc: ParityDoc, c: ParityCase, enr: Row, version: Row, dayIds: Record<string, unknown>,
+  nextDay: number | null): { currentDayFailed: boolean; unusedJourneyGrant: boolean } {
+  if (nextDay === null) return { currentDayFailed: false, unusedJourneyGrant: false };
+  const t = tables(doc, c);
+  const day = parseVersionDays(version.days, dayIds).get(nextDay);
+  if (!day || !day.dayId || !day.course_id) return { currentDayFailed: false, unusedJourneyGrant: false };
+  const raw = (Array.isArray(version.days) ? (version.days as Row[]) : [])
+    .find((e) => String(e?.day) === String(nextDay) && typeof e?.course_id === "string" && e.course_id !== "");
+  const coursePass = t("courses").find((x) => x.id === day.course_id)?.pass_required === true;
+  const passRequired = typeof raw?.pass_required === "boolean" ? raw.pass_required : coursePass;
+  const userId = String(enr.user_id);
+  const courseOf = courseOfVersion(t);
+  const attempts = t("course_attempts")
+    .filter((r) => r.user_id === userId && courseOf.get(String(r.course_version_id)) === day.course_id)
+    .map((r) => attemptOf(r, courseOf));
+  const grants = grantsOf(t("attempt_requests"), userId).filter((g) => g.course_id === day.course_id);
+  const r = contextResult({
+    key: `journey:${String(enr.id)}:${day.dayId}`,
+    attempts,
+    grants,
+    policy: DEFAULT_POLICY,
+    passRequired,
+    now: doc.now,
+  });
+  return { currentDayFailed: r.status === "failed" && !r.done, unusedJourneyGrant: r.unusedGrant !== null };
+}
+function runJourney(doc: ParityDoc, c: ParityCase, guard: string[] = []): string[] {
   const t = tables(doc, c);
   const enrollmentId = String(c.call.enrollment_id);
   const enr = t("journey_enrollments").find((e) => e.id === enrollmentId);
@@ -337,21 +388,25 @@ function runJourney(doc: ParityDoc, c: ParityCase): string[] {
     .map((p) => ({ day_id: str(p.day_id), day_number: Number(p.day_number), completed_at: str(p.completed_at) }));
   const creditedDays = creditedDaysFor({ days: version.days, days_total: daysTotal, day_ids: dayIds }, credits);
   const courseDays = courseDaysOf(version.days, daysTotal);
-  const state = computeJourneyState({
+  const resumableDayIds = resumableDayIdsFor(enrollmentId, t("course_attempts").map((r) => ({
+    journey_enrollment_id: str(r.journey_enrollment_id),
+    context_kind: str(r.context_kind),
+    status: str(r.status),
+    is_revision: r.is_revision === true,
+    journey_day_id: str(r.journey_day_id),
+  })));
+  const nextDay = courseDays.find((d) => !creditedDays.includes(d)) ?? null;
+  const stateAt = (today: string) => computeJourneyState({
     startDate: String(enr.start_date),
-    today: doc.now.slice(0, 10),
+    today,
     creditedDays,
     daysTotal,
     countSundays: false,
     courseDays,
-    resumableDayIds: resumableDayIdsFor(enrollmentId, t("course_attempts").map((r) => ({
-      journey_enrollment_id: str(r.journey_enrollment_id),
-      context_kind: str(r.context_kind),
-      status: str(r.status),
-      is_revision: r.is_revision === true,
-      journey_day_id: str(r.journey_day_id),
-    }))),
+    resumableDayIds,
+    ...journeyBlockInputsOf(doc, c, enr, version, dayIds, nextDay),
   });
+  const state = stateAt(doc.now.slice(0, 10));
   const byNumber = parseVersionDays(version.days, dayIds);
   const idOf = (n: number | null) => (n === null ? null : (byNumber.get(n)?.dayId ?? null));
   const credited = courseDays.filter((d) => creditedDays.includes(d));
@@ -367,7 +422,28 @@ function runJourney(doc: ParityDoc, c: ParityCase): string[] {
   };
   const want = only(c.expect, FIELDS.journey.sql);
   journeyCompared.set(c.name, Object.keys(want).sort());
-  return diff("expect", want, got);
+  const out = diff("expect", want, got);
+  // the state block: computeJourneyState's answer, field by field
+  const stateOf = (s: typeof state) => ({
+    days_total: s.daysTotal,
+    allowed_day: s.allowedDay,
+    current_day: s.currentDay,
+    today_unlocked: s.todayUnlocked,
+    openable_day: s.openableDay,
+    pending_days: s.pendingDays,
+    behind_days: s.behindDays,
+    days_remaining: s.daysRemaining,
+    pct: s.pct,
+    blocked_failed: s.blockedFailed,
+  });
+  const wantState = c.state ?? {};
+  stateCompared.set(c.name, Object.keys(wantState).sort());
+  diff("state", wantState, stateOf(state), out);
+  // the clock guard: the same state at the file's now and at 2999-12-31
+  if (JSON.stringify(stateOf(state)) !== JSON.stringify(stateOf(stateAt("2999-12-31")))) {
+    guard.push(`${c.name}: the state at ${doc.now.slice(0, 10)} differs from the state at 2999-12-31`);
+  }
+  return out;
 }
 
 // --- (h) pair 5, the Individual status of the reports ---------------------
@@ -434,6 +510,7 @@ ok("the loader's projection lists are the ones compared here", [
   ...(FIELDS.official.sql.every((k: string) => FIELDS.official.ts.includes(k)) ? [] : ["an official SQL field the TypeScript side does not compare"]),
   ...(FIELDS.path.top.join() === "steps,progress,terms" ? [] : ["the path projection's parts changed"]),
   ...(FIELDS.individual.sql.join() === FIELDS.individual.ts.join() ? [] : ["the individual pair's two sides compare different fields"]),
+  ...(FIELDS.journey.state.join() === JOURNEY_STATE_FIELDS.join() ? [] : ["the journey state block's fields are not the ones compared here"]),
 ]);
 
 const official = docs.get("official");
@@ -450,7 +527,9 @@ const journey = docs.get("journey");
 if (journey) {
   console.log("\n(c) the journey credit rule: creditedDaysFor() and computeJourneyState()");
   const run = journey.cases.filter((x) => x.sides.includes("ts"));
-  for (const c of run) ok(c.name, runJourney(journey, c));
+  const guard: string[] = [];
+  for (const c of run) ok(c.name, runJourney(journey, c, guard));
+  ok("the clock guard: every case's state is the same at the file's now and at 2999-12-31", guard);
   ok("the TypeScript side runs every journey case both sides run (N17: nothing pending)",
     run.length === (BOTH_SIDED as Record<string, number>).journey ? [] : [`${run.length} run, ${(BOTH_SIDED as Record<string, number>).journey} pinned`]);
   // Counted from the comparisons made, not from the list filtered above: a
@@ -462,6 +541,15 @@ if (journey) {
     ...bothSided.filter((n) => journeyCompared.has(n) && journeyCompared.get(n)?.join() !== fields).map((n) => `${n}: compared ${journeyCompared.get(n)?.join()}`),
     ...(bothSided.filter((n) => journeyCompared.has(n)).length === (BOTH_SIDED as Record<string, number>).journey ? [] : [`${bothSided.filter((n) => journeyCompared.has(n)).length} compared, ${(BOTH_SIDED as Record<string, number>).journey} pinned`]),
   ]);
+  const stateFields = [...FIELDS.journey.state].sort().join();
+  ok("…and each of them compared every field of its state block with computeJourneyState", [
+    ...bothSided.filter((n) => stateCompared.get(n)?.join() !== stateFields).map((n) => `${n}: compared ${stateCompared.get(n)?.join() ?? "nothing"}`),
+  ]);
+  // the control: a state block with pct changed is told apart
+  const first = run[0];
+  const changed = first ? runJourney(journey, { ...first, state: { ...(first.state ?? {}), pct: Number(first.state?.pct) + 1 } }) : [];
+  ok("control: a state block with pct changed is reported on that field alone",
+    changed.length === 1 && changed[0].startsWith("state.pct: ") ? [] : [`reported ${JSON.stringify(changed)}`]);
 }
 const individual = docs.get("individual");
 if (individual) {
@@ -659,6 +747,32 @@ console.log("\n(e) the loader's refusals (a minimal official file, written to a 
   ];
   for (const [what, edit, re] of refusals) {
     const err = tryLoad(what.replace(/\W+/g, "-"), edit);
+    ok(`refused: ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
+  }
+  // the journey pair's state block (ADR 0024 phase 7): an official case
+  // carrying one is refused, and so is a journey case (the real file's
+  // first, edited) without one or with a field missing
+  {
+    const err = tryLoad("a-state-block-outside-the-journey-pair", (d) => { (d.cases[0] as Record<string, unknown>).state = {}; });
+    ok("refused: a state block outside the journey pair",
+      err !== null && /only a journey case carries state/.test(err) ? [] : [`got ${err ?? "no error"}`]);
+  }
+  const journeyRaw = readText("scripts/migration-rehearsal/fixtures/parity-journey.cases.json");
+  const journeyEdits: Array<[string, (c: Record<string, unknown>) => void, RegExp]> = [
+    ["a journey case without its state block", (c) => { delete c.state; }, /: state is not an object/],
+    ["a journey case's state block with a field missing", (c) => { delete (c.state as Row).pct; }, /: state: missing pct/],
+  ];
+  for (const [what, edit, re] of journeyEdits) {
+    const d = JSON.parse(journeyRaw) as { cases: Array<Record<string, unknown>> };
+    edit(d.cases[0]);
+    const file = path.join(dir, `${what.replace(/\W+/g, "-")}.cases.json`);
+    fs.writeFileSync(file, JSON.stringify(d));
+    let err: string | null = null;
+    try {
+      loadCases(file);
+    } catch (e) {
+      err = String(e);
+    }
     ok(`refused: ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
   }
 

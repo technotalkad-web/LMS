@@ -45,7 +45,12 @@
 //   - expect: exactly the fields of the pair's projection (FIELDS below), at
 //     every level the projection names, so a field one side compares cannot
 //     be missing and a field neither side compares cannot be there. A
-//     `writer` case also carries expect.writer with exactly its fields.
+//     `writer` case also carries expect.writer with exactly its fields. A
+//     journey case also carries a top-level `state` with exactly the fields
+//     of FIELDS.journey.state (computeJourneyState's answer at the file's
+//     now, compared with journey_enrollment_state in assert-0109.sql (12));
+//     no other pair carries the key. assert-0107-parity.sql compares expect
+//     whole and never reads state.
 //   - attempt and grant rows name the columns whose table defaults the two
 //     sides would otherwise read differently (ROW_REQUIRED);
 //   - one side alone (H1 of the ADR's note of 2026-11-14): a case that names
@@ -109,6 +114,13 @@ export const FIELDS = {
     sql: [
       "required_days", "credited_days", "credited", "credited_day_ids", "next_day", "next_day_id", "finished",
       "resumable_day_ids",
+    ],
+    // the case's top-level state block (ADR 0024 phase 7): what
+    // computeJourneyState answers at the file's now, which
+    // journey_enrollment_state answers on the SQL side (assert-0109.sql (12))
+    state: [
+      "days_total", "allowed_day", "current_day", "today_unlocked", "openable_day", "pending_days", "behind_days",
+      "days_remaining", "pct", "blocked_failed",
     ],
   },
   launch: { top: ["facts", "decision"] },
@@ -423,7 +435,7 @@ export function loadCases(file) {
       throw new ParityFixtureError(abs, `${name}: sides ${JSON.stringify(c0.sides)} (a non-empty subset of ts, sql)`);
     }
     if (c0.writer !== undefined && typeof c0.writer !== "boolean") throw new ParityFixtureError(abs, `${name}: writer is not a boolean`);
-    const known = new Set(["name", "$comment", "sides", "writer", "given", "call", "expect"]);
+    const known = new Set(["name", "$comment", "sides", "writer", "given", "call", "expect", "state"]);
     const unknown = Object.keys(c0).filter((k) => !known.has(k));
     if (unknown.length) throw new ParityFixtureError(abs, `${name}: unknown key ${unknown.join(", ")}`);
     if (!isObject(c0.call)) throw new ParityFixtureError(abs, `${name}: call is not an object`);
@@ -453,6 +465,15 @@ export function loadCases(file) {
       // TypeScript reads the resolved rule from call; SQL asserts that
       // instance_pass_required() answers expect's (contract 1.4)
       throw new ParityFixtureError(abs, `${name}: call.pass_required and expect.pass_required differ`);
+    }
+    // the journey pair's state block (ADR 0024 phase 7): a journey case
+    // carries exactly its fields; no other pair carries the key
+    if (raw.pair === "journey") {
+      const bad = keyProblem(`${name}: state`, c0.state, FIELDS.journey.state);
+      if (bad) throw new ParityFixtureError(abs, bad);
+      c.state = resolve(c0.state, raw.ids, abs, `${name}.state`);
+    } else if (c0.state !== undefined) {
+      throw new ParityFixtureError(abs, `${name}: only a journey case carries state`);
     }
     checkRows(c.given, abs, `${name}.given`);
     checkExpect(doc, c, abs);

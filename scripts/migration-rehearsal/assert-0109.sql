@@ -272,14 +272,57 @@
 --       context has one is_latest row; over every product the figures
 --       recount from the view. As service_role (granted the tables the view
 --       reads) the view and the one-argument form read the same rows
--- The fixture rows have ids whose last group starts 000109; (5)'s rows are
--- the parity file's, ids 00000000-0000-0000-0107-... Every new
+--   (11) the journey SQL on fixtures (ADR 0024 steps 13, 21, 45 and 52;
+--       decision D17): organisation OS (timezone UTC), programs GA (two
+--       versions, one in progress mode and counting Sundays), GB (no course
+--       day, no deadline) and GC (four starts around today), and twelve
+--       enrolments. First the database is as the section expects: no OS
+--       yet, the view's overdue rows exactly the five enrolments of (9), and
+--       the 0107 seed's enrolments EJ, ES, EB and EI on the columns that
+--       do not depend on today. Then every column of v_journey_progress on the eleven rows
+--       of OS: a failed open day that does not satisfy its rule blocks, an
+--       unused grant or a live granted retake does not; a late day, the
+--       mean score of the credited days' journey attempts, a legacy credit
+--       with no score, a rest day, a credit on a day the pinned version does
+--       not hold, progress mode, a future start, Sundays counted or skipped,
+--       the deadline day itself not overdue; a reset enrolment has no row
+--       and one row from the function. The matview after a plain and a
+--       concurrent refresh, its counts summing to its totals and its totals
+--       to the view's rows; the funnel by day id with the row for credits on
+--       days no longer in the current version, no row for another
+--       organisation or an unknown program, and the control, 0059's body
+--       written inline, counting by day number and reading the reset
+--       enrolment. The overdue count's journey arm, copied without a change
+--       into pg_temp.arm_0109, agrees with the view's overdue rows enrolment
+--       by enrolment over every organisation (ten in all), and
+--       attention_overdue_count(OS) reads 5; the controls: the rows whose
+--       status is not completed differ from the arm, and an active enrolment
+--       of a paused program is counted by both. Over every row of the view:
+--       one of the four words, the counts within their bounds, behind 0 or
+--       pending minus 1, no next day once finished, overdue only when active
+--       with a deadline, and the function's row for each enrolment equal to
+--       the view's (no row for a random uuid)
+--   (12) the parity pair journey against journey_enrollment_state (ADR 0024
+--       steps 45, 62 and 63): the 17 cases of
+--       fixtures/parity-journey.cases.json, which the scenario's cases step
+--       loads, in the form of (5): each case's row compared with expect's
+--       required_days, credited_days, next_day, next_day_id, finished and
+--       resumable_day_ids and with every field of its state block (the
+--       TypeScript twin's, which tests/unit/context-parity.test.ts compares
+--       with computeJourneyState), the row agreeing with
+--       journey_credit_state and journey_reminder_counts; the database's
+--       clock at or after the file's now; a control case with state.pct and
+--       state.behind_days changed reports exactly those two fields; 17 cases
+--       (pinned), and nothing left behind
+-- The fixture rows have ids whose last group starts 000109; (5)'s and (12)'s
+-- rows are the parity files', ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
 -- ends in ROLLBACK. Every check raises 'assert-0109: (n) ...' on failure;
 -- the runner then reports the file as failed and stops the scenario.
 -- PGlite runs as postgres. Due dates compared with now() are 2000-01-01 or
 -- 2999-01-01, and in (9) other days of 2000; one journey start of (9) is
--- today's date in Etc/GMT+12.
+-- today's date in Etc/GMT+12; the journey starts of (11) are days of 2000,
+-- 2999-01-01 and today in UTC with its three neighbours.
 begin;
 
 create function pg_temp.as_owner_state(p_stmt text) returns text
@@ -2073,10 +2116,12 @@ $$;
 -- p109_diff is its par_diff renamed, and tests/unit/context-parity.test.ts
 -- compares the two bodies.
 
--- The insert order: parents first (a grant after the attempt it names).
+-- The insert order: parents first (a grant after the attempt it names), in
+-- assert-0107-parity.sql's order; the journey tables serve (11) and (12).
 create function pg_temp.p109_tables() returns text[] language sql immutable as $$
-  select array['organizations', 'users', 'courses', 'course_versions', 'learning_paths', 'course_assignments',
-               'course_attempts', 'attempt_requests']
+  select array['organizations', 'users', 'courses', 'course_versions', 'learning_paths', 'journey_programs',
+               'journey_days', 'journey_versions', 'journey_enrollments', 'course_assignments',
+               'course_attempts', 'attempt_requests', 'journey_day_progress']
 $$;
 
 -- The NOT NULL columns a case does not care about; the row overrides each.
@@ -2089,6 +2134,9 @@ create function pg_temp.p109_defaults(p_table text, r jsonb) returns jsonb langu
       'storage_prefix', 'parity/' || (r ->> 'id') || '/', 'manifest_data', '{}'::jsonb,
       'package_id', md5((r ->> 'id') || 'pkg')::uuid)
     when 'learning_paths' then jsonb_build_object('name', 'parity', 'slug', 'parity-' || (r ->> 'id'))
+    when 'journey_programs' then jsonb_build_object('name', 'parity-' || (r ->> 'id'))
+    when 'journey_versions' then jsonb_build_object('name', 'parity', 'completion_title', 'parity',
+                                                    'version_number', 1, 'count_sundays', false, 'day_ids', '{}'::jsonb)
     else '{}'::jsonb
   end) || r
 $$;
@@ -2125,6 +2173,10 @@ begin
     on conflict (id) do nothing;
   end if;
   v_row := pg_temp.p109_defaults(p_table, r);
+  -- a program's current version is set once its versions exist (p109_load)
+  if p_table = 'journey_programs' then
+    v_row := v_row - 'current_version_id';
+  end if;
   select coalesce(array_agg(a.attname::text), '{}') into v_gen
     from pg_attribute a
    where a.attrelid = ('public.' || p_table)::regclass and a.attnum > 0 and not a.attisdropped
@@ -2156,7 +2208,8 @@ begin
 end
 $$;
 
--- Every table of a world or of a case's given, in the scaffold's order.
+-- Every table of a world or of a case's given, in the scaffold's order;
+-- then each journey program's current_version_id, once its versions exist.
 create function pg_temp.p109_load(p_tables jsonb) returns void language plpgsql as $$
 declare
   t text;
@@ -2176,6 +2229,11 @@ begin
     for r in select x from jsonb_array_elements(coalesce(p_tables -> t, '[]'::jsonb)) as x loop
       perform pg_temp.p109_put(t, r);
     end loop;
+  end loop;
+  for r in select x from jsonb_array_elements(coalesce(p_tables -> 'journey_programs', '[]'::jsonb)) as x
+            where x ? 'current_version_id' loop
+    update public.journey_programs set current_version_id = (r ->> 'current_version_id')::uuid
+     where id = (r ->> 'id')::uuid;
   end loop;
 end
 $$;
@@ -5016,5 +5074,663 @@ rollback to savepoint s10;
 drop function pg_temp.fbv_0109(uuid);
 drop function pg_temp.fbs_0109(uuid, text, uuid);
 drop function pg_temp.fb_0109(uuid, text, text, text, timestamptz, text, text);
+
+-- ---------------------------------------------------------------------------
+-- (11) the journey SQL on fixtures (steps 13, 21, 45 and 52; decision D17)
+-- ---------------------------------------------------------------------------
+-- v_journey_progress, journey_enrollment_state, mv_journey_enrollment_status
+-- and journey_day_funnel_svc on fixed-date fixtures in organisation OS
+-- (timezone UTC), and the journey arm of attention_overdue_count against the
+-- view. now() is the transaction's, so today is one date for the whole file.
+-- OS = ...000109600001; learners Y1 to Y12 (...0001096101nn), all active;
+-- courses SC1 (a pass required) and SC2 (none), one version each. Program GA
+-- (5 days, a deadline of 3 days) has days d1 to d6 (d3 with no course) and
+-- two versions: GV1 (Sundays not counted, calendar; days 1 SC1, 2 SC2, 3
+-- none, 4 SC1, 5 SC2) and GV2, its current version (Sundays counted,
+-- progress mode; days 1 SC1, 2 SC2 and 4 SC1, day_ids 1 to 4). Program GB
+-- (no deadline) has GV3, one day and no course day. Program GC (5 days, a
+-- deadline of 2 days) has GV4 (Sundays counted, calendar, five SC2 days).
+-- Enrolment n (...0001097100nn) is learner Yn's:
+--   01 GV1 from 2000-01-03: d1 and d2 credited (d2 late), a failed result
+--      on the open day d4 that does not satisfy its rule: blocked
+--   02 GV1 from 2000-01-03: a failed result on d1 and an unused grant of
+--      that context: not blocked
+--   03 GV1 from 2000-01-03: a failed result on d1 and a live granted retake:
+--      not blocked
+--   04 GV1 from 2999-01-01: a start in the future
+--   05 GV2 from 2000-01-01 (progress mode): d1 credited, and a credit on d5,
+--      a day GV2 does not hold, that counts towards nothing
+--   06 GV2 from 2000-01-01, completed: d1, d2 (a legacy credit, no attempt)
+--      and d4 credited
+--   07 GV1, reset: no row in the view; the funnel leaves it out
+--   08 GV3 from 2000-01-03: no course day, no deadline
+--   09 to 12 GV4 from today minus 2, minus 1, today and today plus 1: the
+--      deadline day itself is not overdue
+-- What it pins: every column of the view on the eleven rows (the twin's
+-- columns are tied to computeJourneyState by tests/unit/migration-0109.test.ts
+-- (p)); the matview after a plain and a concurrent refresh; the funnel by
+-- day id with the row for credits on days no longer in the current version;
+-- the overdue count's journey arm agreeing with the view enrolment by
+-- enrolment over every organisation (its copy here, pg_temp.arm_0109, is tied
+-- to the migration's text by the unit test's rule (q)); and over every row of
+-- the view, the rules that hold whatever the fixtures.
+
+create function pg_temp.y_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001096101' || lpad(n::text, 2, '0'))
+$$;
+create function pg_temp.je_0109(n int) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('0001097100' || lpad(n::text, 2, '0'))
+$$;
+
+-- One enrolment of the view rendered; today's neighbours as days from today
+create function pg_temp.jpr_0109(p_enr uuid) returns text language sql stable as $$
+  select coalesce((
+    select format('%s %s t=%s r=%s c=%s a=%s cur=%s next=%s un=%s open=%s pend=%s beh=%s rem=%s pct=%s fin=%s blk=%s late=%s score=%s dl=%s od=%s',
+                  right(v.enrollment_id::text, 6), v.status, v.days_total, v.required_days, v.credited_days,
+                  v.allowed_day, v.current_day, coalesce(v.next_day::text, '-'), left(v.today_unlocked::text, 1),
+                  v.openable_day, v.pending_days, v.behind_days, v.days_remaining, v.pct, left(v.finished::text, 1),
+                  left(v.blocked_failed::text, 1), v.late_days, coalesce(round(v.journey_score, 4)::text, '-'),
+                  case
+                    when v.deadline_date is null then '-'
+                    when abs(v.deadline_date - (now() at time zone 'UTC')::date) <= 30
+                      then 'today' || case when v.deadline_date >= (now() at time zone 'UTC')::date then '+' else '-' end
+                           || abs(v.deadline_date - (now() at time zone 'UTC')::date)
+                    else v.deadline_date::text
+                  end,
+                  left(v.overdue::text, 1))
+      from public.v_journey_progress v
+     where v.enrollment_id = p_enr), 'none')
+$$;
+
+-- The funnel of one program in one organisation rendered, in its own order
+create function pg_temp.jfn_0109(p_prog uuid, p_org uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s:%s/%s', coalesce(f.day_number::text, '-'), f.learners, f.legacy_learners), ' '
+                             order by f.ord), 'none')
+    from public.journey_day_funnel_svc(p_prog, p_org) with ordinality as f(day_id, day_number, learners, legacy_learners, ord)
+$$;
+
+-- The journey arm of 0109's section 6, copied without a change, with its z
+-- CTE, plus the enrolment's id (tests/unit/migration-0109.test.ts (q))
+create function pg_temp.arm_0109(p_org uuid)
+returns table (organization_id uuid, user_id uuid, enrollment_id uuid, due_at timestamptz)
+language sql
+stable
+as $$
+  with z as (
+    select coalesce((select gs.timezone
+                       from public.gamification_settings gs
+                      where gs.organization_id = p_org), 'Asia/Kolkata') as tz
+  )
+    select e.organization_id, e.user_id, e.id as enrollment_id,
+           ((d.deadline + 1)::timestamp at time zone z.tz) as due_at
+      from public.journey_enrollments e
+      join public.journey_programs jp on jp.id = e.program_id
+      join public.journey_versions jv on jv.id = e.version_id
+      cross join z
+      cross join lateral (
+        select g.x::date as deadline
+          from generate_series(
+                 e.start_date::timestamp,
+                 least((now() at time zone z.tz)::date - 1, e.start_date + 999)::timestamp,
+                 interval '1 day') as g(x)
+         where jv.count_sundays or extract(dow from g.x) <> 0
+         order by g.x
+        offset greatest(jp.deadline_days, 1) - 1
+         limit 1
+      ) d
+     where e.organization_id = p_org
+       and e.status = 'active'
+       and jp.deadline_days is not null
+$$;
+
+-- The opening check: the database is as this section expects
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  s   record;
+  os  constant uuid := pg_temp.id_0109('000109600001');
+  ej  constant uuid := '00000000-0000-0000-0000-000107063001';
+  es  constant uuid := '00000000-0000-0000-0000-000107063002';
+  eb  constant uuid := '00000000-0000-0000-0000-000107063003';
+  ei  constant uuid := '00000000-0000-0000-0000-000107063004';
+begin
+  if exists (select 1 from public.organizations where id = os) then
+    bad := bad || 'organisation OS exists already'::text;
+  end if;
+  -- the view's overdue rows before any fixture: W2, W8 and W4 in OJ, F8 and I
+  -- in Org A, the enrolments of (9)
+  select string_agg(right(v.enrollment_id::text, 12), ' ' order by v.enrollment_id) into got
+    from public.v_journey_progress v where v.overdue;
+  if got is distinct from '000109400008 000109400009 000109400010 000109400011 000109400012' then
+    bad := bad || format('the overdue rows of the view read %s (expected the five enrolments of (9))', coalesce(got, 'none'));
+  end if;
+
+  -- the 0107 seed's enrolments, on the columns that do not depend on today
+  -- (the seed starts them a few weeks before it)
+  select * into s from public.v_journey_progress where enrollment_id = ej;
+  if s.enrollment_id is null
+     or format('%s r=%s c=%s next=%s fin=%s blk=%s late=%s score=%s dl=%s od=%s', s.status, s.required_days,
+               s.credited_days, s.next_day, s.finished, s.blocked_failed, s.late_days,
+               coalesce(round(s.journey_score, 4)::text, '-'), coalesce(s.deadline_date::text, '-'), s.overdue)
+        is distinct from 'in_progress r=4 c=1 next=2 fin=f blk=f late=0 score=0.7000 dl=- od=f' then
+    bad := bad || format('EJ reads %s', coalesce(to_jsonb(s)::text, 'no row'));
+  end if;
+  select * into s from public.v_journey_progress where enrollment_id = es;
+  if s.enrollment_id is null
+     or format('%s c=%s score=%s', s.status, s.credited_days, coalesce(round(s.journey_score, 4)::text, '-'))
+        is distinct from 'in_progress c=1 score=-' then
+    bad := bad || format('ES reads %s', coalesce(to_jsonb(s)::text, 'no row'));
+  end if;
+  select * into s from public.v_journey_progress where enrollment_id = eb;
+  if s.enrollment_id is null
+     or format('%s score=%s od=%s', s.status, coalesce(round(s.journey_score, 4)::text, '-'), s.overdue)
+        is distinct from 'completed score=- od=f' then
+    bad := bad || format('EB reads %s', coalesce(to_jsonb(s)::text, 'no row'));
+  end if;
+  if exists (select 1 from public.v_journey_progress where enrollment_id = ei)
+     or (select count(*) from public.journey_enrollment_state(ei)) <> 1 then
+    bad := bad || 'EI (reset): a row in the view, or not one row from the function'::text;
+  end if;
+  select string_agg(format('%s %s r=%s dl=%s od=%s', right(v.enrollment_id::text, 6), v.status, v.required_days,
+                           v.deadline_date, v.overdue), '; ' order by v.enrollment_id) into got
+    from public.v_journey_progress v
+   where v.enrollment_id in (pg_temp.id_0109('000109400011'), pg_temp.id_0109('000109400012'));
+  if got is distinct from '400011 not_started r=0 dl=2000-01-01 od=t; 400012 not_started r=0 dl=2000-10-01 od=t' then
+    bad := bad || format('the enrolments 11 and 12 of (9) read %s', coalesce(got, 'none'));
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (11) the database is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- The fixtures. Members first (the auto-enrol trigger fires on a new
+-- member), then the content, through the scaffold of (5)
+do $$
+declare
+  os    constant uuid := pg_temp.id_0109('000109600001');
+  sc1   constant uuid := pg_temp.id_0109('000109620001');
+  sc2   constant uuid := pg_temp.id_0109('000109620002');
+  sv1   constant uuid := pg_temp.id_0109('000109630001');
+  sv2   constant uuid := pg_temp.id_0109('000109630002');
+  ga    constant uuid := pg_temp.id_0109('000109680001');
+  gb    constant uuid := pg_temp.id_0109('000109680002');
+  gc    constant uuid := pg_temp.id_0109('000109680003');
+  gv1   constant uuid := pg_temp.id_0109('000109700001');
+  gv2   constant uuid := pg_temp.id_0109('000109700002');
+  gv3   constant uuid := pg_temp.id_0109('000109700003');
+  gv4   constant uuid := pg_temp.id_0109('000109700004');
+  today constant date := (now() at time zone 'UTC')::date;
+  i     int;
+  d     uuid[];
+  g     uuid[];
+begin
+  perform pg_temp.p109_put('organizations', jsonb_build_object('id', os, 'name', 'OS (0109)', 'slug', 'os-0109'));
+  -- the organisation's settings row (written by a trigger), set to UTC
+  insert into public.gamification_settings (organization_id, timezone) values (os, 'UTC')
+  on conflict (organization_id) do update set timezone = excluded.timezone;
+  for i in 1..12 loop
+    perform pg_temp.p109_put('users', jsonb_build_object('id', pg_temp.y_0109(i), 'organization_id', os));
+  end loop;
+  perform pg_temp.p109_put('courses', jsonb_build_object('id', sc1, 'organization_id', os, 'pass_required', true));
+  perform pg_temp.p109_put('courses', jsonb_build_object('id', sc2, 'organization_id', os, 'pass_required', false));
+  perform pg_temp.p109_put('course_versions', jsonb_build_object('id', sv1, 'course_id', sc1));
+  perform pg_temp.p109_put('course_versions', jsonb_build_object('id', sv2, 'course_id', sc2));
+
+  perform pg_temp.p109_put('journey_programs', x)
+     from jsonb_array_elements(jsonb_build_array(
+            jsonb_build_object('id', ga, 'organization_id', os, 'days_total', 5, 'deadline_days', 3),
+            jsonb_build_object('id', gb, 'organization_id', os, 'days_total', 1, 'deadline_days', null),
+            jsonb_build_object('id', gc, 'organization_id', os, 'days_total', 5, 'deadline_days', 2))) as x;
+  d := array(select pg_temp.id_0109('0001096900' || lpad(n::text, 2, '0')) from generate_series(1, 6) as n);
+  g := array(select pg_temp.id_0109('00010969001' || n::text) from generate_series(1, 5) as n);
+  for i in 1..6 loop
+    perform pg_temp.p109_put('journey_days', jsonb_build_object(
+      'id', d[i], 'program_id', ga, 'organization_id', os, 'day_number', i,
+      'course_id', case i when 1 then sc1 when 2 then sc2 when 3 then null when 4 then sc1 else sc2 end));
+  end loop;
+  for i in 1..5 loop
+    perform pg_temp.p109_put('journey_days', jsonb_build_object(
+      'id', g[i], 'program_id', gc, 'organization_id', os, 'day_number', i, 'course_id', sc2));
+  end loop;
+  perform pg_temp.p109_put('journey_versions', jsonb_build_object(
+    'id', gv1, 'program_id', ga, 'organization_id', os, 'version_number', 1, 'days_total', 5,
+    'count_sundays', false, 'unlock_mode', 'calendar', 'day_ids_source', 'editor',
+    'days', jsonb_build_array(jsonb_build_object('day', 1, 'course_id', sc1), jsonb_build_object('day', 2, 'course_id', sc2),
+                              jsonb_build_object('day', 3, 'course_id', null), jsonb_build_object('day', 4, 'course_id', sc1),
+                              jsonb_build_object('day', 5, 'course_id', sc2)),
+    'day_ids', jsonb_build_object('1', d[1], '2', d[2], '3', d[3], '4', d[4], '5', d[5])));
+  perform pg_temp.p109_put('journey_versions', jsonb_build_object(
+    'id', gv2, 'program_id', ga, 'organization_id', os, 'version_number', 2, 'days_total', 5,
+    'count_sundays', true, 'unlock_mode', 'progress', 'day_ids_source', 'editor',
+    'days', jsonb_build_array(jsonb_build_object('day', 1, 'course_id', sc1), jsonb_build_object('day', 2, 'course_id', sc2),
+                              jsonb_build_object('day', 4, 'course_id', sc1)),
+    'day_ids', jsonb_build_object('1', d[1], '2', d[2], '3', d[3], '4', d[4])));
+  perform pg_temp.p109_put('journey_versions', jsonb_build_object(
+    'id', gv3, 'program_id', gb, 'organization_id', os, 'version_number', 1, 'days_total', 1,
+    'count_sundays', false, 'unlock_mode', 'calendar', 'day_ids_source', 'editor',
+    'days', '[]'::jsonb, 'day_ids', '{}'::jsonb));
+  perform pg_temp.p109_put('journey_versions', jsonb_build_object(
+    'id', gv4, 'program_id', gc, 'organization_id', os, 'version_number', 1, 'days_total', 5,
+    'count_sundays', true, 'unlock_mode', 'calendar', 'day_ids_source', 'editor',
+    'days', (select jsonb_agg(jsonb_build_object('day', n, 'course_id', sc2) order by n) from generate_series(1, 5) as n),
+    'day_ids', (select jsonb_object_agg(n::text, g[n]) from generate_series(1, 5) as n)));
+  update public.journey_programs set current_version_id = gv2 where id = ga;
+  update public.journey_programs set current_version_id = gv3 where id = gb;
+  update public.journey_programs set current_version_id = gv4 where id = gc;
+
+  -- the enrolments: (n, version, program, start, status)
+  perform pg_temp.p109_put('journey_enrollments', jsonb_build_object(
+            'id', pg_temp.je_0109(t.n), 'program_id', t.prog, 'version_id', t.ver, 'organization_id', os,
+            'user_id', pg_temp.y_0109(t.n), 'start_date', t.start, 'status', t.st,
+            'completed_at', case when t.st = 'completed' then now() - interval '1 day' end))
+     from (values
+       (1, gv1, ga, '2000-01-03'::date, 'active'),
+       (2, gv1, ga, '2000-01-03'::date, 'active'),
+       (3, gv1, ga, '2000-01-03'::date, 'active'),
+       (4, gv1, ga, '2999-01-01'::date, 'active'),
+       (5, gv2, ga, '2000-01-01'::date, 'active'),
+       (6, gv2, ga, '2000-01-01'::date, 'completed'),
+       (7, gv1, ga, '2000-01-03'::date, 'reset'),
+       (8, gv3, gb, '2000-01-03'::date, 'active'),
+       (9, gv4, gc, today - 2, 'active'),
+       (10, gv4, gc, today - 1, 'active'),
+       (11, gv4, gc, today, 'active'),
+       (12, gv4, gc, today + 1, 'active')
+     ) as t(n, ver, prog, start, st);
+
+  -- the journey attempts: (attempt, enrolment, version, day, course version,
+  -- status, score, minutes ago); a completed row is completed one minute
+  -- after its start
+  perform pg_temp.p109_put('course_attempts', jsonb_build_object(
+            'id', pg_temp.id_0109('0001097200' || lpad(t.a::text, 2, '0')),
+            'course_version_id', t.cv, 'user_id', pg_temp.y_0109(t.e), 'organization_id', os,
+            'context_kind', 'journey', 'journey_enrollment_id', pg_temp.je_0109(t.e), 'journey_day', t.day,
+            'journey_day_id', d[t.day], 'journey_version_id', t.ver,
+            'status', t.st,
+            'completion_status', case when t.st = 'in_progress' then 'in_progress' else 'completed' end,
+            'success_status', case t.st when 'passed' then 'passed' when 'failed' then 'failed' else 'unknown' end,
+            'score', t.score, 'started_at', now() - make_interval(mins => t.ago),
+            'completed_at', case when t.st <> 'in_progress' then now() - make_interval(mins => t.ago - 1) end,
+            'is_revision', false, 'is_preview', false))
+     from (values
+       (1, 1, gv1, 1, sv1, 'passed', 0.8, 600),
+       (2, 1, gv1, 2, sv2, 'completed', 0.6, 500),
+       (3, 1, gv1, 4, sv1, 'failed', 0.3, 400),
+       (4, 2, gv1, 1, sv1, 'failed', 0.2, 600),
+       (5, 3, gv1, 1, sv1, 'failed', 0.2, 600),
+       (6, 3, gv1, 1, sv1, 'in_progress', null, 60),
+       (7, 5, gv2, 1, sv1, 'passed', 1.0, 600),
+       (8, 5, gv2, 5, sv2, 'completed', 0.4, 500),
+       (9, 6, gv2, 1, sv1, 'passed', 0.9, 600),
+       (10, 6, gv2, 4, sv1, 'passed', 0.5, 500),
+       (11, 7, gv1, 1, sv1, 'passed', 0.9, 600)
+     ) as t(a, e, ver, day, cv, st, score, ago);
+
+  -- the grants: Y2's approved and unused, Y3's approved and used by the open
+  -- retake, each of its learner's d1 context
+  perform pg_temp.p109_put('attempt_requests', jsonb_build_object(
+            'id', pg_temp.id_0109('0001097400' || lpad(t.n::text, 2, '0')), 'organization_id', os, 'course_id', sc1,
+            'user_id', pg_temp.y_0109(t.e), 'status', 'approved', 'context_kind', 'journey',
+            'journey_enrollment_id', pg_temp.je_0109(t.e), 'journey_day', 1, 'journey_day_id', d[1],
+            'decided_at', now() - interval '3 hours', 'used_at', t.used_at, 'used_attempt_id', t.used))
+     from (values
+       (1, 2, null::timestamptz, null::uuid),
+       (2, 3, now() - interval '1 hour', pg_temp.id_0109('000109720006'))
+     ) as t(n, e, used_at, used);
+
+  -- the credits: (credit, enrolment, day, attempt, kind, late)
+  perform pg_temp.p109_put('journey_day_progress', jsonb_build_object(
+            'id', pg_temp.id_0109('0001097300' || lpad(t.n::text, 2, '0')), 'enrollment_id', pg_temp.je_0109(t.e),
+            'organization_id', os, 'user_id', pg_temp.y_0109(t.e), 'day_number', t.day, 'day_id', d[t.day],
+            'course_id', case when t.day in (1, 4) then sc1 else sc2 end,
+            'attempt_id', case when t.a is null then null else pg_temp.id_0109('0001097200' || lpad(t.a::text, 2, '0')) end,
+            'credit_kind', t.kind, 'late', t.late, 'completed_at', now() - interval '1 day'))
+     from (values
+       (1, 1, 1, 1, 'attempt', false),
+       (2, 1, 2, 2, 'attempt', true),
+       (3, 5, 1, 7, 'attempt', false),
+       (4, 5, 5, 8, 'attempt', false),
+       (5, 6, 1, 9, 'attempt', false),
+       (6, 6, 2, null, 'legacy_cross_context', false),
+       (7, 6, 4, 10, 'attempt', false),
+       (8, 7, 1, 11, 'attempt', false)
+     ) as t(n, e, day, a, kind, late);
+end
+$$;
+
+-- The view, the matview, the funnel, the overdue arm, and the rules over
+-- every row
+do $$
+declare
+  bad   text[] := '{}';
+  got   text;
+  ctl   text;
+  r     record;
+  n     bigint;
+  m     bigint;
+  os    constant uuid := pg_temp.id_0109('000109600001');
+  ga    constant uuid := pg_temp.id_0109('000109680001');
+  gb    constant uuid := pg_temp.id_0109('000109680002');
+  org   constant uuid := '00000000-0000-0000-0000-00000000000a';
+  today constant date := (now() at time zone 'UTC')::date;
+begin
+  -- the view in OS, row by row (blocked: a failed open day; not blocked:
+  -- an unused grant, a live granted retake; a late day; the mean score; a
+  -- rest day; progress mode; a future start; Sundays counted or skipped; the
+  -- deadline day itself not overdue)
+  for r in
+    select * from (values
+      (1, '710001 failed t=5 r=4 c=2 a=5 cur=4 next=4 un=t open=4 pend=2 beh=1 rem=2 pct=50 fin=f blk=t late=1 score=0.7000 dl=2000-01-05 od=t'),
+      (2, '710002 in_progress t=5 r=4 c=0 a=5 cur=1 next=1 un=t open=1 pend=4 beh=3 rem=4 pct=0 fin=f blk=f late=0 score=- dl=2000-01-05 od=t'),
+      (3, '710003 in_progress t=5 r=4 c=0 a=5 cur=1 next=1 un=t open=1 pend=4 beh=3 rem=4 pct=0 fin=f blk=f late=0 score=- dl=2000-01-05 od=t'),
+      (4, '710004 not_started t=5 r=4 c=0 a=0 cur=1 next=1 un=f open=0 pend=0 beh=0 rem=4 pct=0 fin=f blk=f late=0 score=- dl=2999-01-03 od=f'),
+      (5, '710005 in_progress t=5 r=3 c=1 a=5 cur=2 next=2 un=t open=2 pend=0 beh=0 rem=2 pct=33 fin=f blk=f late=0 score=1.0000 dl=2000-01-03 od=t'),
+      (6, '710006 completed t=5 r=3 c=3 a=5 cur=5 next=- un=f open=0 pend=0 beh=0 rem=0 pct=100 fin=t blk=f late=0 score=0.7000 dl=2000-01-03 od=f'),
+      (7, 'none'),
+      (8, '710008 not_started t=1 r=0 c=0 a=1 cur=1 next=- un=f open=0 pend=0 beh=0 rem=0 pct=0 fin=f blk=f late=0 score=- dl=- od=f'),
+      (9, '710009 not_started t=5 r=5 c=0 a=3 cur=1 next=1 un=t open=1 pend=3 beh=2 rem=5 pct=0 fin=f blk=f late=0 score=- dl=today-1 od=t'),
+      (10, '710010 not_started t=5 r=5 c=0 a=2 cur=1 next=1 un=t open=1 pend=2 beh=1 rem=5 pct=0 fin=f blk=f late=0 score=- dl=today+0 od=f'),
+      (11, '710011 not_started t=5 r=5 c=0 a=1 cur=1 next=1 un=t open=1 pend=1 beh=0 rem=5 pct=0 fin=f blk=f late=0 score=- dl=today+1 od=f'),
+      (12, '710012 not_started t=5 r=5 c=0 a=0 cur=1 next=1 un=f open=0 pend=0 beh=0 rem=5 pct=0 fin=f blk=f late=0 score=- dl=today+2 od=f')
+    ) as t(e, want)
+  loop
+    got := pg_temp.jpr_0109(pg_temp.je_0109(r.e));
+    if got is distinct from r.want then
+      bad := bad || format('enrolment %s reads %s (expected %s)', r.e, got, r.want);
+    end if;
+  end loop;
+  select count(*) into n from public.v_journey_progress where organization_id = os;
+  if n <> 11 then
+    bad := bad || format('the view holds %s rows in OS (expected 11)', n);
+  end if;
+  if (select deadline_at from public.v_journey_progress where enrollment_id = pg_temp.je_0109(1))
+     is distinct from '2000-01-06 00:00:00+00'::timestamptz then
+    bad := bad || 'enrolment 1: deadline_at is not the end of 2000-01-05 in UTC'::text;
+  end if;
+  -- started_at is the earliest journey attempt that is not abandoned
+  if (select started_at from public.v_journey_progress where enrollment_id = pg_temp.je_0109(3))
+     is distinct from (select started_at from public.course_attempts where id = pg_temp.id_0109('000109720005')) then
+    bad := bad || 'enrolment 3: started_at is not its earliest journey attempt''s'::text;
+  end if;
+  -- the reset enrolment answers one row from the function
+  if (select count(*) from public.journey_enrollment_state(pg_temp.je_0109(7))) <> 1 then
+    bad := bad || 'enrolment 7 (reset): the function answers no row'::text;
+  end if;
+
+  -- the matview, after a plain and a concurrent refresh
+  refresh materialized view public.mv_journey_enrollment_status;
+  refresh materialized view concurrently public.mv_journey_enrollment_status;
+  select string_agg(format('%s/%s %s/%s/%s/%s/%s/%s/%s/%s/%s/%s', right(x.program_id::text, 6), right(x.version_id::text, 6),
+                           x.total_enrolled, x.not_started, x.in_progress, x.completed, x.failed, x.overdue, x.behind,
+                           x.late_days, x.legacy_credits, coalesce(x.average_score::text, '-')),
+                    '; ' order by x.program_id, x.version_id)
+    into got
+    from public.mv_journey_enrollment_status x where x.organization_id = os;
+  if got is distinct from '680001/700001 4/1/2/0/1/3/3/1/0/0.7000; 680001/700002 2/0/1/1/0/1/0/0/1/0.8500; '
+                          || '680002/700003 1/1/0/0/0/0/0/0/0/-; 680003/700004 4/4/0/0/0/1/2/0/0/-' then
+    bad := bad || format('the matview reads %s in OS', coalesce(got, 'no row'));
+  end if;
+  if exists (select 1 from public.mv_journey_enrollment_status x
+              where x.not_started + x.in_progress + x.completed + x.failed <> x.total_enrolled) then
+    bad := bad || 'a matview row''s four status counts do not sum to total_enrolled'::text;
+  end if;
+  select coalesce(sum(total_enrolled), 0) into n from public.mv_journey_enrollment_status;
+  select count(*) into m from public.v_journey_progress;
+  if n <> m then
+    bad := bad || format('the matview counts %s enrolments, the view holds %s rows', n, m);
+  end if;
+
+  -- the funnel; the control, 0059's body written inline with no guard,
+  -- counts by the credit's day number and reads the reset enrolment
+  got := concat_ws(' | ', pg_temp.jfn_0109(ga, os), pg_temp.jfn_0109(gb, os), pg_temp.jfn_0109(ga, org),
+                   pg_temp.jfn_0109(gen_random_uuid(), os));
+  if got is distinct from '1:3/0 2:2/1 4:1/0 -:1/0 | -:0/0 | none | none' then
+    bad := bad || format('the funnel reads %s (expected 1:3/0 2:2/1 4:1/0 -:1/0 | -:0/0 | none | none)', got);
+  end if;
+  select string_agg(format('%s:%s', x.day_number, x.learners), ' ' order by x.day_number) into got
+    from (select p.day_number, count(distinct p.user_id)::int as learners
+            from public.journey_day_progress p
+            join public.journey_enrollments e on e.id = p.enrollment_id
+           where e.program_id = ga
+           group by p.day_number) x;
+  if got is distinct from '1:4 2:2 4:1 5:1' then
+    bad := bad || format('control: 0059''s body reads %s for GA (expected 1:4 2:2 4:1 5:1)', coalesce(got, 'none'));
+  end if;
+
+  -- the overdue count's journey arm agrees with the view, enrolment by
+  -- enrolment (enrolment, learner, due instant), both ways, over every
+  -- organisation
+  n := 0;
+  for r in select o.id, o.slug from public.organizations o loop
+    select string_agg(format('%s %s %s %s', x.side, right(x.enrollment_id::text, 12), right(x.user_id::text, 12), x.due_at),
+                      '; ' order by x.side, x.enrollment_id)
+      into got
+      from ((select 'arm only' as side, a.enrollment_id, a.user_id, a.due_at from pg_temp.arm_0109(r.id) a
+             except
+             select 'arm only', v.enrollment_id, v.user_id, v.deadline_at
+               from public.v_journey_progress v where v.organization_id = r.id and v.overdue)
+            union all
+            (select 'view only', v.enrollment_id, v.user_id, v.deadline_at
+               from public.v_journey_progress v where v.organization_id = r.id and v.overdue
+             except
+             select 'view only', a.enrollment_id, a.user_id, a.due_at from pg_temp.arm_0109(r.id) a)) x;
+    if got is not null then
+      bad := bad || format('%s: the arm and the view differ: %s', r.slug, got);
+    end if;
+    n := n + (select count(*) from pg_temp.arm_0109(r.id));
+  end loop;
+  select string_agg(right(v.enrollment_id::text, 12), ' ' order by v.enrollment_id) into got
+    from public.v_journey_progress v where v.overdue;
+  if n <> 10 or got is distinct from '000109400008 000109400009 000109400010 000109400011 000109400012 '
+                                     || '000109710001 000109710002 000109710003 000109710005 000109710009' then
+    bad := bad || format('the arm counts %s overdue enrolments and the view %s (expected the ten)', n, coalesce(got, 'none'));
+  end if;
+  bad := bad || array_remove(array[
+    pg_temp.att_0109k('OS', os, 5, today::timestamp at time zone 'UTC')], null);
+  -- control: the view's rows whose status is not completed (in place of
+  -- overdue) differ from the arm
+  if not exists (select v.enrollment_id, v.user_id, v.deadline_at
+                   from public.v_journey_progress v where v.organization_id = os and v.status <> 'completed'
+                 except
+                 select a.enrollment_id, a.user_id, a.due_at from pg_temp.arm_0109(os) a) then
+    bad := bad || 'control: the rows not completed agree with the arm'::text;
+  end if;
+  -- an active enrolment of a paused program is counted by both (undone)
+  begin
+    update public.journey_programs set is_active = false where id = ga;
+    if not exists (select 1 from pg_temp.arm_0109(os) a where a.enrollment_id = pg_temp.je_0109(1))
+       or not exists (select 1 from public.v_journey_progress v where v.enrollment_id = pg_temp.je_0109(1) and v.overdue) then
+      ctl := 'enrolment 1 of the paused program GA is not counted by both';
+    end if;
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when sqlstate 'R0109' then
+    null;
+  end;
+  if ctl is not null then
+    bad := bad || ctl;
+  end if;
+  if not (select is_active from public.journey_programs where id = ga) then
+    bad := bad || 'the pause of GA was not undone'::text;
+  end if;
+
+  -- over every row of the view
+  for r in select * from public.v_journey_progress v loop
+    if r.status not in ('not_started', 'in_progress', 'completed', 'failed')
+       or r.credited_days > r.required_days
+       or r.pending_days > r.required_days - r.credited_days
+       or r.behind_days not in (0, r.pending_days - 1)
+       or (r.finished and r.next_day is not null)
+       or (r.overdue and (r.enrollment_status <> 'active' or r.deadline_date is null)) then
+      bad := bad || format('row %s breaks a rule: %s', right(r.enrollment_id::text, 12), to_jsonb(r));
+    end if;
+  end loop;
+  select count(*) into n
+    from public.v_journey_progress v
+   where not exists (
+     select 1 from public.journey_enrollment_state(v.enrollment_id) s
+      where (s.enrollment_id, s.status, s.started_at, s.days_total, s.required_days, s.credited_days, s.allowed_day,
+             s.current_day, s.next_day, s.next_day_id, s.today_unlocked, s.openable_day, s.pending_days, s.behind_days,
+             s.days_remaining, s.pct, s.finished, s.resumable_day_ids, s.blocked_failed, s.late_days, s.journey_score,
+             s.deadline_date, s.deadline_at, s.overdue)
+            is not distinct from
+            (v.enrollment_id, v.status, v.started_at, v.days_total, v.required_days, v.credited_days, v.allowed_day,
+             v.current_day, v.next_day, v.next_day_id, v.today_unlocked, v.openable_day, v.pending_days, v.behind_days,
+             v.days_remaining, v.pct, v.finished, v.resumable_day_ids, v.blocked_failed, v.late_days, v.journey_score,
+             v.deadline_date, v.deadline_at, v.overdue));
+  if n <> 0 then
+    bad := bad || format('%s row(s) of the view differ from the function''s answer for the enrolment', n);
+  end if;
+  if exists (select 1 from public.journey_enrollment_state(gen_random_uuid())) then
+    bad := bad || 'the function answers a row for a random uuid'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (11) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
+-- (12) parity: journey_enrollment_state against its TypeScript twin
+-- ---------------------------------------------------------------------------
+-- The cases of fixtures/parity-journey.cases.json (ADR 0024 steps 45, 62 and
+-- 63), loaded by the scenario's cases step, run through
+-- journey_enrollment_state in the form of (5): the world once, each case in a
+-- subtransaction undone after it. Per case, the function's one row for the
+-- call's enrolment is compared with expect's required_days, credited_days,
+-- next_day, next_day_id, finished and resumable_day_ids, and with every field
+-- of the case's state, the twin's computeJourneyState
+-- (tests/unit/context-parity.test.ts (c) compares the same state with the
+-- twin); then the row agrees with journey_credit_state on those columns, and
+-- credited_days equals journey_reminder_counts' done. A control case with
+-- state.pct and state.behind_days changed must report exactly those two
+-- fields. 17 cases (pinned), and nothing left behind.
+
+-- The SQL answer of one journey case
+create function pg_temp.p109_jread(c jsonb) returns setof text language plpgsql as $$
+declare
+  v_id uuid := (c #>> '{call,enrollment_id}')::uuid;
+  s    record;
+  k    record;
+  n    int;
+  v_done int;
+begin
+  select count(*) into n from public.journey_enrollment_state(v_id);
+  if n <> 1 then
+    return next format('journey_enrollment_state answers %s rows for the enrolment (expected 1)', n);
+    return;
+  end if;
+  select * into s from public.journey_enrollment_state(v_id);
+  return query select * from pg_temp.p109_diff('expect',
+    (select jsonb_object_agg(x.key, x.value) from jsonb_each(c -> 'expect') as x
+      where x.key in ('required_days', 'credited_days', 'next_day', 'next_day_id', 'finished', 'resumable_day_ids')),
+    jsonb_build_object('required_days', s.required_days, 'credited_days', s.credited_days, 'next_day', s.next_day,
+                       'next_day_id', s.next_day_id, 'finished', s.finished, 'resumable_day_ids', to_jsonb(s.resumable_day_ids)));
+  return query select * from pg_temp.p109_diff('state', c -> 'state', jsonb_build_object(
+    'days_total', s.days_total, 'allowed_day', s.allowed_day, 'current_day', s.current_day,
+    'today_unlocked', s.today_unlocked, 'openable_day', s.openable_day, 'pending_days', s.pending_days,
+    'behind_days', s.behind_days, 'days_remaining', s.days_remaining, 'pct', s.pct,
+    'blocked_failed', s.blocked_failed));
+  select * into k from public.journey_credit_state(array[v_id]);
+  if (s.required_days, s.credited_days, s.next_day, s.next_day_id, s.resumable_day_ids)
+     is distinct from (k.required_days, k.credited_days, k.next_day, k.next_day_id, k.resumable_day_ids)
+     or s.finished is distinct from (k.required_days > 0 and k.next_day is null) then
+    return next 'the row differs from journey_credit_state''s';
+  end if;
+  select r.done into v_done from public.journey_reminder_counts(array[v_id]) r;
+  if v_done is distinct from s.credited_days then
+    return next format('credited_days %s differs from journey_reminder_counts'' done %s', s.credited_days, v_done);
+  end if;
+end
+$$;
+
+-- One journey case in a subtransaction undone after it
+create function pg_temp.p109_jcase(c jsonb) returns text[] language plpgsql as $$
+declare
+  bad text[] := '{}';
+begin
+  begin
+    perform pg_temp.p109_load(c -> 'given');
+    bad := array(select * from pg_temp.p109_jread(c));
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when others then
+    if sqlstate <> 'R0109' then
+      bad := bad || format('error %s: %s', sqlstate, sqlerrm);
+    end if;
+  end;
+  return bad;
+end
+$$;
+
+do $$
+declare
+  d        jsonb;
+  c        jsonb;
+  res      jsonb := '[]'::jsonb;
+  ctl      text[];
+  failed   text;
+  n_ran    int;
+  n_file   int;
+  n_before bigint;
+begin
+  if to_regclass('pg_temp.parity_cases') is null
+     or not exists (select 1 from pg_temp.parity_cases where pair = 'journey') then
+    raise exception 'assert-0109: (12) the journey parity cases are not loaded (the cases step comes before this file)';
+  end if;
+  select doc into d from pg_temp.parity_cases where pair = 'journey';
+  -- the database's clock is at or after the file's: every case's state is
+  -- the same at both (context-parity.test.ts's clock guard)
+  if now() < (d ->> 'now')::timestamptz then
+    raise exception 'assert-0109: (12) now() % is before the file''s now %', now(), d ->> 'now';
+  end if;
+  select count(*) into n_before from public.journey_enrollments;
+  begin
+    perform pg_temp.p109_load(d -> 'world');
+    for c in select x from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql' loop
+      res := res || jsonb_build_array(jsonb_build_object('name', c ->> 'name', 'bad', to_jsonb(pg_temp.p109_jcase(c))));
+    end loop;
+    -- the control: the first case with state.pct and state.behind_days
+    -- changed reports exactly those two fields (p109_diff walks the keys in
+    -- sorted order, so behind_days comes before pct)
+    select x into c from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql' limit 1;
+    ctl := pg_temp.p109_jcase(jsonb_set(jsonb_set(c, '{state,pct}', to_jsonb((c #>> '{state,pct}')::int + 1)),
+                                        '{state,behind_days}', to_jsonb((c #>> '{state,behind_days}')::int + 1)));
+    if not (cardinality(ctl) = 2 and ctl[1] ~ '^state\.behind_days: ' and ctl[2] ~ '^state\.pct: ') then
+      res := res || jsonb_build_array(jsonb_build_object('name', '(the control)',
+        'bad', jsonb_build_array('the changed case reported ' || coalesce(nullif(array_to_string(ctl, ' | '), ''), 'nothing'))));
+    end if;
+    raise exception using errcode = 'R0109', message = 'assert-0109: undo';
+  exception when others then
+    if sqlstate <> 'R0109' then
+      res := res || jsonb_build_array(jsonb_build_object('name', '(the world)',
+                                                         'bad', jsonb_build_array(format('error %s: %s', sqlstate, sqlerrm))));
+    end if;
+  end;
+  select string_agg(format('%s: %s', x ->> 'name',
+                           (select string_agg(b, ' | ') from jsonb_array_elements_text(x -> 'bad') as b)),
+                    '; ' order by x ->> 'name')
+    into failed
+    from jsonb_array_elements(res) as x
+   where jsonb_array_length(x -> 'bad') > 0;
+  if failed is not null then
+    raise exception 'assert-0109: (12) %', failed;
+  end if;
+  -- every case the file gives the SQL side ran, once; pinned (H1)
+  select count(*) into n_ran from jsonb_array_elements(res) as x where left(x ->> 'name', 1) <> '(';
+  select count(*) into n_file from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql';
+  if n_ran <> n_file or n_ran <> 17 then
+    raise exception 'assert-0109: (12) % cases ran on the SQL side; the file gives % (pinned: 17, parity-cases.mjs BOTH_SIDED.journey)',
+      n_ran, n_file;
+  end if;
+  -- nothing left behind
+  if (select count(*) from public.journey_enrollments) <> n_before then
+    raise exception 'assert-0109: (12) the parity rows were not all undone';
+  end if;
+  raise notice 'assert-0109: (12) parity, the SQL side: % journey cases agree', n_ran;
+end
+$$;
 
 rollback;

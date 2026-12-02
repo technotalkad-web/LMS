@@ -139,7 +139,20 @@
  *       execute for service_role; the reverse drops the four in the order
  *       mv_journey_enrollment_status, v_journey_progress,
  *       journey_enrollment_state, journey_day_funnel_svc, and creates none
- *       of them.
+ *       of them;
+ *   (p) the journey rows the rehearsal pins are the TypeScript twin's: the
+ *       inputs of the eleven fixture rows of assert-0109.sql (11) (start,
+ *       today, days_total, course days, credited days, Sundays, mode and
+ *       blocked_failed's two inputs; the four rows around today with any
+ *       fixed today) run through computeJourneyState and dateOfDay, and the
+ *       literal of each row holds the twin's fields and deadline day as
+ *       (11) renders them (the control: one more credited day changes the
+ *       line);
+ *   (q) assert-0109.sql's copy of the overdue count's journey arm,
+ *       pg_temp.arm_0109, with its "e.id as enrollment_id, " cut, holds the
+ *       migration's arm from "select e.organization_id, e.user_id," to "and
+ *       jp.deadline_days is not null" (whitespace collapsed; the control:
+ *       least( removed from the copy is reported).
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -152,7 +165,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ANSWERED_VERBS } from "../../lib/interactions/labels";
 import { RESPONDED_VERBS } from "../../lib/interactions/feedback";
-import { dateOfDay } from "../../lib/journey/journey";
+import { computeJourneyState, dateOfDay } from "../../lib/journey/journey";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -1133,6 +1146,107 @@ console.log("\n(o) the journey SQL keeps one rule");
   eq("control: the view dropped after the state function in the reverse is caught", reverseJourneyProblems(p4),
     ["the four drops are not in their order"]);
   eq("control: the four planted texts were found", [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev], [true, true, true, true]);
+}
+
+/** (p): the inputs of the eleven fixture rows of assert-0109.sql (11), as the twin takes them. */
+type JourneyRow = {
+  id: string; start: string; today: string; daysTotal: number; courseDays: number[]; credited: number[];
+  sundays: boolean; mode: "calendar" | "progress"; failed: boolean; grant: boolean; deadlineDays: number | null;
+};
+const P_TODAY = "2026-06-01";
+const F_TODAY = "2026-06-15";
+const shiftDay = (d: string, n: number) => {
+  const x = new Date(`${d}T00:00:00Z`);
+  x.setUTCDate(x.getUTCDate() + n);
+  return x.toISOString().slice(0, 10);
+};
+const GV1 = { daysTotal: 5, courseDays: [1, 2, 4, 5], sundays: false, mode: "calendar" as const, deadlineDays: 3 };
+const GV2 = { daysTotal: 5, courseDays: [1, 2, 4], sundays: true, mode: "progress" as const, deadlineDays: 3 };
+const GV4 = { daysTotal: 5, courseDays: [1, 2, 3, 4, 5], sundays: true, mode: "calendar" as const, deadlineDays: 2 };
+const JOURNEY_ROWS: JourneyRow[] = [
+  { id: "710001", start: "2000-01-03", today: P_TODAY, ...GV1, credited: [1, 2], failed: true, grant: false },
+  { id: "710002", start: "2000-01-03", today: P_TODAY, ...GV1, credited: [], failed: true, grant: true },
+  { id: "710003", start: "2000-01-03", today: P_TODAY, ...GV1, credited: [], failed: false, grant: false },
+  { id: "710004", start: "2999-01-01", today: P_TODAY, ...GV1, credited: [], failed: false, grant: false },
+  { id: "710005", start: "2000-01-01", today: P_TODAY, ...GV2, credited: [1], failed: false, grant: false },
+  { id: "710006", start: "2000-01-01", today: P_TODAY, ...GV2, credited: [1, 2, 4], failed: false, grant: false },
+  { id: "710008", start: "2000-01-03", today: P_TODAY, daysTotal: 1, courseDays: [], credited: [], sundays: false,
+    mode: "calendar", failed: false, grant: false, deadlineDays: null },
+  ...[-2, -1, 0, 1].map((k, i) => ({
+    id: `7100${9 + i < 10 ? "0" : ""}${9 + i}`, start: shiftDay(F_TODAY, k), today: F_TODAY, ...GV4, credited: [],
+    failed: false, grant: false,
+  })),
+];
+const yn = (b: boolean) => (b ? "t" : "f");
+/** (p): the twin's fields of one row, rendered as assert-0109.sql (11) renders the view's. */
+const twinLine = (r: JourneyRow) => {
+  const s = computeJourneyState({
+    startDate: r.start, today: r.today, creditedDays: r.credited, daysTotal: r.daysTotal, countSundays: r.sundays,
+    unlockMode: r.mode, courseDays: r.courseDays, currentDayFailed: r.failed, unusedJourneyGrant: r.grant,
+  });
+  return `t=${s.daysTotal} r=${r.courseDays.length} c=${s.completedCount} a=${s.allowedDay} cur=${s.currentDay} `
+    + `next=${s.nextDay ?? "-"} un=${yn(s.todayUnlocked)} open=${s.openableDay} pend=${s.pendingDays} `
+    + `beh=${s.behindDays} rem=${s.daysRemaining} pct=${s.pct} fin=${yn(s.finished)} blk=${yn(s.blockedFailed)}`;
+};
+/** (p): the twin's deadline day of one row, as (11) renders it (days from today near today). */
+const twinDeadline = (r: JourneyRow) => {
+  if (r.deadlineDays === null) return "-";
+  const dl = dateOfDay(r.start, r.deadlineDays, r.sundays);
+  const k = Math.round((Date.parse(`${dl}T00:00:00Z`) - Date.parse(`${r.today}T00:00:00Z`)) / 86400000);
+  return Math.abs(k) <= 30 ? `today${k >= 0 ? "+" : "-"}${Math.abs(k)}` : dl;
+};
+/** (p): the quoted literal of assert-0109.sql that renders one row of (11); null without one. */
+const rowLiteral = (sql: string, id: string) => new RegExp(`'${id} [^']*'`).exec(sql)?.[0] ?? null;
+/** (p): where the literals of assert-0109.sql leave the twin's answer for the rows given. */
+const twinRowProblems = (sql: string, rows: JourneyRow[]) =>
+  rows.flatMap((r) => {
+    const lit = rowLiteral(sql, r.id);
+    if (lit === null) return [`${r.id}: no literal`];
+    const out: string[] = [];
+    if (!lit.includes(` ${twinLine(r)} `)) out.push(`${r.id}: the literal ${lit} lacks the twin's ${twinLine(r)}`);
+    if (!lit.includes(` dl=${twinDeadline(r)} `)) out.push(`${r.id}: the literal ${lit} lacks the twin's dl=${twinDeadline(r)}`);
+    return out;
+  });
+
+console.log("\n(p) the journey rows the rehearsal pins are the TypeScript twin's");
+{
+  eq("eleven rows, each pinned by one literal of assert-0109.sql (11)",
+    [JOURNEY_ROWS.length, JOURNEY_ROWS.every((r) => rowLiteral(ASSERT, r.id) !== null)], [11, true]);
+  eq("computeJourneyState and dateOfDay give every pinned row's twin fields and deadline", twinRowProblems(ASSERT, JOURNEY_ROWS), []);
+  const more = { ...JOURNEY_ROWS[0], credited: [1, 2, 4] };
+  eq("control: one more credited day changes the line", twinRowProblems(ASSERT, [more]).length, 1);
+}
+
+/** (q): the body of a create function statement of a text, from "as $$" to its closing "$$"; null without one. */
+const bodyAfter = (sql: string, head: string) => {
+  const a = sql.indexOf(head);
+  const h = a < 0 ? -1 : sql.indexOf("as $$", a);
+  const close = h < 0 ? -1 : sql.indexOf("$$", h + "as $$".length);
+  return close < 0 ? null : sql.slice(h + "as $$".length, close);
+};
+const ARM_FROM = "select e.organization_id, e.user_id,";
+const ARM_TO = "and jp.deadline_days is not null";
+/** (q): the journey arm of the migration's overdue count, from ARM_FROM to ARM_TO, collapsed; null without one. */
+const migArm = (() => {
+  const st = rawFnStatement(mig);
+  const body = st === null ? null : collapse(fnBody(st));
+  const a = body === null ? -1 : body.indexOf(ARM_FROM);
+  const b = a < 0 || body === null ? -1 : body.indexOf(ARM_TO, a);
+  return b < 0 || body === null ? null : body.slice(a, b + ARM_TO.length);
+})();
+/** (q): whether assert-0109.sql's pg_temp.arm_0109, with its enrolment id cut, holds the migration's arm. */
+const armHeld = (sql: string) => {
+  const body = bodyAfter(sql, "create function pg_temp.arm_0109(");
+  return body !== null && migArm !== null && collapse(body).replace("e.id as enrollment_id, ", "").includes(migArm);
+};
+
+console.log("\n(q) the rehearsal's copy of the overdue count's journey arm is the migration's");
+{
+  eq("the migration's arm is read", migArm !== null && migArm.startsWith(ARM_FROM) && migArm.endsWith(ARM_TO), true);
+  eq("assert-0109.sql's pg_temp.arm_0109, with its enrolment id cut, holds the migration's arm", armHeld(ASSERT), true);
+  const a = ASSERT.indexOf("create function pg_temp.arm_0109(");
+  const planted = a < 0 ? ASSERT : ASSERT.slice(0, a) + ASSERT.slice(a).replace("least((now()", () => "((now()");
+  eq("control: least( removed from the copy is reported", [planted !== ASSERT, armHeld(planted)], [true, false]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
