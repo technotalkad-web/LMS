@@ -3031,8 +3031,9 @@ drop table pg_temp.old_0109_lm;
 -- still counts; a stored path completion is done; a completed or reset
 -- journey enrolment, a start in the future and a program with no deadline
 -- never count; Sundays are skipped or counted as the pinned version says;
--- the organisation's timezone is read; the deadline day itself is not
--- overdue, at any hour of the run. Five controls must differ from the
+-- the organisation's timezone is read, and with no settings row the
+-- default, Asia/Kolkata; the deadline day itself is not overdue, at any
+-- hour of the run. Five controls must differ from the
 -- function: 0087's body, the overdue rows counted as (learner, course)
 -- pairs, the arms summed, the view's rows with no membership test, and the
 -- learners with a past due date and a status other than completed. Over
@@ -3201,6 +3202,9 @@ declare
 begin
   insert into public.organizations (id, name, slug) values
     (oi, 'OI (0109)', 'oi-0109'), (op, 'OP (0109)', 'op-0109'), (oj, 'OJ (0109)', 'oj-0109');
+  -- OJ keeps no settings row (the trigger of 0053 made one), so steps 1 to 4
+  -- read the function's default, Asia/Kolkata
+  delete from public.gamification_settings where organization_id = oj;
   -- a synthetic login name, not an address (profiles.email is not null)
   for i in 1..7 loop
     insert into auth.users (id, email) values (pg_temp.u_0109(i), format('learner-u%s-0109', i));
@@ -3384,14 +3388,13 @@ begin
   -- Mon 2000-01-03, the Sunday skipped) and W2 (VD2, Sun 2000-01-02, the
   -- Sunday counted; W2's completed JA enrolment does not count); W3 (reset),
   -- W4 (a start in the future), W6 (no deadline) and W8 (inactive) do not.
-  -- The organisation's timezone reads Asia/Kolkata. 0087's body reads no
-  -- journey.
+  -- OJ holds no settings row, so the function reads its default timezone,
+  -- Asia/Kolkata. 0087's body reads no journey.
   bad := bad || array_remove(array[
     pg_temp.att_0109k('OJ, step 1', oj, 4, '2000-01-07 18:30:00+00'),
     pg_temp.att_0109k('OJ, step 1', oj, 0, null, true)], null);
-  if coalesce((select gs.timezone from public.gamification_settings gs where gs.organization_id = oj), 'Asia/Kolkata')
-     is distinct from 'Asia/Kolkata' then
-    bad := bad || 'OJ, step 1: the timezone is not Asia/Kolkata'::text;
+  if exists (select 1 from public.gamification_settings gs where gs.organization_id = oj) then
+    bad := bad || 'OJ, step 1: OJ holds a settings row, so the default is not read'::text;
   end if;
   -- 2. W1's enrolment completed
   update public.journey_enrollments set status = 'completed', completed_at = now()
@@ -3405,7 +3408,7 @@ begin
   update public.journey_enrollments set status = 'reset'
    where id = pg_temp.id_0109('000109400007');
   bad := bad || array_remove(array[pg_temp.att_0109k('OJ, step 4', oj, 1, '2000-01-02 18:30:00+00')], null);
-  -- 5. the organisation's timezone set to UTC: W2's deadline day ends at
+  -- 5. a settings row with the timezone UTC added: W2's deadline day ends at
   -- midnight UTC
   insert into public.gamification_settings (organization_id, timezone) values (oj, 'UTC')
   on conflict (organization_id) do update set timezone = excluded.timezone;

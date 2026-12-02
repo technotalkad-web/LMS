@@ -84,14 +84,16 @@
  *       v_individual_enrollment_status and of v_path_progress, the active
  *       journey enrolments whose program has a deadline, and the active
  *       membership once, counts distinct learners and takes the latest due
- *       moment, holds `union all` twice and the word status twice, and names
- *       no attempt, version, assignment, team, group, summary, completion,
- *       success, official result, pass rule, is_active, auth.uid or
- *       count(*); the reverse's statement of the function equals 0087's
- *       exactly (raw text), with 0087's two grants and a null comment, all
- *       before it drops v_individual_enrollment_status; and the inline copy
- *       of 0087's body in assert-0109.sql (pg_temp.old_0109_attention, its
- *       control) is 0087's body, whitespace collapsed;
+ *       moment, reads the timezone Asia/Kolkata when the organisation holds
+ *       no settings row, holds `union all` twice and the word status twice,
+ *       and names no attempt, version, assignment, team, group, summary,
+ *       completion, success, official result, pass rule, is_active,
+ *       auth.uid or count(*); the reverse's statement of the function
+ *       equals 0087's exactly (raw text), with 0087's two grants and a null
+ *       comment, all before it drops v_individual_enrollment_status; and the
+ *       inline copy of 0087's body in assert-0109.sql
+ *       (pg_temp.old_0109_attention, its control) is 0087's body, whitespace
+ *       collapsed;
  *   (m) the journey deadlines the rehearsal pins are the TypeScript twin's:
  *       dateOfDay (lib/journey/journey.ts) gives the six deadline days the
  *       overdue count's journey arm must give, and assert-0109.sql holds the
@@ -641,6 +643,7 @@ const OVERDUE_HAS = [
   "count(distinct o.user_id)::int as overdue_count",
   "max(o.due_at) as latest_due",
   "join public.organization_members m on m.organization_id = o.organization_id and m.status = 'active' and m.user_id = o.user_id",
+  "'asia/kolkata') as tz",
 ];
 const OVERDUE_NOT = ["course_attempts", "course_versions", "course_assignments", "learning_path_assignments",
   "learning_path_completions", "team_members", "group_member_ids", "v_course_attempt_summary",
@@ -740,6 +743,10 @@ console.log("\n(l) the overdue count keeps 0087's signature and grants and reads
     ["the restore comes after the drop of the view"]);
   eq("control: the five planted texts were found",
     [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev, p5 !== rev], [true, true, true, true, true]);
+  // the default timezone (with no settings row) changed in the body
+  const p6 = plantInFn(mig, "'Asia/Kolkata') as tz", "'UTC') as tz");
+  eq("control: the default timezone changed in the body is caught", [p6 !== mig, overdueProblems(p6)],
+    [true, [`lacks "${OVERDUE_HAS[8]}"`]]);
   const old0087 = STMT_0087 === null ? null : collapse(fnBody(STMT_0087));
   eq("assert-0109.sql's inline copy of 0087's body (pg_temp.old_0109_attention) is 0087's body",
     [inlineOldBody(ASSERT) !== null, inlineOldBody(ASSERT) === old0087], [true, true]);
