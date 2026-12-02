@@ -493,7 +493,10 @@ export type MailQueueRow = {
  * may have been sent) in the last 24 hours. Gives "unknown" when the
  * function is not on the database or the read failed. It never gives
  * "fail": each organisation's mail waits for its own server. Counts and one
- * age only: no organisation, address or text.
+ * age only: no organisation, address or text. `sending` counts the rows a
+ * call has claimed and not yet ended (they are in `waiting` too); the age
+ * is of waiting rows only, so a claim that was cut off shows there, not in
+ * the age, until the next claim's sweep ends its rows unconfirmed.
  */
 export function classifyMailQueue(
   input: readonly MailQueueRow[] | "missing" | "unreadable",
@@ -503,6 +506,7 @@ export function classifyMailQueue(
   counts: {
     organisations_waiting: number;
     waiting: number;
+    sending: number;
     on_hold: number;
     oldest_waiting_min: number | null;
     failed_24h: number;
@@ -513,12 +517,13 @@ export function classifyMailQueue(
 } {
   if (input === "missing" || input === "unreadable") return { status: "unknown", counts: null };
   const n = (v: unknown) => (isCount(v) ? v : 0);
-  const counts = { organisations_waiting: 0, waiting: 0, on_hold: 0, oldest_waiting_min: null as number | null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 };
+  const counts = { organisations_waiting: 0, waiting: 0, sending: 0, on_hold: 0, oldest_waiting_min: null as number | null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 };
   let oldestMs: number | null = null;
   for (const r of input) {
     const waiting = n(r.pending) + n(r.on_hold) + n(r.sending);
     if (waiting > 0) counts.organisations_waiting++;
     counts.waiting += waiting;
+    counts.sending += n(r.sending);
     counts.on_hold += n(r.on_hold);
     counts.failed_24h += n(r.failed);
     counts.unconfirmed_24h += n(r.unconfirmed);
