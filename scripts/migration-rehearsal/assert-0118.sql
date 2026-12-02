@@ -43,7 +43,10 @@
 --       nothing, frees its key and does not fail; the sweep writes the state
 --       of an on-tried row it ends unconfirmed and frees the key of an
 --       on-sent one; two rows of one learner and course, a deleted course or
---       a payload that cannot be read in one sweep never make it raise
+--       a payload that cannot be read in one sweep never make it raise; a
+--       reminder missing a value (no on, or on tried and no count), its
+--       course still there, writes no state and frees its key, whether the
+--       finish ends it failed or the sweep ends it unconfirmed
 --   (11) completion notices: where public.completion_notices exists, a
 --       notice row finished sent stamps sent_at once, a second finish leaves
 --       the stamp, and failed or expired stamps nothing; without the table a
@@ -660,14 +663,14 @@ rollback to savepoint s6;
 -- (10) reminders and (11) completion notices, as service_role
 -- ---------------------------------------------------------------------------
 savepoint s10;
--- the cron's reminders (on tried) and a manager's (on sent); course c02 is
--- removed after its row is queued
+-- the cron's reminders (on tried), a manager's (on sent) and one with no on
+-- (a007, its course there); course c02 is removed after its row is queued
 insert into public.mail_outbox (id, organization_id, event_type, to_user_id, to_address, payload, dedupe_key, created_at)
 select x.id::uuid, '00000000-0000-0000-0000-0118a000000a', 'asset_reminder', x.uid::uuid, x.addr,
        jsonb_build_object('context', jsonb_build_object('course_name', 'C'),
                           'log', jsonb_build_object('subject', 'Reminder', 'context', jsonb_build_object('course_name', 'C')),
-                          'reminder', jsonb_build_object('course_id', x.course, 'first_assigned_at', '2026-11-01T09:00:00.000Z',
-                                                         'nudge_count', x.nudges, 'on', x.on_word)),
+                          'reminder', jsonb_strip_nulls(jsonb_build_object('course_id', x.course, 'first_assigned_at', '2026-11-01T09:00:00.000Z',
+                                                                           'nudge_count', x.nudges, 'on', x.on_word))),
        x.k, now() - x.age
   from (values
     ('00000000-0000-0000-0000-0118a000a001', '00000000-0000-0000-0000-0118a0000101', 'u1-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 3, 'tried', 'reminder:u1:c01:never', interval '60 minutes'),
@@ -675,7 +678,8 @@ select x.id::uuid, '00000000-0000-0000-0000-0118a000000a', 'asset_reminder', x.u
     ('00000000-0000-0000-0000-0118a000a003', '00000000-0000-0000-0000-0118a0000103', 'u3-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 1, 'sent',  'reminder:u3:c01:never', interval '58 minutes'),
     ('00000000-0000-0000-0000-0118a000a004', '00000000-0000-0000-0000-0118a0000104', 'u4-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 2, 'sent',  'reminder:u4:c01:never', interval '57 minutes'),
     ('00000000-0000-0000-0000-0118a000a005', '00000000-0000-0000-0000-0118a0000105', 'u5-0118@example.test', '00000000-0000-0000-0000-0118a0000c02', 1, 'tried', 'reminder:u5:c02:never', interval '56 minutes'),
-    ('00000000-0000-0000-0000-0118a000a006', '00000000-0000-0000-0000-0118a0000106', 'u6-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 1, 'tried', 'reminder:u6:c01:never', interval '55 minutes')
+    ('00000000-0000-0000-0000-0118a000a006', '00000000-0000-0000-0000-0118a0000106', 'u6-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 1, 'tried', 'reminder:u6:c01:never', interval '55 minutes'),
+    ('00000000-0000-0000-0000-0118a000a007', '00000000-0000-0000-0000-0118a0000105', 'u5-0118@example.test', '00000000-0000-0000-0000-0118a0000c01', 1, null,    'reminder:u5:c01:never', interval '54 minutes')
   ) as x(id, uid, addr, course, nudges, on_word, k, age);
 -- u2 already has a state row, which the finish overwrites
 insert into public.reminder_state (user_id, course_id, organization_id, first_assigned_at, last_nudge_at, nudge_count)
@@ -690,24 +694,32 @@ declare
   got text;
 begin
   v := public.mail_outbox_claim(8, '00000000-0000-0000-0000-0118a000000a');
-  if jsonb_array_length(v -> 'rows') <> 6 then
-    raise exception 'assert-0118: (10) the claim took % reminders (expected 6)', jsonb_array_length(v -> 'rows');
+  if jsonb_array_length(v -> 'rows') <> 7 then
+    raise exception 'assert-0118: (10) the claim took % reminders (expected 7)', jsonb_array_length(v -> 'rows');
+  end if;
+  if (select count(*) from public.mail_outbox
+       where id = '00000000-0000-0000-0000-0118a000a007' and status = 'sending'
+         and (payload -> 'reminder') ? 'nudge_count' and not ((payload -> 'reminder') ? 'on')) <> 1 then
+    raise exception 'assert-0118: (10) a007 is not a claimed reminder with a count and no on';
   end if;
   -- a001 cron sent; a002 cron failed; a006 cron unconfirmed; a003 manager
-  -- failed; a004 manager sent; a005 cron sent for a removed course
+  -- failed; a004 manager sent; a005 cron sent for a removed course; a007
+  -- (no on, its course there) failed
   v := public.mail_outbox_finish(jsonb_build_array(
          jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a001', 'outcome', 'sent', 'log', jsonb_build_object('status', 'sent', 'subject', 'R')),
          jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a002', 'outcome', 'failed', 'error_code', 'rejected', 'log', jsonb_build_object('status', 'failed', 'error', 'rejected', 'subject', 'R')),
          jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a006', 'outcome', 'unconfirmed', 'error_code', 'timeout', 'log', jsonb_build_object('status', 'failed', 'error', 'timeout', 'subject', 'R')),
          jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a003', 'outcome', 'failed', 'error_code', 'rejected', 'log', jsonb_build_object('status', 'failed', 'error', 'rejected', 'subject', 'R')),
          jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a004', 'outcome', 'sent', 'log', jsonb_build_object('status', 'sent', 'subject', 'R')),
-         jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a005', 'outcome', 'sent', 'log', jsonb_build_object('status', 'sent', 'subject', 'R'))));
-  if v <> '{"finished": 6, "retried": 0, "skipped": 0}'::jsonb then
+         jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a005', 'outcome', 'sent', 'log', jsonb_build_object('status', 'sent', 'subject', 'R')),
+         jsonb_build_object('id', '00000000-0000-0000-0000-0118a000a007', 'outcome', 'failed', 'error_code', 'rejected', 'log', jsonb_build_object('status', 'failed', 'error', 'rejected', 'subject', 'R'))));
+  if v <> '{"finished": 7, "retried": 0, "skipped": 0}'::jsonb then
     raise exception 'assert-0118: (10) the reminders'' finish answered %', v;
   end if;
 
   -- the state: written for a001, a002, a006 (cron) and a004 (manager, sent),
-  -- each with the payload's first_assigned_at and count, now and not stopped
+  -- each with the payload's first_assigned_at and count, now and not stopped;
+  -- none for a007 (u5 on c01: no on)
   select string_agg(format('%s %s %s %s %s', right(s.user_id::text, 3), s.first_assigned_at = '2026-11-01T09:00:00Z',
                            s.last_nudge_at = now(), s.nudge_count, s.stopped), ', ' order by s.user_id)
     into got from public.reminder_state s
@@ -720,14 +732,18 @@ begin
     into got from public.mail_outbox where event_type = 'asset_reminder';
   if got is distinct from
      'a001 sent reminder:u1:c01:never, a002 failed reminder:u2:c01:never, a003 failed -, '
-     'a004 sent reminder:u4:c01:never, a005 sent -, a006 unconfirmed reminder:u6:c01:never' then
+     'a004 sent reminder:u4:c01:never, a005 sent -, a006 unconfirmed reminder:u6:c01:never, '
+     'a007 failed -' then
     raise exception 'assert-0118: (10) the reminders'' keys: %', got;
   end if;
-  -- the manager's failed reminder may be queued again with the same key;
-  -- the cron's failed one may not
+  -- the manager's failed reminder and the one with no on may be queued again
+  -- with the same key; the cron's failed one may not
   insert into public.mail_outbox (organization_id, event_type, to_user_id, to_address, payload, dedupe_key)
   values ('00000000-0000-0000-0000-0118a000000a', 'asset_reminder', '00000000-0000-0000-0000-0118a0000103',
           'u3-0118@example.test', '{"context": {}}', 'reminder:u3:c01:never');
+  insert into public.mail_outbox (organization_id, event_type, to_user_id, to_address, payload, dedupe_key)
+  values ('00000000-0000-0000-0000-0118a000000a', 'asset_reminder', '00000000-0000-0000-0000-0118a0000105',
+          'u5-0118@example.test', '{"context": {}}', 'reminder:u5:c01:never');
   got := 'ok';
   begin
     insert into public.mail_outbox (organization_id, event_type, to_user_id, to_address, payload, dedupe_key)
@@ -745,7 +761,8 @@ reset role;
 
 -- the sweep's reminders, as postgres: claims past their lock, on tried and
 -- on sent, a removed course, two rows of one learner and course, a payload
--- that cannot be read
+-- that cannot be read, and two with a value missing while their course is
+-- there (b107 no on, b108 on tried and no count)
 delete from public.mail_outbox;
 delete from public.reminder_state where organization_id = '00000000-0000-0000-0000-0118a000000a';
 insert into public.mail_outbox (id, organization_id, event_type, to_user_id, to_address, payload, dedupe_key, status, locked_until)
@@ -772,7 +789,13 @@ select x.id::uuid, '00000000-0000-0000-0000-0118a000000a', 'asset_reminder', x.u
      'reminder:u4:c01:b', interval '2 minutes'),
     ('00000000-0000-0000-0000-0118a000b106', '00000000-0000-0000-0000-0118a0000105', 'u5-0118@example.test',
      '{"course_id": "not a course", "first_assigned_at": "yesterday", "nudge_count": "many", "on": "tried"}'::jsonb,
-     'reminder:u5:x:a', interval '3 minutes')
+     'reminder:u5:x:a', interval '3 minutes'),
+    ('00000000-0000-0000-0000-0118a000b107', '00000000-0000-0000-0000-0118a0000106', 'u6-0118@example.test',
+     '{"course_id": "00000000-0000-0000-0000-0118a0000c01", "first_assigned_at": "2026-11-01T09:00:00Z", "nudge_count": 3}'::jsonb,
+     'reminder:u6:c01:a', interval '3 minutes'),
+    ('00000000-0000-0000-0000-0118a000b108', '00000000-0000-0000-0000-0118a0000103', 'u3-0118@example.test',
+     '{"course_id": "00000000-0000-0000-0000-0118a0000c01", "first_assigned_at": "2026-11-01T09:00:00Z", "on": "tried"}'::jsonb,
+     'reminder:u3:c01:a', interval '3 minutes')
   ) as x(id, uid, addr, reminder, k, age);
 
 set local role service_role;
@@ -782,28 +805,35 @@ declare
   got text;
 begin
   v := public.mail_outbox_claim(1);
-  if v -> 'swept' <> '{"unconfirmed": 6, "expired": 0}'::jsonb or jsonb_array_length(v -> 'rows') <> 0 then
+  if v -> 'swept' <> '{"unconfirmed": 8, "expired": 0}'::jsonb or jsonb_array_length(v -> 'rows') <> 0 then
     raise exception 'assert-0118: (10) the sweep of the reminders answered %', v;
   end if;
   select string_agg(format('%s %s %s', right(id::text, 4), status, coalesce(dedupe_key, '-')), ', ' order by id)
     into got from public.mail_outbox;
   if got is distinct from
      'b101 unconfirmed reminder:u1:c01:a, b102 unconfirmed -, b103 unconfirmed -, '
-     'b104 unconfirmed reminder:u4:c01:a, b105 unconfirmed reminder:u4:c01:b, b106 unconfirmed -' then
+     'b104 unconfirmed reminder:u4:c01:a, b105 unconfirmed reminder:u4:c01:b, b106 unconfirmed -, '
+     'b107 unconfirmed -, b108 unconfirmed -' then
     raise exception 'assert-0118: (10) the swept reminders'' keys: %', got;
   end if;
   -- the state: u1 (on tried) and u4 once (the oldest of its two rows); not
-  -- u2 (on sent), u3 (course removed) or u5 (its values cannot be read)
+  -- u2 (on sent), u3 (course removed; on c01 no count), u5 (its values
+  -- cannot be read) or u6 (no on)
   select string_agg(format('%s %s %s', right(s.user_id::text, 3), s.nudge_count, s.last_nudge_at = now()), ', ' order by s.user_id)
     into got from public.reminder_state s
    where s.organization_id = '00000000-0000-0000-0000-0118a000000a';
   if got is distinct from '101 4 t, 104 5 t' then
     raise exception 'assert-0118: (10) reminder_state after the sweep: %', got;
   end if;
-  -- the on-sent row's key is free again
+  -- the keys of the on-sent row and of the two with a value missing are
+  -- free again
   insert into public.mail_outbox (organization_id, event_type, to_user_id, to_address, payload, dedupe_key)
   values ('00000000-0000-0000-0000-0118a000000a', 'asset_reminder', '00000000-0000-0000-0000-0118a0000102',
-          'u2-0118@example.test', '{"context": {}}', 'reminder:u2:c01:a');
+          'u2-0118@example.test', '{"context": {}}', 'reminder:u2:c01:a'),
+         ('00000000-0000-0000-0000-0118a000000a', 'asset_reminder', '00000000-0000-0000-0000-0118a0000106',
+          'u6-0118@example.test', '{"context": {}}', 'reminder:u6:c01:a'),
+         ('00000000-0000-0000-0000-0118a000000a', 'asset_reminder', '00000000-0000-0000-0000-0118a0000103',
+          'u3-0118@example.test', '{"context": {}}', 'reminder:u3:c01:a');
 end
 $$;
 reset role;
@@ -811,8 +841,8 @@ do $$
 begin
   if (select count(*) from public.notification_log
        where organization_id = '00000000-0000-0000-0000-0118a000000a' and error = 'queue_unconfirmed'
-         and event_type = 'asset_reminder' and status = 'failed' and subject = 'Reminder') <> 6 then
-    raise exception 'assert-0118: (10) the swept reminders have % log rows (expected 6)',
+         and event_type = 'asset_reminder' and status = 'failed' and subject = 'Reminder') <> 8 then
+    raise exception 'assert-0118: (10) the swept reminders have % log rows (expected 8)',
       (select count(*) from public.notification_log
         where organization_id = '00000000-0000-0000-0000-0118a000000a' and error = 'queue_unconfirmed');
   end if;

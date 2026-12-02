@@ -400,7 +400,7 @@ begin
   ),
   facts as (
     select p.*,
-           (p.event_type = 'asset_reminder'
+           coalesce((p.event_type = 'asset_reminder'
             and p.payload -> 'reminder' ->> 'on' = 'tried'
             and (p.payload -> 'reminder' ->> 'course_id') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
             and (p.payload -> 'reminder' ->> 'nudge_count') ~ '^[0-9]{1,9}$'
@@ -409,7 +409,7 @@ begin
             and exists (select 1 from public.courses c
                          where c.id = case when (p.payload -> 'reminder' ->> 'course_id')
                                                   ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                                           then (p.payload -> 'reminder' ->> 'course_id')::uuid end)) as writes_state
+                                           then (p.payload -> 'reminder' ->> 'course_id')::uuid end)), false) as writes_state
       from picked p
   ),
   ended as (
@@ -623,6 +623,7 @@ begin
       and coalesce((v_row.payload -> 'reminder' ->> 'nudge_count') ~ '^[0-9]{1,9}$', false)
       and coalesce((v_row.payload -> 'reminder' ->> 'first_assigned_at')
                      ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,6})?(Z|[+-][0-9]{2}(:?[0-9]{2})?)$', false);
+    v_state := coalesce(v_state, false);
     if v_state then
       v_state := exists (select 1 from public.courses c
                           where c.id = (v_row.payload -> 'reminder' ->> 'course_id')::uuid);
