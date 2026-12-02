@@ -360,6 +360,40 @@ What may start. Steps 1 to 10 of section 5 are no longer held by an open part: s
 
 Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.
 
+**Note 2026-12-02 (the owner's answer of that date: the hourly reminder job still sends the mailbox alert while Journeys are off).**
+
+The question put to the owner. An organisation's administrators get one alert email when their organisation's mailbox needs attention: it has started failing, a learner's mail was held back while it was not ready, or routine mail has reached the daily limit. A request only marks that alert as due. A scheduled call mails it, and on production that call is the hourly reminder job. Step 2's row for that job says "no email" when Journeys are off. Should the job keep sending this one alert during the pilot? The owner answered yes on 2026-12-02, in chat ("as recommended").
+
+What the row reads from this note. The row in step 2 is not edited; this is its current text.
+
+| Entry point | File | When off |
+|---|---|---|
+| Hourly reminder job | `app/api/cron/journey-nudges/route.ts` | The alert step only: at most one alert that is due, the oldest, mailed by the platform sender to at most five of that organisation's administrators. Then 200 with `skipped: "journeys_off"`; no journey email; its heartbeat recorded as ok |
+
+- With Journeys off the job reads no journey program, enrolment or progress, takes no claim, and sends no reminder and no escalation.
+- The alert's own rules are the same with Journeys on or off: what marks an alert as due, the time between two alerts of one organisation (6 hours, or 24 hours for mail that was held back), one alert in a call, the claim by which one call mails a given alert, and who receives it.
+- The call stays inside its limit on outbound calls. The alert step makes at most 25 and the heartbeat at most 2, of the 40 a call may make.
+- With Journeys on the job is as before: the alert step first, then the reminders.
+- Another scheduled job that also mails due alerts may run beside this one, in either order. Each call mails at most one alert, and the claim lets one call mail a given alert.
+
+The answer. Beside the usual counts the answer carries `skipped: "journeys_off"` and `alert` (1 when the call claimed an alert that was due and started its mails, otherwise 0; whether each mail was delivered is in the platform's own mail log). The reminder counts read 0 and complete, so the console shows nothing pending for this job. The scheduler's log prints numbers and booleans only: it shows `alert` and `ok`, not the word.
+
+Decisions the architect took, reported to the owner.
+
+1. A failed alert step is the job's own failed step, with Journeys off as with Journeys on. The answer is 500, the heartbeat reads error, and the next hourly call is the retry. Step 2's sentence "The reminder job must answer 200" holds for the skip. Risk 11's protection reads: the job answers 200 whenever its alert step did not fail. A fresh failed run of this job reads warn on the health check, as before, never degraded.
+2. The build of this note carries a first share of steps 1, 2, 4 and 5: the Journeys switch module `lib/journey/flag.ts` (`PRODUCT_JOURNEYS`, `journeysEnabled()`), the hourly job's row as above, the Journeys name set `on` in step 4's places, and the two tests named below. The CRM switch, the other rows of step 2, step 3 and the source scan of step 5 keep their own build.
+3. Step 4's places today are the top-level `[vars]` of `wrangler.toml`, `scripts/e2e-in-runner.sh`, `scripts/lifecycle-nightly.sh` and `scripts/run-unit-tests.mjs`. `[env.production.vars]` carries no `PRODUCT_JOURNEYS` line. The Cloud Run deploy script no longer exists (ADR 0037).
+
+Between the two builds. An environment whose settings do not carry `PRODUCT_JOURNEYS` has its journey pages open while its hourly job sends no journey reminder. Production is in that state from the first tag that carries this build until the tag that carries the other rows of step 2. Production holds no journey program (section 6 reads the count), and the pilot's tag carries every row. One question for the owner follows from this, recommended yes: may a tag cut before the other rows are built carry this build? Until the owner answers, such a tag is explained to the owner with this paragraph before it is pushed. Staging and every test build keep Journeys on, so nothing changes there.
+
+Tests.
+
+- `tests/unit/release-switches.test.ts`: the switch reads on only for `on`, `1` and `true`; the name is set in step 4's places and is absent from `[env.production.vars]`; the hourly job is the one file that reads the switch until the other rows are built.
+- `tests/unit/journey-nudges-switch.test.ts`, on the real route over a stubbed network. With Journeys off: an alert that is due is mailed to five administrators, no journey table is read, no reminder is sent, and the call's requests, the heartbeat included, stay within 40; two calls one after the other mail one alert; a call with nothing due makes one read and its heartbeat; a failed alert step answers 500. With Journeys on: the alert step and then the reminders, as before.
+- Step 10's hand run on production's settings gains one line: the reminder job answers its skip and mails an alert that is due.
+
+What this note does not change. The six answers of 2026-11-25. No migration, table, policy or grant. No schedule line and no cadence entry. No production action is approved by it: the build reaches production with a tag, which stays owner-run and explained beforehand.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).
