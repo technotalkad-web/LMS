@@ -25,8 +25,9 @@
  *     after its hold; the page's drain ignores a hold and writes none; a
  *     scheduled call that ended none of its rows holds, one whose rows came
  *     back only for want of room does not;
- *   - the members read, the finish that fails, the hand-back whose finish
- *     fails twice; a fresh run's first claim of four (its room, one send
+ *   - the members read, a row this build cannot read (cancelled, one failed
+ *     queue_unreadable log row), the finish that fails, the hand-back whose
+ *     finish fails twice; a fresh run's first claim of four (its room, one send
  *     then three, one finish, the count equal to the calls made); a broken
  *     organisation turns failing inside one claim;
  *   - size: inserts split by rows and by bytes, a row too large, the
@@ -90,6 +91,7 @@ import {
   QUEUE_LEFT_TEXT,
   QUEUE_REQUEST_MAX_BYTES,
   QUEUE_ROW_MAX_BYTES,
+  QUEUE_UNREADABLE,
   QUEUE_UNWRITABLE_EVENT,
   RETRY_UNWRITTEN_EVENT,
   attemptKey,
@@ -526,6 +528,20 @@ async function membersAndFinish() {
     eq("a member who no longer counts: cancelled as not_member with no log row and the key freed; the other is sent",
       [kept.status, gone.status, gone.error_code, gone.dedupe_key, world.log.length, world.log[0]?.to_address], ["sent", "cancelled", "not_member", null, 1, list[0].email]);
     eq("…the read is one call for the claim, active rows only", [requests.filter((q) => q.table === "organization_members").length, requests.find((q) => q.table === "organization_members")?.query.get("status")], [1, "eq.active"]);
+  }
+  {
+    // A row a newer build queued: an event this build does not know.
+    const { list } = await queued(2);
+    const [plain, odd] = rowsOf();
+    odd.event_type = "journey_completion";
+    const subject = ((odd.payload as Row).log as Row).subject;
+    const r = await pageDrain();
+    const oddLog = world.log.filter((l) => l.error === QUEUE_UNREADABLE);
+    eq("a row this build cannot read, claimed with an ordinary one: the ordinary row is sent; the other is cancelled as unreadable, unsent, its key freed",
+      [plain.status, odd.status, odd.error_code, odd.dedupe_key, sends().length], ["sent", "cancelled", "unreadable", null, 1]);
+    eq("…one failed log row for it, queue_unreadable, with its own address and the subject it was queued with",
+      [oddLog.length, oddLog[0]?.status, oddLog[0]?.to_address, oddLog[0]?.subject, oddLog[0]?.event_type, typeof subject], [1, "failed", list[1].email, subject, "journey_completion", "string"]);
+    eq("…the drain counts it cancelled", [r.sent, r.cancelled], [1, 1]);
   }
   {
     const list = people(3);
