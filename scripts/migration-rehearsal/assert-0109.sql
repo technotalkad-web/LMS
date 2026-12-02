@@ -98,7 +98,14 @@
 --       names step 21, and a body that reads the view's is_latest rows by
 --       product and names none of course_attempts, xapi_statements,
 --       row_number, completion_status and success_status; execute for
---       service_role only on both and nothing for PUBLIC. Then real
+--       service_role only on both and nothing for PUBLIC. Then the journey
+--       day funnel, public.journey_day_funnel(uuid) of 0059, which the
+--       journey admin page reads and 0109 leaves untouched: one function of
+--       that name, its argument, result, language plpgsql, volatile,
+--       security definer, set-returning and search_path=public, and the
+--       oid, definition and comment before-0109.sql kept; execute for
+--       authenticated and service_role and not for anon, and its ACL among
+--       the API roles and PUBLIC exactly 0059's two grants. Then real
 --       refusals: as anon and as authenticated a select on each path, each
 --       question and each leaderboard matview and on the feedback view, and
 --       a call of the overdue count and of both forms of the feedback
@@ -1071,6 +1078,100 @@ begin
               where pr.pronamespace = 'public'::regnamespace and pr.proname = 'course_feedback_summary'
                 and x.grantee = 0) then
     bad := bad || 'PUBLIC holds a privilege on a function named course_feedback_summary'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- (0) the journey day funnel, public.journey_day_funnel(uuid), last defined
+-- in 0059 (the journey admin page reads it), from the catalog: exactly one
+-- function of that name; its argument, result, language, volatility,
+-- security definer, set-returning and pinned search_path, each read here;
+-- kept is whether it must be the object before-0109.sql found
+-- (pg_temp.pre_0109_functions): the same oid, definition and comment. 0109
+-- leaves it untouched (ADR 0024 step 21), so kept is true. Then its execute
+-- privilege: authenticated and service_role may call it, anon may not, and
+-- among the API roles and PUBLIC its ACL is exactly what before-0109.sql
+-- found (0059's two grants).
+do $$
+declare
+  bad  text[] := '{}';
+  kept constant boolean := true;
+  n    bigint;
+  acl  text;
+  f    record;
+  p    record;
+  m    record;
+begin
+  if to_regclass('pg_temp.pre_0109_functions') is null then
+    raise exception 'assert-0109: (0) the function was not kept (before-0109.sql comes before this file)';
+  end if;
+  select count(*) into n from pg_proc pr
+   where pr.pronamespace = 'public'::regnamespace and pr.proname = 'journey_day_funnel';
+  if n <> 1 then
+    bad := bad || format('%s function(s) named public.journey_day_funnel, not 1', n);
+  end if;
+  select pr.oid as fn_oid, pg_get_function_identity_arguments(pr.oid) as args,
+         pg_get_function_result(pr.oid) as result, l.lanname::text as lang, pr.provolatile::text as volatile,
+         pr.prosecdef as secdef, pr.proretset as retset, array_to_string(pr.proconfig, ',') as config,
+         replace(pg_get_functiondef(pr.oid), chr(13), '') as def, obj_description(pr.oid, 'pg_proc') as note,
+         pr.pronargdefaults as ndefaults
+    into f
+    from pg_proc pr
+    join pg_language l on l.oid = pr.prolang
+   where pr.oid = to_regprocedure('public.journey_day_funnel(uuid)');
+  if f.fn_oid is null then
+    raise exception 'assert-0109: (0) public.journey_day_funnel(uuid) is missing';
+  end if;
+  select * into p from pg_temp.pre_0109_functions where name = 'journey_day_funnel';
+  if p.fn_oid is null then
+    raise exception 'assert-0109: (0) before-0109.sql kept no row for journey_day_funnel';
+  end if;
+
+  if concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config)
+     is distinct from 'p_program_id uuid|TABLE(day_number integer, learners integer)|plpgsql|v|true|true|search_path=public' then
+    bad := bad || format('journey_day_funnel reads %s',
+                         concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config));
+  end if;
+  if (f.args, f.result, f.lang, f.volatile, f.secdef, f.retset, f.config, f.ndefaults)
+     is distinct from (p.args, p.result, p.lang, p.volatile, p.secdef, p.retset, p.config, p.ndefaults) then
+    bad := bad || format('journey_day_funnel: an attribute differs from the row before-0109.sql kept (%s)',
+                         concat_ws('|', p.args, p.result, p.lang, p.volatile, p.secdef::text, p.retset::text, p.config,
+                                   p.ndefaults));
+  end if;
+  if kept then
+    if f.fn_oid <> p.fn_oid then
+      bad := bad || 'journey_day_funnel is not the object before-0109.sql found'::text;
+    end if;
+    if f.def is distinct from p.def then
+      bad := bad || 'journey_day_funnel: its definition is not the one before-0109.sql found'::text;
+    end if;
+    if f.note is distinct from p.comment then
+      bad := bad || format('journey_day_funnel: its comment %s is not the one before-0109.sql found (%s)',
+                           coalesce(f.note, 'none'), coalesce(p.comment, 'none'));
+    end if;
+  end if;
+
+  for m in
+    select r.rol from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+     where has_function_privilege(r.rol, 'public.journey_day_funnel(uuid)', 'execute')
+           is distinct from (r.rol <> 'anon')
+  loop
+    bad := bad || format('journey_day_funnel: execute for %s differs from the expectation', m.rol);
+  end loop;
+  select coalesce(string_agg(case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end
+                             || '=' || x.privilege_type, ',' order by 1), '')
+    into acl
+    from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
+   where pr.oid = f.fn_oid
+     and (x.grantee = 0 or x.grantee in (select ro.oid from pg_roles ro
+                                          where ro.rolname in ('anon', 'authenticated', 'service_role')));
+  if acl is distinct from 'authenticated=EXECUTE,service_role=EXECUTE' then
+    bad := bad || format('journey_day_funnel: the ACL gives %s (expected authenticated=EXECUTE,service_role=EXECUTE)',
+                         coalesce(nullif(acl, ''), 'nothing'));
   end if;
 
   if cardinality(bad) > 0 then

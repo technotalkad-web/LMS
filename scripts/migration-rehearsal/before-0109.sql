@@ -21,10 +21,12 @@
 --       view is a view holding select for service_role and nothing else,
 --       and that exactly one function named course_feedback_summary
 --       exists, course_feedback_summary(uuid) of 0106, holding execute for
---       service_role and nothing else; it raises 'before-0109: ...'
---       otherwise. Nothing is revoked on either function: 0087 and 0106
---       state those grants themselves, so their own state is the start
---       state.
+--       service_role and nothing else; then that public.journey_day_funnel(uuid),
+--       last defined in 0059 (the journey admin page reads it), holds
+--       execute for authenticated and service_role and nothing else; it
+--       raises 'before-0109: ...' otherwise. Nothing is revoked on any of the
+--       three functions: 0087, 0106 and 0059 state those grants themselves,
+--       so their own state is the start state.
 --   (3) The oids and the column lists of the eight, kept in the session's
 --       temporary table pre_0109_matviews (as parity_cases is kept), so
 --       assert-0109.sql can tell a matview left alone from one recreated,
@@ -33,8 +35,9 @@
 --       kept in pre_0109_views; and each function's oid, argument, result,
 --       language, volatility, security definer, set-returning, settings,
 --       definition (carriage returns dropped), comment and number of
---       argument defaults, kept in pre_0109_functions (two rows: the
---       overdue count of 0087 and the feedback summary of 0106), so
+--       argument defaults, kept in pre_0109_functions (three rows: the
+--       overdue count of 0087, the feedback summary of 0106 and the journey
+--       day funnel of 0059), so
 --       assert-0109.sql can tell an earlier definition from one replaced in
 --       place. No such table is in schema public, so no fingerprint sees
 --       them.
@@ -142,6 +145,27 @@ begin
 end
 $$;
 
+-- 0059's journey day funnel holds execute for authenticated and
+-- service_role and nothing else (the owner's entries left out)
+do $$
+declare
+  acl text;
+begin
+  if to_regprocedure('public.journey_day_funnel(uuid)') is null then
+    raise exception 'before-0109: public.journey_day_funnel(uuid) is missing';
+  end if;
+  select coalesce(string_agg(case when x.grantee = 0 then 'PUBLIC' else pg_get_userbyid(x.grantee) end
+                             || '=' || x.privilege_type, ',' order by 1), '')
+    into acl
+    from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+   where p.oid = to_regprocedure('public.journey_day_funnel(uuid)') and x.grantee <> p.proowner;
+  if acl is distinct from 'authenticated=EXECUTE,service_role=EXECUTE' then
+    raise exception 'before-0109: public.journey_day_funnel(uuid) holds % (expected authenticated=EXECUTE,service_role=EXECUTE)',
+      coalesce(nullif(acl, ''), 'nothing');
+  end if;
+end
+$$;
+
 create temporary table pre_0109_matviews as
 select c.relname::text as name, c.oid as rel_oid,
        (select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum)
@@ -183,4 +207,5 @@ select p.proname::text as name, p.oid as fn_oid,
   from pg_proc p
   join pg_language l on l.oid = p.prolang
  where p.oid in (to_regprocedure('public.attention_overdue_count(uuid)'),
-                 to_regprocedure('public.course_feedback_summary(uuid)'));
+                 to_regprocedure('public.course_feedback_summary(uuid)'),
+                 to_regprocedure('public.journey_day_funnel(uuid)'));
