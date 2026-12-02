@@ -518,12 +518,14 @@ eq(
 );
 
 console.log("\nplanted cases: each rule fires");
+/** The text with its last occurrence of `from` replaced: in 0121 that is the statement, after the header's prose. */
 const plant = (name: string, base: string, from: string, to: string) => {
-  if (!base.includes(from)) {
+  const at = base.lastIndexOf(from);
+  if (at < 0) {
     eq(`${name} (the text to plant in is there)`, false, true);
     return null;
   }
-  return base.replace(from, to);
+  return base.slice(0, at) + to + base.slice(at + from.length);
 };
 /** A planted text breaks the rule, and the same text unplanted does not: the rule fires because of the plant. */
 const fires = (name: string, base: string, planted: string | null, problems: (text: string) => string[]) => {
