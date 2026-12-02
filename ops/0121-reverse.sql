@@ -10,8 +10,8 @@
 -- policy is not touched. The privileges are written out literally:
 -- authenticated gets select, insert and delete on the table (what the
 -- invitation routes use), the service role every privilege, and a
--- signed-out caller (anon) and PUBLIC nothing. No session update is given
--- back, and no column privilege is left behind.
+-- signed-out caller (anon) and PUBLIC nothing. After the reverse no
+-- session holds update on the table, and no column privilege remains.
 --
 -- RE-PASTE. Idempotent: every policy is dropped if present before 0005's is
 -- created again, and the revoke and the grants repeat cleanly. Pasting 0121
