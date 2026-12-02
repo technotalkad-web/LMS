@@ -507,7 +507,7 @@ Request 4 of the first version, the read-only count, is not a question: step 17 
 - The rule (decision 1): yes. The owner, 2026-12-01: "Stop an org admin from adding a user from another org by email: Yes."
 - 1, accounts with no membership: only the platform owner, from the console, with a reason (the recommended answer; as built). The owner, 2026-12-02, recorded in substance; see "Note 2026-12-02: owner answers, 2026-12-02 (requests 1 and 5)".
 - 5, the CRM sign-in link: yes (the recommended answer; as built). The owner, 2026-12-02, recorded in substance; see "Note 2026-12-02: owner answers, 2026-12-02 (requests 1 and 5)".
-- 6, data analysts and the CRM:
+- 6, data analysts and the CRM: no (the recommended answer; as built). The owner, 2026-12-02, recorded in substance; see "Note 2026-12-02 (later): owner answers, request 6 and the sign-in mail for people in two organisations".
 - 2, a deleted organisation counts:
 - 3, a reason in the console:
 
@@ -549,6 +549,26 @@ Architect: Fable 5.2. This note records two owner answers. It changes no decisio
 - **Read with ADR 0035.** Its note of 2026-12-02 on owner answers adds, in its own pull request, one test on P1 and P2 for an existing member whose row here is inactive. Decision 1's "Unchanged" bullet on an account that already has a row here is read with it. Nothing in this record's pull request changes.
 - **The Status line** is not edited. Its second bullet is read with this note: of its three questions, requests 1 and 5 are answered, and request 6 is open.
 - **The lines filled.** Under "Owner answers", the lines for requests 1 and 5 were filled on 2026-12-02. The lines for requests 6, 2 and 3 stay empty.
+
+### Note 2026-12-02 (later): owner answers, request 6 and the sign-in mail for people in two organisations
+
+Architect: Fable 5.2. This note records two owner answers of 2026-12-02 and one reading of a project setting. It changes no decision, step or test of this record, and no code of this record's pull request.
+
+- **Request 6: no.** The owner answered on 2026-12-02. The answer is recorded here in substance, under this record's own request number. The CRM does not sign in a data analyst and does not bring one back. The sign-in link and the employee sync serve learner accounts only. This is the recommended answer.
+- **As built.** The answer is what this record's pull request builds. The commit that holds the employee sync's learner-only rule stays in it. No further pull request follows from this answer.
+- **What is now settled.**
+  - **Decision 1.** Line 2 of the P3 table, the update branch and DELETE stand as written.
+  - **Decision 2.** `isLearnerRole` is true for `user` and `member` only.
+  - **Decision 3.** Line 3 of the P6 table stands as written.
+  - **The steps.** Where they say that requests 1, 5 and 6 "are built as their recommended answers", read "are answered by the owner as recommended, and built so".
+- **Not built.** Under "If the owner answers differently", the line "Request 6, yes".
+- **Sign-in mail for a person who belongs to two organisations: yes.** The owner's answer of 2026-12-02: this mail (credential mail, in the Context's words) is sent by the platform's sender.
+  - Its rule is its own record's, as the Context says of credential mail. This record states the answer only.
+  - It is built as its own small pull request, on top of this record's branch. It is not part of this record's pull request.
+- **Step 14's line stands.** "No existing account is given a second organisation on production; a request for one goes to the architect." It stays in step 14 and in `ops/RUNBOOK.md` until the sign-in mail pull request is live on production. A dated note here then says how the line reads from that day. Until that note, the line is not removed and not reworded.
+- **The hour of the after-add steps.** The owner read the setting on 2026-12-02: the lifetime of a session's access token (the JWT expiry) is 3600 seconds on staging and on production. The "one hour" of step (3) stands as written in decision 4, point 5, in step 14, in `AFTER_ADD_STEPS` and in `ops/RUNBOOK.md`. Before that setting is changed on either site, the architect is told, and the line is read again.
+- **The Status line** is not edited. Its second bullet is read with this note and with the note on requests 1 and 5: its three questions are answered, each as recommended and as built.
+- **The lines filled.** Under "Owner answers", the line for request 6 was filled on 2026-12-02. The lines for requests 2 and 3 stay empty. They are the minor ones, and this note does not mark them.
 
 ## References
 
