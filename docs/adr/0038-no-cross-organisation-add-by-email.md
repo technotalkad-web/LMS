@@ -505,8 +505,8 @@ Request 4 of the first version, the read-only count, is not a question: step 17 
 ### Owner answers
 
 - The rule (decision 1): yes. The owner, 2026-12-01: "Stop an org admin from adding a user from another org by email: Yes."
-- 1, accounts with no membership:
-- 5, the CRM sign-in link:
+- 1, accounts with no membership: only the platform owner, from the console, with a reason (the recommended answer; as built). The owner, 2026-12-02, recorded in substance; see "Note 2026-12-02: owner answers, 2026-12-02 (requests 1 and 5)".
+- 5, the CRM sign-in link: yes (the recommended answer; as built). The owner, 2026-12-02, recorded in substance; see "Note 2026-12-02: owner answers, 2026-12-02 (requests 1 and 5)".
 - 6, data analysts and the CRM:
 - 2, a deleted organisation counts:
 - 3, a reason in the console:
@@ -524,6 +524,31 @@ Request 4 of the first version, the read-only count, is not a question: step 17 
 - This record's pull request is built on the member role rule (`docs/ARCHITECTURE.md` §1 Roles, note 2026-12-02), which merges first. P4 holds both: the role rule's appoint check on the invitation's role, then this record's check after the account lookup and before the first write.
 - Alternative 7 stays not chosen. Its stated reason changes: P4 now reads `platform_owners` for the role rule's appoint check, so the read is no longer the cost. The reason that stands is risk 10 and the runbook line of step 14: an existing account is added by the platform owner through the console, with a reason.
 - The pull request holds four commits: this record; the unit and e2e cases; the helper and the P1 to P6 paths with the CRM guide, the runbook and the release notes; and, on its own, the employee sync's learner-only rule, so it can be taken back alone if the owner answers request 6 the other way. The commit list under "Steps for the executor" is the build order, not the final history.
+
+### Note 2026-12-02: owner answers, 2026-12-02 (requests 1 and 5)
+
+Architect: Fable 5.2. This note records two owner answers. It changes no decision, step or test of this record, and no code.
+
+- **The answers.** The owner answered on 2026-12-02, in one message that numbered the questions differently. They are recorded here in substance, under this record's own request numbers.
+  - **Request 1: only the platform owner.** A person who belongs to no organisation is added to an organisation again only by the platform owner, from the console, with a reason. This is the recommended answer.
+  - **Request 5: yes.** The CRM sign-in link serves a person only when the key's organisation is their only organisation and they are not a platform owner. Anyone else signs in with their password, or through their organisation's identity provider. This is the recommended answer.
+- **As built.** Both answers are what this record's pull request builds. No further pull request follows from them.
+- **What is now settled.**
+  - **Decision 1.** The rule under "The interim rule, until the owner answers decision request 1" is the rule. Where this record says "until the owner answers request 1" or "under the interim rule" (the Goal, decision 5, the steps, risk 4 and the Consequences), read "by the owner's answer of 2026-12-02".
+  - **Decision 3.** Line 5 of the P6 table and `crmSignInRefused` stand as written.
+  - **Decision 4.** The platform owner's path stands as written, the reason included.
+- **Not built.**
+  - The paragraph "If the owner answers yes to request 1", with its two further checks.
+  - The second form of `attachRefused` (decision 2, "If the owner answers yes to request 1").
+  - Under "If the owner answers differently", the lines "Request 1, yes" and "Request 5, no".
+- **Still with the owner: request 6**, data analysts and the CRM (the sign-in link and the employee sync).
+  - It stays built on its recommended answer, no.
+  - Its commit stays on its own, as the note "built on the member role rule" says.
+  - Under "If the owner answers differently", the line "Request 6, yes" still applies.
+- **Requests 2 and 3** are the minor ones, and this note does not mark them. The owner's answer to request 1 names a reason, which is what request 3's recommended answer builds.
+- **Read with ADR 0035.** Its note of 2026-12-02 on owner answers adds, in its own pull request, one test on P1 and P2 for an existing member whose row here is inactive. Decision 1's "Unchanged" bullet on an account that already has a row here is read with it. Nothing in this record's pull request changes.
+- **The Status line** is not edited. Its second bullet is read with this note: of its three questions, requests 1 and 5 are answered, and request 6 is open.
+- **The lines filled.** Under "Owner answers", the lines for requests 1 and 5 were filled on 2026-12-02. The lines for requests 6, 2 and 3 stay empty.
 
 ## References
 
