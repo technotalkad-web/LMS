@@ -152,6 +152,12 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     // The caller's own row (lib/auth/org-membership.ts: role and status).
     if (select === "role,status" && eqOf(url.searchParams, "user_id") === ME.id) return json([{ role: "super_owner", status: "active" }]);
     if (select.includes("organizations(")) return json([{ organization_id: ORG, organizations: { name: "Org" } }]);
+    // Every row of the accounts named (lib/users/attach-guard.ts): each member's row in this organisation.
+    const named = /^in\.\((.*)\)$/.exec(url.searchParams.get("user_id") ?? "")?.[1];
+    if (named !== undefined) {
+      const ids = named.split(",").map((x) => x.replace(/^"|"$/g, ""));
+      return json(ids.filter((id) => members.has(id)).map((id) => ({ organization_id: ORG, user_id: id, role: admins.has(id) ? "admin" : "user", status: "active" })));
+    }
     const uid = eqOf(url.searchParams, "user_id");
     if (uid) return json(members.has(uid) ? [{ organization_id: ORG, user_id: uid, role: admins.has(uid) ? "admin" : "user", status: "active" }] : []);
     return json([]);
