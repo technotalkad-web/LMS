@@ -391,6 +391,12 @@ Center. The platform owner sees every organisation on `/super/email` →
   the hourly `journey-nudges` call that mails it, one alert per call at most. Staging has no
   schedule: there it goes only with `node scripts/staging-cron-post.mjs
   journey-nudges --once` (ADR 0037: only with `--once` on the Worker). A deleted organisation is never alerted.
+- **The alert with Journeys off** (ADR 0033, note of 2026-12-02). Where
+  `PRODUCT_JOURNEYS` is not set (production in the pilot), the hourly
+  `journey-nudges` call does this alert step and nothing else. Its answer then
+  carries `alert` (1 when it claimed an alert and started its mails) and every
+  reminder count 0. A 500 from it means the alert step itself failed; the next
+  hourly call is the retry.
 
 **The daily limit.** Counted over the last 24 hours (no midnight) from the
 organisation's `sent` rows in `notification_log`, test sends included.

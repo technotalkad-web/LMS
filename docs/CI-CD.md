@@ -39,6 +39,11 @@ the same CI settings (retries 2, workers 2, `forbidOnly`).
   Note 2026-11-05: no longer. `scripts/lifecycle-nightly.sh` sets `ALDS_P4=on`
   too (ADR 0005, note of that date), and no scheduled job that builds or tests
   the app runs with the flag absent.
+  Note 2026-12-02: both scripts also set `PRODUCT_JOURNEYS=on` (ADR 0033 step
+  4 and its note of that date), and `scripts/run-unit-tests.mjs` sets it for
+  every unit test file. A local server, or a unit test file run on its own
+  with `npx tsx`, reads the name from your own untracked env file or shell;
+  without it the hourly reminder job does its alert step only.
   `IMPERSONATION_SECRET` and `CRON_SECRET` are fresh random values per run,
   masked in the log; no deployed secret is added to GitHub. The
   `STAGING_NEXT_PUBLIC_SITE_URL` secret is no longer used by this job.
