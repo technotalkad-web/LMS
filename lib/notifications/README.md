@@ -149,13 +149,15 @@ written then, once.
   claim (`mail_outbox_claim`) takes up to four rows of one organisation,
   reads again which recipients still count as members (`countingAmong`),
   sends through the run's gate and shape, and ends every row in one
-  `mail_outbox_finish` call with its log row.
+  `mail_outbox_finish` call with its log row. A named batch's numbers show
+  mail not confirmed (`not_confirmed`) apart from mail not emailed.
 - **At most once.** A claim not finished within `CLAIM_LOCK_MS` ends
   `unconfirmed` (error `queue_unconfirmed`) and is never sent again; a mail
   still waiting `MAIL_LIFE_MS` after it was queued ends `expired` (error
   `queue_expired`). Each writes one `failed` log row. A failure that did not
   leave (`auth`, `quota`, `unreachable`) and a mail stopped by the daily line
-  wait again, with no row.
+  wait again, with no row. A row this build cannot read as mail ends
+  `cancelled` (`unreadable`) with one `failed` log row (`queue_unreadable`).
 - **Keys.** `batch:<batch>:<user>` for an action's mail and
   `attempt:<attempt>:<event>:<course or path>` for completion mail. The unique
   index on the organisation and the key skips a mail already waiting.
@@ -167,9 +169,16 @@ written then, once.
   `BROADCAST_SUBJECT_MAX_BYTES` and `BROADCAST_LINK_MAX_BYTES` (`types.ts`).
 - **Answers.** `mailCounts` adds `queued` and `batch_id` only when some mail
   waits, so an answer that queued nothing reads as before the list.
+- **Mail the list did not take** (`queue_unwritable`) is never sent by the
+  request. An action's answer counts it as not emailed. The commit route and
+  the `queue_only` senders, whose answer no administrator reads, also write
+  one `failed` log row for each (`logNotQueued`), while the run can still
+  make a call.
 - **Without migration 0118** the first insert finds no table and the mail is
-  sent as before the list; the scheduled drain answers `no_0118`, the page's
-  drain answers done, and health's `mail_queue` reads `unknown`.
+  sent as before the list (that insert is one call of the request's count,
+  so at the very edge of its room one mail fewer goes and is reported as not
+  emailed); the scheduled drain answers `no_0118`, the page's drain answers
+  done, and health's `mail_queue` reads `unknown`.
 - Operations: `ops/RUNBOOK.md` §6.3c.
 
 ## Pause flow

@@ -716,7 +716,11 @@ export type DrainReport = {
   held: number;
   /** The call ended or held any row. */
   progress: boolean;
-  /** Waiting rows any scheduled claim could take, as the last claim read them, with the rows handed back after it that were not held; null with no claim answered. */
+  /**
+   * Waiting rows any scheduled claim could take, as the last claim read them, with the rows handed back after it that were not held; null with no claim answered.
+   * After a call whose last act put an organisation on hold with no claim after it, `left` still counts that organisation's waiting rows and
+   * `onHold` does not yet: `left` is then an upper bound, and the next call's numbers are exact.
+   */
   left: number | null;
   /** Waiting rows on hold, as the last claim read them; null with no claim answered. */
   onHold: number | null;
