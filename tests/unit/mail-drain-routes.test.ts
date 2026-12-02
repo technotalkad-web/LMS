@@ -317,9 +317,9 @@ async function pageCases(postPage: PagePost) {
       [first.status, (first.body.sent_now as number) >= 12 && (first.body.sent_now as number) <= 16, b1.total, (b1.sent as number) + (b1.waiting as number), b1.sent === first.body.sent_now, first.body.org_waiting === b1.waiting, first.body.done, first.body.progress, first.body.not_ready],
       [200, true, 20, 20, true, true, false, true, null]);
     eq("…its keys exactly", Object.keys(first.body).sort(), ["batch", "done", "not_ready", "org_waiting", "progress", "sent_now"]);
-    eq("…the batch's keys exactly, each a number", [Object.keys(b1).sort(), Object.values(b1).every((v) => typeof v === "number")], [["failed", "not_sent", "sent", "total", "waiting"], true]);
+    eq("…the batch's keys exactly, each a number", [Object.keys(b1).sort(), Object.values(b1).every((v) => typeof v === "number")], [["failed", "not_confirmed", "not_sent", "sent", "total", "waiting"], true]);
     const second = await postPage({ orgSlug: "tenant-a", batchId: batch });
-    eq("…the next call sends the rest: done, the batch all sent, nothing waiting", [second.body.done, second.body.batch, second.body.org_waiting, (first.body.sent_now as number) + (second.body.sent_now as number)], [true, { total: 20, sent: 20, failed: 0, waiting: 0, not_sent: 0 }, 0, 20]);
+    eq("…the next call sends the rest: done, the batch all sent, nothing waiting", [second.body.done, second.body.batch, second.body.org_waiting, (first.body.sent_now as number) + (second.body.sent_now as number)], [true, { total: 20, sent: 20, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 }, 0, 20]);
     const third = await postPage({ orgSlug: "tenant-a" });
     eq("…a call with nothing left and no batch named: done, no progress, no batch in the answer", [third.body.done, third.body.progress, third.body.sent_now, "batch" in third.body, third.body.org_waiting], [true, false, 0, false, 0]);
   }
@@ -337,7 +337,7 @@ async function pageCases(postPage: PagePost) {
     const r = await postPage({ orgSlug: "tenant-a", batchId: theirs, organizationId: OTHER_ORG });
     const orgs = [...claimCalls(), ...summaryCalls()].map((q) => (q.body as Row).p_org);
     eq("another organisation's batch id: read with the caller's organisation, it is an empty batch, and done",
-      [r.status, r.body.batch, r.body.done], [200, { total: 0, sent: 0, failed: 0, waiting: 0, not_sent: 0 }, true]);
+      [r.status, r.body.batch, r.body.done], [200, { total: 0, sent: 0, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 }, true]);
     eq("…every claim and every read named the caller's organisation (from the membership, never the body)", [orgs.length >= 3, orgs.every((o) => o === ORG)], [true, true]);
     eq("…the batch read named that batch id with it", summaryCalls().map((q) => [(q.body as Row).p_org, (q.body as Row).p_batch]), [[ORG, null], [ORG, theirs]]);
     eq("…the caller's own mail went; the other organisation's rows were not touched", [r.body.sent_now, rowsOf(ORG).map((x) => x.status), rowsOf(OTHER_ORG).map((x) => x.status)], [2, ["sent", "sent"], ["pending", "pending", "pending"]]);
@@ -364,7 +364,7 @@ async function pageCases(postPage: PagePost) {
     const bare = await postPage({ orgSlug: "tenant-a" });
     eq("without migration 0118: 200, nothing sent, nothing waiting, an empty batch, no progress, done",
       [named.status, named.body.sent_now, named.body.org_waiting, named.body.batch, named.body.progress, named.body.done, named.body.not_ready],
-      [200, 0, 0, { total: 0, sent: 0, failed: 0, waiting: 0, not_sent: 0 }, false, true, null]);
+      [200, 0, 0, { total: 0, sent: 0, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 }, false, true, null]);
     eq("…and with no batch named: no batch in the answer, done", ["batch" in bare.body, bare.body.done, summaryCalls().length], [false, true, 0]);
   }
 }

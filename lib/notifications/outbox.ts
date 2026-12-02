@@ -928,8 +928,10 @@ export async function readOutboxSummary(db: SupabaseClient, organizationId: stri
 export type OutboxBatchCounts = {
   total: number;
   sent: number;
-  /** Ended failed, or unconfirmed (it may have been sent). */
+  /** Ended failed. */
   failed: number;
+  /** Ended unconfirmed: it may have been sent. */
+  not_confirmed: number;
   /** Waiting, on hold, or being sent now. */
   waiting: number;
   /** Ended without a send: expired or cancelled. */
@@ -950,9 +952,15 @@ export async function outboxBatchCounts(db: SupabaseClient, organizationId: stri
     if (!Array.isArray(data) || data.length !== 1 || !data[0] || typeof data[0] !== "object") return "unreadable";
     const r = summaryRow(data[0] as Record<string, unknown>);
     const waiting = r.pending + r.on_hold + r.sending;
-    const failed = r.failed + r.unconfirmed;
     const notSent = r.expired + r.cancelled;
-    return { total: r.sent + failed + waiting + notSent, sent: r.sent, failed, waiting, not_sent: notSent };
+    return {
+      total: r.sent + r.failed + r.unconfirmed + waiting + notSent,
+      sent: r.sent,
+      failed: r.failed,
+      not_confirmed: r.unconfirmed,
+      waiting,
+      not_sent: notSent,
+    };
   } catch {
     return "unreadable";
   }
