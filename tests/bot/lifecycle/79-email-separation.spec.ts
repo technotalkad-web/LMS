@@ -696,6 +696,11 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     expect(checks.mail_queue?.status, "mail_queue reads other than unknown").toBeTruthy();
     expect(checks.mail_queue?.status, "mail_queue reads other than unknown").not.toBe("unknown");
     expect(checks.mail_queue?.detail?.no_0118, "mail_queue: no_0118 is false").toBe(false);
+    // The email check answers unknown when the database refuses its filter
+    // on notification_log's error: a real build's answer proves the filter.
+    const emailCheck = ((h.body.checks ?? {}) as Record<string, { status?: string }>).email;
+    expect(emailCheck?.status, "the email check's filter is accepted by the database").toBeTruthy();
+    expect(emailCheck?.status, "the email check's filter is accepted by the database").not.toBe("unknown");
   });
 
   test("the health check with the secret: the new checks sit under email_checks, none under checks", async () => {

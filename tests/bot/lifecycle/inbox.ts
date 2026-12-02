@@ -5,9 +5,12 @@
  *    onto a test org's notification_settings so the app sends REAL email.
  *  - waitForEmail(...): poll the Gmail inbox over IMAP for a message to a given
  *    (plus-addressed) recipient + subject, parsed so we can read body/links.
+ *  - sendWaitingMail(request, orgSlug): send an organisation's waiting mail
+ *    as its administrator's page does.
  *
  * All creds come from env (BOT_SMTP_* / BOT_IMAP_* / BOT_MAIL_ADDRESS).
  */
+import { expect, type APIRequestContext } from "@playwright/test";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import { svc } from "../../e2e/helpers/supabase";
@@ -158,4 +161,21 @@ export async function waitForEmail(opts: {
     `Timed out after ${timeoutMs}ms waiting for email to ${opts.recipient}` +
       (opts.subjectIncludes ? ` matching "${opts.subjectIncludes}"` : "")
   );
+}
+
+/**
+ * Send an organisation's waiting mail as "Send waiting email now" does: up
+ * to five posts to the page's drain route (POST
+ * /api/notifications/outbox/drain with { orgSlug }), each answering 200,
+ * stopping once an answer is done or made no progress. `request` carries an
+ * administrator's session. Without the waiting list on the database the
+ * first answer is done.
+ */
+export async function sendWaitingMail(request: APIRequestContext, orgSlug: string): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    const res = await request.post("/api/notifications/outbox/drain", { data: { orgSlug } });
+    expect(res.status(), "the page's drain answers 200").toBe(200);
+    const answer = (await res.json()) as { done?: unknown; progress?: unknown };
+    if (answer.done === true || answer.progress !== true) return;
+  }
 }
