@@ -301,15 +301,18 @@ function words() {
   eq("nothing emailed yet, all waiting: still said", mailOutcomeWords({ recipients_unreadable: false, emailed: 0, not_emailed: 0, not_confirmed: 0, queued: 5 }), "Emailed 0. Waiting 5: they go out a few at a time.");
   eq("an answer with nothing waiting reads as before", mailOutcomeWords({ recipients_unreadable: false, emailed: 3, not_emailed: 1, not_confirmed: 0 }), "Emailed 3. Not emailed 1.");
   eq("…and no mail to speak of is null", mailOutcomeWords({ recipients_unreadable: false, emailed: 0, not_emailed: 0, not_confirmed: 0 }), null);
-  eq("the progress: emailed n of m, and what was not emailed", [progressWords({ total: 120, sent: 40, failed: 0, waiting: 80, not_sent: 0 }), progressWords({ total: 120, sent: 117, failed: 2, waiting: 0, not_sent: 1 })],
+  eq("the progress: emailed n of m, and what was not emailed", [progressWords({ total: 120, sent: 40, failed: 0, not_confirmed: 0, waiting: 80, not_sent: 0 }), progressWords({ total: 120, sent: 117, failed: 2, not_confirmed: 0, waiting: 0, not_sent: 1 })],
     ["Emailed 40 of 120.", "Emailed 117 of 120. Not emailed 3."]);
+  eq("…mail not confirmed apart from mail not emailed, in the action's own words",
+    progressWords({ total: 10, sent: 6, failed: 1, not_confirmed: 1, waiting: 0, not_sent: 2 }), "Emailed 6 of 10. Not emailed 3. Not confirmed 1: the mail may still arrive.");
+  eq("…and with nothing unsent", progressWords({ total: 10, sent: 10, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 }), "Emailed 10 of 10.");
 }
 
 /* ------------------------------------------------------------- the page's loop */
 
 async function pageLoop() {
   console.log("\nthe page's loop: again after each answer, until a stop");
-  const counts = (sent: number, waiting: number) => ({ total: 20, sent, failed: 0, waiting, not_sent: 0 });
+  const counts = (sent: number, waiting: number) => ({ total: 20, sent, failed: 0, not_confirmed: 0, waiting, not_sent: 0 });
   const follow = async (answers: Array<DrainAnswer | null>, o: { clock?: number[]; closeAfter?: number } = {}) => {
     let calls = 0;
     const shown: Array<[number | null, ProgressStage]> = [];

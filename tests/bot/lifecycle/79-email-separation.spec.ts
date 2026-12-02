@@ -114,7 +114,7 @@ type OutboxRow = { id: string; status: string; error_code: string | null; to_use
 /** The page's drain route's answer (app/api/notifications/outbox/drain/route.ts): numbers, booleans and one word. */
 type DrainAnswer = {
   sent_now?: unknown;
-  batch?: { total?: unknown; sent?: unknown; failed?: unknown; waiting?: unknown; not_sent?: unknown } | null;
+  batch?: { total?: unknown; sent?: unknown; failed?: unknown; not_confirmed?: unknown; waiting?: unknown; not_sent?: unknown } | null;
   org_waiting?: unknown;
   not_ready?: unknown;
   progress?: unknown;
@@ -1249,7 +1249,7 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
       }
       expect(last.done, `the batch is done within ${maxCalls} drain calls`).toBe(true);
       expect(sentByDrain, "the page's drain sent the rest").toBe(QUEUE_SIZE - CLAIM_MAX);
-      expect(last.batch, "the batch: every mail sent, none failed, waiting or not sent").toEqual({ total: QUEUE_SIZE, sent: QUEUE_SIZE, failed: 0, waiting: 0, not_sent: 0 });
+      expect(last.batch, "the batch: every mail sent, none failed, not confirmed, waiting or not sent").toEqual({ total: QUEUE_SIZE, sent: QUEUE_SIZE, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 });
       expect(last.org_waiting, "nothing of the organisation waits").toBe(0);
     } finally {
       await ctx.close();

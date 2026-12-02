@@ -33,11 +33,12 @@ import { drainOrg, outboxBatchCounts, readOutboxSummary, type NotReadyWord, type
  *
  * The answer, numbers, booleans and one fixed word only:
  *   - sent_now: the mail this call sent (any batch of the organisation);
- *   - batch, only when a batch is named: { total, sent, failed, waiting,
- *     not_sent } of that batch, read with the caller's organisation (failed
- *     counts unconfirmed; waiting counts rows on hold and being sent;
- *     not_sent counts expired and cancelled rows); null when it could not be
- *     read;
+ *   - batch, only when a batch is named: { total, sent, failed,
+ *     not_confirmed, waiting, not_sent } of that batch, read with the
+ *     caller's organisation (failed counts failed rows only; not_confirmed
+ *     counts unconfirmed rows, which may have arrived; waiting counts rows
+ *     on hold and being sent; not_sent counts expired and cancelled rows);
+ *     null when it could not be read;
  *   - org_waiting: the organisation's mail waiting, on hold or being sent;
  *     null when it could not be read;
  *   - not_ready: null, or why the organisation cannot send now ("failing",
@@ -54,7 +55,7 @@ import { drainOrg, outboxBatchCounts, readOutboxSummary, type NotReadyWord, type
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The request's own calls before its drain: the middleware's session read, the session, and the membership (the organisation, then the member row). */
 const OWN_CALLS = MIDDLEWARE_CALLS + 1 + 2;
-const NO_BATCH: OutboxBatchCounts = { total: 0, sent: 0, failed: 0, waiting: 0, not_sent: 0 };
+const NO_BATCH: OutboxBatchCounts = { total: 0, sent: 0, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 };
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as { orgSlug?: unknown; batchId?: unknown };

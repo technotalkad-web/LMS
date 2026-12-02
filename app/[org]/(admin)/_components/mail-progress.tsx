@@ -24,7 +24,7 @@ export const MAX_RUN_MS = 10 * 60_000;
 export const STOPPED_WORDS = "The rest go out automatically when the organisation's email is ready.";
 
 /** A named batch's numbers, as the drain route answers them. */
-export type BatchCounts = { total: number; sent: number; failed: number; waiting: number; not_sent: number };
+export type BatchCounts = { total: number; sent: number; failed: number; not_confirmed: number; waiting: number; not_sent: number };
 /** The drain route's answer, as the page reads it. */
 export type DrainAnswer = { batch?: BatchCounts | null; not_ready?: string | null; progress?: boolean; done?: boolean };
 export type ProgressStage = "sending" | "done" | "stopped";
@@ -95,11 +95,15 @@ export function drainNowWords(a: DrainNow): string {
   return parts.join(" ");
 }
 
-/** The words for a batch's numbers: "Emailed n of m.", and what did not go. */
+/**
+ * The words for a batch's numbers: "Emailed n of m.", what did not go, and
+ * apart from it what may still arrive (the action's own words for it).
+ */
 export function progressWords(c: BatchCounts): string {
   const parts = [`Emailed ${c.sent} of ${c.total}.`];
   const notEmailed = c.failed + c.not_sent;
   if (notEmailed > 0) parts.push(`Not emailed ${notEmailed}.`);
+  if (c.not_confirmed > 0) parts.push(`Not confirmed ${c.not_confirmed}: the mail may still arrive.`);
   return parts.join(" ");
 }
 

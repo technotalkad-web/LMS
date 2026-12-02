@@ -772,7 +772,20 @@ async function keysAndCounts() {
     const counts = mailCounts(results);
     eq("first_group, six people and nothing older waiting: four sent (one, then three), two waiting with the batch id", [counts.emailed, counts.queued, counts.not_emailed, typeof counts.batch_id, sends().length], [4, 2, 0, "string", 4]);
     const batch = await outboxBatchCounts(svcClient(), ORG, counts.batch_id!);
-    eq("…the batch's numbers", batch, { total: 6, sent: 4, failed: 0, waiting: 2, not_sent: 0 });
+    eq("…the batch's numbers", batch, { total: 6, sent: 4, failed: 0, not_confirmed: 0, waiting: 2, not_sent: 0 });
+    {
+      const { batch: ended } = await queued(5);
+      const [a, b, c, d] = rowsOf();
+      Object.assign(a, { status: "sent", finished_at: past(1000) });
+      Object.assign(b, { status: "failed", error_code: "rejected", finished_at: past(1000) });
+      Object.assign(c, { status: "unconfirmed", error_code: "timeout", finished_at: past(1000) });
+      Object.assign(d, { status: "expired", error_code: "queue_expired", finished_at: past(1000) });
+      const n = await outboxBatchCounts(svcClient(), ORG, ended);
+      eq("a batch with one failed and one unconfirmed row: failed counts the failed only, not_confirmed the unconfirmed, in that order of keys",
+        n, { total: 5, sent: 1, failed: 1, not_confirmed: 1, waiting: 1, not_sent: 1 });
+      const sum = typeof n === "string" ? -1 : n.sent + n.failed + n.not_confirmed + n.waiting + n.not_sent;
+      eq("…total is the sum of sent, failed, not_confirmed, waiting and not_sent", typeof n === "string" ? n : n.total, sum);
+    }
     freshWorld({ outbox: "present", members: membersOf(people(3)) });
     const run2 = await openRun({ organizationId: ORG, budget: requestBudget() });
     const only = await sendMany(run2, people(3), (p) => ({ event: "asset_assignment", to: { user_id: p.id, email: p.email }, context: {} }), { deliver: "queue_only" });
