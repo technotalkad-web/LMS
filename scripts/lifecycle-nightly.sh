@@ -163,6 +163,8 @@ export E2E_BASE_URL="$BASE"
 # member's launch without ?mode=preview is a real attempt whatever the flag,
 # and a Preview by mode names its own 0100 columns.)
 export ALDS_P4="on"
+# Journeys on, as on the staging Worker (ADR 0033 step 4).
+export PRODUCT_JOURNEYS="on"
 # A fresh impersonation secret for each run, never a deployed value, as
 # scripts/e2e-in-runner.sh sets it: under NODE_ENV=production the impersonate
 # route refuses without one, and spec 68's case (3c) impersonates (ADR 0024

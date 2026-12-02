@@ -1,0 +1,150 @@
+/**
+ * The release switches (ADR 0033 step 1). This file holds the Journeys
+ * switch (ADR 0033, the note of 2026-12-02).
+ *
+ *   (i)   The reading: lib/journey/flag.ts reads PRODUCT_JOURNEYS as on only
+ *         for "on", "1" and "true" (trimmed, any case). Absent, empty and
+ *         every other value read off, and no other name is read.
+ *   (ii)  wrangler.toml: the top-level [vars] (the staging Worker's) set the
+ *         name on; [env.production.vars] carries no such line, so production
+ *         reads off in the pilot (ADR 0033 part 2); the name is set once in
+ *         the file. Planted texts prove the reader sees a line under
+ *         [env.production.vars] and passes over a comment line.
+ *   (iii) Step 4's other places set it on: both in-runner scripts, and the
+ *         unit runner for every unit test file.
+ *   (iv)  Who reads the switch: the files of app/, lib/ and components/ that
+ *         import lib/journey/flag, read with the TypeScript parser (an
+ *         import, an export from, a dynamic import or a require; a comment
+ *         is not an import).
+ *
+ * It reads sources, not a database.
+ * Run:  node scripts/run-unit-tests.mjs release-switches   (or npm run test:unit)
+ */
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+
+let pass = 0, fail = 0;
+const eq = (n: string, got: unknown, want: unknown) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (ok) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ ${n} — got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); }
+};
+
+const ROOT = path.resolve(__dirname, "..", "..");
+const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
+const NAME = "PRODUCT_JOURNEYS";
+
+/**
+ * The settings of each table of a TOML text, by the table's name: the
+ * assignment names between a "[table]" line and the next line that starts
+ * with "[". Comment lines are not settings. The lines before the first table
+ * are under "".
+ */
+function settingsOf(toml: string): Map<string, Map<string, string>> {
+  const out = new Map<string, Map<string, string>>([["", new Map()]]);
+  let table = "";
+  for (const raw of toml.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("[")) {
+      table = line.replace(/^\[+/, "").replace(/\]+.*$/, "").trim();
+      if (!out.has(table)) out.set(table, new Map());
+      continue;
+    }
+    if (line === "" || line.startsWith("#")) continue;
+    const m = /^([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(line);
+    if (m) out.get(table)!.set(m[1], m[2].replace(/\s+#.*$/, "").trim().replace(/^"(.*)"$/, "$1"));
+  }
+  return out;
+}
+/** How many tables of a TOML text set the name. */
+const timesSet = (toml: string, name: string) => [...settingsOf(toml).values()].filter((s) => s.has(name)).length;
+
+/** The .ts and .tsx files under a folder of the repository. */
+function walk(dir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return out;
+  for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) { if (d.name !== "node_modules") walk(p, out); }
+    else if (/\.(ts|tsx)$/.test(d.name)) out.push(p);
+  }
+  return out;
+}
+
+/** Whether a source (at `rel`, from the repository's root) imports lib/journey/flag. */
+function importsFlag(rel: string, src: string): boolean {
+  const target = (spec: string) => {
+    const s = spec.startsWith("@/") ? spec.slice(2) : spec.startsWith(".") ? path.posix.join(path.posix.dirname(rel), spec) : spec;
+    return path.posix.normalize(s).replace(/\.(ts|tsx|js)$/, "") === "lib/journey/flag";
+  };
+  const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  let found = false;
+  const visit = (n: ts.Node) => {
+    if ((ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier) && target(n.moduleSpecifier.text)) found = true;
+    if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require")) && n.arguments[0] && ts.isStringLiteral(n.arguments[0]) && target(n.arguments[0].text)) found = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+type FlagModule = { PRODUCT_JOURNEYS_ENV?: string; journeysEnabled?: (env?: Record<string, string | undefined>) => boolean };
+
+async function main() {
+  console.log("\n(i) the reading");
+  {
+    const mod = (await import("../../lib/journey/flag").catch(() => null)) as FlagModule | null;
+    eq("lib/journey/flag.ts names PRODUCT_JOURNEYS and gives journeysEnabled", [mod?.PRODUCT_JOURNEYS_ENV, typeof mod?.journeysEnabled], [NAME, "function"]);
+    const on = (env: Record<string, string | undefined>) => mod?.journeysEnabled?.(env) ?? null;
+    eq("absent reads off", [on({}), on({ [NAME]: undefined })], [false, false]);
+    for (const v of ["", "off", "0", "false", "no", "yes", "enabled"]) eq(`${JSON.stringify(v)} reads off`, on({ [NAME]: v }), false);
+    for (const v of ["on", "1", "true", " ON ", "True"]) eq(`${JSON.stringify(v)} reads on`, on({ [NAME]: v }), true);
+    eq("no other name is read", on({ NEXT_PUBLIC_PRODUCT_JOURNEYS: "on", PRODUCT_JOURNEYS_ON: "1" }), false);
+  }
+
+  console.log("\n(ii) wrangler.toml: on for the staging Worker, absent from production");
+  {
+    const toml = read("wrangler.toml");
+    const tables = settingsOf(toml);
+    eq("the top-level [vars] (the staging Worker) set it on", tables.get("vars")?.get(NAME) ?? null, "on");
+    const prod = tables.get("env.production.vars");
+    eq("[env.production.vars] is found (it sets ALDS_P4) and carries no PRODUCT_JOURNEYS line", [prod?.has("ALDS_P4") ?? false, prod?.has(NAME) ?? false], [true, false]);
+    eq("the name is set once in the whole file", timesSet(toml, NAME), 1);
+    const planted = `[vars]\nALDS_P4 = "on"\n${NAME} = "on"\n\n[env.production.vars]\nALDS_P4 = "on"\n${NAME} = "on"\n`;
+    eq("planted: a line under [env.production.vars] is seen", settingsOf(planted).get("env.production.vars")?.has(NAME) ?? false, true);
+    eq("planted: a comment line is not a setting", timesSet(`[env.production.vars]\n# ${NAME} = "on"\nALDS_P4 = "on"\n`, NAME), 0);
+  }
+
+  console.log("\n(iii) the in-runner scripts and the unit runner set it on");
+  {
+    for (const f of ["scripts/e2e-in-runner.sh", "scripts/lifecycle-nightly.sh"]) {
+      eq(`${f} exports PRODUCT_JOURNEYS="on"`, /^\s*export PRODUCT_JOURNEYS="on"\s*$/m.test(read(f)), true);
+    }
+    const runner = read("scripts/run-unit-tests.mjs");
+    eq("scripts/run-unit-tests.mjs sets it on and passes it to every test file",
+      [/PRODUCT_JOURNEYS:\s*"on"/.test(runner), /env:\s*\{\s*\.\.\.process\.env,\s*\.\.\.SWITCHES_ON\s*\}/.test(runner)], [true, true]);
+  }
+
+  console.log("\n(iv) who reads the switch");
+  {
+    eq("planted: an import by the @/ name is found", importsFlag("app/x/route.ts", `import { journeysEnabled } from "@/lib/journey/flag";`), true);
+    eq("planted: a relative import is found", importsFlag("lib/journey/other.ts", `import { journeysEnabled } from "./flag";`), true);
+    eq("planted: a comment naming the module is not an import", importsFlag("app/x/route.ts", `// read from "@/lib/journey/flag" later\nexport const a = 1;`), false);
+    const files = ["app", "lib", "components"].flatMap((d) => walk(path.join(ROOT, d)));
+    eq(`non-vacuous: files read (${files.length})`, files.length > 300, true);
+    const readers = files
+      .map((abs) => path.relative(ROOT, abs).split(path.sep).join("/"))
+      .filter((rel) => importsFlag(rel, read(rel)))
+      .sort();
+    // The build of the other entry points (ADR 0033 step 2's other rows)
+    // widens this list in its own pull request.
+    eq("only the hourly reminder job reads it", readers, ["app/api/cron/journey-nudges/route.ts"]);
+  }
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  if (fail > 0) process.exit(1);
+}
+
+main().catch((e) => {
+  console.error(e instanceof Error ? e.stack ?? e.message : "test crashed");
+  process.exit(1);
+});
