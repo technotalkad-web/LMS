@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 7 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 8 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -26,7 +26,9 @@
 --       else the earlier one), which definition v_course_feedback_responses
 --       holds (0109's when it has a column context_kind, else the earlier
 --       one), and whether course_feedback_summary(uuid, text, uuid) is
---       present.
+--       present. The journey SQL's four objects (journey_enrollment_state,
+--       v_journey_progress, mv_journey_enrollment_status and
+--       journey_day_funnel_svc) are in its list of what is present.
 --   (2) Restores mv_path_enrollment_status from 0099 (section 3b),
 --       mv_path_performance from 0090 (section 4),
 --       mv_course_interaction_breakdown from 0031 (section 6),
@@ -44,16 +46,22 @@
 --       the definitions each other object 0109 recreates had on a database
 --       at 0107 + 0112 + 0108 (from the 0099, 0090, 0031, 0035, 0073, 0087
 --       and 0106 bodies), with their grants.
---   (3) Drops every object 0109 creates, each `if exists`:
---       course_feedback_summary(uuid, text, uuid), mv_product_leaderboard,
---       v_individual_enrollment_status and report_refresh_log.
+--   (3) Drops every object 0109 creates, each `if exists`: first the
+--       journey SQL, in the order its dependants require
+--       (mv_journey_enrollment_status, v_journey_progress,
+--       journey_enrollment_state(uuid), journey_day_funnel_svc(uuid, uuid));
+--       then course_feedback_summary(uuid, text, uuid), mv_product_leaderboard,
+--       v_individual_enrollment_status and report_refresh_log. The journey
+--       SQL has no earlier definition to restore, and journey_day_funnel(uuid)
+--       of 0059, which 0109 never touches, stays.
 --
 -- RE-PASTE. Idempotent: a second paste drops and creates the same six
 -- matviews again and finds nothing else to drop. It replaces
 -- attention_overdue_count(uuid) again with the same statement, grants and
 -- null comment. It drops and creates v_course_feedback_responses again and
 -- replaces course_feedback_summary(uuid) again with the same statements,
--- comments and grants.
+-- comments and grants. The journey SQL's four drops find nothing the second
+-- time.
 --
 -- Row writes: none but the rows of report_refresh_log, which go with the
 -- table (save them first, above); the six restored matviews are filled at
@@ -69,6 +77,8 @@
 -- commit, and a 15-minute refresh that holds one makes the paste wait up to
 -- 5 s and roll back. ACCESS EXCLUSIVE on v_course_feedback_responses from
 -- its drop to the commit; a read of the Learner feedback section waits.
+-- Dropping the journey SQL takes ACCESS EXCLUSIVE on its view and matview
+-- until commit; no page reads them.
 -- lock_timeout 5 s: if a lock is not granted the whole
 -- script rolls back; paste it again, clear of the staging crons and harness
 -- runs listed in 0107's header.
@@ -92,6 +102,7 @@
 -- v_course_feedback_responses ends with select for service_role and
 -- course_feedback_summary(uuid) with execute for service_role, and nothing
 -- for public, anon or authenticated on either, which is what 0106 states.
+-- The journey SQL's four objects take their grants with them.
 
 begin;
 
@@ -107,7 +118,9 @@ declare
 begin
   select string_agg(r, ', ' order by r) into v_names
     from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
-                      'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)']) r
+                      'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)',
+                      'public.journey_enrollment_state(uuid)', 'public.v_journey_progress',
+                      'public.mv_journey_enrollment_status', 'public.journey_day_funnel_svc(uuid, uuid)']) r
    where case when r like '%(%' then to_regprocedure(r) is not null else to_regclass(r) is not null end;
   select string_agg(format('%s holds %s', m.name,
                            case
@@ -700,6 +713,10 @@ grant execute on function public.course_feedback_summary(uuid) to service_role;
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
+drop materialized view if exists public.mv_journey_enrollment_status;
+drop view if exists public.v_journey_progress;
+drop function if exists public.journey_enrollment_state(uuid);
+drop function if exists public.journey_day_funnel_svc(uuid, uuid);
 drop function if exists public.course_feedback_summary(uuid, text, uuid);
 drop materialized view if exists public.mv_product_leaderboard;
 drop view if exists public.v_individual_enrollment_status;
@@ -719,6 +736,18 @@ begin
      or to_regclass('public.report_refresh_log') is not null
      or to_regclass('public.mv_product_leaderboard') is not null then
     bad := bad || 'an object of 0109 is still present'::text;
+  end if;
+
+  -- the journey SQL's four objects are absent; journey_day_funnel(uuid) of
+  -- 0059 is present
+  if to_regprocedure('public.journey_enrollment_state(uuid)') is not null
+     or to_regclass('public.v_journey_progress') is not null
+     or to_regclass('public.mv_journey_enrollment_status') is not null
+     or to_regprocedure('public.journey_day_funnel_svc(uuid, uuid)') is not null then
+    bad := bad || 'an object of the journey SQL of 0109 is still present'::text;
+  end if;
+  if to_regprocedure('public.journey_day_funnel(uuid)') is null then
+    bad := bad || 'public.journey_day_funnel(uuid) of 0059 is missing'::text;
   end if;
 
   -- each path matview exists, is filled and holds the earlier definition (it

@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 7 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 8 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,7 +10,7 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5, 6 and 7; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5, 6, 7 and 8; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
@@ -98,15 +98,38 @@
 --      keeps its signature and result and answers the Individual product
 --      through it. Select on the view and execute on both forms for
 --      service_role only, 0106's statements restated.
---   9. After-checks, in this file (section 8): they read the catalog only
---      and compare no row. They cover ten relations and three functions:
---      attention_overdue_count(uuid) and the two forms of
---      course_feedback_summary. The relations: report_refresh_log,
+--   9. The journey SQL (steps 13, 21, 45 and 52; decision D17), new:
+--      public.journey_enrollment_state(uuid), the SQL twin of
+--      computeJourneyState for one enrolment: its counts, open day,
+--      finished and resumable day ids are journey_credit_state's; it adds
+--      the released course days not credited (pending and behind), the open
+--      day's blocked_failed (a failed official result that does not satisfy
+--      the day's rule, judged by journey_attempt_satisfies, with no live
+--      granted retake and no unused grant), late_days, journey_score (the
+--      mean score of the journey attempts on the credited days), the live
+--      deadline (decision D17), overdue and the status in four words.
+--      public.v_journey_progress, security_invoker: one row per enrolment
+--      that is not reset, with organization_id, a plain projection of the
+--      function. public.mv_journey_enrollment_status: per program and pinned
+--      version, the enrolments split once by the view's status, with
+--      overdue, behind, late days, legacy credits in their own count (step
+--      45) and the mean journey score. public.journey_day_funnel_svc(uuid,
+--      uuid): the learners credited per day of a program's current version,
+--      by day id, one row more for credits on days no longer in it, reset
+--      enrolments left out. Select or execute for service_role only on all
+--      four.
+--  10. After-checks, in this file (section 9): they read the catalog only
+--      and compare no row. They cover twelve relations and five functions:
+--      attention_overdue_count(uuid), the two forms of
+--      course_feedback_summary, journey_enrollment_state(uuid) and
+--      journey_day_funnel_svc(uuid, uuid). The relations: report_refresh_log,
 --      v_individual_enrollment_status, mv_path_enrollment_status,
 --      mv_path_performance, mv_course_interaction_breakdown,
 --      mv_course_interaction_top_wrong, mv_leaderboard, mv_learner_metrics,
---      mv_product_leaderboard and v_course_feedback_responses. They raise on
---      any failure, which rolls the whole file back.
+--      mv_product_leaderboard, v_course_feedback_responses,
+--      v_journey_progress and mv_journey_enrollment_status. They also check
+--      that journey_day_funnel(uuid) is still present. They raise on any
+--      failure, which rolls the whole file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
 -- mv_path_performance) means every current step is done. It is not
@@ -120,6 +143,10 @@
 --
 -- mv_product_leaderboard is refreshed by no function yet; a later slice adds
 -- it to the nightly list. Until then its rows are those of the paste.
+-- mv_journey_enrollment_status is refreshed by no function yet; a later slice
+-- adds it to the nightly list.
+--
+-- journey_day_funnel(uuid) of 0059 is not touched.
 --
 -- The Attention Center's number changes at the paste: it counted learner and
 -- course pairs, it now counts learners. An item marked as read comes back
@@ -152,17 +179,17 @@
 -- exists`, `drop policy if exists` before `create policy`, `create or
 -- replace view`, `create or replace function`, and the revoke and grant
 -- repeat cleanly; a second paste changes nothing and keeps every row of
--- report_refresh_log. The seven matviews (the two path, the two question and
--- the three leaderboard matviews) are dropped and created again, so a second
--- paste rebuilds their rows (the same rows, a new refreshed_at) and changes
--- nothing else.
+-- report_refresh_log. The eight matviews (the two path, the two question and
+-- the three leaderboard matviews, and the journey matview) are dropped and
+-- created again, so a second paste rebuilds their rows (the same rows, a new
+-- refreshed_at) and changes nothing else.
 --
 -- NEVER PASTE AGAIN after this file: 0031, 0035, 0049, 0053, 0056, 0059,
 -- 0073, 0087, 0090, 0099, 0106, 0107 and 0112 (the lists of 0103 and 0107
 -- stand). 0106 pasted after this file stops with an error and changes
 -- nothing: a view cannot lose columns.
 --
--- Row writes at paste: none in any table; the seven matviews are filled at
+-- Row writes at paste: none in any table; the eight matviews are filled at
 -- the paste (derived rows).
 --
 -- Locks (grows with each slice): slice 1 creates one table, its index and
@@ -192,6 +219,10 @@
 -- view and one function in place and creates one function. It takes ACCESS
 -- EXCLUSIVE on v_course_feedback_responses for the replace and reads no
 -- row; a read of the Learner feedback section waits until the commit.
+-- Slice 8 creates two functions, one view and one materialized view.
+-- Creating the matview runs journey_enrollment_state once per enrolment that
+-- is not reset; a database with no journey enrolment runs none. No page
+-- reads these objects.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -219,7 +250,12 @@
 -- select granted to service_role. Both forms of course_feedback_summary:
 -- every privilege revoked from public, anon, authenticated and
 -- service_role, then execute granted to service_role (0106's statements
--- restated).
+-- restated). journey_enrollment_state(uuid) and
+-- journey_day_funnel_svc(uuid, uuid): every privilege revoked from public,
+-- anon, authenticated and service_role, then execute granted to
+-- service_role. v_journey_progress and mv_journey_enrollment_status: every
+-- privilege revoked from public, anon, authenticated and service_role, then
+-- select granted to service_role.
 --
 -- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
@@ -260,8 +296,11 @@
 --   select count(*) as rows, count(*) filter (where is_latest) as counted, count(distinct course_id) as courses from public.v_course_feedback_responses;
 --   select ca.context_kind, count(*) as rows, count(distinct v.course_id) as courses from public.v_course_feedback_responses v join public.course_attempts ca on ca.id = v.attempt_id group by 1 order by 1;
 --   (the path and journey rows leave the course's own figures at the paste)
+--   select count(*) as enrolments, count(*) filter (where status <> 'reset') as counted from public.journey_enrollments;
+--   select p.proacl from pg_proc p where p.oid = 'public.journey_day_funnel(uuid)'::regprocedure;
+--   (the funnel's privileges do not change at the paste)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 8 run
+-- AFTER the apply (grows with each slice): the after-checks of section 9 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
@@ -352,6 +391,14 @@
 --   (expected: 0)
 --   select r.rol, has_table_privilege(r.rol, 'public.v_course_feedback_responses', 'select') as on_view, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid)', 'execute') as on_one, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid, text, uuid)', 'execute') as on_three from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
+--   select count(*) from public.v_journey_progress;
+--   (equals counted, before the apply)
+--   select status, count(*), count(*) filter (where overdue) as overdue from public.v_journey_progress group by 1 order by 1;
+--   select * from public.mv_journey_enrollment_status order by program_id, version_id;
+--   select coalesce(sum(total_enrolled), 0) from public.mv_journey_enrollment_status;
+--   (equals the view's count)
+--   select r.rol, has_table_privilege(r.rol, 'public.v_journey_progress', 'select') as on_view, has_table_privilege(r.rol, 'public.mv_journey_enrollment_status', 'select') as on_matview, has_function_privilege(r.rol, 'public.journey_enrollment_state(uuid)', 'execute') as on_state, has_function_privilege(r.rol, 'public.journey_day_funnel_svc(uuid, uuid)', 'execute') as on_funnel from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   (true only for service_role)
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
@@ -364,6 +411,8 @@
 -- columns), restores course_feedback_summary(uuid) from 0106 statement for
 -- statement, with its comment and with execute for service_role only, and
 -- drops course_feedback_summary(uuid, text, uuid). It drops
+-- mv_journey_enrollment_status, v_journey_progress,
+-- journey_enrollment_state(uuid) and journey_day_funnel_svc(uuid, uuid), then
 -- mv_product_leaderboard, v_individual_enrollment_status and the table;
 -- save report_refresh_log's rows first (its header). A code rollback never
 -- needs it.
@@ -387,9 +436,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 7 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 8 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 7 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 8 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -1365,7 +1414,379 @@ revoke all on function public.course_feedback_summary(uuid) from public, anon, a
 grant execute on function public.course_feedback_summary(uuid) to service_role;
 
 -- ---------------------------------------------------------------------------
--- 8. After-checks (from the catalog; the paste handles no row)
+-- 8. The journey SQL (steps 13, 21, 45 and 52; decision D17)
+-- ---------------------------------------------------------------------------
+-- public.journey_enrollment_state(uuid), new: the SQL twin of
+-- computeJourneyState (lib/journey/journey.ts). Language sql, stable,
+-- security invoker, with a pinned search_path (0107's form for its sql
+-- functions). One row for an enrolment that exists, whatever its status; no
+-- row for an unknown id.
+--   required_days, credited_days, next_day, next_day_id, finished and
+--   resumable_day_ids are journey_credit_state's (step 13). The pinned
+--   version's days are parsed here only to list the released course days
+--   (pending_days, behind_days) and to find the open day's course and rule.
+--   allowed_day, current_day, today_unlocked, openable_day, pending_days,
+--   behind_days, days_remaining and pct copy the twin's arithmetic, pct in
+--   float8 as floor(x + 0.5); a version in progress mode releases no day
+--   behind the calendar.
+--   The open day's pass rule is read by join: the day's own boolean in the
+--   pinned version, else the course's. Whether a result satisfies it is
+--   journey_attempt_satisfies's, the lenient rule of step 13, called and not
+--   written twice.
+--   blocked_failed (step 45): the open day's course, in the day's own
+--   context, has an official result that failed and does not satisfy the
+--   rule, with no live granted retake (the reading of v_path_step_status)
+--   and no approved, unused, unexpired grant of that context.
+--   late_days: the credited required days whose credit row reads late.
+--   journey_score: the mean of the scores of the attempts on the credit rows
+--   of the credited required days, where the credit row names a journey
+--   attempt of this enrolment that has a score; unrounded; null when there
+--   is none. A legacy credit adds none.
+--   status is one of four words, tested in this order: completed (the
+--   enrolment's status), failed (blocked_failed), in_progress (a credited
+--   day, or a journey attempt of the enrolment that is not a revision row
+--   and not abandoned), not_started.
+--   deadline_date is the program's deadline_days-th counted day from
+--   start_date, read live (decision D17): a Sunday counts only when the
+--   pinned version counts Sundays, and the series is bounded at start_date +
+--   999 as the twin's dateOfDay is. deadline_at is the end of that day in
+--   the organisation's timezone (gamification_settings.timezone, default
+--   Asia/Kolkata). overdue: the enrolment is active, the program has a
+--   deadline, and the deadline day lies before today in that timezone; the
+--   deadline day itself is not overdue. No test of journey_programs.is_active
+--   (note O5-c). The overdue count of section 6 keeps its own journey arm, the
+--   same rule, which the rehearsal compares with this function enrolment by
+--   enrolment.
+-- public.v_journey_progress, new, security_invoker: one row per journey
+-- enrolment that is not reset, with organization_id, program_id, version_id
+-- and user_id, then the columns of journey_enrollment_state. A plain
+-- projection: it holds no rule of its own.
+-- public.mv_journey_enrollment_status, new: one row per program and pinned
+-- version, with organization_id. It counts enrolments, not learners: the
+-- enrolments of v_journey_progress split once by its four words, the
+-- overdue ones, the active unfinished ones behind the calendar, the sum of
+-- late days, the legacy_cross_context credit rows in their own count (step
+-- 45) and the mean journey score.
+-- public.journey_day_funnel_svc(uuid, uuid), new: the service role's sibling
+-- of journey_day_funnel. No row when the program is not in p_org; else one
+-- row per day of the program's current version that holds a credit, by day
+-- id and labelled with its number there, and always one last row (day_id and
+-- day_number null) for the credits on days not in that version.
+-- legacy_learners is step 45's separate count; reset enrolments are left
+-- out.
+-- All four are for service_role only. journey_day_funnel(uuid) of 0059 is not
+-- touched. A sql body is checked when it is created, so the state function
+-- comes first, then the view, the matview and the funnel. The bodies hold no
+-- comment (the catalog keeps the body's text).
+create or replace function public.journey_enrollment_state(p_enrollment_id uuid)
+returns table (
+  enrollment_id uuid, status text, started_at timestamptz, days_total integer, required_days integer,
+  credited_days integer, allowed_day integer, current_day integer, next_day integer, next_day_id uuid,
+  today_unlocked boolean, openable_day integer, pending_days integer, behind_days integer,
+  days_remaining integer, pct integer, finished boolean, resumable_day_ids uuid[], blocked_failed boolean,
+  late_days integer, journey_score numeric, deadline_date date, deadline_at timestamptz, overdue boolean
+)
+language sql
+stable
+security invoker
+set search_path = pg_catalog, public
+as $$
+  with e as (
+    select en.id, en.user_id, en.status, en.start_date,
+           jv.days, jv.day_ids, jv.days_total, jv.count_sundays,
+           (jv.unlock_mode = 'progress') as progress,
+           jp.deadline_days,
+           coalesce(gs.timezone, 'Asia/Kolkata') as tz
+      from public.journey_enrollments en
+      join public.journey_versions jv on jv.id = en.version_id
+      join public.journey_programs jp on jp.id = en.program_id
+      left join public.gamification_settings gs on gs.organization_id = en.organization_id
+     where en.id = p_enrollment_id
+  ),
+  cs as (
+    select s.* from e cross join lateral public.journey_credit_state(array[e.id]) s
+  ),
+  cal as (
+    select (now() at time zone e.tz)::date as today from e
+  ),
+  al as (
+    select least(e.days_total,
+                 (select count(*)
+                    from generate_series(e.start_date::timestamp,
+                                         least(cal.today, e.start_date + 999)::timestamp,
+                                         interval '1 day') as g(x)
+                   where e.count_sundays or extract(dow from g.x) <> 0)::integer) as allowed_day
+      from e cross join cal
+  ),
+  req as (
+    select distinct on (x.day_number)
+           x.day_number,
+           (e.day_ids ->> x.day_number::text)::uuid as day_id,
+           case when x.course_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                then x.course_id::uuid end as course_id,
+           x.pass_required
+      from e
+      cross join lateral (
+        select case when d.entry ->> 'day' ~ '^[0-9]{1,6}$' then (d.entry ->> 'day')::int end as day_number,
+               nullif(d.entry ->> 'course_id', '') as course_id,
+               case when jsonb_typeof(d.entry -> 'pass_required') = 'boolean'
+                    then (d.entry ->> 'pass_required')::boolean end as pass_required,
+               d.ord
+          from jsonb_array_elements(
+                 case when jsonb_typeof(e.days) = 'array' then e.days else '[]'::jsonb end)
+               with ordinality as d(entry, ord)
+      ) x
+     where x.course_id is not null
+       and x.day_number between 1 and e.days_total
+     order by x.day_number, x.ord
+  ),
+  pd as (
+    select count(*)::integer as pending_days
+      from req r cross join al cross join cs cross join e
+     where not e.progress
+       and r.day_number <= al.allowed_day
+       and r.day_number <> all (cs.credited)
+  ),
+  od as (
+    select r.course_id,
+           coalesce(r.pass_required, c.pass_required, false) as pass_required,
+           'journey:' || e.id::text || ':' || r.day_id::text as context_key
+      from e
+      cross join cs
+      join req r on r.day_number = cs.next_day
+      left join public.courses c on c.id = r.course_id
+  ),
+  blk as (
+    select exists (
+      select 1
+        from od
+        cross join e
+        join public.v_context_attempt_summary s
+          on s.course_id = od.course_id
+         and s.user_id = e.user_id
+         and s.context_key = od.context_key
+       where s.official_attempt_id is not null
+         and s.official_status = 'failed'
+         and not public.journey_attempt_satisfies(s.official_attempt_id, od.pass_required)
+         and not exists (
+               select 1
+                 from public.course_attempts ca
+                 join public.course_versions cv on cv.id = ca.course_version_id
+                where ca.user_id = e.user_id
+                  and cv.course_id = od.course_id
+                  and ca.context_key = od.context_key
+                  and ca.status = 'in_progress'
+                  and not ca.is_revision
+                  and ca.completion_status is distinct from 'completed'
+                  and ca.success_status is distinct from 'passed'
+                  and exists (select 1 from public.attempt_requests ar
+                               where ar.used_attempt_id = ca.id and ar.status = 'approved'))
+         and not exists (
+               select 1 from public.attempt_requests ar
+                where ar.user_id = e.user_id
+                  and ar.course_id = od.course_id
+                  and ar.context_key = od.context_key
+                  and ar.status = 'approved'
+                  and ar.used_at is null
+                  and (ar.expires_at is null or ar.expires_at > now()))
+    ) as blocked_failed
+  ),
+  cr as (
+    select (count(*) filter (where p.late))::integer as late_days,
+           (avg(a.score) filter (where a.score is not null))::numeric as journey_score
+      from e
+      cross join cs
+      join public.journey_day_progress p
+        on p.enrollment_id = e.id
+       and p.day_id = any (cs.credited_day_ids)
+      left join public.course_attempts a
+        on a.id = p.attempt_id
+       and a.context_kind = 'journey'
+       and a.journey_enrollment_id = e.id
+  ),
+  sa as (
+    select min(ca.started_at) as started_at
+      from e
+      join public.course_attempts ca
+        on ca.journey_enrollment_id = e.id
+       and ca.context_kind = 'journey'
+     where not ca.is_revision
+       and ca.status <> 'abandoned'
+  ),
+  dl as (
+    select case when e.deadline_days is not null then (
+             select g.x::date
+               from generate_series(e.start_date::timestamp, (e.start_date + 999)::timestamp,
+                                    interval '1 day') as g(x)
+              where e.count_sundays or extract(dow from g.x) <> 0
+              order by g.x
+             offset greatest(e.deadline_days, 1) - 1
+              limit 1) end as deadline_date
+      from e
+  )
+  select
+    e.id,
+    case
+      when e.status = 'completed' then 'completed'
+      when blk.blocked_failed then 'failed'
+      when sa.started_at is not null or cs.credited_days > 0 then 'in_progress'
+      else 'not_started'
+    end,
+    sa.started_at,
+    e.days_total,
+    cs.required_days,
+    cs.credited_days,
+    al.allowed_day,
+    coalesce(cs.next_day, e.days_total),
+    cs.next_day,
+    cs.next_day_id,
+    t.today_unlocked,
+    case when t.today_unlocked then coalesce(cs.next_day, e.days_total) else 0 end,
+    pd.pending_days,
+    case when e.progress then 0 else greatest(0, pd.pending_days - 1) end,
+    greatest(0, cs.required_days - cs.credited_days),
+    case when cs.required_days > 0
+         then floor((cs.credited_days::float8 / cs.required_days::float8) * 100::float8 + 0.5::float8)::integer
+         else 0 end,
+    (cs.required_days > 0 and cs.next_day is null),
+    cs.resumable_day_ids,
+    blk.blocked_failed,
+    cr.late_days,
+    cr.journey_score,
+    dl.deadline_date,
+    ((dl.deadline_date + 1)::timestamp at time zone e.tz),
+    (e.status = 'active' and dl.deadline_date is not null and dl.deadline_date < cal.today)
+  from e
+  cross join cs
+  cross join cal
+  cross join al
+  cross join pd
+  cross join blk
+  cross join cr
+  cross join sa
+  cross join dl
+  cross join lateral (
+    select (cs.next_day is not null
+            and case when e.progress then al.allowed_day >= 1 else cs.next_day <= al.allowed_day end) as today_unlocked
+  ) t;
+$$;
+
+comment on function public.journey_enrollment_state(uuid) is
+  'The SQL twin of computeJourneyState for one journey enrolment (ADR 0024 steps 21 and 45). Its counts, open day, finished and resumable day ids are journey_credit_state''s. blocked_failed: the open day''s official result in its own context failed and does not satisfy the day''s rule, with no live granted retake and no unused grant; late_days: the credited required days whose credit reads late; journey_score: the unrounded mean score of the journey attempts on those credits, null when there is none. The deadline is read live from the program (decision D17), and overdue is an active enrolment past its deadline day in the organisation''s timezone. status is one of not_started, in_progress, completed and failed. Service role only.';
+
+revoke all on function public.journey_enrollment_state(uuid) from public, anon, authenticated, service_role;
+grant execute on function public.journey_enrollment_state(uuid) to service_role;
+
+create or replace view public.v_journey_progress with (security_invoker = on) as
+select
+  e.id as enrollment_id, e.organization_id, e.program_id, e.version_id, e.user_id,
+  e.status as enrollment_status, e.start_date, e.completed_at,
+  s.status, s.started_at, s.days_total, s.required_days, s.credited_days, s.allowed_day, s.current_day,
+  s.next_day, s.next_day_id, s.today_unlocked, s.openable_day, s.pending_days, s.behind_days,
+  s.days_remaining, s.pct, s.finished, s.resumable_day_ids, s.blocked_failed, s.late_days, s.journey_score,
+  s.deadline_date, s.deadline_at, s.overdue
+from public.journey_enrollments e
+cross join lateral public.journey_enrollment_state(e.id) s
+where e.status <> 'reset';
+
+alter view public.v_journey_progress set (security_invoker = on);
+
+comment on view public.v_journey_progress is
+  'One row per journey enrolment that is not reset (ADR 0024 step 21), with organization_id, program_id, version_id and user_id, then the columns of journey_enrollment_state; it holds no rule of its own. Service role only, because an enrolment id must not open another member''s state.';
+
+revoke all on public.v_journey_progress from public, anon, authenticated, service_role;
+grant select on public.v_journey_progress to service_role;
+
+drop materialized view if exists public.mv_journey_enrollment_status;
+create materialized view public.mv_journey_enrollment_status as
+with legacy as (
+  select p.enrollment_id, count(*) as legacy_credits
+    from public.journey_day_progress p
+   where p.credit_kind = 'legacy_cross_context'
+   group by p.enrollment_id
+)
+select
+  jp.organization_id,
+  jp.program_id,
+  jp.version_id,
+  count(*) as total_enrolled,
+  count(*) filter (where jp.status = 'not_started') as not_started,
+  count(*) filter (where jp.status = 'in_progress') as in_progress,
+  count(*) filter (where jp.status = 'completed') as completed,
+  count(*) filter (where jp.status = 'failed') as failed,
+  count(*) filter (where jp.overdue) as overdue,
+  count(*) filter (where jp.enrollment_status = 'active' and not jp.finished and jp.behind_days > 0) as behind,
+  coalesce(sum(jp.late_days), 0)::bigint as late_days,
+  coalesce(sum(l.legacy_credits), 0)::bigint as legacy_credits,
+  avg(jp.journey_score)::numeric(5,4) as average_score,
+  now() as refreshed_at
+from public.v_journey_progress jp
+left join legacy l on l.enrollment_id = jp.enrollment_id
+group by jp.organization_id, jp.program_id, jp.version_id;
+create unique index mv_journey_enrollment_status_idx
+  on public.mv_journey_enrollment_status (program_id, version_id);
+comment on materialized view public.mv_journey_enrollment_status is
+  'Per journey program and pinned version (ADR 0024 steps 21, 45 and 52), with organization_id: the enrolments that are not reset, split once by the four words of v_journey_progress (not_started, in_progress, completed, failed), with overdue, behind, the sum of late days, legacy_cross_context credits in their own count and the mean journey score. It counts enrolments, not learners. Service role only.';
+revoke all on public.mv_journey_enrollment_status from public, anon, authenticated, service_role;
+grant select on public.mv_journey_enrollment_status to service_role;
+
+create or replace function public.journey_day_funnel_svc(p_program_id uuid, p_org uuid)
+returns table (day_id uuid, day_number integer, learners integer, legacy_learners integer)
+language sql
+stable
+security invoker
+set search_path = pg_catalog, public
+as $$
+  with prog as (
+    select jp.id, jv.day_ids
+      from public.journey_programs jp
+      left join public.journey_versions jv on jv.id = jp.current_version_id
+     where jp.id = p_program_id
+       and jp.organization_id = p_org
+  ),
+  cur as (
+    select j.value::uuid as day_id, j.key::integer as day_number
+      from prog
+      cross join lateral jsonb_each_text(
+             case when jsonb_typeof(prog.day_ids) = 'object' then prog.day_ids else '{}'::jsonb end) as j(key, value)
+     where j.key ~ '^[0-9]{1,6}$'
+  ),
+  credits as (
+    select p.day_id, p.user_id, p.credit_kind
+      from prog
+      join public.journey_enrollments en
+        on en.program_id = prog.id
+       and en.organization_id = p_org
+      join public.journey_day_progress p on p.enrollment_id = en.id
+     where en.status <> 'reset'
+  )
+  select x.day_id, x.day_number, x.learners, x.legacy_learners
+    from (
+      select c.day_id, c.day_number,
+             count(distinct k.user_id)::integer as learners,
+             (count(distinct k.user_id) filter (where k.credit_kind = 'legacy_cross_context'))::integer as legacy_learners
+        from cur c
+        join credits k on k.day_id = c.day_id
+       group by c.day_id, c.day_number
+      union all
+      select null::uuid, null::integer,
+             count(distinct k.user_id)::integer,
+             (count(distinct k.user_id) filter (where k.credit_kind = 'legacy_cross_context'))::integer
+        from prog
+        left join credits k on not exists (select 1 from cur c where c.day_id = k.day_id)
+       group by prog.id
+    ) x
+   order by x.day_number nulls last, x.day_id;
+$$;
+
+comment on function public.journey_day_funnel_svc(uuid, uuid) is
+  'The service role''s sibling of journey_day_funnel (ADR 0024 step 21): the learners credited on each day of a journey program, by day id and labelled with the day''s number in the program''s current version; the last row, with no day, counts the learners credited on days no longer in that version. legacy_learners counts the legacy_cross_context credits apart (step 45); reset enrolments are left out. No row when the program is not in p_org: the caller asserts the organisation. Service role only.';
+
+revoke all on function public.journey_day_funnel_svc(uuid, uuid) from public, anon, authenticated, service_role;
+grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 9. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -1374,6 +1795,7 @@ declare
   v     text;
   n     bigint;
   reads text[];
+  q     record;
 begin
   -- both objects exist once, of their kind
   select count(*) into n from pg_class c
@@ -1681,7 +2103,7 @@ begin
     end if;
   end loop;
 
-  -- the privileges of the seven matviews: the matrix, each privilege
+  -- the privileges of the eight matviews: the matrix, each privilege
   -- tested, true only for service_role select; and from the ACL, by grantee
   -- (privilege names as text): nothing for PUBLIC, anon or authenticated,
   -- and exactly SELECT for service_role. Only these four grantees are judged.
@@ -1689,7 +2111,8 @@ begin
     select o.obj, r.rol, p.priv
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
                  ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
-                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard')) as o(obj)
+                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard'),
+                 ('public.mv_journey_enrollment_status')) as o(obj)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
     where to_regclass(o.obj) is not null
@@ -1706,7 +2129,8 @@ begin
                                     else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
                  ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
-                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard')) as o(obj)
+                 ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard'),
+                 ('public.mv_journey_enrollment_status')) as o(obj)
     cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
     where to_regclass(o.obj) is not null
   loop
@@ -1934,6 +2358,197 @@ begin
         bad := bad || format('%s: the ACL gives %s %s', m.sig, m.who, coalesce(nullif(m.privs, ''), 'nothing'));
       end if;
     end loop;
+  end if;
+
+  -- the journey SQL (section 8): journey_enrollment_state(uuid) and
+  -- journey_day_funnel_svc(uuid, uuid), one function of each name, each with
+  -- its result, language sql, stable, security invoker, set-returning, a
+  -- search_path entry in its settings and no argument default; the state
+  -- body (comments dropped) calls journey_credit_state and
+  -- journey_attempt_satisfies and reads v_context_attempt_summary, the funnel
+  -- body reads the credits, the current version and the legacy kind and
+  -- leaves reset enrolments out, and neither names a session or admin check
+  -- or the pass rule helper; execute for service_role only, from the matrix
+  -- and from the ACL. No call.
+  for m in
+    select * from (values
+      ('journey_enrollment_state', 'public.journey_enrollment_state(uuid)',
+       'TABLE(enrollment_id uuid, status text, started_at timestamp with time zone, days_total integer, '
+       || 'required_days integer, credited_days integer, allowed_day integer, current_day integer, next_day integer, '
+       || 'next_day_id uuid, today_unlocked boolean, openable_day integer, pending_days integer, behind_days integer, '
+       || 'days_remaining integer, pct integer, finished boolean, resumable_day_ids uuid[], blocked_failed boolean, '
+       || 'late_days integer, journey_score numeric, deadline_date date, deadline_at timestamp with time zone, '
+       || 'overdue boolean)'),
+      ('journey_day_funnel_svc', 'public.journey_day_funnel_svc(uuid,uuid)',
+       'TABLE(day_id uuid, day_number integer, learners integer, legacy_learners integer)')
+    ) as t(name, sig, result)
+  loop
+    select count(*) into n from pg_proc p
+     where p.pronamespace = 'public'::regnamespace and p.proname = m.name;
+    if n <> 1 or to_regprocedure(m.sig) is null then
+      bad := bad || format('public.%s: %s function(s) of that name, not the one %s', m.name, n, m.sig);
+      continue;
+    end if;
+    select concat_ws('|', pg_get_function_result(p.oid), l.lanname, p.provolatile, p.prosecdef::text,
+                     p.proretset::text, p.pronargdefaults,
+                     exists (select 1 from unnest(p.proconfig) c where c like 'search_path=%')::text)
+      into v
+      from pg_proc p
+      join pg_language l on l.oid = p.prolang
+     where p.oid = to_regprocedure(m.sig);
+    if v is distinct from m.result || '|sql|s|false|true|0|true' then
+      bad := bad || format('%s reads %s, not its result, sql, stable, security invoker, set-returning, no argument default and a pinned search_path', m.sig, coalesce(v, 'none'));
+    end if;
+    select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
+      from pg_proc p where p.oid = to_regprocedure(m.sig);
+    if v ~ '\m(auth\.uid|is_org_admin|instance_pass_required)\M' then
+      bad := bad || format('%s names a session or admin check, or the pass rule helper', m.sig);
+    end if;
+    if m.name = 'journey_enrollment_state'
+       and not (v ~ '\mjourney_credit_state\M' and v ~ '\mv_context_attempt_summary\M'
+                and v ~ '\mjourney_attempt_satisfies\M') then
+      bad := bad || 'public.journey_enrollment_state does not read journey_credit_state, v_context_attempt_summary and journey_attempt_satisfies'::text;
+    end if;
+    if m.name = 'journey_day_funnel_svc'
+       and not (v ~ '\mjourney_day_progress\M' and v ~ '\mcurrent_version_id\M'
+                and v ~ '\mlegacy_cross_context\M' and v ~ '''reset''') then
+      bad := bad || 'public.journey_day_funnel_svc does not read the credits, the current version and the legacy kind, or does not leave reset enrolments out'::text;
+    end if;
+    for q in
+      select ro.rol from (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+       where has_function_privilege(ro.rol, m.sig, 'execute') is distinct from (ro.rol = 'service_role')
+    loop
+      bad := bad || format('%s: execute for %s differs from the expectation', m.sig, q.rol);
+    end loop;
+    for q in
+      select g.who,
+             (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+                from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+               where p.oid = to_regprocedure(m.sig)
+                 and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                      else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+        from (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    loop
+      if q.privs is distinct from (case when q.who = 'service_role' then 'EXECUTE' else '' end) then
+        bad := bad || format('%s: the ACL gives %s %s', m.sig, q.who, coalesce(nullif(q.privs, ''), 'nothing'));
+      end if;
+    end loop;
+  end loop;
+
+  -- the journey view (section 8): one relation of that name, a view,
+  -- security_invoker; its 31 columns in order; of the relations it reads
+  -- exactly journey_enrollments, and it depends on journey_enrollment_state;
+  -- select for service_role only, from the matrix and from the ACL. No row
+  -- is read.
+  select count(*) into n from pg_class c
+   where c.relnamespace = 'public'::regnamespace and c.relname = 'v_journey_progress';
+  if n <> 1 or not exists (select 1 from pg_class c
+                            where c.oid = to_regclass('public.v_journey_progress') and c.relkind = 'v') then
+    bad := bad || format('public.v_journey_progress: %s relation(s) of that name, not one view', n);
+  else
+    if not exists (select 1 from pg_class c, unnest(c.reloptions) o
+                    where c.oid = to_regclass('public.v_journey_progress')
+                      and o in ('security_invoker=on', 'security_invoker=true')) then
+      bad := bad || 'public.v_journey_progress is not security_invoker'::text;
+    end if;
+    select string_agg(a.attname, ',' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.v_journey_progress') and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from 'enrollment_id,organization_id,program_id,version_id,user_id,enrollment_status,start_date,'
+                          || 'completed_at,status,started_at,days_total,required_days,credited_days,allowed_day,'
+                          || 'current_day,next_day,next_day_id,today_unlocked,openable_day,pending_days,behind_days,'
+                          || 'days_remaining,pct,finished,resumable_day_ids,blocked_failed,late_days,journey_score,'
+                          || 'deadline_date,deadline_at,overdue' then
+      bad := bad || format('public.v_journey_progress has the columns %s', coalesce(v, 'none'));
+    end if;
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.v_journey_progress');
+    if reads is distinct from array['journey_enrollments'] then
+      bad := bad || format('public.v_journey_progress reads %s, not exactly journey_enrollments', array_to_string(reads, ', '));
+    end if;
+    if not exists (select 1 from pg_rewrite w
+                     join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                     and d.refclassid = 'pg_proc'::regclass
+                    where w.ev_class = to_regclass('public.v_journey_progress')
+                      and d.refobjid = to_regprocedure('public.journey_enrollment_state(uuid)')) then
+      bad := bad || 'public.v_journey_progress does not depend on journey_enrollment_state'::text;
+    end if;
+    for m in
+      select r.rol, p.priv
+      from (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
+      cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
+      where has_table_privilege(r.rol, 'public.v_journey_progress', p.priv)
+            is distinct from (p.priv = 'select' and r.rol = 'service_role')
+    loop
+      bad := bad || format('public.v_journey_progress: %s %s differs from the expectation', m.rol, m.priv);
+    end loop;
+    for m in
+      select g.who,
+             (select coalesce(string_agg(x.privilege_type, ',' order by x.privilege_type), '')
+                from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+               where c.oid = to_regclass('public.v_journey_progress')
+                 and x.grantee = case when g.who = 'PUBLIC' then 0::oid
+                                      else (select ro.oid from pg_roles ro where ro.rolname = g.who) end) as privs
+        from (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
+    loop
+      if m.privs is distinct from (case when m.who = 'service_role' then 'SELECT' else '' end) then
+        bad := bad || format('public.v_journey_progress: the ACL gives %s %s', m.who, coalesce(nullif(m.privs, ''), 'nothing'));
+      end if;
+    end loop;
+  end if;
+
+  -- the journey matview (section 8): one relation of that name, a filled
+  -- materialized view; its columns and types; exactly one index, unique,
+  -- valid, on plain columns, keyed program_id and version_id; of the
+  -- relations it reads exactly journey_day_progress and v_journey_progress.
+  -- Its privileges are judged with the other matviews above. No row is
+  -- compared.
+  select count(*) into n from pg_class c
+   where c.relnamespace = 'public'::regnamespace and c.relname = 'mv_journey_enrollment_status';
+  if n <> 1 or not exists (select 1 from pg_class c
+                            where c.oid = to_regclass('public.mv_journey_enrollment_status')
+                              and c.relkind = 'm' and c.relispopulated) then
+    bad := bad || format('public.mv_journey_enrollment_status: %s relation(s) of that name, not one filled materialized view', n);
+  else
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.mv_journey_enrollment_status') and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from 'organization_id uuid, program_id uuid, version_id uuid, total_enrolled bigint, '
+                          || 'not_started bigint, in_progress bigint, completed bigint, failed bigint, overdue bigint, '
+                          || 'behind bigint, late_days bigint, legacy_credits bigint, average_score numeric(5,4), '
+                          || 'refreshed_at timestamp with time zone' then
+      bad := bad || format('public.mv_journey_enrollment_status has the columns %s', coalesce(v, 'none'));
+    end if;
+    select string_agg(format('%s|%s|%s|%s|%s', ic.relname, i.indisunique::text, i.indisvalid::text,
+                             (i.indexprs is null and i.indpred is null)::text,
+                             (select string_agg(pg_get_indexdef(i.indexrelid, g.k, false), ',' order by g.k)
+                                from generate_series(1, i.indnkeyatts) as g(k))), '; ')
+      into v
+      from pg_index i
+      join pg_class ic on ic.oid = i.indexrelid
+     where i.indrelid = to_regclass('public.mv_journey_enrollment_status');
+    if v is distinct from 'mv_journey_enrollment_status_idx|true|true|true|program_id,version_id' then
+      bad := bad || format('public.mv_journey_enrollment_status: its indexes read %s, not the one unique index on program_id,version_id', coalesce(v, 'none'));
+    end if;
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.mv_journey_enrollment_status');
+    if reads is distinct from array['journey_day_progress', 'v_journey_progress'] then
+      bad := bad || format('public.mv_journey_enrollment_status reads %s, not exactly journey_day_progress and v_journey_progress',
+                           array_to_string(reads, ', '));
+    end if;
+  end if;
+
+  -- journey_day_funnel(uuid) of 0059 is still there: 0109 does not touch it
+  if to_regprocedure('public.journey_day_funnel(uuid)') is null then
+    bad := bad || 'public.journey_day_funnel(uuid) of 0059 is missing'::text;
   end if;
 
   if cardinality(bad) > 0 then

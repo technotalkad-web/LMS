@@ -1,6 +1,6 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1, 3, 4, 5, 6 and 7 of
+-- after its reverse and a third paste): what slices 1, 3, 4, 5, 6, 7 and 8 of
 -- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
 -- 52) must have done.
 --   (0) the two objects, read again from outside the file: the table's
@@ -118,7 +118,30 @@
 --       execute or the three-argument form's execute taken back (each given
 --       back right after) the call raises 42501, and so does the
 --       one-argument form alone with the three-argument form's execute
---       taken back; 60 role cases (pinned)
+--       taken back. Then the journey SQL (ADR 0024 steps 21 and 45), new,
+--       from the catalog: journey_enrollment_state(uuid) and
+--       journey_day_funnel_svc(uuid, uuid), each with its argument, result,
+--       language sql, stable, security invoker, set-returning, no argument
+--       default and a pinned search_path (the state function's equal to
+--       journey_credit_state's), the state body reading journey_credit_state,
+--       v_context_attempt_summary and journey_attempt_satisfies, the funnel
+--       body the credits, the current version, the legacy kind and 'reset',
+--       neither naming auth.uid, is_org_admin or instance_pass_required;
+--       v_journey_progress, security_invoker, its 31 columns with their
+--       types, reading exactly journey_enrollments and depending on
+--       journey_enrollment_state; mv_journey_enrollment_status, filled, its
+--       14 columns with their types, its unique index on (program_id,
+--       version_id), reading exactly journey_day_progress and
+--       v_journey_progress; none of the four in the pre_0109 tables, each
+--       with a comment that names step 21, select or execute for
+--       service_role only and nothing for PUBLIC. Real refusals: as anon and
+--       as authenticated a select on the view and the matview and a call of
+--       each function raise 42501; the controls: service_role, granted
+--       select on every table of public (the shim's service_role holds
+--       none), reads the view, the matview and the funnel (no row) and calls
+--       the state function on the seed's EJ (one row); with execute on the
+--       state function taken back (given back right after) its call and a
+--       read of the view raise 42501; 74 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -1180,6 +1203,215 @@ begin
 end
 $$;
 
+-- (0) the journey SQL (ADR 0024 steps 21 and 45), new, from the catalog:
+-- journey_enrollment_state(uuid) and journey_day_funnel_svc(uuid, uuid), one
+-- function of each name, each with its result, language sql, stable,
+-- security invoker, set-returning and no argument default, the state
+-- function's settings equal to journey_credit_state(uuid[])'s and the
+-- funnel's holding a search_path entry; the state body (comments dropped)
+-- reads journey_credit_state, v_context_attempt_summary and
+-- journey_attempt_satisfies, the funnel body journey_day_progress,
+-- current_version_id, legacy_cross_context and 'reset', and neither names
+-- auth.uid, is_org_admin or instance_pass_required; v_journey_progress, one
+-- view, security_invoker, its 31 columns with their types, reading exactly
+-- journey_enrollments and depending on journey_enrollment_state;
+-- mv_journey_enrollment_status, one filled matview, its 14 columns with
+-- their types, its one unique index on (program_id, version_id), reading
+-- exactly journey_day_progress and v_journey_progress. None of the four has
+-- a row in the pre_0109 tables (each is new), and each carries a comment
+-- that names step 21. The privilege matrix of the three API roles (maintain
+-- included on the two relations): select on the view and the matview and
+-- execute on the two functions for service_role only, and nothing for
+-- PUBLIC.
+do $$
+declare
+  bad text[] := '{}';
+  n   bigint;
+  v   text;
+  m   record;
+begin
+  for m in
+    select * from (values
+      ('journey_enrollment_state', 'public.journey_enrollment_state(uuid)', 'p_enrollment_id uuid',
+       'TABLE(enrollment_id uuid, status text, started_at timestamp with time zone, days_total integer, '
+       || 'required_days integer, credited_days integer, allowed_day integer, current_day integer, next_day integer, '
+       || 'next_day_id uuid, today_unlocked boolean, openable_day integer, pending_days integer, behind_days integer, '
+       || 'days_remaining integer, pct integer, finished boolean, resumable_day_ids uuid[], blocked_failed boolean, '
+       || 'late_days integer, journey_score numeric, deadline_date date, deadline_at timestamp with time zone, '
+       || 'overdue boolean)'),
+      ('journey_day_funnel_svc', 'public.journey_day_funnel_svc(uuid,uuid)', 'p_program_id uuid, p_org uuid',
+       'TABLE(day_id uuid, day_number integer, learners integer, legacy_learners integer)')
+    ) as t(name, sig, args, result)
+  loop
+    select count(*) into n from pg_proc pr
+     where pr.pronamespace = 'public'::regnamespace and pr.proname = m.name;
+    if n <> 1 or to_regprocedure(m.sig) is null then
+      bad := bad || format('%s function(s) named public.%s, not the one %s', n, m.name, m.sig);
+      continue;
+    end if;
+    select concat_ws('|', pg_get_function_identity_arguments(pr.oid), pg_get_function_result(pr.oid), l.lanname,
+                     pr.provolatile, pr.prosecdef::text, pr.proretset::text, pr.pronargdefaults)
+      into v
+      from pg_proc pr
+      join pg_language l on l.oid = pr.prolang
+     where pr.oid = to_regprocedure(m.sig);
+    if v is distinct from m.args || '|' || m.result || '|sql|s|false|true|0' then
+      bad := bad || format('%s reads %s', m.sig, coalesce(v, 'none'));
+    end if;
+    if not exists (select 1 from pg_proc pr, unnest(pr.proconfig) c
+                    where pr.oid = to_regprocedure(m.sig) and c like 'search_path=%') then
+      bad := bad || format('%s pins no search_path', m.sig);
+    end if;
+    if exists (select 1 from pg_temp.pre_0109_functions where name = m.name) then
+      bad := bad || format('%s existed before 0109', m.sig);
+    end if;
+    if coalesce(obj_description(to_regprocedure(m.sig), 'pg_proc'), '') !~ 'ADR 0024 steps? 21\M' then
+      bad := bad || format('%s carries no comment that names step 21', m.sig);
+    end if;
+    select regexp_replace(regexp_replace(pr.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
+      from pg_proc pr where pr.oid = to_regprocedure(m.sig);
+    if v ~ '\m(auth\.uid|is_org_admin|instance_pass_required)\M' then
+      bad := bad || format('%s names auth.uid, is_org_admin or instance_pass_required', m.sig);
+    end if;
+    if m.name = 'journey_enrollment_state'
+       and not (v ~ '\mjourney_credit_state\M' and v ~ '\mv_context_attempt_summary\M'
+                and v ~ '\mjourney_attempt_satisfies\M') then
+      bad := bad || 'journey_enrollment_state does not read journey_credit_state, v_context_attempt_summary and journey_attempt_satisfies'::text;
+    end if;
+    if m.name = 'journey_day_funnel_svc'
+       and not (v ~ '\mjourney_day_progress\M' and v ~ '\mcurrent_version_id\M'
+                and v ~ '\mlegacy_cross_context\M' and v ~ '''reset''') then
+      bad := bad || 'journey_day_funnel_svc does not read journey_day_progress, current_version_id, legacy_cross_context and ''reset'''::text;
+    end if;
+  end loop;
+  -- the state function's settings are journey_credit_state's (0107's form)
+  if (select array_to_string(pr.proconfig, ',') from pg_proc pr
+       where pr.oid = to_regprocedure('public.journey_enrollment_state(uuid)'))
+     is distinct from
+     (select array_to_string(pr.proconfig, ',') from pg_proc pr
+       where pr.oid = to_regprocedure('public.journey_credit_state(uuid[])')) then
+    bad := bad || 'journey_enrollment_state: its settings differ from journey_credit_state''s'::text;
+  end if;
+
+  -- the view
+  if not exists (select 1 from pg_class c
+                  where c.oid = to_regclass('public.v_journey_progress') and c.relkind = 'v') then
+    bad := bad || 'v_journey_progress is not a view'::text;
+  end if;
+  if not exists (select 1 from pg_class c, unnest(c.reloptions) o
+                  where c.oid = to_regclass('public.v_journey_progress')
+                    and o in ('security_invoker=on', 'security_invoker=true')) then
+    bad := bad || 'v_journey_progress is not security_invoker'::text;
+  end if;
+  select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+    from pg_attribute a
+   where a.attrelid = to_regclass('public.v_journey_progress') and a.attnum > 0 and not a.attisdropped;
+  if v is distinct from 'enrollment_id uuid, organization_id uuid, program_id uuid, version_id uuid, user_id uuid, '
+                        || 'enrollment_status text, start_date date, completed_at timestamp with time zone, status text, '
+                        || 'started_at timestamp with time zone, days_total integer, required_days integer, '
+                        || 'credited_days integer, allowed_day integer, current_day integer, next_day integer, '
+                        || 'next_day_id uuid, today_unlocked boolean, openable_day integer, pending_days integer, '
+                        || 'behind_days integer, days_remaining integer, pct integer, finished boolean, '
+                        || 'resumable_day_ids uuid[], blocked_failed boolean, late_days integer, journey_score numeric, '
+                        || 'deadline_date date, deadline_at timestamp with time zone, overdue boolean' then
+    bad := bad || format('v_journey_progress columns: %s', coalesce(v, 'none'));
+  end if;
+  select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+    from pg_rewrite w
+    join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                    and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+    join pg_class rc on rc.oid = d.refobjid
+   where w.ev_class = to_regclass('public.v_journey_progress');
+  if v is distinct from '{journey_enrollments}' then
+    bad := bad || format('v_journey_progress reads %s (expected {journey_enrollments})', v);
+  end if;
+  if not exists (select 1 from pg_rewrite w
+                   join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                                   and d.refclassid = 'pg_proc'::regclass
+                  where w.ev_class = to_regclass('public.v_journey_progress')
+                    and d.refobjid = to_regprocedure('public.journey_enrollment_state(uuid)')) then
+    bad := bad || 'v_journey_progress does not depend on journey_enrollment_state'::text;
+  end if;
+  if exists (select 1 from pg_temp.pre_0109_views where name = 'v_journey_progress') then
+    bad := bad || 'v_journey_progress existed before 0109'::text;
+  end if;
+  if coalesce(obj_description(to_regclass('public.v_journey_progress'), 'pg_class'), '') !~ 'ADR 0024 steps? 21\M' then
+    bad := bad || 'v_journey_progress carries no comment that names step 21'::text;
+  end if;
+
+  -- the matview
+  if not exists (select 1 from pg_class c
+                  where c.oid = to_regclass('public.mv_journey_enrollment_status') and c.relkind = 'm' and c.relispopulated) then
+    bad := bad || 'mv_journey_enrollment_status is not a populated materialized view'::text;
+  end if;
+  select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+    from pg_attribute a
+   where a.attrelid = to_regclass('public.mv_journey_enrollment_status') and a.attnum > 0 and not a.attisdropped;
+  if v is distinct from 'organization_id uuid, program_id uuid, version_id uuid, total_enrolled bigint, '
+                        || 'not_started bigint, in_progress bigint, completed bigint, failed bigint, overdue bigint, '
+                        || 'behind bigint, late_days bigint, legacy_credits bigint, average_score numeric(5,4), '
+                        || 'refreshed_at timestamp with time zone' then
+    bad := bad || format('mv_journey_enrollment_status columns: %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(pg_get_indexdef(i.indexrelid), ' | ' order by pg_get_indexdef(i.indexrelid)) into v
+    from pg_index i where i.indrelid = to_regclass('public.mv_journey_enrollment_status');
+  if v is distinct from 'CREATE UNIQUE INDEX mv_journey_enrollment_status_idx ON public.mv_journey_enrollment_status '
+                        || 'USING btree (program_id, version_id)' then
+    bad := bad || format('mv_journey_enrollment_status indexes: %s', coalesce(v, 'none'));
+  end if;
+  select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+    from pg_rewrite w
+    join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                    and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+    join pg_class rc on rc.oid = d.refobjid
+   where w.ev_class = to_regclass('public.mv_journey_enrollment_status');
+  if v is distinct from '{journey_day_progress,v_journey_progress}' then
+    bad := bad || format('mv_journey_enrollment_status reads %s (expected {journey_day_progress,v_journey_progress})', v);
+  end if;
+  if exists (select 1 from pg_temp.pre_0109_matviews where name = 'mv_journey_enrollment_status') then
+    bad := bad || 'mv_journey_enrollment_status existed before 0109'::text;
+  end if;
+  if coalesce(obj_description(to_regclass('public.mv_journey_enrollment_status'), 'pg_class'), '') !~ 'ADR 0024 steps? 21\M' then
+    bad := bad || 'mv_journey_enrollment_status carries no comment that names step 21'::text;
+  end if;
+
+  -- the privileges: the matrix of the three API roles, and PUBLIC's
+  for m in
+    select o.obj, ro.rol, p.priv
+    from (values ('public.v_journey_progress'), ('public.mv_journey_enrollment_status')) as o(obj)
+    cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+    cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
+                       ('maintain')) as p(priv)
+    where to_regclass(o.obj) is not null
+      and has_table_privilege(ro.rol, o.obj, p.priv) is distinct from (p.priv = 'select' and ro.rol = 'service_role')
+  loop
+    bad := bad || format('%s: %s %s differs from the expectation', m.obj, m.rol, m.priv);
+  end loop;
+  for m in
+    select s.sig, ro.rol
+      from (values ('public.journey_enrollment_state(uuid)'), ('public.journey_day_funnel_svc(uuid,uuid)')) as s(sig)
+      cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+     where to_regprocedure(s.sig) is not null
+       and has_function_privilege(ro.rol, s.sig, 'execute') is distinct from (ro.rol = 'service_role')
+  loop
+    bad := bad || format('%s: execute for %s differs from the expectation', m.sig, m.rol);
+  end loop;
+  if exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+              where c.oid in (to_regclass('public.v_journey_progress'), to_regclass('public.mv_journey_enrollment_status'))
+                and x.grantee = 0)
+     or exists (select 1 from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
+                 where pr.oid in (to_regprocedure('public.journey_enrollment_state(uuid)'),
+                                  to_regprocedure('public.journey_day_funnel_svc(uuid,uuid)'))
+                   and x.grantee = 0) then
+    bad := bad || 'PUBLIC holds a privilege on an object of the journey SQL'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
 -- (0) real refusals, as each API role, in a savepoint. One row of the log
 -- exists (written as postgres), so a read that passes reads it.
 insert into public.report_refresh_log (view_name, duration_ms, rows, error)
@@ -1208,7 +1440,11 @@ from (values
   ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')'),
   ('select the feedback view', 'select 1 from public.v_course_feedback_responses where false'),
   ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
-  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)')
+  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)'),
+  ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
+  ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
+  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
 ) as s(what, stmt);
 reset role;
 
@@ -1229,7 +1465,11 @@ from (values
   ('call the overdue count', 'select * from public.attention_overdue_count(''00000000-0000-0000-0000-00000000000a'')'),
   ('select the feedback view', 'select 1 from public.v_course_feedback_responses where false'),
   ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
-  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)')
+  ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)'),
+  ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
+  ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
+  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
 ) as s(what, stmt);
 reset role;
 
@@ -1376,14 +1616,45 @@ from (values
 reset role;
 grant execute on function public.course_feedback_summary(uuid, text, uuid) to service_role;
 
+-- the journey SQL as service_role: the view, the matview and both
+-- functions are security invoker, so the reader also needs select on the
+-- tables they read. The shim's service_role holds no table right; a real
+-- project's reads every table. So every table of public is granted to it
+-- here (undone with the savepoint): the view, the matview and the funnel
+-- read no row, and the state function answers the seed's enrolment EJ
+-- with one row. With execute on journey_enrollment_state taken back (and
+-- given back right after) the call raises 42501, and so does a read of the
+-- view: the view opens nothing by itself
+grant select on all tables in schema public to service_role;
+set local role service_role;
+insert into pg_temp.r0109_roles
+select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('select the journey progress view (control)', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey status matview (control)', 'select 1 from public.mv_journey_enrollment_status where false'),
+  ('call the journey state (control)', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
+  ('call the journey day funnel by day id (control)', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
+) as s(what, stmt);
+reset role;
+revoke execute on function public.journey_enrollment_state(uuid) from service_role;
+set local role service_role;
+insert into pg_temp.r0109_roles
+select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('call the journey state, execute taken back (control)', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
+  ('read the journey progress view, the state''s execute taken back', 'select 1 from public.v_journey_progress limit 1')
+) as s(what, stmt);
+reset role;
+grant execute on function public.journey_enrollment_state(uuid) to service_role;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 60 then
-    bad := bad || format('%s of the 60 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 74 then
+    bad := bad || format('%s of the 74 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -1414,6 +1685,10 @@ begin
       when 'service_role/select the feedback view (control)' then 'no error, 0 row(s)'
       when 'service_role/call the feedback summary (control)' then 'no error, 0 row(s)'
       when 'service_role/call the feedback summary by product (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the journey progress view (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the journey status matview (control)' then 'no error, 0 row(s)'
+      when 'service_role/call the journey state (control)' then 'no error, 1 row(s)'
+      when 'service_role/call the journey day funnel by day id (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then

@@ -17,16 +17,18 @@
  *       reverse script holds the word;
  *   (e) every `create ... public.X` of a table, view or materialized view in
  *       the migration is followed by a literal `grant ... on public.X to`
- *       (the two path, the two question and the three leaderboard matviews
- *       of ADR 0024 step 21 among them, and the Learner feedback view);
+ *       (the two path, the two question, the three leaderboard and the
+ *       journey matviews of ADR 0024 step 21 among them, the Learner
+ *       feedback view and v_journey_progress);
  *   (f) the migration's drop and create materialized view statements name
  *       exactly mv_path_enrollment_status, mv_path_performance,
  *       mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
- *       mv_leaderboard, mv_learner_metrics and mv_product_leaderboard, once
- *       each, and no drop, create, create index, revoke, grant or comment
- *       statement names mv_course_enrollment_status or mv_course_performance
- *       (the two course matviews are left alone);
- *   (g) each created matview (seven) is followed by one create unique index
+ *       mv_leaderboard, mv_learner_metrics, mv_product_leaderboard and
+ *       mv_journey_enrollment_status, once each, and no drop, create, create
+ *       index, revoke, grant or comment statement names
+ *       mv_course_enrollment_status or mv_course_performance (the two course
+ *       matviews are left alone);
+ *   (g) each created matview (eight) is followed by one create unique index
  *       on it, `revoke all on public.X from public, anon, authenticated,
  *       service_role` and `grant select on public.X to service_role`, and
  *       by no other grant on it;
@@ -119,7 +121,25 @@
  *       0106's and follows the drop of the view, its create function
  *       statement equals 0106's raw text exactly and follows the view, its
  *       comments and grants equal 0106's, and it drops the three-argument
- *       form.
+ *       form;
+ *   (o) the journey SQL keeps one rule (ADR 0024 steps 13, 21 and 45): the
+ *       create statement of journey_enrollment_state (its raw text) reads
+ *       its counts from `public.journey_credit_state(array[e.id])`, calls
+ *       `public.journey_attempt_satisfies(`, holds the twin's pct
+ *       (`floor((cs.credited_days::float8 / cs.required_days::float8) *
+ *       100::float8 + 0.5::float8)`), its behind (`greatest(0,
+ *       pd.pending_days - 1)`) and its overdue test, is security invoker,
+ *       its body holds no `--`, and it names none of the pass rule helper's
+ *       call, a count of credit rows, auth.uid and is_active; the view's
+ *       statement keeps `where e.status <> 'reset'` and holds no case and no
+ *       count; the matview's reads `from public.v_journey_progress jp` and
+ *       no attempt, completion or success column; no create, drop, grant,
+ *       revoke or comment statement names journey_day_funnel(uuid) of 0059;
+ *       the grants of the two functions are exactly the wide revoke and
+ *       execute for service_role; the reverse drops the four in the order
+ *       mv_journey_enrollment_status, v_journey_progress,
+ *       journey_enrollment_state, journey_day_funnel_svc, and creates none
+ *       of them.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -307,12 +327,14 @@ console.log("\n(d) policy statements");
 console.log("\n(e) literal grants");
 {
   eq("every created table or view has a grant after it", ungranted(migStmts), []);
-  eq("the three relations are seen",
-    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 3);
+  eq("the four relations are seen",
+    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 4);
   const planted = statements(mig.replace(/^grant select on public\.v_individual_enrollment_status to [^;]*;$/m, ""));
   eq("control: the view without its grant is caught", ungranted(planted), ["v_individual_enrollment_status"]);
   const plantedFb = statements(mig.replace(/^grant select on public\.v_course_feedback_responses to [^;]*;$/m, ""));
   eq("control: the feedback view without its grant is caught", ungranted(plantedFb), ["v_course_feedback_responses"]);
+  const plantedJ = statements(mig.replace(/^grant select on public\.v_journey_progress to [^;]*;$/m, ""));
+  eq("control: v_journey_progress without its grant is caught", ungranted(plantedJ), ["v_journey_progress"]);
   eq("the two path matviews are seen",
     migStmts.filter((s) => /^create\s+materialized\s+view\s+public\.mv_path_/i.test(s)).length, 2);
   const planted2 = statements(mig.replace(/^grant select on public\.mv_path_performance to [^;]*;$/m, ""));
@@ -534,12 +556,14 @@ const plantInLeaderboard = (stmts: string[], name: string, from: string, to: str
 
 console.log("\n(f) the matviews 0109 recreates");
 {
-  eq("drop and create materialized view name exactly the two path, the two question and the three leaderboard matviews, once each",
+  eq("drop and create materialized view name exactly the two path, the two question, the three leaderboard and the journey matviews, once each",
     matviewDdl(migStmts),
     ["create mv_course_interaction_breakdown", "create mv_course_interaction_top_wrong",
+      "create mv_journey_enrollment_status",
       "create mv_leaderboard", "create mv_learner_metrics",
       "create mv_path_enrollment_status", "create mv_path_performance", "create mv_product_leaderboard",
       "drop mv_course_interaction_breakdown", "drop mv_course_interaction_top_wrong",
+      "drop mv_journey_enrollment_status",
       "drop mv_leaderboard", "drop mv_learner_metrics",
       "drop mv_path_enrollment_status", "drop mv_path_performance", "drop mv_product_leaderboard"]);
   eq("no drop, create, create index, revoke, grant or comment statement names a course matview", courseTouched(migStmts), []);
@@ -562,14 +586,22 @@ console.log("\n(g) the matviews' index and grants");
         "grant select on public.mv_course_interaction_breakdown to authenticated",
       ])}`,
     ]);
-  eq("seven created matviews are judged",
-    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 7);
+  eq("eight created matviews are judged",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 8);
   const planted3 = statements(mig + "\ngrant select on public.mv_product_leaderboard to authenticated;");
   eq("control: a planted grant on mv_product_leaderboard to authenticated is caught",
     matviewGrantProblems(planted3), [
       `mv_product_leaderboard: its grants read ${JSON.stringify([
         "grant select on public.mv_product_leaderboard to service_role",
         "grant select on public.mv_product_leaderboard to authenticated",
+      ])}`,
+    ]);
+  const planted4 = statements(mig + "\ngrant select on public.mv_journey_enrollment_status to authenticated;");
+  eq("control: a planted grant on mv_journey_enrollment_status to authenticated is caught",
+    matviewGrantProblems(planted4), [
+      `mv_journey_enrollment_status: its grants read ${JSON.stringify([
+        "grant select on public.mv_journey_enrollment_status to service_role",
+        "grant select on public.mv_journey_enrollment_status to authenticated",
       ])}`,
     ]);
 }
@@ -982,6 +1014,125 @@ console.log("\n(n) the feedback view and its summary keep 0106's form and count 
     reverseFeedbackProblems(p7), ["the order is not drop view, create view, create function"]);
   eq("control: the seven planted texts were found",
     [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== mig, p5 !== mig, p6 !== rev, p7 !== rev], [true, true, true, true, true, true, true]);
+}
+
+/** (o): the statement that starts at the first match of `re` in a file; null without one. */
+const rawStatementAt = (sql: string, re: RegExp) => {
+  const a = sql.search(re);
+  if (a < 0) return null;
+  const st = statements(sql.slice(a))[0];
+  if (st === undefined) return null;
+  // a function's raw text runs to its body's closing "$$" (comments kept, so
+  // a "--" in the body is seen); any other statement is read as statements()
+  // reads it
+  const head = sql.indexOf("as $$", a);
+  if (/^create\s+or\s+replace\s+function\b/i.test(st) && head >= 0) {
+    const close = sql.indexOf("$$", head + "as $$".length);
+    return close < 0 ? null : sql.slice(a, close + 2);
+  }
+  return st;
+};
+const STATE_CREATE = /create\s+or\s+replace\s+function\s+public\.journey_enrollment_state\(/i;
+const JVIEW_CREATE = /create\s+or\s+replace\s+view\s+public\.v_journey_progress\s/i;
+const JMV_CREATE = /create\s+materialized\s+view\s+public\.mv_journey_enrollment_status\s/i;
+const STATE_HAS = [
+  "public.journey_credit_state(array[e.id])",
+  "public.journey_attempt_satisfies(",
+  "floor((cs.credited_days::float8 / cs.required_days::float8) * 100::float8 + 0.5::float8)",
+  "greatest(0, pd.pending_days - 1)",
+  "e.status = 'active' and dl.deadline_date is not null and dl.deadline_date < cal.today",
+  "security invoker",
+];
+const STATE_NOT = ["instance_pass_required(", "count(*) from public.journey_day_progress", "auth.uid", "is_active"];
+const MV_NOT = ["public.course_attempts", "completion_status", "success_status"];
+const JOURNEY_GRANTS = {
+  "public.journey_enrollment_state(uuid)": [
+    "revoke all on function public.journey_enrollment_state(uuid) from public, anon, authenticated, service_role",
+    "grant execute on function public.journey_enrollment_state(uuid) to service_role",
+  ],
+  "public.journey_day_funnel_svc(uuid, uuid)": [
+    "revoke all on function public.journey_day_funnel_svc(uuid, uuid) from public, anon, authenticated, service_role",
+    "grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_role",
+  ],
+};
+const JOURNEY_DROPS = [
+  "drop materialized view if exists public.mv_journey_enrollment_status",
+  "drop view if exists public.v_journey_progress",
+  "drop function if exists public.journey_enrollment_state(uuid)",
+  "drop function if exists public.journey_day_funnel_svc(uuid, uuid)",
+];
+const JOURNEY_NAMES = /\bpublic\.(journey_enrollment_state|v_journey_progress|mv_journey_enrollment_status|journey_day_funnel_svc)\b/i;
+const FUNNEL_0059 = /\bpublic\.journey_day_funnel\s*\(/i;
+
+/** (o): where the migration's journey SQL leaves its one rule, or the 0059 funnel is touched. */
+const journeyProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql);
+  const st = rawStatementAt(sql, STATE_CREATE);
+  if (st === null) out.push("no create statement of journey_enrollment_state");
+  else {
+    const body = collapse(st);
+    for (const x of STATE_HAS) if (!body.includes(x)) out.push(`the state statement lacks "${x}"`);
+    if (fnBody(st).includes("--")) out.push('the state body holds "--"');
+    for (const x of STATE_NOT) if (body.includes(x)) out.push(`the state statement holds "${x}"`);
+  }
+  const vw = rawStatementAt(sql, JVIEW_CREATE);
+  if (vw === null) out.push("no create statement of v_journey_progress");
+  else {
+    const s = collapse(vw);
+    if (!s.includes("where e.status <> 'reset'")) out.push(`the view lacks "where e.status <> 'reset'"`);
+    if (/\bcase\b/i.test(s)) out.push('the view holds "case"');
+    if (s.includes("count(")) out.push('the view holds "count("');
+  }
+  const mv = rawStatementAt(sql, JMV_CREATE);
+  if (mv === null) out.push("no create statement of mv_journey_enrollment_status");
+  else {
+    const s = collapse(mv);
+    if (!s.includes("from public.v_journey_progress jp")) out.push('the matview lacks "from public.v_journey_progress jp"');
+    for (const x of MV_NOT) if (s.includes(x)) out.push(`the matview holds "${x}"`);
+  }
+  const touched = stmts.filter((s) => /^(create|drop|grant|revoke|comment)\b/i.test(s) && FUNNEL_0059.test(s)).map(short);
+  for (const t of touched) out.push(`a statement names journey_day_funnel(uuid): ${t}`);
+  for (const [sig, want] of Object.entries(JOURNEY_GRANTS)) {
+    const got = stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && collapse(s).includes(sig)).map(collapse);
+    if (JSON.stringify(got) !== JSON.stringify(want)) out.push(`the grants on ${sig} read ${JSON.stringify(got)}`);
+  }
+  return out;
+};
+
+/** (o): where the reverse leaves the four drops' order or creates one of the four. */
+const reverseJourneyProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql).map(collapse);
+  const at = JOURNEY_DROPS.map((d) => stmts.indexOf(d));
+  if (at.some((k) => k < 0)) out.push(`the reverse lacks a drop: ${JSON.stringify(JOURNEY_DROPS.filter((_, i) => at[i] < 0))}`);
+  else if (at.some((k, i) => i > 0 && k <= at[i - 1])) out.push("the four drops are not in their order");
+  const created = stmts.filter((s) => /^create\b/i.test(s) && JOURNEY_NAMES.test(s)).map(short);
+  for (const c of created) out.push(`the reverse creates ${c}`);
+  return out;
+};
+
+console.log("\n(o) the journey SQL keeps one rule");
+{
+  eq("the state function, the view and the matview keep their one rule, the funnel of 0059 is untouched, and the grants are the literal two lines",
+    journeyProblems(mig), []);
+  eq("the reverse drops the four in order and creates none of them", reverseJourneyProblems(rev), []);
+  const p1 = mig.replace("     where en.id = p_enrollment_id\n", "     where en.id = p_enrollment_id\n       and jp.is_active\n");
+  eq("control: a program activity test planted in the state body is caught", journeyProblems(p1),
+    ['the state statement holds "is_active"']);
+  const p2 = mig.replace("cross join lateral public.journey_enrollment_state(e.id) s\nwhere e.status <> 'reset';",
+    "cross join lateral public.journey_enrollment_state(e.id) s;");
+  eq("control: the view's where clause removed is caught", journeyProblems(p2),
+    [`the view lacks "where e.status <> 'reset'"`]);
+  const p3 = mig + "\ncreate or replace function public.journey_day_funnel(p_program_id uuid) returns void language sql as $$ select $$;";
+  eq("control: a planted create of journey_day_funnel(uuid) is caught",
+    journeyProblems(p3).map((p) => p.split(":")[0]), ["a statement names journey_day_funnel(uuid)"]);
+  const p4 = rev.replace("drop view if exists public.v_journey_progress;\n", "")
+    .replace("drop function if exists public.journey_enrollment_state(uuid);\n",
+      "drop function if exists public.journey_enrollment_state(uuid);\ndrop view if exists public.v_journey_progress;\n");
+  eq("control: the view dropped after the state function in the reverse is caught", reverseJourneyProblems(p4),
+    ["the four drops are not in their order"]);
+  eq("control: the four planted texts were found", [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev], [true, true, true, true]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
