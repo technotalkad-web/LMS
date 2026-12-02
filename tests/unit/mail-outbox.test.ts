@@ -57,6 +57,7 @@ import {
   finishes,
   freshWorld,
   installStub,
+  logInserts,
   logRows,
   outboxInserts,
   removeStub,
@@ -638,6 +639,33 @@ async function sizes() {
     const results = await sendMany(run, list, (p) => ({ event: "asset_assignment", to: { user_id: p.id, email: p.email }, context: {} }), { deliver: "first_group" });
     eq("an insert the platform's call limit refused: its mail reads queue_unwritable, the run stops (call_limit), and no claim or send follows",
       [results.every((r) => r.errorClass === "queue_unwritable"), run.callLimited, run.errors.call_limit, run.errors.queue ?? 0, claims().length, sends().length], [true, true, 1, 0, 0, 0]);
+  }
+  {
+    // queue_only: no administrator reads its answer, so mail the list did not take is logged.
+    const list = people(3);
+    const mail = (p: Person) => ({ event: "asset_assignment" as const, to: { user_id: p.id, email: p.email }, context: { ...CONTEXT } });
+    const notTaken = async (deliver: "queue_only" | "first_group", over: Partial<World>, spent = 0) => {
+      freshWorld({ outbox: "present", members: membersOf(list), ...over });
+      const b = requestBudget({ spent });
+      const run = await openRun({ organizationId: ORG, budget: b });
+      const before = b.calls;
+      requests.splice(0);
+      const results = await sendMany(run, list, mail, { deliver });
+      return { run, results, made: b.calls - before };
+    };
+    const failed = await notTaken("queue_only", { outboxFails: (w) => w === "insert" });
+    eq("queue_only, an insert that fails: its mail reads queue_unwritable as before, and one failed log row for each, error queue_unwritable, in one insert",
+      [failed.results.map((r) => r.errorClass), logInserts().length, logRows().map((l) => [l.event_type, l.status, l.error, l.to_address])],
+      [list.map(() => "queue_unwritable"), 1, list.map((p) => ["asset_assignment", "failed", "queue_unwritable", p.email])]);
+    eq("…counted equals made", failed.made, requests.length);
+    const group = await notTaken("first_group", { outboxFails: (w) => w === "insert" });
+    eq("…first_group, whose answer an administrator reads: no log row", [group.results.every((r) => r.errorClass === "queue_unwritable"), logInserts().length], [true, 0]);
+    const full = await notTaken("queue_only", { outboxFails: (w) => w === "insert" }, 40 - MAIL_CALL_COSTS.open - MAIL_CALL_COSTS.enqueue);
+    eq("…queue_only with no room left for one call: no log row and no request after the insert",
+      [full.results.every((r) => r.errorClass === "queue_unwritable"), requests.map((q) => q.table)], [true, ["mail_outbox"]]);
+    const limited = await notTaken("queue_only", { outboxFails: (w) => (w === "insert" ? "Too many subrequests." : false) });
+    eq("…queue_only on a run that met the platform's call limit: no log row and no request after the insert",
+      [limited.run.callLimited, limited.results.every((r) => r.errorClass === "queue_unwritable"), requests.map((q) => q.table)], [true, true, ["mail_outbox"]]);
   }
   const text = (n: number) => "x".repeat(n);
   {

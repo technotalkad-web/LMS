@@ -18,7 +18,7 @@ import {
 } from "@/lib/scorm/types";
 import { commitDecision } from "@/lib/scorm/commit-decision";
 import { appliedCommitRecord, frozenCommit } from "@/lib/scorm/commit-decision";
-import { sendNotification } from "@/lib/notifications/send";
+import { logNotQueued, sendNotification, type SendArgs } from "@/lib/notifications/send";
 import { openRun } from "@/lib/notifications/smtp-state";
 import { attemptKey, queueMail, type OutboxMail } from "@/lib/notifications/outbox";
 import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
@@ -99,8 +99,10 @@ import { fireCompletionWebhook } from "@/lib/integrations/webhook";
  * SMTP set up, a pause, settings that could not be read) is not queued: it
  * goes through the run as it did before the list, which records it and sends
  * nothing. On a database without the list the mail is sent here, last, as
- * before it. Any other failed insert sends nothing and logs the attempt's id
- * and a code, never an address.
+ * before it. Any other failed insert sends nothing, logs the attempt's id
+ * and a code, never an address, and writes one failed notification_log row
+ * for each mail it did not take (queue_unwritable), in one insert, while the
+ * run can still make a call.
  */
 export async function POST(
   request: NextRequest,
@@ -592,6 +594,7 @@ export async function POST(
           return;
         }
         const notQueued = new Map<string, number>();
+        const notTaken: Array<{ args: SendArgs; error: string }> = [];
         for (const [k, q] of answer.results.entries()) {
           // Queued, or already waiting under its key: the drain sends it.
           if (q.status === "queued" || q.status === "duplicate") continue;
@@ -606,10 +609,19 @@ export async function POST(
           }
           // The list did not take it: nothing is sent.
           notQueued.set(q.status, (notQueued.get(q.status) ?? 0) + 1);
+          notTaken.push({
+            args:
+              k === 0
+                ? { organizationId: orgId, event: "asset_completion", to: learner, context: courseContext }
+                : { organizationId: orgId, event: "path_completion", to: learner, context: { ...pathContext, path_name: finished[k - 1].name, path_id: finished[k - 1].id } },
+            error: q.error,
+          });
         }
         for (const [code, count] of notQueued) {
           console.warn(JSON.stringify({ event: COMPLETION_NOT_QUEUED_EVENT, attempt_id: attemptId, code, count }));
         }
+        // No administrator reads this answer: each mail not taken gets one failed log row, in one insert.
+        await logNotQueued(run, notTaken);
       } catch (e) {
         console.warn("[scorm/commit] notify failed:", e);
       }

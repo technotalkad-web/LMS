@@ -5,7 +5,7 @@ import { renderEmailShell, type EmailBranding } from "./layout";
 import { CLAIM_IN_FLIGHT_MS, IN_FLIGHT_WORD, SMTP_SEND_WAIT_MS, accountRequests, classifySmtpError, dispatchSmtp, exactCount, isCallLimitMessage, type CountSince, type SmtpErrorClass } from "@/lib/email/smtp-function";
 import { MAX_REQUESTS_PER_DAY, MAX_REQUESTS_PER_HOUR } from "@/lib/auth/password-reset";
 import { isQueueEvent, isTenantEvent, type QueueEvent } from "./routing";
-import { ADMIN_REQUEST_OWN_CALLS, gateSettingsTest, markNotSentAlert, noteCallLimit, openRun, refreshRun, requestBudget, runMail, runReading, settleSettingsTest, spendCalls, MAIL_CALL_COSTS, type GroupHooks, type MailRun, type NotAttemptedClass, type RunItemResult } from "./smtp-state";
+import { ADMIN_REQUEST_OWN_CALLS, gateSettingsTest, hasRoom, markNotSentAlert, noteCallLimit, openRun, refreshRun, requestBudget, runMail, runReading, settleSettingsTest, spendCalls, MAIL_CALL_COSTS, type GroupHooks, type MailRun, type NotAttemptedClass, type RunItemResult } from "./smtp-state";
 import { batchKey, drainWithRun, newBatchId, queueMail, NOT_MEMBER_TEXT, QUEUE_UNWRITABLE, type OutboxMail } from "./outbox";
 import type { TenantReading } from "@/lib/ops/health-status";
 import type {
@@ -61,7 +61,9 @@ export type MailSpec = Omit<SendArgs, "organizationId">;
  * organisation deleted); not_ready (the stop rule: the SMTP is failing);
  * daily_limit; settings_unreadable; left (the request's budgets had no room;
  * no row is written for it); queue_unwritable (it was to wait on the
- * waiting list, and the list could not be written: no row, not emailed).
+ * waiting list, and the list could not be written: not emailed, and no row
+ * unless the sender is one whose answer no administrator reads, which
+ * writes one with logNotQueued).
  */
 export type SendErrorClass = SmtpErrorClass | NotAttemptedClass | typeof QUEUE_UNWRITABLE;
 
@@ -253,6 +255,33 @@ function refuseNonTenant(event: unknown, where: string): void {
 }
 
 /**
+ * One failed notification_log row for each mail the waiting list did not
+ * take (queue_unwritable, or left), for a sender whose answer no
+ * administrator reads: the commit route's completion mail and the
+ * queue_only senders. Each row is the run's row of a mail not attempted with
+ * that error (its default or given subject, the stored context), all in one
+ * insert through this module's own log writer. True when the rows were
+ * written. No call, and false, for an empty list, on a run that met the
+ * platform's call limit, or with no room for the insert; a call-limit answer
+ * notes the limit on the run, any other failure counts log_write. Throws only
+ * for an event that is not a tenant event, before any call; never otherwise.
+ */
+export async function logNotQueued(run: MailRun, items: Array<{ args: SendArgs; error: string }>): Promise<boolean> {
+  for (const i of items) refuseNonTenant(i.args.event, "logNotQueued");
+  if (items.length === 0 || run.callLimited || !hasRoom(run.budget, MAIL_CALL_COSTS.logInsert)) return false;
+  spendCalls(run.budget, MAIL_CALL_COSTS.logInsert);
+  let written: boolean | "call_limit" = false;
+  try {
+    written = await writeLogRows(run, items.map((i) => ({ item: i.args, result: { status: "not_attempted", cls: "left", error: i.error } })));
+  } catch (e) {
+    written = isCallLimitMessage(e instanceof Error ? e.message : String(e)) ? "call_limit" : false;
+  }
+  if (written === "call_limit") noteCallLimit(run, "log_write");
+  else if (!written) run.errors.log_write = (run.errors.log_write ?? 0) + 1;
+  return written === true;
+}
+
+/**
  * Render + dispatch a single notification through the organisation's own
  * SMTP, and write its notification_log row. With no `run` it opens one for
  * this mail alone (one read more than before: the state and the 24-hour
@@ -338,6 +367,8 @@ export async function sendMany<R>(
  * the run decided; queued (with the batch id, and `duplicate` for a key
  * already waiting) for a mail that waits; left for a mail past the request's
  * size limit or room; queue_unwritable for a mail the list did not take.
+ * With "queue_only", whose answer no administrator reads, each mail left or
+ * not taken also gets one failed log row, in one insert (logNotQueued).
  * When the first insert finds no list on this database (no migration 0118),
  * the whole list goes through runMail exactly as without `deliver`.
  */
@@ -373,6 +404,11 @@ async function deliverToWaitingList(run: MailRun, list: SendArgs[], deliver: Del
     const args = refused.map((k) => list[k]);
     const results = await runMail(run, args, runIO(run, false));
     results.forEach((r, j) => (out[refused[j]] = toSendResult(args[j], r)));
+  }
+  if (deliver === "queue_only") {
+    // No administrator reads this answer: mail the list did not take gets its failed row.
+    const notTaken = answer.results.flatMap((q, k) => (q.status === QUEUE_UNWRITABLE || q.status === "left" ? [{ args: list[k], error: q.error }] : []));
+    if (notTaken.length > 0) await logNotQueued(run, notTaken);
   }
   if (deliver === "first_group" && byRow.size > 0) {
     const drained = await drainWithRun(run);
