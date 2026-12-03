@@ -110,11 +110,11 @@ const WRITE_SITES: Record<string, string[]> = {
 /** How each client of the allow-list is made in its file. */
 const CLIENT_DEFS: Record<string, RegExp[]> = {
   supabase: [
-    /import\s*\{\s*createClient\s*\}\s*from\s*["']@\/lib\/supabase\/server["']/,
+    /import\s*\{[^}]*?(?<![\w$])createClient(?![\w$])(?!\s+as\b)[^}]*\}\s*from\s*["']@\/lib\/supabase\/server["']/,
     /const\s+supabase\s*=\s*await\s+createClient\(\s*\)/,
   ],
   svc: [
-    /import\s*\{\s*createClient\s+as\s+createServiceClient\s*\}\s*from\s*["']@supabase\/supabase-js["']/,
+    /import\s*\{[^}]*?(?<![\w$])createClient\s+as\s+createServiceClient(?![\w$])[^}]*\}\s*from\s*["']@supabase\/supabase-js["']/,
     /const\s+svc\s*=\s*createServiceClient\(\s*process\.env\.NEXT_PUBLIC_SUPABASE_URL!\s*,\s*process\.env\.SUPABASE_SERVICE_ROLE_KEY!/,
   ],
 };
