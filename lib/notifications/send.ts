@@ -4,8 +4,9 @@ import { substitute } from "./placeholders";
 import { renderEmailShell, type EmailBranding } from "./layout";
 import { CLAIM_IN_FLIGHT_MS, IN_FLIGHT_WORD, SMTP_SEND_WAIT_MS, accountRequests, classifySmtpError, dispatchSmtp, exactCount, isCallLimitMessage, type CountSince, type SmtpErrorClass } from "@/lib/email/smtp-function";
 import { MAX_REQUESTS_PER_DAY, MAX_REQUESTS_PER_HOUR } from "@/lib/auth/password-reset";
-import { isTenantEvent } from "./routing";
-import { ADMIN_REQUEST_OWN_CALLS, gateSettingsTest, markNotSentAlert, noteCallLimit, openRun, refreshRun, requestBudget, runMail, runReading, settleSettingsTest, spendCalls, MAIL_CALL_COSTS, type GroupHooks, type MailRun, type NotAttemptedClass, type RunItemResult } from "./smtp-state";
+import { isQueueEvent, isTenantEvent, type QueueEvent } from "./routing";
+import { ADMIN_REQUEST_OWN_CALLS, gateSettingsTest, hasRoom, markNotSentAlert, noteCallLimit, openRun, refreshRun, requestBudget, runMail, runReading, settleSettingsTest, spendCalls, MAIL_CALL_COSTS, type GroupHooks, type MailRun, type NotAttemptedClass, type RunItemResult } from "./smtp-state";
+import { batchKey, drainWithRun, newBatchId, queueMail, NOT_MEMBER_TEXT, QUEUE_UNWRITABLE, type OutboxMail } from "./outbox";
 import type { TenantReading } from "@/lib/ops/health-status";
 import type {
   NotificationEvent,
@@ -59,9 +60,12 @@ export type MailSpec = Omit<SendArgs, "organizationId">;
  * it was not attempted: paused; not_configured (settings incomplete, or the
  * organisation deleted); not_ready (the stop rule: the SMTP is failing);
  * daily_limit; settings_unreadable; left (the request's budgets had no room;
- * no row is written for it).
+ * no row is written for it); queue_unwritable (it was to wait on the
+ * waiting list, and the list could not be written: not emailed, and no row
+ * unless the sender is one whose answer no administrator reads, which
+ * writes one with logNotQueued).
  */
-export type SendErrorClass = SmtpErrorClass | NotAttemptedClass;
+export type SendErrorClass = SmtpErrorClass | NotAttemptedClass | typeof QUEUE_UNWRITABLE;
 
 export type SendResult = {
   status: "sent" | "failed" | "queued" | "paused";
@@ -71,6 +75,10 @@ export type SendResult = {
   /** Whether send-smtp was called for it. */
   attempted?: boolean;
   to: string;
+  /** A queued mail whose key was already on the waiting list: it waits there once. */
+  duplicate?: true;
+  /** A queued mail's batch on the waiting list (set only on a queued result). */
+  batch_id?: string;
 };
 
 type Template = { subject: string; body_md: string; cta_label: string | null };
@@ -102,8 +110,13 @@ export const NO_TIME_LEFT_TEXT = "Left: the job had no time left to send this ma
  */
 export type TimeLeftMs = () => number;
 
-/** Render and dispatch one mail through the run's settings, waiting at most SMTP_SEND_WAIT_MS, or the caller's time left when that is less. */
-async function attemptOne(
+/**
+ * Render and dispatch one mail through the run's settings, waiting at most
+ * SMTP_SEND_WAIT_MS, or the caller's time left when that is less. The run's
+ * own render: sendNotification and sendMany send through it, and so does the
+ * waiting list's drain, from a row's values.
+ */
+export async function renderAndDispatch(
   run: MailRun,
   args: SendArgs,
   timeLeftMs?: TimeLeftMs
@@ -177,25 +190,32 @@ async function loggedSubjectTemplate(run: MailRun, args: SendArgs, result: RunIt
 }
 
 /**
+ * The notification_log row of one mail of a run, as the run decided it: its
+ * subject (loggedSubjectTemplate) rendered from the stored context, sent,
+ * paused (logged failed) or failed with its error. The run's log writer
+ * inserts these rows, and the waiting list's drain hands them to its
+ * finishing call.
+ */
+export async function buildLogRow(run: MailRun, item: SendArgs, result: RunItemResult): Promise<Record<string, unknown>> {
+  return logRow({
+    organizationId: run.organizationId,
+    orgName: run.orgName,
+    event: item.event,
+    to: item.to,
+    subjectTemplate: await loggedSubjectTemplate(run, item, result),
+    status: result.status === "sent" ? "sent" : result.status === "not_attempted" && result.cls === "paused" ? "paused" : "failed",
+    error: result.status === "sent" ? undefined : result.error,
+    context: item.context,
+  });
+}
+
+/**
  * One notification_log insert for a group of rows (a single row is inserted
  * as one object), on this module's own service client: the route guard scan
  * (tests/unit/org-route-guards.test.ts) follows the insert to it.
  */
 async function writeLogRows(run: MailRun, entries: Array<{ item: SendArgs; result: RunItemResult }>): Promise<boolean | "call_limit"> {
-  const rows = await Promise.all(
-    entries.map(async ({ item, result }) =>
-      logRow({
-        organizationId: run.organizationId,
-        orgName: run.orgName,
-        event: item.event,
-        to: item.to,
-        subjectTemplate: await loggedSubjectTemplate(run, item, result),
-        status: result.status === "sent" ? "sent" : result.status === "not_attempted" && result.cls === "paused" ? "paused" : "failed",
-        error: result.status === "sent" ? undefined : result.error,
-        context: item.context,
-      })
-    )
-  );
+  const rows = await Promise.all(entries.map(({ item, result }) => buildLogRow(run, item, result)));
   try {
     const { error } = await svc().from("notification_log").insert(rows.length === 1 ? rows[0] : rows);
     if (error) {
@@ -221,10 +241,10 @@ function runIO(run: MailRun, rowForDailyLimit: boolean, hooks?: GroupHooks<SendA
   return {
     eventOf: (a: SendArgs) => a.event,
     recipientOf: (a: SendArgs) => a.to.user_id ?? null,
-    attempt: (a: SendArgs) => attemptOne(run, a, timeLeftMs),
+    attempt: (a: SendArgs) => renderAndDispatch(run, a, timeLeftMs),
     writeLog: (entries: Array<{ item: SendArgs; result: RunItemResult }>) => writeLogRows(run, entries),
     rowForDailyLimit,
-    // attemptOne reads no template for a mail whose text is given.
+    // renderAndDispatch reads no template for a mail whose text is given.
     needsTemplate: (a: SendArgs) => !a.override,
     hooks,
   };
@@ -232,6 +252,33 @@ function runIO(run: MailRun, rowForDailyLimit: boolean, hooks?: GroupHooks<SendA
 
 function refuseNonTenant(event: unknown, where: string): void {
   if (!isTenantEvent(event)) throw new TypeError(`${where}: not a tenant event`);
+}
+
+/**
+ * One failed notification_log row for each mail the waiting list did not
+ * take (queue_unwritable, or left), for a sender whose answer no
+ * administrator reads: the commit route's completion mail and the
+ * queue_only senders. Each row is the run's row of a mail not attempted with
+ * that error (its default or given subject, the stored context), all in one
+ * insert through this module's own log writer. True when the rows were
+ * written. No call, and false, for an empty list, on a run that met the
+ * platform's call limit, or with no room for the insert; a call-limit answer
+ * notes the limit on the run, any other failure counts log_write. Throws only
+ * for an event that is not a tenant event, before any call; never otherwise.
+ */
+export async function logNotQueued(run: MailRun, items: Array<{ args: SendArgs; error: string }>): Promise<boolean> {
+  for (const i of items) refuseNonTenant(i.args.event, "logNotQueued");
+  if (items.length === 0 || run.callLimited || !hasRoom(run.budget, MAIL_CALL_COSTS.logInsert)) return false;
+  spendCalls(run.budget, MAIL_CALL_COSTS.logInsert);
+  let written: boolean | "call_limit" = false;
+  try {
+    written = await writeLogRows(run, items.map((i) => ({ item: i.args, result: { status: "not_attempted", cls: "left", error: i.error } })));
+  } catch (e) {
+    written = isCallLimitMessage(e instanceof Error ? e.message : String(e)) ? "call_limit" : false;
+  }
+  if (written === "call_limit") noteCallLimit(run, "log_write");
+  else if (!written) run.errors.log_write = (run.errors.log_write ?? 0) + 1;
+  return written === true;
 }
 
 /**
@@ -255,21 +302,41 @@ export async function sendNotification(args: SendArgs, opts: { run?: MailRun; ti
 }
 
 /**
+ * How sendMany delivers when the caller opts in to the waiting list:
+ * "first_group" queues every mail and sends one claim of the organisation's
+ * oldest waiting mail in this request (at most four); "queue_only" queues
+ * and sends none here.
+ */
+export type DeliverMode = "first_group" | "queue_only";
+
+/**
  * The run's one helper for a loop of tenant mail (rule T4; ADR 0029 step 10):
  * every loop sends through it, so pull request E changes this helper and
  * not the call sites. The mails go through the run's shape and budgets; the
  * results come back in the order of `recipients`, and what the budgets left
  * reads errorClass "left". A mail stopped by the daily limit writes no row
  * here (the caller reports the count).
+ *
+ * With `deliver` (deliverToWaitingList) the mails go onto the waiting list
+ * instead; without it, nothing here touches the list.
  */
 export async function sendMany<R>(
   run: MailRun,
   recipients: readonly R[],
   mail: (recipient: R) => MailSpec,
-  opts: { hooks?: GroupHooks<R> } = {}
+  opts: { hooks?: GroupHooks<R>; deliver?: DeliverMode } = {}
 ): Promise<SendResult[]> {
   const list: SendArgs[] = recipients.map((r) => ({ ...mail(r), organizationId: run.organizationId }));
   for (const a of list) refuseNonTenant(a.event, "sendMany");
+  if (opts.deliver !== undefined) {
+    if (opts.deliver !== "first_group" && opts.deliver !== "queue_only") throw new TypeError("sendMany: deliver is first_group or queue_only");
+    if (opts.hooks) throw new TypeError("sendMany: a mail put on the waiting list takes no hooks");
+    for (const a of list) {
+      if (!isQueueEvent(a.event)) throw new TypeError("sendMany: this event never waits on the waiting list");
+      if (!a.to.user_id) throw new TypeError("sendMany: a mail put on the waiting list names its recipient's user id");
+    }
+    return deliverToWaitingList(run, list, opts.deliver);
+  }
   // The caller's hooks see its own recipients, not the rendered arguments.
   const byArgs = new Map<SendArgs, R>(list.map((a, k) => [a, recipients[k]]));
   const h = opts.hooks;
@@ -283,6 +350,83 @@ export async function sendMany<R>(
     : undefined;
   const results = await runMail(run, list, runIO(run, false, hooks));
   return results.map((r, k) => toSendResult(list[k], r));
+}
+
+/**
+ * sendMany with `deliver`. In this order:
+ *   1. queueMail puts every mail the queue-time gate lets through on the
+ *      waiting list, under one new batch id (a key for each recipient);
+ *   2. a mail the gate refused (the settings or the organisation could not
+ *      be read, the organisation is deleted, a pause, settings incomplete)
+ *      goes through runMail as it would without the list, which writes its
+ *      row and marks the not-sent alert, and sends nothing;
+ *   3. with "first_group", one claim of the organisation's oldest waiting
+ *      mail is sent on this run (drainWithRun): at most four, whoever queued
+ *      them. A mail of this batch the claim finished reads as it ended.
+ * The results come back in the order of the list: sent, failed or paused as
+ * the run decided; queued (with the batch id, and `duplicate` for a key
+ * already waiting) for a mail that waits; left for a mail past the request's
+ * size limit or room; queue_unwritable for a mail the list did not take.
+ * With "queue_only", whose answer no administrator reads, each mail left or
+ * not taken also gets one failed log row, in one insert (logNotQueued).
+ * When the first insert finds no list on this database (no migration 0118),
+ * the whole list goes through runMail exactly as without `deliver`.
+ */
+async function deliverToWaitingList(run: MailRun, list: SendArgs[], deliver: DeliverMode): Promise<SendResult[]> {
+  const batchId = newBatchId();
+  const mails: OutboxMail[] = list.map((a) => ({
+    // sendMany checked every event before this.
+    event: a.event as QueueEvent,
+    to: { user_id: a.to.user_id!, email: a.to.email },
+    context: a.context,
+    ...(a.override ? { override: a.override } : {}),
+    key: batchKey(batchId, a.to.user_id!),
+  }));
+  const answer = await queueMail(run, mails, { batchId });
+  if (answer.kind === "missing") {
+    const results = await runMail(run, list, runIO(run, false));
+    return results.map((r, k) => toSendResult(list[k], r));
+  }
+  const out: SendResult[] = new Array(list.length);
+  const refused: number[] = [];
+  const byRow = new Map<string, number>();
+  answer.results.forEach((q, k) => {
+    const to = list[k].to.email;
+    if (q.status === "refused") refused.push(k);
+    else if (q.status === "queued") {
+      out[k] = { status: "queued", attempted: false, to, batch_id: batchId };
+      byRow.set(q.id, k);
+    } else if (q.status === "duplicate") out[k] = { status: "queued", attempted: false, to, duplicate: true, batch_id: batchId };
+    else if (q.status === "left") out[k] = { status: "failed", error: q.error, errorClass: "left", attempted: false, to };
+    else out[k] = { status: "failed", error: QUEUE_UNWRITABLE, errorClass: QUEUE_UNWRITABLE, attempted: false, to };
+  });
+  if (refused.length > 0) {
+    const args = refused.map((k) => list[k]);
+    const results = await runMail(run, args, runIO(run, false));
+    results.forEach((r, j) => (out[refused[j]] = toSendResult(args[j], r)));
+  }
+  if (deliver === "queue_only") {
+    // No administrator reads this answer: mail the list did not take gets its failed row.
+    const notTaken = answer.results.flatMap((q, k) => (q.status === QUEUE_UNWRITABLE || q.status === "left" ? [{ args: list[k], error: q.error }] : []));
+    if (notTaken.length > 0) await logNotQueued(run, notTaken);
+  }
+  if (deliver === "first_group" && byRow.size > 0) {
+    const drained = await drainWithRun(run);
+    for (const row of drained.rows) {
+      const k = byRow.get(row.id);
+      if (k === undefined) continue;
+      // A recipient who no longer counts as a member: cancelled before the run, never sent.
+      if (row.outcome === "cancelled" && row.errorCode === "not_member") {
+        out[k] = toSendResult(list[k], { status: "not_attempted", cls: "withdrawn", error: NOT_MEMBER_TEXT });
+        continue;
+      }
+      if (!row.result) continue;
+      // A mail handed back waits again; one the platform's call limit left is still claimed.
+      if (row.outcome === "retry" || (row.outcome === "sending" && row.result.status === "not_attempted")) continue;
+      out[k] = toSendResult(list[k], row.result);
+    }
+  }
+  return out;
 }
 
 /** The two events anyone can start without signing in (section C): a reset code and a sign-in link. */
@@ -507,23 +651,48 @@ export function welcomeOutcome(r: SendResult): WelcomeOutcome {
  * address on file is one not emailed (`noAddress`). Counts only: no address,
  * id or error text.
  */
-export type MailCounts = { recipients_unreadable: false; emailed: number; not_emailed: number; not_confirmed: number };
+export type MailCounts = {
+  recipients_unreadable: false;
+  emailed: number;
+  not_emailed: number;
+  not_confirmed: number;
+  /** Mail waiting on the waiting list: present only when some waits. */
+  queued?: number;
+  /** The batch the waiting mail belongs to: present only with `queued`. */
+  batch_id?: string;
+};
 /** The recipients could not be read: nobody was emailed (ADR 0029, hand-over note of 2026-11-19, point 1). */
 export type MailUnread = { recipients_unreadable: true };
 export type MailOutcome = MailCounts | MailUnread;
 
 export const RECIPIENTS_UNREADABLE: MailUnread = { recipients_unreadable: true };
 
+/**
+ * A mail that waits on the waiting list counts as queued, never as not
+ * emailed; `queued` and `batch_id` are set only when at least one result
+ * waits, so an answer that queued nothing has exactly its four keys. A mail
+ * left for size or room, or one the list did not take, is not emailed.
+ */
 export function mailCounts(results: readonly SendResult[], noAddress = 0): MailCounts {
   let emailed = 0;
   let notConfirmed = 0;
   let notEmailed = Math.max(0, noAddress);
+  let queued = 0;
+  let batchId: string | undefined;
   for (const r of results) {
     if (r.status === "sent") emailed++;
-    else if (r.errorClass === "timeout") notConfirmed++;
+    else if (r.status === "queued") {
+      queued++;
+      batchId = batchId ?? r.batch_id;
+    } else if (r.errorClass === "timeout") notConfirmed++;
     else notEmailed++;
   }
-  return { recipients_unreadable: false, emailed, not_emailed: notEmailed, not_confirmed: notConfirmed };
+  const counts: MailCounts = { recipients_unreadable: false, emailed, not_emailed: notEmailed, not_confirmed: notConfirmed };
+  if (queued > 0) {
+    counts.queued = queued;
+    if (batchId) counts.batch_id = batchId;
+  }
+  return counts;
 }
 
 /**
@@ -533,12 +702,15 @@ export function mailCounts(results: readonly SendResult[], noAddress = 0): MailC
  */
 export function addMailOutcome(total: MailCounts, one: MailOutcome | null): MailCounts {
   if (!one || one.recipients_unreadable) return { ...total, not_emailed: total.not_emailed + 1 };
-  return {
+  const sum: MailCounts = {
     recipients_unreadable: false,
     emailed: total.emailed + one.emailed,
     not_emailed: total.not_emailed + one.not_emailed,
     not_confirmed: total.not_confirmed + one.not_confirmed,
   };
+  // Waiting mail is carried only when a side has some.
+  if (total.queued !== undefined || one.queued !== undefined) sum.queued = (total.queued ?? 0) + (one.queued ?? 0);
+  return sum;
 }
 
 /** The event a Settings test is logged with. It is no NotificationEvent: no template, no pause, no routing row. */
@@ -610,7 +782,7 @@ export async function sendSettingsTest(run: MailRun, to: { user_id: string; emai
       await settleSettingsTest(run, { ok: true }, to.user_id, answeredAt);
     } else if (isCallLimitMessage(answer.error)) {
       // The platform refused the outbound call itself (rule FP8), as the
-      // run's attemptOne reads it: the test never reached the mail server, so
+      // run's renderAndDispatch reads it: the test never reached the mail server, so
       // it says nothing of the SMTP. No state is settled and no alert is
       // marked; the fixed line is logged once.
       noteCallLimit(run, "settings_test");

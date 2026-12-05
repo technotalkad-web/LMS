@@ -141,6 +141,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
   if (p === "/rest/v1/profiles") return json([]);
   if (p.startsWith("/rest/v1/rpc/")) return json([]);
+  if (p === "/rest/v1/mail_outbox") return json({ code: "PGRST205", message: "Could not find the table 'public.mail_outbox' in the schema cache" }, 404); // no waiting list here: the mail goes as it does without one
   if (p.startsWith("/rest/v1/")) return json([]);
   unmatched.push(`${method} ${p}`);
   return json([]);

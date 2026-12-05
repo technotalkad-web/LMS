@@ -93,7 +93,7 @@ export async function notifyCourseUpdate(args: {
         org_name: org.name,
         direct_link: directLink,
       },
-    }));
+    }), { deliver: "first_group" });
     return mailCounts(results, learnerIds.size - people.length);
   } catch (e) {
     console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "course-update", org_id: org.id, error: e instanceof Error ? e.name : "unknown" }));

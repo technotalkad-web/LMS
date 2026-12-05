@@ -30,6 +30,21 @@
  * with no SMTP set up) the response and the saved attempt match those of a
  * commit whose mail went out.
  *
+ * The completion mail and the tenant mail waiting list (migration 0118), case
+ * (m): the stub answers mail_outbox as a database without it unless a case
+ * turns it on, so every case above runs the path for a database without the
+ * list. With the list: the course's mail and the finished path's are queued
+ * in one insert after the stored row, both RPCs, the webhook and the path
+ * reads, keyed `attempt:<attempt id>:<event>:<course or path id>`, and
+ * nothing is sent or awaited after it; the same attempt's mail is queued
+ * once; no completion notice is read or stamped by the route; without the
+ * list the mail is sent there, last, as before; an insert that fails sends
+ * nothing, logs the attempt's id and a code, never an address, and writes
+ * one failed log row for each mail (queue_unwritable) in one insert; a mail the
+ * run's gate refuses (no SMTP set up, a pause, unreadable settings) is not
+ * queued and gets the rows and alert marks it gets without the list, with no
+ * send.
+ *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/scorm-commit-route.test.ts   (or npm run test:unit)
@@ -45,7 +60,7 @@ const eq = (n: string, got: unknown, want: unknown) => {
 };
 
 type Row = Record<string, unknown>;
-type Req = { method: string; path: string; select: string; body: string; query: URLSearchParams; key: string | null };
+type Req = { method: string; path: string; select: string; body: string; query: URLSearchParams; key: string | null; prefer: string };
 
 const SUPABASE = "http://stub.supabase.test";
 const A1 = "2026.10.28";
@@ -89,7 +104,18 @@ let manifestType = "scorm12";
  * configured completion webhook. Empty (the default): no settings (the
  * completion mail is not attempted), no limit and no webhook, as before.
  */
-let mailSide: { settings?: boolean; smtp?: () => Response; dailyLimit?: { limit: number; sent: number }; webhook?: boolean } = {};
+let mailSide: { settings?: boolean | "paused" | "fails"; smtp?: () => Response; dailyLimit?: { limit: number; sent: number }; webhook?: boolean } = {};
+/**
+ * The waiting list (migration 0118): "missing" by default, as a database
+ * without it answers (PGRST205), so every case that does not turn it on runs
+ * the path for such a database. "present": an insert skips a key already in
+ * `outboxRows` and answers the id and key of each row it wrote. "fails": the
+ * insert answers a server error.
+ */
+let outbox: "missing" | "present" | "fails" = "missing";
+let outboxRows: Row[] = [];
+/** The learner's address as the session reads it; "" for a learner with none. */
+let learnerEmail = USER.email;
 const WEBHOOK_HOST = "hooks.example.test";
 const NO_CONTEXT = { code: "42703", message: "column course_attempts.context_kind does not exist" };
 const PATH_READ = "course_version_id,completion_status,success_status,learning_path_id";
@@ -103,14 +129,28 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const body = typeof init?.body === "string" ? init.body : "";
   const select = url.searchParams.get("select") ?? "";
   const p = url.pathname;
-  const key = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("apikey");
-  requests.push({ method, path: p, select, body, query: url.searchParams, key });
-  if (p === "/auth/v1/user") return json(USER);
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  const key = headers.get("apikey");
+  requests.push({ method, path: p, select, body, query: url.searchParams, key, prefer: headers.get("prefer") ?? "" });
+  if (p === "/auth/v1/user") return json({ ...USER, email: learnerEmail });
   // ADR 0029 point (b): the completion webhook's own call, send-smtp, and the settings read, when a case turns them on.
   if (url.host === WEBHOOK_HOST && mailSide.webhook) return json({ ok: true });
   if (p === "/functions/v1/send-smtp" && mailSide.smtp) return mailSide.smtp();
+  if (p === "/rest/v1/notification_settings" && mailSide.settings === "fails") return json({ code: "XX000", message: "stub read failure" }, 500);
   if (p === "/rest/v1/notification_settings" && mailSide.settings) {
-    return json([{ smtp_host: "smtp.tenant.stub", smtp_port: 465, smtp_secure: true, smtp_user: null, smtp_password: null, from_email: "noreply@tenant.stub", from_name: null, reply_to: null, email_paused: false, event_paused: {}, logo_url: null, brand_color: null, footer_text: null }]);
+    return json([{ smtp_host: "smtp.tenant.stub", smtp_port: 465, smtp_secure: true, smtp_user: null, smtp_password: null, from_email: "noreply@tenant.stub", from_name: null, reply_to: null, email_paused: mailSide.settings === "paused", event_paused: {}, logo_url: null, brand_color: null, footer_text: null }]);
+  }
+  if (p === "/rest/v1/mail_outbox") {
+    if (outbox === "missing") return json({ code: "PGRST205", message: "Could not find the table 'public.mail_outbox' in the schema cache" }, 404);
+    if (outbox === "fails") return json({ code: "XX000", message: "stub insert failure" }, 500);
+    // Ignore-duplicates on the organisation and the key: only the rows written come back.
+    const fresh = (JSON.parse(body) as Row[]).filter((r) => !outboxRows.some((o) => o.organization_id === r.organization_id && o.dedupe_key === r.dedupe_key));
+    const added = fresh.map((r) => {
+      const row: Row = { ...r, id: `0c000000-0000-4000-8000-${String(outboxRows.length + 1).padStart(12, "0")}` };
+      outboxRows.push(row);
+      return row;
+    });
+    return json(added.map((r) => ({ id: r.id, dedupe_key: r.dedupe_key })), 201);
   }
   if (p === "/rest/v1/org_integration_settings" && mailSide.webhook) return json([{ webhook_url: `https://${WEBHOOK_HOST}/lms-completion`, webhook_secret: null }]);
   // ADR 0030: the learner's membership in the attempt's org (lib/auth/org-membership.ts); counts unless a case says otherwise.
@@ -320,8 +360,11 @@ async function main() {
         score: null, completed_at: null, course_version_id: "v1", cmi_data: {}, progress_pct: null, is_revision: false, ...extra,
       });
       const pathReads = () => requests.filter((q) => q.path === "/rest/v1/course_attempts" && q.select === PATH_READ);
+      // The mails, by their log rows: each mail here (no SMTP set up, no
+      // waiting list) writes one. One run reads the settings once for every
+      // mail of a commit, so the settings reads no longer count the mails.
       const side = () => ({
-        emails: requests.filter((q) => q.path === "/rest/v1/notification_settings").length,
+        emails: requests.filter((q) => q.path === "/rest/v1/notification_log" && q.method === "POST").length,
         webhook: requests.some((q) => q.path === "/rest/v1/org_integration_settings"),
         pathDone: requests.some((q) => q.path === "/rest/v1/learning_paths"),
       });
@@ -357,8 +400,8 @@ async function main() {
       no0107 = true;
       pathAttempts = [{ ...REAL_V1, context_kind: undefined }, { ...LEGACY_PREVIEW_V2, context_kind: undefined }];
       const m = await run(PASSING, true, fresh(), {});
-      // Two mails (the course's and the path's), each opening its run with tenant_mail_status, after both RPCs.
-      eq("a row without the key: today's commit (classified, both RPCs, the milestone)", [m.status, m.classified, m.rpcs, m.milestone], [200, true, [...BOTH, ["tenant_mail_status", null], ["tenant_mail_status", null]], true]);
+      // Two mails (the course's and the path's) on one run, opened with tenant_mail_status once, after both RPCs.
+      eq("a row without the key: today's commit (classified, both RPCs, the milestone)", [m.status, m.classified, m.rpcs, m.milestone], [200, true, [...BOTH, ["tenant_mail_status", null]], true]);
       eq("…the path read: the filter's 42703, then today's read once without it (every row counts, as today)",
         [pathReads().map((q) => q.query.get("context_kind")), side()], [["neq.preview", null], { emails: 2, webhook: true, pathDone: true }]);
       no0107 = false;
@@ -456,6 +499,143 @@ async function main() {
       }
       mailSide = {};
       pathWorld = false;
+    }
+
+    console.log("\n(m) the completion mail on the waiting list: one insert after every write, and no send");
+    {
+      const fresh = (extra: Row = {}): Row => ({
+        id: "a1", user_id: "u1", organization_id: "o1", status: "in_progress", completion_status: "in_progress", success_status: "unknown",
+        score: null, completed_at: null, course_version_id: "v1", cmi_data: {}, progress_pct: null, is_revision: false, context_kind: "path", ...extra,
+      });
+      // Both steps of path p1 done within the path: this commit finishes the path, so two mails, the course's and the path's.
+      pathWorld = true;
+      pathAttempts = [
+        { course_version_id: "v1", completion_status: "completed", success_status: "passed", learning_path_id: "p1", context_kind: "path" },
+        { course_version_id: "v2", completion_status: "completed", success_status: "passed", learning_path_id: "p1", context_kind: "path" },
+      ];
+      const SMTP_OK = () => json({ ok: true });
+      const sendCalls = () => requests.filter((q) => q.path === "/functions/v1/send-smtp").length;
+      const logWrites = () => requests.filter((q) => q.path === "/rest/v1/notification_log" && q.method === "POST").map((q) => JSON.parse(q.body) as Row);
+      const inserts = () => requests.filter((q) => q.path === "/rest/v1/mail_outbox");
+      const at = (pred: (q: Req) => boolean) => requests.findIndex(pred);
+      const insertAt = () => at((q) => q.path === "/rest/v1/mail_outbox");
+      const DONE = { ok: true, completion_status: "completed", success_status: "passed", status: "passed", score: 1 };
+
+      outbox = "present";
+      outboxRows = [];
+      mailSide = { settings: true, smtp: SMTP_OK, webhook: true };
+      const q = await run(PASSING, true, fresh(), {});
+      const writesBefore = [
+        at((x) => x.path === "/rest/v1/course_attempts" && x.method === "PATCH"),
+        at((x) => x.path === "/rest/v1/rpc/gamification_record_activity"),
+        at((x) => x.path === "/rest/v1/rpc/journey_record_completion"),
+        at((x) => x.path === "/lms-completion" && x.method === "POST"),
+        at((x) => x.path === "/rest/v1/learning_paths"),
+      ];
+      eq("a finishing commit that finishes a path: 200 with the commit's values, and one insert, after the stored row, both RPCs, the webhook and the last path read",
+        [q.status, q.body, inserts().length, writesBefore.map((i) => i >= 0 && i < insertAt())], [200, DONE, 1, [true, true, true, true, true]]);
+      eq("…nothing is sent and nothing waits for a send: no send-smtp call, no log row, and no request after the insert",
+        [sendCalls(), logWrites().length, requests.length - 1 - insertAt()], [0, 0, 0]);
+      const MAIL_PATHS = ["/rest/v1/notification_settings", "/rest/v1/rpc/tenant_mail_status", "/rest/v1/notification_templates", "/rest/v1/mail_outbox", "/functions/v1/send-smtp", "/rest/v1/notification_log", "/rest/v1/tenant_smtp_state"];
+      eq("…the mail's part of the request is the run's opening (its three reads) and the one insert",
+        requests.filter((x) => MAIL_PATHS.includes(x.path) || (x.path === "/rest/v1/organizations" && x.select === "name,deleted_at")).map((x) => x.path).sort(),
+        ["/rest/v1/mail_outbox", "/rest/v1/notification_settings", "/rest/v1/organizations", "/rest/v1/rpc/tenant_mail_status"]);
+      const rows = JSON.parse(inserts()[0].body) as Row[];
+      eq("…the key forms: the course's mail and the path's, each keyed by the attempt, the event and the course or path, in no batch",
+        rows.map((r) => [r.event_type, r.dedupe_key, r.to_user_id, r.to_address, r.batch_id]),
+        [["asset_completion", "attempt:a1:asset_completion:c1", "u1", "learner@example.test", null], ["path_completion", "attempt:a1:path_completion:p1", "u1", "learner@example.test", null]]);
+      eq("…the insert asks back only each row's id and key, and skips a key already waiting",
+        [inserts()[0].select, inserts()[0].query.get("on_conflict"), /resolution=ignore-duplicates/.test(inserts()[0].prefer)], ["id,dedupe_key", "organization_id,dedupe_key", true]);
+      const ctx = rows.map((r) => (r.payload as { context: Row }).context);
+      eq("…each row carries the values its mail is rendered from: the course's name and score, the path's name and id, the dashboard link",
+        [ctx[0].course_name, ctx[0].score, ctx[1].path_name, ctx[1].path_id, String(ctx[0].portal_url).endsWith("/org/dashboard"), ctx[1].direct_link === ctx[1].portal_url],
+        ["Step one", "Final score: 100%.", "Path one", "p1", true, true]);
+      eq("…no completion notice is read or stamped by the route", requests.some((x) => x.path === "/rest/v1/completion_notices"), false);
+
+      const again = await run(PASSING, true, fresh(), {});
+      eq("the same attempt's finish committed again (two saves racing): both keys are already waiting, so nothing more is queued and nothing is sent",
+        [again.status, again.body, inserts().length, outboxRows.length, sendCalls(), logWrites().length], [200, DONE, 1, 2, 0, 0]);
+
+      const pv = await run(PASSING, true, fresh({ context_kind: "preview" }), {});
+      eq("a Preview's finish queues nothing: no insert, no send", [pv.status, inserts().length, sendCalls()], [200, 0, 0]);
+
+      outbox = "missing";
+      const m = await run(PASSING, true, fresh(), {});
+      eq("a database without the waiting list: the insert finds no table, then the course's mail and the path's are sent here, last, as before",
+        [m.status, m.body, inserts().length, sendCalls(), logWrites().map((r) => [r.event_type, r.status]), at((x) => x.path === "/functions/v1/send-smtp") > insertAt()],
+        [200, DONE, 1, 2, [["asset_completion", "sent"], ["path_completion", "sent"]], true]);
+
+      outbox = "fails";
+      const f = await run(PASSING, true, fresh(), {});
+      const logRequests = requests.filter((x) => x.path === "/rest/v1/notification_log" && x.method === "POST");
+      const notTaken = logRequests.flatMap((x) => [JSON.parse(x.body)].flat() as Row[]);
+      eq("an insert that fails for another reason: 200 with the commit's values, nothing sent, and one log request with a failed row for each mail, queue_unwritable",
+        [f.status, f.body, inserts().length, sendCalls(), logRequests.length, notTaken.map((r) => [r.event_type, r.status, r.error])],
+        [200, DONE, 1, 0, 1, [["asset_completion", "failed", "queue_unwritable"], ["path_completion", "failed", "queue_unwritable"]]]);
+      eq("…one line with the attempt's id and a code, and no line names an address",
+        [f.lines.filter((l) => l.event === "completion_mail_not_queued"), logs.some((l) => l.includes("learner@example.test"))],
+        [[{ event: "completion_mail_not_queued", attempt_id: "a1", code: "queue_unwritable", count: 2 }], false]);
+
+      /** What a commit leaves, as in (l): its answer, what it stored (each write's keys and result columns), and its RPCs other than the mail's. */
+      const kept = (r: Awaited<ReturnType<typeof run>>) => [
+        r.status,
+        r.body,
+        r.patches.map((u) => [Object.keys(u).sort(), u.status, u.completion_status, u.success_status, u.score]),
+        r.rpcs.filter(([name]) => name !== "tenant_mail_status"),
+      ];
+      eq("the answer, the stored attempt and its RPCs are the same whatever becomes of the mail: queued, already waiting, or not taken by the list, as when it is sent without the list",
+        [kept(q), kept(again), kept(f)], [kept(m), kept(m), kept(m)]);
+
+      // A mail the run's own gate refuses is not queued: it gets exactly the
+      // requests of its rows and alert marks that it gets without the list.
+      const mailRequests = () => requests
+        .filter((x) => x.path === "/rest/v1/notification_log" || x.path.startsWith("/rest/v1/tenant_smtp_state") || x.path === "/functions/v1/send-smtp")
+        .map((x) => [x.method, x.path, x.path === "/rest/v1/notification_log" ? JSON.parse(x.body) : Object.keys(x.body ? (JSON.parse(x.body) as Row) : {}).sort()]);
+      for (const [what, side] of [
+        ["an organisation with no SMTP set up", { webhook: true }],
+        ["an organisation whose email is paused", { settings: "paused", smtp: SMTP_OK, webhook: true }],
+        ["settings that cannot be read", { settings: "fails", smtp: SMTP_OK, webhook: true }],
+      ] as Array<[string, typeof mailSide]>) {
+        mailSide = side;
+        outbox = "missing";
+        const without = await run(PASSING, true, fresh(), {});
+        const before = mailRequests();
+        outbox = "present";
+        outboxRows = [];
+        const refused = await run(PASSING, true, fresh(), {});
+        eq(`${what}: nothing is queued (no insert) and nothing is sent; both mails get the rows and alert marks they get without the list`,
+          [refused.status, refused.body, inserts().length, sendCalls(), mailRequests(), before.length > 0, without.body], [200, DONE, 0, 0, before, true, DONE]);
+        eq(`…${what}: the answer, the stored attempt and its RPCs are those of a commit whose mail is sent`, [kept(refused), kept(without)], [kept(m), kept(m)]);
+      }
+
+      // The daily limit is a reason to wait, not to refuse: the mail is queued
+      // and the drain sends it once the limit allows. Without the list each
+      // mail wrote its daily_limit row at once.
+      mailSide = { settings: true, smtp: SMTP_OK, dailyLimit: { limit: 30, sent: 30 }, webhook: true };
+      outbox = "missing";
+      const limitWithout = await run(PASSING, true, fresh(), {});
+      const limitRowsWithout = logWrites().map((r) => [r.event_type, r.status, r.error]);
+      outbox = "present";
+      outboxRows = [];
+      const limitQueued = await run(PASSING, true, fresh(), {});
+      eq("an organisation at its daily limit: both mails wait on the list (one insert, no send, no row), where without the list each wrote its daily_limit row",
+        [inserts().length, outboxRows.map((r) => r.event_type), sendCalls(), logWrites().length, limitRowsWithout],
+        [1, ["asset_completion", "path_completion"], 0, 0, [["asset_completion", "failed", "daily_limit"], ["path_completion", "failed", "daily_limit"]]]);
+      eq("…the answer, the stored attempt and its RPCs are those of a commit whose mail is sent, with the list and without it", [kept(limitQueued), kept(limitWithout)], [kept(m), kept(m)]);
+
+      outbox = "present";
+      outboxRows = [];
+      learnerEmail = "";
+      mailSide = { settings: true, smtp: SMTP_OK, webhook: true };
+      const none = await run(PASSING, true, fresh(), {});
+      eq("a learner with no address: nothing can wait on the list for them, so no insert, and both mails go through the run as before it",
+        [none.status, inserts().length, logWrites().map((r) => r.event_type)], [200, 0, ["asset_completion", "path_completion"]]);
+      learnerEmail = USER.email;
+      outbox = "missing";
+      outboxRows = [];
+      mailSide = {};
+      pathWorld = false;
+      pathAttempts = [];
     }
 
     eq("no request left the stub", unmatched, []);

@@ -569,7 +569,12 @@ async function attemptRows(userId: string, versionId: string): Promise<string> {
   return JSON.stringify(data ?? []);
 }
 
-/** Mail logged by the organisation to one person for one event (email is paused there, so nothing leaves). */
+/**
+ * Mail logged by the organisation to one person for one event (email is paused there, so nothing leaves),
+ * and that person's mail of the event still on the tenant mail waiting list (migration 0118): rows waiting
+ * or being sent, which have no log row yet. A database without the list (its table missing, read by the
+ * error's code) holds none.
+ */
 async function mailRows(orgId: string, userId: string, event: string): Promise<number> {
   const { count, error } = await svc()
     .from("notification_log")
@@ -578,7 +583,16 @@ async function mailRows(orgId: string, userId: string, event: string): Promise<n
     .eq("to_user_id", userId)
     .eq("event_type", event);
   expect(error, error?.message).toBeNull();
-  return count ?? 0;
+  const waiting = await svc()
+    .from("mail_outbox")
+    .select("id")
+    .eq("organization_id", orgId)
+    .eq("to_user_id", userId)
+    .eq("event_type", event)
+    .in("status", ["pending", "sending"]);
+  if (waiting.error && (waiting.error.code === "PGRST205" || waiting.error.code === "42P01")) return count ?? 0;
+  expect(waiting.error, waiting.error?.message).toBeNull();
+  return (count ?? 0) + (waiting.data ?? []).length;
 }
 
 async function rowCount(table: string, filters: Record<string, string>): Promise<number> {

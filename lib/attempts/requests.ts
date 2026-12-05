@@ -110,7 +110,7 @@ export async function notifyAdminsOfRequest(
         body_md: body,
         buttons: link ? [{ label: "Review request", url: link }] : [],
       },
-    }));
+    }), { deliver: "queue_only" });
   } catch (e) {
     console.error(JSON.stringify({ event: "attempt_request_mail_failed", site: "attempt-request", org_id: args.orgId, error: e instanceof Error ? e.name : "unknown" }));
   }

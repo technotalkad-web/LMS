@@ -103,6 +103,84 @@ call site to it.
   no daily limit applies; the send is attempted as before.
 - Operations: `ops/RUNBOOK.md` §6.3 and §6.3b.
 
+## The waiting list (migration 0118; `outbox.ts`)
+
+Mail to many people waits in `mail_outbox` (deny-all, service role only) and
+is sent a few at a time through the same run as any tenant mail, so the
+organisation's own SMTP, its reading, the pauses, the daily limit and the
+alert all apply as above. A row never holds a credential; its address and
+its values are emptied when it ends, and its `notification_log` row is
+written then, once.
+
+- **What waits.**
+  - `sendMany(run, …, { deliver: "first_group" })`: assigning or unassigning
+    a course or a learning path (`/api/assignments`, `/api/assignments/[id]`,
+    `lib/assignments/direct.ts`, `/api/learning-path-assignments`,
+    `/api/learning-path-assignments/[id]`, `/api/learning-paths/[id]/courses`),
+    the course update notice (`lib/courses/notify-update.ts`) and a broadcast
+    (`/api/notifications/broadcast`). Every mail is queued under one batch id,
+    and the request sends one claim of up to four itself.
+  - `deliver: "queue_only"`: the mail to administrators from a ticket
+    (`lib/tickets/notify.ts`) or an attempt request (`lib/attempts/requests.ts`).
+    Queued; none is sent in the request.
+  - `queueMail`: completion mail (`/api/scorm/[id]/commit`), the course's and
+    each finished path's, in one insert; the route waits for no send.
+- **What never waits.** Reminders (`/api/cron/reminders`), journey nudges and
+  escalations (`/api/cron/journey-nudges`), a manager's nudges
+  (`lib/manager/actions.ts`), decision mail (an attempt request's answer, the
+  bulk grant, a forced restart's notices), the reply to a ticket's requester,
+  and every reset code, sign-in link, welcome and setup link. They call
+  `sendNotification`, or `sendMany` without `deliver`, exactly as before the
+  list. `QUEUE_EVENTS` (`routing.ts`) holds the events the list admits, and
+  `tests/unit/email-routing.test.ts` fails a queue call whose event is outside
+  it or whose file's routing row has no `queued` mark.
+- **The queue-time gate.** A mail the run would refuse anyway (settings or
+  organisation unreadable, the organisation deleted, a pause, settings
+  incomplete) is not queued: it goes through the run as before, which writes
+  its row. A mail to a `failing` organisation, or one past its daily line,
+  waits.
+- **Sending.** `drainWithRun` is the request's own claim. `drainOrg` serves the
+  administrator's page (`POST /api/notifications/outbox/drain`: the caller's
+  own organisation, oldest mail first, no hold, no alert; the pages mount
+  `app/[org]/(admin)/_components/mail-progress.tsx` with the batch, which calls
+  it again after each answer while the page is open) and the scheduled call (`/api/cron/mail-drain`: every
+  organisation, oldest mail first; one that is not ready is held for
+  `HOLD_MINUTES` so the next is served; at most one due alert a call). Each
+  claim (`mail_outbox_claim`) takes up to four rows of one organisation,
+  reads again which recipients still count as members (`countingAmong`),
+  sends through the run's gate and shape, and ends every row in one
+  `mail_outbox_finish` call with its log row. A named batch's numbers show
+  mail not confirmed (`not_confirmed`) apart from mail not emailed.
+- **At most once.** A claim not finished within `CLAIM_LOCK_MS` ends
+  `unconfirmed` (error `queue_unconfirmed`) and is never sent again; a mail
+  still waiting `MAIL_LIFE_MS` after it was queued ends `expired` (error
+  `queue_expired`). Each writes one `failed` log row. A failure that did not
+  leave (`auth`, `quota`, `unreachable`) and a mail stopped by the daily line
+  wait again, with no row. A row this build cannot read as mail ends
+  `cancelled` (`unreadable`) with one `failed` log row (`queue_unreadable`).
+- **Keys.** `batch:<batch>:<user>` for an action's mail and
+  `attempt:<attempt>:<event>:<course or path>` for completion mail. The unique
+  index on the organisation and the key skips a mail already waiting.
+- **Size.** A row at most `QUEUE_ROW_MAX_BYTES`, one request at most
+  `QUEUE_REQUEST_MAX_BYTES`, in inserts of at most `QUEUE_INSERT_MAX_ROWS`
+  rows and `QUEUE_INSERT_MAX_BYTES` bytes. What does not fit reads "not
+  emailed" and the line `mail_queue_capped` is logged. A broadcast's text,
+  subject and custom link are held to `BROADCAST_BODY_MAX_BYTES`,
+  `BROADCAST_SUBJECT_MAX_BYTES` and `BROADCAST_LINK_MAX_BYTES` (`types.ts`).
+- **Answers.** `mailCounts` adds `queued` and `batch_id` only when some mail
+  waits, so an answer that queued nothing reads as before the list.
+- **Mail the list did not take** (`queue_unwritable`) is never sent by the
+  request. An action's answer counts it as not emailed. The commit route and
+  the `queue_only` senders, whose answer no administrator reads, also write
+  one `failed` log row for each (`logNotQueued`), while the run can still
+  make a call.
+- **Without migration 0118** the first insert finds no table and the mail is
+  sent as before the list (that insert is one call of the request's count,
+  so at the very edge of its room one mail fewer goes and is reported as not
+  emailed); the scheduled drain answers `no_0118`, the page's drain answers
+  done, and health's `mail_queue` reads `unknown`.
+- Operations: `ops/RUNBOOK.md` §6.3c.
+
 ## Pause flow
 
 Two flags on `notification_settings`:

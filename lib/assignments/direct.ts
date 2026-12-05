@@ -577,7 +577,7 @@ export async function assignCourseDirect(
             direct_link: link,
             due_date: dueAt ? `Due ${dueAt.slice(0, 10)}.` : "No due date.",
           },
-        }));
+        }), { deliver: "first_group" });
         return mailCounts(sent, inserted.length - learners.length);
       } catch (e) {
         console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "assign-direct", org_id: args.orgId, error: e instanceof Error ? e.name : "unknown" }));
