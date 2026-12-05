@@ -394,6 +394,8 @@ Tests.
 
 What this note does not change. The six answers of 2026-11-25. No migration, table, policy or grant. No schedule line and no cadence entry. No production action is approved by it: the build reaches production with a tag, which stays owner-run and explained beforehand.
 
+**Note 2026-12-05 (the owner's answer to the question of the note of 2026-12-02).** The owner answered yes on 2026-12-05, in chat: a tag cut before the other rows of step 2 are built may carry the hourly job's build. Production holds no journey program, and Journeys are off there for the pilot. Such a tag no longer needs the paragraph "Between the two builds" explained before it is pushed. Every production tag stays owner-run and explained beforehand, as before. The note of 2026-12-02 is not edited.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).
