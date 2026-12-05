@@ -1,6 +1,6 @@
 # 0039. Invitations are written in the inviter's own name, for a role up to Admin, and cancelled; accepting is the server's
 
-Status: Proposed (2026-12-02). The owner answered the rule on 2026-12-02 (under "Owner answer"); the text of this record, the migration and its two sittings await the owner's acceptance. Database, tests and documentation only: one migration, `0121_invitation_writes.sql`, which creates no table, column or function and writes no row. No app code changes. The numbers 0121 (migration) and 81 (lifecycle spec) are confirmed against `main` and every open branch when the pull request opens.
+Status: Accepted (owner, 2026-12-05; both answers are under "Owner answer"). Proposed 2026-12-02. The owner answered the rule on 2026-12-02. On 2026-12-05 the owner accepted the text of this record and the migration, and approved the staging sitting of section C and a read-only run of `ops/0121-before-checks.sql` on production. The production paste is not approved yet: it stays a sitting of its own, run by the owner after it has been explained (section C). Database, tests and documentation only: one migration, `0121_invitation_writes.sql`, which creates no table, column or function and writes no row. No app code changes. The numbers 0121 (migration) and 81 (lifecycle spec) were confirmed on 2026-12-05 against `main` and every branch.
 Date: 2026-12-02
 Deciders: owner
 Architect: Fable 5.2
@@ -111,9 +111,13 @@ grant all on public.invitations to service_role;
 
 Owner, 2026-12-02: yes, as recommended. An organisation's administrator inserts an invitation only in their own name with a role up to Admin, and deletes one; no session update. Staging paste first; production before the first administrator who is not a platform owner is added there.
 
+Owner, 2026-12-05: yes, this record is accepted as written, with its migration. Yes to the staging sitting of section C, and to a read-only run of `ops/0121-before-checks.sql` on production. The production paste is not part of this answer. It stays a small sitting of its own, run by the owner after it has been explained, once staging is green and before the first administrator who is not a platform owner is added there.
+
+**Note 2026-12-05 (the acceptance).** With the answer above this record is Accepted. The Context, Decision, Consequences and Alternatives sections are unchanged. 0121 is pasted on no database yet. Still open: the staging sitting, the read-only before-check on production, and the owner's approval of the production paste.
+
 ## Decisions requested from the owner
 
-1. Accept this record as written. Recommended: yes.
+1. Accept this record as written. Recommended: yes. Answered 2026-12-05: yes (the owner; under "Owner answer").
 
 ## References
 
