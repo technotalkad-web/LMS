@@ -36,10 +36,13 @@ if (files.length === 0) {
 
 const started = Date.now();
 let passed = 0;
+// Release switches (ADR 0033 step 4): on for every unit test file, as on
+// staging. A test of the off state unsets the name itself.
+const SWITCHES_ON = { PRODUCT_JOURNEYS: "on" };
 for (const f of files) {
   const rel = path.posix.join("tests", "unit", f);
   console.log(`\n[unit] ${rel}`);
-  const r = spawnSync(process.execPath, [tsxCli, path.join(unitDir, f)], { cwd: root, stdio: "inherit" });
+  const r = spawnSync(process.execPath, [tsxCli, path.join(unitDir, f)], { cwd: root, stdio: "inherit", env: { ...process.env, ...SWITCHES_ON } });
   if (r.error || r.status !== 0) {
     const why = r.error ? r.error.message : r.signal ? `signal ${r.signal}` : `exit ${r.status}`;
     console.error(`\n[unit] FAILED: ${rel} (${why}); ${passed} of ${files.length} file(s) passed before it`);

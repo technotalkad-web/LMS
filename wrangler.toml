@@ -73,6 +73,13 @@ NODE_ENV = "production"
 # line from v1.4.0 (see there, and docs/release/v1.4.0.md). Switched on here
 # only after 0100_alds_core.sql was confirmed on the staging database.
 ALDS_P4 = "on"
+# Journeys (ADR 0033 part 2 and step 4; lib/journey/flag.ts). This line is the
+# STAGING Worker's, as ALDS_P4 above. Absent means off: [env.production.vars]
+# carries no such line in the pilot, on purpose, so wrangler prints at each
+# production deploy that PRODUCT_JOURNEYS is at the top level and not in
+# env.production.vars. That line is expected. It is not answered by adding
+# the name there (tests/unit/release-switches.test.ts refuses that).
+PRODUCT_JOURNEYS = "on"
 
 # ---- Platform sender (ADR 0029; lib/email/platform-sender.ts) ---------------
 # The platform's own mailbox, for platform mail only: platform owners' and
@@ -191,6 +198,9 @@ OPS_EXPECT_CRONS = "1"
 # here, wrangler's warning that ALDS_P4 exists at the top level but not in
 # env.production.vars no longer appears on production deploys.
 ALDS_P4 = "on"
+# No PRODUCT_JOURNEYS line here, on purpose (ADR 0033 part 2): absent means
+# off, and Journeys are off on production in the pilot. The hourly job then
+# does its alert step only (ADR 0033, note of 2026-12-02).
 # Platform sender (ADR 0029; see the top-level block): every PLATFORM_SMTP_* and
 # PLATFORM_EMAIL_* value is a SECRET, set with
 # `wrangler secret put <NAME> --env production`, never here. Production's
