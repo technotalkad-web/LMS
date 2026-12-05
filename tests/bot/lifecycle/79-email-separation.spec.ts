@@ -69,7 +69,7 @@ const MAIL_SKIP = "the bot inbox is not configured (BOT_MAIL_ADDRESS, BOT_SMTP_U
 const BROKEN_HOST = "smtp.lifecycle-79.invalid";
 /** The job after the answer has 25 s for everything (CREDENTIAL_JOB_MS in lib/auth/credential-mail.ts). */
 const JOB_MS = 25_000;
-/** Accounts this file makes at most (35 by its cases), kept clear of the lookup's one page of 1,000. */
+/** Accounts this file makes at most (36 by its cases), kept clear of the lookup's one page of 1,000. */
 const ACCOUNTS_THIS_FILE_MAKES = 40;
 const LOOKUP_PAGE = 1000;
 /** The not-ready answers of an organisation's page start with this (PUBLIC_ANSWERS in lib/auth/credential-mail.ts). */
@@ -624,7 +624,7 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     expect((await tenantRows(org.id)).length, "no tenant row").toBe(0);
   });
 
-  test("the invitation rule: no membership gets tenant mail; a membership in another live organisation gets none; one only in a deleted organisation gets tenant mail", async () => {
+  test("the invitation rule: no membership gets tenant mail; a membership in another live organisation gets none; one only in a deleted organisation gets the platform's mail", async () => {
     const org = await newOrg("invite");
     const admin = await member(org, "invite-admin", "admin");
     await brokenSmtp(org.id);
@@ -642,11 +642,29 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
 
     for (const a of [fresh, elsewhere, deletedOnly]) await ask("code", a.email, org.slug);
     await until(() => tenantRows(org.id, fresh.id), (r) => r.some(attempted), "an invited account with no membership gets tenant mail");
-    await until(() => tenantRows(org.id, deletedOnly.id), (r) => r.some(attempted), "an invited account whose only membership is in a deleted organisation gets tenant mail");
+    const deletedRows = await until(() => platformRows(deletedOnly.id), (r) => r.length > 0, "an invited account whose only membership is in a deleted organisation gets the platform's mail");
+    expect(deletedRows.length, "one platform row").toBe(1);
+    expect(deletedRows[0].event_type === "platform_reset_code" && deletedRows[0].organization_id === org.id, "a platform reset code for the inviting organisation").toBe(true);
+    expect(suppressedOnTestDomain(deletedRows[0]), "suppressed on the reserved domain").toBe(true);
     await sleep(JOB_MS);
+    expect((await tenantRows(org.id, deletedOnly.id)).length, "and no tenant row for it").toBe(0);
     expect((await tenantRows(org.id, elsewhere.id)).length, "an invited account with a membership in another live organisation gets no tenant mail").toBe(0);
     expect((await platformRows(elsewhere.id)).length, "and no platform mail").toBe(0);
-    expect((await stateRow(org.id))?.state ?? null, "two people's failures leave the organisation ready").not.toBe("failing");
+    expect((await stateRow(org.id))?.state ?? null, "one person's failure leaves the organisation ready").not.toBe("failing");
+  });
+
+  test("a learner of two organisations asks on one's page: one platform row for that organisation, no tenant row", async () => {
+    const org = await newOrg("two-orgs");
+    const other = await newOrg("two-orgs-other");
+    const learner = await member(org, "two-orgs");
+    await addMember({ organizationId: other.id, userId: learner.id, role: "user" });
+    sameAnswer([await ask("code", learner.email, org.slug), await ask("code", nobody(), org.slug)], "a learner of two organisations");
+    const rows = await until(() => platformRows(learner.id), (r) => r.length > 0, "the learner's platform row");
+    expect(rows.length, "one platform row").toBe(1);
+    expect(rows[0].event_type === "platform_reset_code" && rows[0].organization_id === org.id, "a platform reset code for this organisation").toBe(true);
+    expect(suppressedOnTestDomain(rows[0]), "suppressed on the reserved domain").toBe(true);
+    await sleep(3_000);
+    expect((await tenantRows(org.id, learner.id)).length, "no tenant row").toBe(0);
   });
 
   test("a new organisation with no SMTP whose first administrator, an existing account, was invited by a platform owner: one platform row, no tenant attempt", async () => {

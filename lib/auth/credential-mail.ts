@@ -4,6 +4,7 @@ import { openRun, requestBudget, runReading, runReady, spendCalls, type MailRun 
 import { claimPlatformSend, platformSendAttempted, platformSenderReadiness, sendPlatformEmail } from "@/lib/email/platform-sender";
 import { CLAIM_SEND_WITHIN_MS, accountRequests, type CountSince } from "@/lib/email/smtp-function";
 import { ADMIN_ROLES, grantsAdminRights, listCountingMemberships, type CountingOrganisation } from "@/lib/auth/org-membership";
+import { otherOrganisationCount, readMemberships } from "@/lib/users/attach-guard";
 import { isSchemaMissing } from "@/lib/scoring/attempt-kind";
 import { MAX_REQUESTS_PER_DAY, MAX_REQUESTS_PER_HOUR, OTP_TTL_MINUTES, generateOtpCode, hashOtp } from "@/lib/auth/password-reset";
 import { sendTenantSignInLink, signInLink } from "@/lib/auth/auth-email";
@@ -38,6 +39,13 @@ import { sendTenantSignInLink, signInLink } from "@/lib/auth/auth-email";
  *     section I (an open invitation there and no membership that counts
  *     anywhere); anyone else gets nothing. A read this choice needs that
  *     fails sends nothing;
+ *   - an account that an organisation's page serves and that also holds a
+ *     membership row in another organisation, of any status, gets its code
+ *     or link from the platform sender, counted for the page's organisation;
+ *     its sign-in link lands on that organisation's dashboard. The rows are
+ *     read once, after the choice above; a read that does not answer, or
+ *     that lacks the row of a member of the page's organisation, sends
+ *     nothing;
  *   - a job with work to do marks `started` and, last, `finished` through
  *     mail_job_mark (rule FP3); without migration 0114 it marks nothing and
  *     still sends;
@@ -283,7 +291,7 @@ function timeLeftForSend(ctx: JobContext): number {
 }
 
 type Choice =
-  | { system: "platform"; organizationId: string | null; owner: boolean }
+  | { system: "platform"; organizationId: string | null; owner: boolean; landing?: string }
   | { system: "tenant" }
   | { system: "none" }
   | { system: "unreadable"; step: string };
@@ -411,10 +419,24 @@ async function chooseSystem(ctx: JobContext): Promise<Choice> {
   }
   // The page with no organisation serves no one else.
   if (!ctx.org) return { system: "none" };
-  // Tenant-served: a membership that counts here, or the invitation rule.
-  if (memberships.some((m) => m.id === ctx.org!.id)) return { system: "tenant" };
-  if (memberships.length === 0 && invitations.some((i) => i.organization_id === ctx.org!.id)) return { system: "tenant" };
-  return { system: "none" };
+  const page = ctx.org;
+  // Served on this page: a membership that counts here, or the invitation rule.
+  const memberHere = memberships.some((m) => m.id === page.id);
+  const invitedHere = memberships.length === 0 && invitations.some((i) => i.organization_id === page.id);
+  if (!memberHere && !invitedHere) return { system: "none" };
+  // Every row the person holds, in any organisation and of any status.
+  spend(ctx, 1);
+  const all = await readMemberships(ctx.db, [ctx.userId]);
+  const rows = all.ok ? all.byUser.get(ctx.userId) : undefined;
+  if (!rows) return { system: "unreadable", step: "other_memberships" };
+  // A member of this organisation holds a row here: a read without it is not a reading.
+  if (memberHere && !rows.some((r) => r.organization_id === page.id)) return { system: "unreadable", step: "other_memberships" };
+  // Also a row in another organisation: the platform's mail, counted for this organisation.
+  if (otherOrganisationCount(rows, page.id) > 0) {
+    return { system: "platform", organizationId: page.id, owner: false, landing: `/${page.slug}/dashboard` };
+  }
+  // Tenant-served: this organisation is the person's only one.
+  return { system: "tenant" };
 }
 
 /** One mail_job_mark call. Answers the day of the start mark, or null: no 0114 (no mark, the job still sends) or a failed mark. */
@@ -675,7 +697,7 @@ function noteTenantSend(ctx: JobContext, r: SendResult): void {
 }
 
 /** Through the platform sender (a platform-served account, on any page). */
-async function platformMail(ctx: JobContext, choice: { organizationId: string | null; owner: boolean }): Promise<void> {
+async function platformMail(ctx: JobContext, choice: { organizationId: string | null; owner: boolean; landing?: string }): Promise<void> {
   const to = { userId: ctx.userId, email: ctx.email, platformOwner: choice.owner };
   const deps = { db: ctx.db, env: ctx.env, now: ctx.now, timeLeftMs: () => timeLeftForSend(ctx) };
   if (ctx.kind === "reset_code") {
@@ -702,7 +724,9 @@ async function platformMail(ctx: JobContext, choice: { organizationId: string | 
   // The sender's claim holds the account's limit before the link is minted.
   const claimed = await claimPlatformSend({ event: "platform_sign_in_link", to, organizationId: choice.organizationId }, deps);
   if (!claimed.claimed) return notePlatformSend(ctx, claimed.result);
-  const link = await mintSignInLink(ctx, ctx.next ?? "/select-org", "platform");
+  // A person an organisation's page serves lands where that organisation's own link lands.
+  const next = choice.landing ? ctx.next ?? choice.landing : ctx.next ?? "/select-org";
+  const link = await mintSignInLink(ctx, next, "platform");
   if (!link) return;
   const r = await sendPlatformEmail(
     { event: "platform_sign_in_link", to, organizationId: choice.organizationId, content: { link, minutes: SIGN_IN_LINK_MINUTES } },

@@ -570,6 +570,28 @@ Architect: Fable 5.2. This note records two owner answers of 2026-12-02 and one 
 - **The Status line** is not edited. Its second bullet is read with this note and with the note on requests 1 and 5: its three questions are answered, each as recommended and as built.
 - **The lines filled.** Under "Owner answers", the line for request 6 was filled on 2026-12-02. The lines for requests 2 and 3 stay empty. They are the minor ones, and this note does not mark them.
 
+### Note 2026-12-02 (sign-in mail): reset codes and sign-in links for a person who belongs to two organisations
+
+Architect: Fable 5.2. This note states the owner's answer of 2026-12-02 on sign-in mail as it is built. It changes no decision, step or test of this record, and no code of this record's pull request. The rule of credential mail is its own record's, as the Context says; this note says what an organisation's people see.
+
+- **The rule.** A person who belongs to more than one organisation gets a reset code or a sign-in link from the platform's sender, on the sign-in page of any organisation that serves them. A person who belongs to one organisation gets it from that organisation's own mailbox.
+  - **"Belongs to more than one"** is read as decision 1 reads it: a membership row in any organisation other than the page's, of any status, a deleted organisation included (decision request 2).
+  - **"Serves them"** keeps its meaning: the person is an active member of the page's organisation, or holds an open invitation there and no active membership in an organisation that is not deleted. A person the page does not serve gets no mail from it, whatever other organisation they belong to.
+  - **Administrators and platform owners** get these two mails from the platform's sender on every page. This note does not touch that.
+  - **The page with no organisation** serves the same accounts as it does now. This rule adds none.
+- **What the person sees.** The same page and the same sentence. Every address gets the same answer after the same calls, whether it belongs to one organisation, to two or to none. The mail is the platform's own plain message. A sign-in link lands on the dashboard of the organisation whose page was used, or on the page the person asked for.
+- **Limits.** For each account, 5 codes and 5 links an hour and 10 of each a day. These mails count in the daily share of platform mail of the organisation whose page was used, together with its administrators' codes and links, and in the platform sender's daily ceiling.
+- **A read that gives no answer sends nothing.** The person's membership rows in every organisation are read once, in the work after the answer, with `readMemberships` (decision 2). When that read fails, or holds no row of the page's organisation for one of its members, no code and no link is made, and the person asks again.
+- **One organisation only.** A data analyst who belongs to one organisation gets these two mails from that organisation's own mailbox, as its learners do. The owner confirmed this on 2026-12-03; the build is unchanged.
+- **Where it is built.** Branch `feat/credential-mail-two-orgs`, its own small pull request on top of this record's branch.
+  - Code: `lib/auth/credential-mail.ts` (`chooseSystem` and the platform's sign-in link).
+  - Tests: `tests/unit/credential-mail-two-organisations.test.ts` (new), one case of `tests/unit/public-email-answers.test.ts`, and two cases of lifecycle spec `79-email-separation`.
+  - Code only: no migration, table, view, function, policy, grant or role change.
+  - Cost: one more read in the work after the answer, for a person the page serves. No call is added before the answer. A request stays within 40 of the 50 calls it may make.
+- **Step 14's line stands**, as the note on request 6 and the sign-in mail says: "No existing account is given a second organisation on production; a request for one goes to the architect." It stays in step 14 and in `ops/RUNBOOK.md` until this pull request is live on production. A dated note here then says how the line reads from that day.
+- **The privacy notice.** Its line on email names the platform's email account "for some messages to administrators" (ADR 0034, Appendix A.2; `app/privacy/notice.ts`). Before the first existing account is given a second organisation on production, that line also names sign-in messages: "your organisation's own email service or, for some sign-in messages and some messages to administrators, the platform's email account." The owner agreed on 2026-12-05. It is a wording change with its version line, as ADR 0034 section 5 allows, made together with the next privacy-page change; this pull request does not change the notice.
+- **Step 17's first count** is also the number of accounts this rule serves today. It is read on production before the first learner, as step 17 says.
+
 ## References
 
 - ADR 0033 (the pilot release; D3, the one big update; part 1, the CRM off). ADR 0035 (decision 4, the add paths). ADR 0037 (the Workers staging and its request budget).
