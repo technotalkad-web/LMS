@@ -655,8 +655,8 @@ async function main() {
       });
       const url = `http://lms.test/api/super/tenants/${LIVE.id}/admins`;
       const ctx = () => ({ params: Promise.resolve({ id: LIVE.id }) });
-      const add = async (email: string, role = "admin") => {
-        const res = await adminsRoute.POST(new Request(url, { method: "POST", body: JSON.stringify({ email, role }) }), ctx());
+      const add = async (email: string, role = "admin", reason?: string) => {
+        const res = await adminsRoute.POST(new Request(url, { method: "POST", body: JSON.stringify({ email, role, ...(reason ? { reason } : {}) }) }), ctx());
         return { status: res.status, body: (await res.json()) as Row };
       };
       const memberWrites = (method: string) => requests.filter((r) => r.table === "organization_members" && r.method === method).map((r) => r.body as Row);
@@ -701,9 +701,16 @@ async function main() {
       consoleWorld();
       {
         const got = await add(PEOPLE[4].email);
-        eq("POST, an account with no row in the tenant: a new active row; not reactivated, no previous status",
+        eq("POST, an account with no row in the tenant, without a reason: 409 reason_required, other_organisations 0, nothing written (ADR 0038)",
+          [got.status, got.body.code, got.body.other_organisations, writes()], [409, "reason_required", 0, []]);
+      }
+      consoleWorld();
+      {
+        const got = await add(PEOPLE[4].email, "admin", "QA: added after confirmation");
+        eq("POST, an account with no row in the tenant, with a reason: a new active row; not reactivated, no previous status",
           [got.status, memberOf(LIVE, "u-out")?.status, memberOf(LIVE, "u-out")?.role, audit().map((a) => [a.reactivated, a.previous_status]), got.body.reactivated],
           [200, "active", "admin", [[false, null]], false]);
+        eq("…the audit row keeps the reason", audit().map((a) => a.reason), ["QA: added after confirmation"]);
       }
       consoleWorld(["organization_members"]);
       {
@@ -796,8 +803,16 @@ async function main() {
       world({ accounts: [INVITEE], invitations: [invitation(LIVE)] });
       {
         const got = await accept();
-        eq("a live organisation, no row yet (the control): accepted, a new active row with the invitation's role, the invitation stamped, signed in",
-          [got.status, got.body.ok, memberOf(LIVE, INVITEE.id)?.status, memberOf(LIVE, INVITEE.id)?.role, typeof invitations[0].accepted_at, authCalls.includes("POST /auth/v1/token")],
+        eq("a live organisation, an existing account with no row here: 409 platform_owner_must_add, no write, the invitation still open",
+          [got.status, got.body.code, writes(), invitations[0].accepted_at, authCalls.includes("POST /auth/v1/token")],
+          [409, "platform_owner_must_add", [], null, false]);
+      }
+      world({ accounts: [], invitations: [invitation(LIVE)] });
+      {
+        const got = await accept();
+        const made = accounts.find((a) => a.email === INVITEE.email)?.id ?? "none";
+        eq("a live organisation, no account and no row yet (the control): accepted, a new active row with the invitation's role, the invitation stamped, signed in",
+          [got.status, got.body.ok, memberOf(LIVE, made)?.status, memberOf(LIVE, made)?.role, typeof invitations[0].accepted_at, authCalls.includes("POST /auth/v1/token")],
           [200, true, "active", "user", "string", true]);
       }
 
@@ -1135,27 +1150,42 @@ async function main() {
         const usersRoute = await import("../../app/api/users/route");
         const bulkRoute = await import("../../app/api/users/bulk/route");
         const adminsRoute = await import("../../app/api/super/tenants/[id]/admins/route");
-        // N has an account and no row here; the session is an active administrator of LIVE.
+        // N has no account and no row here; the session is an active
+        // administrator of LIVE. The request gives a password, so the route
+        // makes the account (ADR 0038: an existing account with no row here
+        // goes through the platform owner).
         const N: Account = { id: "u-n", email: "newcomer@example.test" };
-        const newcomerWorld = () => world({ accounts: [N], members: [row(LIVE, "admin", "active")] });
+        const PASSWORD = "Newcomer-Pass-1";
+        const newcomerWorld = () => world({ accounts: [], members: [row(LIVE, "admin", "active")] });
+        /** The id of the account the route made for an address. */
+        const madeId = (email: string) => accounts.find((a) => a.email === email)?.id ?? "none";
         for (const status of ["inactive", "suspended", "active"]) {
           newcomerWorld();
           const res = await usersRoute.POST(new Request("http://lms.test/api/users", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, first_name: "New", email: N.email, employee_id: "E-N", lms_role: "user", node_id: "N1", status }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, first_name: "New", email: N.email, employee_id: "E-N", lms_role: "user", node_id: "N1", status, password: PASSWORD }),
           }));
           eq(`POST /api/users, a new row written ${status}: 200, the row is ${status}, ${status === "active" ? "and the welcome is sent" : "and no welcome is sent"}`,
-            [res.status, memberOf(LIVE, N.id)?.status, sentEvents()], [200, status, status === "active" ? [`account_creation ${N.id}`] : []]);
+            [res.status, memberOf(LIVE, madeId(N.email))?.status, sentEvents()], [200, status, status === "active" ? [`account_creation ${madeId(N.email)}`] : []]);
         }
-        const HEADER = "first_name,unique_id,email,lms_role,node_id,status";
+        world({ accounts: [N], members: [row(LIVE, "admin", "active")] });
+        {
+          const res = await usersRoute.POST(new Request("http://lms.test/api/users", {
+            method: "POST",
+            body: JSON.stringify({ orgSlug: LIVE.slug, first_name: "New", email: N.email, employee_id: "E-N", lms_role: "user", node_id: "N1", status: "active" }),
+          }));
+          eq("POST /api/users, an existing account with no row here: 409 platform_owner_must_add, no member written, nothing sent",
+            [res.status, ((await res.json()) as Row).code, writes().filter((w) => w.endsWith("organization_members")), sentEvents()], [409, "platform_owner_must_add", [], []]);
+        }
+        const HEADER = "first_name,unique_id,email,lms_role,node_id,status,password";
         for (const status of ["inactive", "suspended", "active"]) {
           newcomerWorld();
           const res = await bulkRoute.POST(new Request("http://lms.test/api/users/bulk", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,${status}`].join("\n") }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,${status},${PASSWORD}`].join("\n") }),
           }));
           eq(`bulk, a new row written ${status}: 200, the row is ${status}, ${status === "active" ? "and the welcome is sent" : "and no welcome is sent"}`,
-            [res.status, memberOf(LIVE, N.id)?.status, sentEvents()], [200, status, status === "active" ? [`account_creation ${N.id}`] : []]);
+            [res.status, memberOf(LIVE, madeId(N.email))?.status, sentEvents()], [200, status, status === "active" ? [`account_creation ${madeId(N.email)}`] : []]);
         }
 
         // ADR 0029 step 16 and section Q point 5: the answer, and each bulk
@@ -1174,7 +1204,7 @@ async function main() {
         const addOne = async (status: string) => {
           const res = await usersRoute.POST(new Request("http://lms.test/api/users", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, first_name: "New", email: N.email, employee_id: "E-N", lms_role: "user", node_id: "N1", status }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, first_name: "New", email: N.email, employee_id: "E-N", lms_role: "user", node_id: "N1", status, password: PASSWORD }),
           }));
           return { status: res.status, body: (await res.json()) as Row };
         };
@@ -1190,7 +1220,7 @@ async function main() {
         {
           const r = await addOne("active");
           eq("POST /api/users, a row written active: the welcome is sent, and the answer's email_outcome says sent",
-            [r.status, r.body.email_outcome, smtpSends, sentEvents()], [200, { status: "sent" }, 1, [`account_creation ${N.id}`]]);
+            [r.status, r.body.email_outcome, smtpSends, sentEvents()], [200, { status: "sent" }, 1, [`account_creation ${madeId(N.email)}`]]);
         }
         newcomerWorld();
         smtpWorld({ ok: false, error: TIMED_OUT });
@@ -1205,17 +1235,17 @@ async function main() {
         {
           const r = await addOne("active");
           eq("POST /api/users without 0114 (one single send): sent as before, with no limit, and the same answer",
-            [r.status, r.body.email_outcome, smtpSends, sentEvents()], [200, { status: "sent" }, 1, [`account_creation ${N.id}`]]);
+            [r.status, r.body.email_outcome, smtpSends, sentEvents()], [200, { status: "sent" }, 1, [`account_creation ${madeId(N.email)}`]]);
         }
         {
           // The bulk file: each row carries its welcome's outcome, and the
           // summary counts them.
           const N2: Account = { id: "u-n2", email: "second.newcomer@example.test" };
-          world({ accounts: [N, N2], members: [row(LIVE, "admin", "active")] });
+          world({ accounts: [], members: [row(LIVE, "admin", "active")] });
           smtpWorld();
           const res = await bulkRoute.POST(new Request("http://lms.test/api/users/bulk", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,active`, `Two,E-N2,${N2.email},user,N1,inactive`].join("\n") }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,active,${PASSWORD}`, `Two,E-N2,${N2.email},user,N1,inactive,${PASSWORD}`].join("\n") }),
           }));
           const body = (await res.json()) as { summary: Row; results: Array<{ email: string; email_outcome?: Row }> };
           eq("bulk, one row active and one inactive: each row's email_outcome (sent; not_sent, inactive), and the summary's emailed 1 and not_emailed 1",
@@ -1223,11 +1253,11 @@ async function main() {
             [200, [[N.email, { status: "sent" }], [N2.email, { status: "not_sent", class: "inactive" }]], 1, 1, 1]);
         }
         {
-          world({ accounts: [N], members: [row(LIVE, "admin", "active")] });
+          world({ accounts: [], members: [row(LIVE, "admin", "active")] });
           smtpWorld({ ok: false, error: TIMED_OUT });
           const res = await bulkRoute.POST(new Request("http://lms.test/api/users/bulk", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,active`].join("\n") }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-N,${N.email},user,N1,active,${PASSWORD}`].join("\n") }),
           }));
           const body = (await res.json()) as { summary: Row; results: Array<{ email_outcome?: Row }> };
           eq("bulk, a welcome that timed out: the row reads not_sent, timeout, and the summary counts it as not emailed",
@@ -1253,7 +1283,7 @@ async function main() {
           accountsUnreadable = true;
           const file = await bulkRoute.POST(new Request("http://lms.test/api/users/bulk", {
             method: "POST",
-            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-B,${BRAND_NEW},user,N1,active`].join("\n") }),
+            body: JSON.stringify({ orgSlug: LIVE.slug, csv: [HEADER, `New,E-B,${BRAND_NEW},user,N1,active,${PASSWORD}`].join("\n") }),
           }));
           eq("bulk, the accounts cannot be read: 503 before any row, no account made, no member written, nothing sent",
             [file.status, authCalls.filter((c) => c === "POST /auth/v1/admin/users").length, writes().filter((w) => w.endsWith("organization_members")), smtpSends], [503, 0, [], 0]);

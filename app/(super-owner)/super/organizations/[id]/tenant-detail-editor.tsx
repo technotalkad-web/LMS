@@ -68,7 +68,16 @@ export function TenantDetailEditor({
   const [customDomain, setCustomDomain] = useState(initial.custom_domain ?? "");
   const [admins, setAdmins] = useState<Admin[]>(initialAdmins);
   const [newEmail, setNewEmail] = useState("");
-  const [newRole, setNewRole] = useState<"super_owner" | "admin" | "data_analyst">("admin");
+  const [newRole, setNewRole] = useState<"super_owner" | "admin" | "data_analyst" | "user">("admin");
+  /**
+   * ADR 0038: the add answered reason_required (an existing account with no
+   * row in this organisation); the number of other organisations it
+   * belongs to, and the reason typed for the add.
+   */
+  const [reasonPrompt, setReasonPrompt] = useState<{ otherOrganisations: number } | null>(null);
+  const [reason, setReason] = useState("");
+  /** The steps that follow an existing account's add with a reason, from the answer; shown until dismissed. */
+  const [afterAddSteps, setAfterAddSteps] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   /** A setup link the answer returned because the welcome was not sent; shown once, until dismissed. */
@@ -146,17 +155,31 @@ export function TenantDetailEditor({
     const res = await fetch(`/api/super/tenants/${tenantId}/admins`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: newEmail.trim().toLowerCase(), role: newRole }),
+      body: JSON.stringify({
+        email: newEmail.trim().toLowerCase(),
+        role: newRole,
+        ...(reasonPrompt ? { reason: reason.trim() } : {}),
+      }),
     });
     setBusy(false);
     const j = await res.json().catch(() => ({}));
     if (!res.ok) {
+      // An existing account with no row here: ask for the reason, then send again.
+      if (j.code === "reason_required") {
+        if (reasonPrompt) toast.error(j.error ?? "Failed");
+        setReasonPrompt({ otherOrganisations: Number(j.other_organisations ?? 0) });
+        return;
+      }
       toast.error(j.error ?? "Failed");
       return;
     }
+    if (j.audited === false) toast.error("The person was added, but the audit row was not written. Record the reason and tell the architect.");
     const wasInvited = j.invited === true;
     const wasReactivated = j.reactivated === true;
     setNewEmail("");
+    setReasonPrompt(null);
+    setReason("");
+    setAfterAddSteps(typeof j.after_add_steps === "string" ? j.after_add_steps : null);
     // Refresh admin list locally + server
     await refreshAdmins();
     router.refresh();
@@ -378,7 +401,7 @@ export function TenantDetailEditor({
 
         <div className="border-t border-line pt-4">
           <p className="text-xs font-semibold text-muted uppercase tracking-wider mb-2">
-            Add admin
+            Add a person
           </p>
           <div className="flex gap-2 flex-wrap">
             <div className="flex-1 min-w-[200px] relative">
@@ -387,14 +410,18 @@ export function TenantDetailEditor({
                 type="email"
                 placeholder="user@acme.com"
                 value={newEmail}
-                onChange={(e) => setNewEmail(e.target.value)}
+                onChange={(e) => {
+                  setNewEmail(e.target.value);
+                  setReasonPrompt(null);
+                  setReason("");
+                }}
                 className="w-full pl-9 pr-3 py-2 border border-line rounded-md text-sm"
               />
             </div>
             <select
               value={newRole}
               onChange={(e) =>
-                setNewRole(e.target.value as "super_owner" | "admin" | "data_analyst")
+                setNewRole(e.target.value as "super_owner" | "admin" | "data_analyst" | "user")
               }
               aria-label="Role for new admin"
               className="border border-line rounded-md px-3 py-2 text-sm bg-paper"
@@ -402,6 +429,7 @@ export function TenantDetailEditor({
               <option value="admin">Admin</option>
               <option value="super_owner">Super owner</option>
               <option value="data_analyst">Data analyst</option>
+              <option value="user">Member (existing account only)</option>
             </select>
             <button
               onClick={addAdmin}
@@ -411,10 +439,61 @@ export function TenantDetailEditor({
               <Plus className="w-4 h-4" /> Add
             </button>
           </div>
+          {reasonPrompt && (
+            <div className="mt-3 rounded-md border border-line bg-canvas p-3 space-y-2">
+              <p className="text-sm text-ink">
+                {reasonPrompt.otherOrganisations > 0
+                  ? `This person also belongs to ${reasonPrompt.otherOrganisations} other organisation(s).`
+                  : "This person has an account but belongs to no organisation now."}
+              </p>
+              <label className="block">
+                <span className="text-xs font-semibold text-ink">Reason (at least 10 characters, kept in the audit log)</span>
+                <textarea
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  rows={2}
+                  className="mt-1 w-full border border-line rounded-md px-3 py-2 text-sm bg-paper"
+                />
+              </label>
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={addAdmin}
+                  disabled={busy || reason.trim().length < 10}
+                  className="bg-ink text-canvas hover:opacity-90 px-3 py-1.5 rounded-md text-sm font-semibold disabled:opacity-60"
+                >
+                  Add with this reason
+                </button>
+                <button
+                  onClick={() => {
+                    setReasonPrompt(null);
+                    setReason("");
+                  }}
+                  disabled={busy}
+                  className="px-3 py-1.5 border border-line rounded-md text-sm font-semibold text-ink hover:bg-paper disabled:opacity-60"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          {afterAddSteps && (
+            <div role="status" className="mt-3 rounded-md border border-line bg-canvas p-3 space-y-2">
+              <p className="text-sm font-semibold text-ink">Before this person uses the organisation</p>
+              <p className="text-sm text-ink">{afterAddSteps}</p>
+              <button
+                onClick={() => setAfterAddSteps(null)}
+                className="px-3 py-1.5 border border-line rounded-md text-sm font-semibold text-ink hover:bg-paper"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <p className="text-xs text-muted mt-2">
             If the email has no account yet, one is created without a password and the person is emailed a link
             to set their own (it works once and expires in 7 days). An existing account is added as it is, and no
-            email is sent.
+            email is sent. An existing account that is not yet in this organisation is added with a reason, kept in
+            the audit log. &quot;Member&quot; adds an existing account as a learner; a new learner is added on the
+            organisation&apos;s own Users page.
           </p>
         </div>
       </section>

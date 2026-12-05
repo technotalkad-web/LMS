@@ -15,6 +15,17 @@ import {
   validateManagerAssignment,
   LEVEL_FIELDS,
 } from "@/lib/org/reporting-line";
+import {
+  ATTACH_REFUSED_CODE,
+  ATTACH_REFUSED_MESSAGE,
+  CHECK_UNAVAILABLE_MESSAGE,
+  employeeSyncDecision,
+  findAccountByEmail,
+  isAlreadyRegistered,
+  isLearnerRole,
+  readMemberships,
+  readPlatformOwnerIds,
+} from "@/lib/users/attach-guard";
 
 /**
  * Employee sync — the "CRM is master of employee records" half of the
@@ -32,12 +43,23 @@ import {
  *     closes the employee's open course launches in this organisation
  *     (ADR 0030 decision 4); if that fails the deactivation stands and the
  *     answer adds `tokens_expired: false`.
- *   - Integration-created accounts are always LEARNERS ('user'); role can
- *     never be set or escalated here, and existing ADMIN accounts are
- *     refused entirely (403) — a CRM compromise cannot touch admins. That
- *     holds whether the row is found by employee_id or, on create, the
- *     account is found by its address; a failed read of that account's
- *     row answers 503 with nothing written.
+ *   - The sync manages learner accounts only (ADR 0038, request 6, built on
+ *     its recommended answer). Integration-created accounts are always
+ *     LEARNERS ('user'). The role is never set here: a new row gets 'user'
+ *     and an existing learner row keeps its role. On PUT, a row here whose
+ *     role is not a learner role (super_owner, owner, admin, data_analyst or
+ *     any role added later), of any status, is refused (403) and nothing is
+ *     changed, whether the row is found by employee_id or, on create, the
+ *     account is found by its address. DELETE deactivates any row but an
+ *     administrator's (super_owner, owner or admin).
+ *   - Create, for an account found by email (ADR 0038): it is linked only
+ *     when it already has a row in this organisation, in no other, and no
+ *     platform_owners row; otherwise the answer is 409
+ *     platform_owner_must_add, nothing is changed, and the platform owner
+ *     adds the person. The account is looked up in the whole account list,
+ *     page by page. When the list or those rows cannot be read: 503,
+ *     nothing changed. When the sign-in service answers that the address
+ *     already has an account, the answer is the same 409.
  *   - Master-data governance applies exactly as in the admin UI: governed
  *     fields (designation, city, …) must use master values → 400 with the
  *     same message admins see.
@@ -151,7 +173,9 @@ export async function PUT(request: Request) {
   if (exRes.error && /department/.test(exRes.error.message)) exRes = await exQ("user_id, role, business_vertical"); // pre-0096
   const existingRow = exRes.data as unknown;
   const existing = existingRow as { user_id: string; role: string; business_vertical?: string | null; department?: string | null } | null;
-  if (existing && ["super_owner", "owner", "admin"].includes(existing.role)) {
+  // The sync manages learner rows only: any other role here, of any status,
+  // is refused before anything is written (ADR 0038, request 6).
+  if (existing && !isLearnerRole(existing.role)) {
     return NextResponse.json(
       { error: "Admin accounts are not managed via the integration" },
       { status: 403 }
@@ -311,39 +335,54 @@ export async function PUT(request: Request) {
 
   // Find-or-create the auth account. No password handed out: CRM employees
   // enter through sso-link, so must_change_password stays false.
-  const { data: userList } = await svc.auth.admin.listUsers({ page: 1, perPage: 1000 });
-  let authUserId =
-    userList?.users?.find((u) => u.email?.toLowerCase() === email)?.id ?? null;
-  if (authUserId) {
-    // An existing account: the row it holds here, at any status, read before
-    // anything is written. An administrator's account is refused with the
-    // answer an administrator's employee_id gets; a failed read writes
-    // nothing.
-    const { data: held, error: heldErr } = await svc
-      .from("organization_members")
-      .select("role")
-      .eq("organization_id", orgId)
-      .eq("user_id", authUserId)
-      .maybeSingle();
-    if (heldErr) {
-      return NextResponse.json(
-        { error: "Could not read the roles held in this organisation. Nothing was changed; try again." },
-        { status: 503 }
-      );
+  // The whole account list is read, page by page; a list that cannot be read
+  // whole answers 503 and nothing is written.
+  const lookup = await findAccountByEmail(svc, email);
+  if (!lookup.ok) {
+    return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
+  }
+  const foundId = lookup.account?.id ?? null;
+  // ADR 0038: an account found by email is linked only when it is already a
+  // learner member of this organisation and of no other, and not a platform
+  // owner. It keeps its role. Nothing is written before this.
+  let keepRole: string | null = null;
+  if (foundId) {
+    const [ties, owners] = await Promise.all([
+      readMemberships(svc, [foundId]),
+      readPlatformOwnerIds(svc, [foundId]),
+    ]);
+    if (!ties.ok || !owners.ok) {
+      return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
     }
-    if (["super_owner", "owner", "admin"].includes((held as { role?: string } | null)?.role ?? "")) {
+    const d = employeeSyncDecision(ties.byUser.get(foundId) ?? [], orgId, owners.ids.has(foundId));
+    if (d.kind === "admin_here") {
       return NextResponse.json(
         { error: "Admin accounts are not managed via the integration" },
         { status: 403 }
       );
     }
-  } else {
+    if (d.kind === "refused") {
+      return NextResponse.json(
+        { error: ATTACH_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+        { status: 409 }
+      );
+    }
+    keepRole = d.keepRole;
+  }
+  let authUserId = foundId;
+  if (!authUserId) {
     const { data: created, error: createErr } = await svc.auth.admin.createUser({
       email,
       password: randomBytes(24).toString("base64url"),
       email_confirm: true,
     });
     if (createErr || !created?.user) {
+      if (isAlreadyRegistered(createErr)) {
+        return NextResponse.json(
+          { error: ATTACH_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: createErr?.message ?? "Could not create the account" },
         { status: 400 }
@@ -372,7 +411,7 @@ export async function PUT(request: Request) {
     {
       organization_id: orgId,
       user_id: authUserId,
-      role: "user",
+      role: keepRole ?? "user",
       status: "active",
       employee_id: employeeId,
       grade: body.grade?.trim() || null,

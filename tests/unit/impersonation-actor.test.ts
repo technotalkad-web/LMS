@@ -225,6 +225,14 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
   if (p === "/rest/v1/organization_members") {
     if (method !== "GET") return new Response(null, { status: 201 });
+    // The rows of a list of accounts (lib/users/attach-guard.ts): each listed
+    // account that holds a role here, in ORG.
+    const listedIds = (q.get("user_id") ?? "").startsWith("in.")
+      ? (q.get("user_id") ?? "").replace(/^in\.\(|\)$/g, "").split(",").map((x) => x.replace(/^"|"$/g, ""))
+      : null;
+    if (listedIds) {
+      return json(listedIds.filter((id) => roles[id]).map((id) => ({ user_id: id, organization_id: ORG.id, role: roles[id], status: statuses[id] ?? "active" })));
+    }
     const uid = eqParam(q, "user_id") ?? "";
     const role = roles[uid];
     return json(role ? [{ organization_id: ORG.id, role, status: statuses[uid] ?? "active" }] : []);
@@ -539,6 +547,8 @@ async function main() {
     }
     {
       const id = await ownerStarts();
+      // The invitee already has a row in the invitation's organisation (ADR 0038).
+      roles[MEMBER.id] = "user";
       const res = await acceptRoute.POST(new Request("http://lms.test/api/invitations/accept", { method: "POST", body: JSON.stringify({ token: "t1", password: "a-long-password-1" }) }));
       const end = indexOf((r) => r.path === "/rest/v1/platform_impersonation_sessions" && r.method === "PATCH");
       const signin = indexOf((r) => r.path === "/auth/v1/token");

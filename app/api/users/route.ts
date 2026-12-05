@@ -22,12 +22,30 @@ import {
   logLaunchTokenExpiryFailed,
   LAUNCH_TOKENS_NOT_EXPIRED,
 } from "@/lib/attempts/abandon";
+import {
+  ATTACH_REFUSED_CODE,
+  ATTACH_REFUSED_MESSAGE,
+  CHECK_UNAVAILABLE_MESSAGE,
+  EMPLOYEE_ID_TAKEN_MESSAGE,
+  attachRefused,
+  findAccountByEmail,
+  isAlreadyRegistered,
+  readMemberships,
+} from "@/lib/users/attach-guard";
 
 /**
  *   POST /api/users
  *   body: see CreateUserBody below.
  *
  * Creates a brand-new user OR adds an existing-by-email user to this org.
+ * An existing account is added only when it already has a row in this
+ * organisation, of any status; any other existing account is added by the
+ * platform owner (409 platform_owner_must_add, ADR 0038). The account is
+ * looked up in the whole account list, page by page; a list that cannot be
+ * read whole answers 503. When the sign-in service answers that the address
+ * already has an account, the answer is the same 409. An employee ID
+ * that another member of this organisation holds is refused (409) before
+ * any account is made.
  * If `password` is provided, the account is provisioned immediately.
  * If `password` is blank, the system auto-generates one and sends a
  * Supabase magic-link invitation email so the user can set their own.
@@ -264,21 +282,33 @@ export async function POST(request: Request) {
   // Look up by email first. Whether the account is new decides whether an
   // account and a welcome are made, so a failed read is never "no account"
   // (ADR 0029, stage 2's one rule): nothing is made and the answer is 503.
-  let existing: Awaited<ReturnType<typeof svc.auth.admin.listUsers>> | null;
-  try {
-    existing = await svc.auth.admin.listUsers({
-      page: 1,
-      perPage: 1000,
-    });
-  } catch {
-    existing = null;
-  }
-  if (!existing || existing.error || !Array.isArray(existing.data?.users)) {
+  const lookup = await findAccountByEmail(svc, email);
+  if (!lookup.ok) {
     return NextResponse.json({ error: ACCOUNTS_UNREADABLE }, { status: 503 });
   }
-  const found = existing.data.users.find(
-    (u) => u.email?.toLowerCase() === email
-  );
+  const found = lookup.account;
+
+  // ADR 0038: an existing account is added only when it already has a row
+  // in this organisation, of any status. The read covers every
+  // organisation; a failed read writes nothing.
+  if (found) {
+    const ties = await readMemberships(svc, [found.id]);
+    if (!ties.ok) {
+      return NextResponse.json({ error: CHECK_UNAVAILABLE_MESSAGE }, { status: 503 });
+    }
+    if (attachRefused(ties.byUser.get(found.id) ?? [], org.id as string)) {
+      return NextResponse.json(
+        { error: ATTACH_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+        { status: 409 }
+      );
+    }
+  }
+  // An employee ID that another member of this organisation holds, of any
+  // status, is refused before any account is made.
+  const employeeId = body.employee_id!.trim();
+  if (hierarchy.some((h) => (h.employee_id ?? "").trim() === employeeId && h.user_id !== found?.id)) {
+    return NextResponse.json({ error: EMPLOYEE_ID_TAKEN_MESSAGE }, { status: 409 });
+  }
 
   if (found) {
     authUserId = found.id;
@@ -289,6 +319,12 @@ export async function POST(request: Request) {
       email,
     });
     if (invErr || !inv?.user) {
+      if (isAlreadyRegistered(invErr)) {
+        return NextResponse.json(
+          { error: ATTACH_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: invErr?.message ?? "Could not invite user" },
         { status: 400 }
@@ -305,6 +341,12 @@ export async function POST(request: Request) {
       email_confirm: true,
     });
     if (createErr || !created?.user) {
+      if (isAlreadyRegistered(createErr)) {
+        return NextResponse.json(
+          { error: ATTACH_REFUSED_MESSAGE, code: ATTACH_REFUSED_CODE },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: createErr?.message ?? "Could not create user" },
         { status: 400 }

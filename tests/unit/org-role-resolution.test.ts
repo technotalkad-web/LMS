@@ -99,7 +99,6 @@ const READS: Record<string, Entry> = {
   "app/api/integrations/employees/route.ts#GET#1": { cls: "subject", reason: "API key: the managers' employee ids" },
   "app/api/integrations/employees/route.ts#exQ#1": { cls: "subject", reason: "API key: an existing row by employee id, any status" },
   "app/api/integrations/employees/route.ts#DELETE#1": { cls: "subject", reason: "API key: the row the deactivation changes" },
-  "app/api/integrations/employees/route.ts#PUT#1": { cls: "subject", reason: "API key: on create, the role an existing account found by its address holds here (any status), read before any write" },
   "app/api/invitations/accept/route.ts#POST#1": { cls: "subject", reason: "the invitee's row here, read before any write for the super owner rule" },
   "app/api/journey/enrollments/route.ts#POST#1": { cls: "subject", reason: "the named users are rows of the org" },
   "app/api/journey/program/route.ts#memQ#1": { cls: "subject", reason: "journey audience candidates (active rows)" },
@@ -157,6 +156,7 @@ const READS: Record<string, Entry> = {
   "lib/org/groups.ts#q#3": { cls: "subject", reason: "the named learners' own fields for dynamic group rules (active rows), the strict reader for named people (ADR 0029, note of 2026-11-25): a failed read is never nobody" },
   "lib/org/reporting-line.ts#q#1": { cls: "subject", reason: "the whole hierarchy, every status by design" },
   "lib/tickets/actions.ts#actOnTicket#1": { cls: "subject", reason: "the people a ticket names (active rows)" },
+  "lib/users/attach-guard.ts#readMemberships#1": { cls: "subject", reason: "the memberships of accounts that an add, an import, an invitation, the employee sync, the console or a sign-in link names: every organisation, every status" },
   "lib/users/people.ts#memberIdsInOrg#1": { cls: "subject", reason: "ids that are rows of the org (fetchByIds)" },
 };
 

@@ -486,6 +486,13 @@ The completion sweep is the only retry of the fail-closed completion writer (poi
 - **Drain by hand** (SQL editor, role postgres; service role through PostgREST works the same): read `select public.completion_sweep_backlog();` (`{candidates, oldest_at}`), then run `select public.sweep_completion_side_effects_timed(200, 5000);` once per execution — each run is its own statement and commit — until it answers `stopped` `done`; read the backlog again. `busy` → another sweeper is running: wait a few seconds and run it again. Rows in `failed` stay in the queue and are retried by every later call. Keep one call per execution: a statement-timeout cancel rolls back everything its execution did, so a batch of calls in one execution could lose them all.
 - **Staging only**: if the owner scheduled the staging job of the ADR 0024 note of 2026-11-16 (D-S3), `select jobname, schedule, command from cron.job;` shows `completion-sweep` every 15 minutes; `select cron.unschedule('completion-sweep');` removes it (do so before `ops/0112-reverse.sql` or `ops/0107-reverse.sql`, in the same sitting: both drop the function the job calls, and every later run would fail with 42883).
 
+### Adding an existing account to an organisation
+- An organisation's administrators, its invitations and its CRM key add new accounts and existing members of that organisation. Any other existing account is added by the platform owner, from the organisation page in the console, with a reason.
+- Before the add, confirm with the person that they should belong to this organisation; for an account in another organisation, also with an administrator of each organisation; for an account in none, also with the organisation that asks.
+- After a console add of an existing account: (1) add the person as Member first, whatever role was agreed; (2) the person sets a new password with Forgot password on the sign-in page, signs in, and signs out; (3) one hour after that sign-out, raise the role if a higher one was agreed. Until step 2 is done, treat the person as not yet added.
+- No existing account is given a second organisation on production; a request for one goes to the architect.
+- A new organisation's first administrator who already has an account: create the organisation without admin_email, then add the person from the console with a reason.
+
 ---
 
 ## 7. Safe-actions policy (AI autonomy boundaries)
