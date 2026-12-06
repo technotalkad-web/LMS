@@ -321,8 +321,12 @@ Each file's header is the full rule; this is the cross-file summary.
   hold one organisation's waiting rows for at most 60 minutes) and
   `mail_outbox_summary` (read-only counts). Written and rehearsed
   (`scripts/migration-rehearsal`: `0118-defaults`, `0118-no-defaults`,
-  `0118-repaste`, `0118-without-0107`, `0118-drift`). **Not pasted** on
-  staging or production yet. The table is deny-all and service-role only
+  `0118-repaste`, `0118-without-0107`, `0118-drift`). **Pasted on
+  staging** on 2026-12-06, at the owner's sitting (the before-check read 13
+  rows with no `REFUSES`; the paste reported success; A1 to A8 each gave
+  the answer `ops/0118-after-checks.sql` names; the before-check read again gave `ok` or `info` on every
+  row and Q13 `pasted`). **Not pasted on production**; that sitting is not
+  approved yet. The table is deny-all and service-role only
   (select, insert, update; never delete); the three functions are security
   invoker with an empty `search_path`, and only the service role executes
   them. It needs `organizations`, `auth.users`, `courses`,
