@@ -201,6 +201,52 @@ Each file's header is the full rule; this is the cross-file summary.
   sitting as `0114-0117-sitting` and production's as `0114-0117-at-0104`
   and `0114-0117-at-0104-with-0115`.
 
+## Paste order: invitation writes (ADR 0039)
+
+- **0121** (`0121_invitation_writes.sql`): the write rule of
+  `public.invitations`. An administrator's session creates an invitation in
+  its own name, for a role up to Admin, naming four columns
+  (`organization_id`, `email`, `role`, `invited_by`), and cancels one by
+  delete. No session updates one. Accepting, and the platform console's
+  invitation, stay with the service role. No relation, no row write, no app
+  code. Written and rehearsed (`scripts/migration-rehearsal`:
+  `0121-defaults`, `0121-no-defaults`, `0121-repaste`, `0121-refused`).
+  **Pasted on staging** on 2026-12-06, at the owner's sitting (the
+  before-check read 32 rows with no `REFUSES` or `LIST`; both after-checks
+  returned no rows); lifecycle spec 81 passed by hand there the same day
+  on an in-runner build (9 passed, 0 failed). **Not pasted on production**;
+  its read-only before-check ran on 2026-12-06 (32 rows, no `REFUSES` or
+  `LIST`).
+- It needs only 0005, the role labels of 0009 and `is_org_admin`, so it is
+  pasted before or after any file from 0105 on. Safe in both orders with
+  the code: every route already writes rows that meet the rule.
+- **The 0121 sitting.** On staging, with the owner at the SQL editor (role
+  selector on postgres, never the Supabase CLI) and while no spec, CI e2e
+  run or harness is running:
+  1. Run `ops/0121-before-checks.sql` by itself. It only reads; save every
+     row. If any row says `REFUSES`, stop: paste nothing and send the rows
+     to the architect. The owner reads each `LIST` row first; on production
+     a `LIST` row means no paste until the architect has read it.
+  2. Paste 0121 in full. A success message means its built-in after-checks
+     passed.
+  3. Run `ops/0121-after-checks.sql` by itself (a pass reads "Success. No
+     rows returned").
+  4. Run `ops/0115-after-checks.sql` by itself, once, where 0115 is on the
+     database.
+  5. Staging only: lifecycle spec 81 by hand on an in-runner build
+     (`tests/bot/lifecycle/81-invitation-writes.spec.ts`; on a database
+     without 0121 it stops with a clear message and never skips). Record
+     the date here.
+
+  Production gets its own small sitting (steps 1 to 4), run by the owner
+  after it has been explained, once spec 81 is green on staging and before
+  the first administrator who is not a platform owner is added there.
+- The re-paste rule: After 0121, 0005 is not pasted again on that database. If it is, 0121 is pasted again directly after it, in the same sitting, and `ops/0121-after-checks.sql` is read.
+- Reverse: `ops/0121-reverse.sql`, for a paste that went wrong only. It
+  brings back 0005's write policy, gives `authenticated` select, insert and
+  delete on the table and the service role every privilege, and gives a
+  signed-out caller nothing. A code rollback needs no reverse.
+
 ## Paste order: membership status (ADR 0030)
 
 - **0115** (`0115_membership_status_enforced.sql`: the four membership
