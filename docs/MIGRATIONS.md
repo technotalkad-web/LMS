@@ -211,7 +211,12 @@ Each file's header is the full rule; this is the cross-file summary.
   invitation, stay with the service role. No relation, no row write, no app
   code. Written and rehearsed (`scripts/migration-rehearsal`:
   `0121-defaults`, `0121-no-defaults`, `0121-repaste`, `0121-refused`).
-  **Not pasted** on staging or production yet.
+  **Pasted on staging** on 2026-12-06, at the owner's sitting (the
+  before-check read 32 rows with no `REFUSES` or `LIST`; both after-checks
+  returned no rows); lifecycle spec 81 passed by hand there the same day
+  on an in-runner build (9 passed, 0 failed). **Not pasted on production**;
+  its read-only before-check ran on 2026-12-06 (32 rows, no `REFUSES` or
+  `LIST`).
 - It needs only 0005, the role labels of 0009 and `is_org_admin`, so it is
   pasted before or after any file from 0105 on. Safe in both orders with
   the code: every route already writes rows that meet the rule.

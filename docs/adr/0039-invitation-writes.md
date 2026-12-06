@@ -115,6 +115,8 @@ Owner, 2026-12-05: yes, this record is accepted as written, with its migration. 
 
 **Note 2026-12-05 (the acceptance).** With the answer above this record is Accepted. The Context, Decision, Consequences and Alternatives sections are unchanged. 0121 is pasted on no database yet. Still open: the staging sitting, the read-only before-check on production, and the owner's approval of the production paste.
 
+**Note 2026-12-06 (staging).** The owner ran the staging sitting of section C on 2026-12-06: the before-check found nothing that stops the paste, 0121 was pasted, and `ops/0121-after-checks.sql` and `ops/0115-after-checks.sql` both returned no rows. Lifecycle spec 81 passed by hand on staging the same day, on an in-runner build. The read-only before-check also ran on production that day and found nothing that stops the paste. Still open: the owner's approval of the production paste.
+
 ## Decisions requested from the owner
 
 1. Accept this record as written. Recommended: yes. Answered 2026-12-05: yes (the owner; under "Owner answer").
