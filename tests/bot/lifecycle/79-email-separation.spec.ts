@@ -8,14 +8,31 @@
  * answer (the mail jobs run after the response, so each read waits), and
  * deletes what it made when the file ends, also after a failure.
  *
- * Opening check (staging holds migrations 0114 and 0117): with the service
- * role, tenant_mail_status for one organisation, mail_job_mark for a start
- * and its finish, and a read of account_setup_links, each with no error;
- * then the build's health answer read with the cron secret, whose
- * tenant_smtp and mail_jobs read other than unknown, with no_0114 false. A
- * fallback taken on staging fails here. The file also counts staging's
- * accounts first: the public routes' account lookup reads one page of 1,000,
- * so the file stops with a message when the count leaves no room for its own.
+ * Opening check (staging holds migrations 0114, 0117 and 0118): with the
+ * service role, tenant_mail_status for one organisation, mail_job_mark for a
+ * start and its finish, a read of account_setup_links, and the waiting
+ * list's three functions (mail_outbox_claim for that organisation, which has
+ * no row, mail_outbox_finish with nothing to finish, mail_outbox_summary),
+ * each with no error; then the build's health answer read with the cron
+ * secret, whose tenant_smtp and mail_jobs read other than unknown, with
+ * no_0114 false, and whose mail_queue reads other than unknown, with no_0118
+ * false. A fallback taken on staging fails here. The file also counts
+ * staging's accounts first: the public routes' account lookup reads one page
+ * of 1,000, so the file stops with a message when the count leaves no room
+ * for its own.
+ *
+ * The tenant mail waiting list (migration 0118, lib/notifications/outbox.ts):
+ *   - One case sends real mail through it: one broadcast to
+ *     SPEC79_QUEUE_SIZE (default 8) of the bot inbox's aliases. The request
+ *     sends the first claim of four itself and the page's drain route sends
+ *     the rest. These are the file's only mails through the list.
+ *   - Every other case of the list writes its own custom_broadcast rows, in
+ *     an organisation whose settings are complete and whose host never
+ *     resolves, calls only the page's drain route (as an administrator), and
+ *     sends nothing. Its organisation's stored state carries an alert sent
+ *     just now, so nothing it does marks another.
+ *   - No case queues a reminder or a nudge, and none calls the scheduled
+ *     drain. The rows go with their organisation at the clean-up.
  *
  * Rules the file keeps:
  *   - An alert is only marked as due by a request; a scheduled call sends the
@@ -46,11 +63,12 @@
  * keys, E2E_BASE_URL), and the app's cron secret as spec 78 reads it
  * (LIFECYCLE_CRON_SECRET, which scripts/lifecycle-nightly.sh sets for the app
  * it starts; ADR 0037: run it on an in-runner or local build). The
- * mail cases read the bot inbox settings (./inbox.ts).
+ * mail cases read the bot inbox settings (./inbox.ts). SPEC79_QUEUE_SIZE,
+ * a whole number from 5 to 60, sets the waiting list's broadcast (default 8).
  *
  * Nothing printed holds an address, a link, a token or a code.
  */
-import { test, expect, type Browser, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@supabase/supabase-js";
 import { addMember, createAuthUser, createOrg, markPlatformOwner, rand, svc, testEmail } from "./data";
@@ -58,6 +76,7 @@ import { authedContext } from "../lib/session";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import { aliasFor, configureOrgSmtp } from "./inbox";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -69,8 +88,13 @@ const MAIL_SKIP = "the bot inbox is not configured (BOT_MAIL_ADDRESS, BOT_SMTP_U
 const BROKEN_HOST = "smtp.lifecycle-79.invalid";
 /** The job after the answer has 25 s for everything (CREDENTIAL_JOB_MS in lib/auth/credential-mail.ts). */
 const JOB_MS = 25_000;
-/** Accounts this file makes at most (36 by its cases), kept clear of the lookup's one page of 1,000. */
-const ACCOUNTS_THIS_FILE_MAKES = 40;
+/** The waiting list's broadcast goes to this many of the bot inbox's aliases (SPEC79_QUEUE_SIZE; the case checks it is 5 to 60). */
+const QUEUE_SIZE = Number((process.env.SPEC79_QUEUE_SIZE ?? "").trim() || "8");
+const QUEUE_SIZE_OK = Number.isInteger(QUEUE_SIZE) && QUEUE_SIZE >= 5 && QUEUE_SIZE <= 60;
+/** One claim of the waiting list takes up to four mails (SENDS_AT_ONCE in lib/notifications/smtp-state.ts): what the request that queued sends itself. */
+const CLAIM_MAX = 4;
+/** Accounts this file makes at most (46 by its cases, and the waiting list's broadcast's recipients), kept clear of the lookup's one page of 1,000. */
+const ACCOUNTS_THIS_FILE_MAKES = 50 + (QUEUE_SIZE_OK ? QUEUE_SIZE : 0);
 const LOOKUP_PAGE = 1000;
 /** The not-ready answers of an organisation's page start with this (PUBLIC_ANSWERS in lib/auth/credential-mail.ts). */
 const NOT_READY_START = "Email could not be sent. Please contact your LMS Administrator.";
@@ -85,6 +109,19 @@ type LogRow = { id: string; event_type: string; status: string; error: string | 
 type PlatformRow = { event_type: string; status: string; error_code: string | null; organization_id: string | null };
 type StateRow = { state: string | null; alert_due_at: string | null; last_alert_at: string | null; daily_limit: number | null };
 type Answer = { status: number; text: string; json: { ok?: unknown; ready?: unknown; message?: unknown } };
+/** A row of the waiting list as this file reads it. Never printed whole: it can hold an address. */
+type OutboxRow = { id: string; status: string; error_code: string | null; to_user_id: string; to_address: string | null; payload: unknown; dedupe_key: string | null; batch_id: string | null };
+/** The page's drain route's answer (app/api/notifications/outbox/drain/route.ts): numbers, booleans and one word. */
+type DrainAnswer = {
+  sent_now?: unknown;
+  batch?: { total?: unknown; sent?: unknown; failed?: unknown; not_confirmed?: unknown; waiting?: unknown; not_sent?: unknown } | null;
+  org_waiting?: unknown;
+  not_ready?: unknown;
+  progress?: unknown;
+  done?: unknown;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** What this file made, for the clean-up at its end. */
 const made = { orgs: [] as string[], users: [] as string[], owners: [] as string[], emails: new Set<string>() };
@@ -222,6 +259,22 @@ async function stateRow(orgId: string): Promise<StateRow | null> {
   return (data as StateRow | null) ?? null;
 }
 
+async function outboxRows(orgId: string, filter: { userId?: string; batchId?: string } = {}): Promise<OutboxRow[]> {
+  let q = db().from("mail_outbox").select("id, status, error_code, to_user_id, to_address, payload, dedupe_key, batch_id").eq("organization_id", orgId);
+  if (filter.userId) q = q.eq("to_user_id", filter.userId);
+  if (filter.batchId) q = q.eq("batch_id", filter.batchId);
+  const { data, error } = await q;
+  expect(error, "read mail_outbox").toBeNull();
+  return (data ?? []) as OutboxRow[];
+}
+
+/** The rows' statuses, counted: what a failed check prints of them. */
+function statusCounts(rows: OutboxRow[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) out[r.status] = (out[r.status] ?? 0) + 1;
+  return out;
+}
+
 /** A send that reached the mail server: a sent row, or a failed row the send itself wrote. */
 const attempted = (r: LogRow) => r.status === "sent" || (r.status === "failed" && String(r.error ?? "").startsWith("tenant SMTP failed:"));
 const inFlight = (r: LogRow) => r.status === "queued" && r.error === "in_flight";
@@ -333,6 +386,19 @@ async function sendOwnAlert(orgId: string): Promise<void> {
   expect((await stateRow(orgId))?.alert_due_at ?? null, `this case's alert is sent after ${older + 1} scheduled calls`).toBeNull();
 }
 
+/** A fresh connection to the bot inbox, not yet opened; its errors are read where it is used. */
+function inboxClient(): ImapFlow {
+  const client = new ImapFlow({
+    host: process.env.BOT_IMAP_HOST || "imap.gmail.com",
+    port: Number(process.env.BOT_IMAP_PORT || 993),
+    secure: true,
+    auth: { user: process.env.BOT_MAIL_ADDRESS!, pass: (process.env.BOT_IMAP_PASS || process.env.BOT_SMTP_PASS || "").replace(/\s+/g, "") },
+    logger: false,
+  });
+  client.on("error", () => {});
+  return client;
+}
+
 /**
  * A delivered mail in the bot inbox, by its exact recipient. Each poll opens
  * a fresh connection and reads the inbox's newest messages itself, comparing
@@ -344,14 +410,7 @@ async function mailArrives(recipient: string, since: Date): Promise<{ text: stri
   const floor = since.getTime() - 60_000;
   const end = Date.now() + 180_000;
   while (Date.now() < end) {
-    const client = new ImapFlow({
-      host: process.env.BOT_IMAP_HOST || "imap.gmail.com",
-      port: Number(process.env.BOT_IMAP_PORT || 993),
-      secure: true,
-      auth: { user: process.env.BOT_MAIL_ADDRESS!, pass: (process.env.BOT_IMAP_PASS || process.env.BOT_SMTP_PASS || "").replace(/\s+/g, "") },
-      logger: false,
-    });
-    client.on("error", () => {});
+    const client = inboxClient();
     try {
       await client.connect();
       const lock = await client.getMailboxLock("INBOX", { readOnly: true });
@@ -395,6 +454,148 @@ async function settingsTest(browser: Browser, org: Org, admin: Account): Promise
   } finally {
     await ctx.close();
   }
+}
+
+// ---------------------------------------------------------------------------
+// The waiting list
+// ---------------------------------------------------------------------------
+
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+
+/**
+ * One custom_broadcast row of the waiting list for a member, in the shape the
+ * app queues (rowOf in lib/notifications/outbox.ts): the values the text is
+ * made from, the broadcast's own text, what is logged if it ends unsent, and
+ * a batch key. Its address is the member's own. Returns the row's id.
+ */
+async function writeWaitingRow(
+  org: Org,
+  to: Account,
+  fields: { status: "pending" | "sending"; created_at?: string; expires_at?: string; locked_until?: string }
+): Promise<string> {
+  const batch = randomUUID();
+  const { data, error } = await db()
+    .from("mail_outbox")
+    .insert({
+      organization_id: org.id,
+      event_type: "custom_broadcast",
+      to_user_id: to.id,
+      to_address: to.email,
+      payload: {
+        context: { learner_name: to.email, learner_email: to.email, org_name: org.name },
+        override: { subject: "Spec 79 waiting list", body_md: "Spec 79: a row this file wrote." },
+        log: { subject: "Spec 79 waiting list", context: {} },
+      },
+      dedupe_key: `batch:${batch}:${to.id}`,
+      batch_id: batch,
+      ...fields,
+    })
+    .select("id")
+    .single();
+  expect(error, "write a row of the waiting list").toBeNull();
+  return String((data as { id: string }).id);
+}
+
+/** The organisation's stored SMTP state, with an alert sent just now: inside the alert's bounds, nothing the case does marks another. */
+async function stateWithAlertSent(orgId: string, fields: Record<string, unknown>): Promise<void> {
+  const now = new Date().toISOString();
+  const { error } = await db()
+    .from("tenant_smtp_state")
+    .upsert({ organization_id: orgId, last_alert_at: now, updated_at: now, ...fields }, { onConflict: "organization_id" });
+  expect(error, "write the organisation's SMTP state").toBeNull();
+}
+
+/** Sent rows of notification_log that bring the organisation's 24-hour count to n (no account behind them). */
+async function sentRowsToCount(orgId: string, n: number): Promise<void> {
+  const rows = Array.from({ length: n }, () => ({
+    organization_id: orgId,
+    event_type: "custom_broadcast",
+    channel: "email",
+    to_address: testEmail("s79-filler"),
+    subject: "Spec 79 count",
+    status: "sent",
+    context: {},
+  }));
+  const { error } = await db().from("notification_log").insert(rows);
+  expect(error, "write sent rows to the count").toBeNull();
+}
+
+/** One call of the page's drain route, as the administrator whose session `request` carries. */
+async function pageDrain(request: APIRequestContext, orgSlug: string, batchId?: string): Promise<DrainAnswer> {
+  const res = await request.post("/api/notifications/outbox/drain", { data: batchId ? { orgSlug, batchId } : { orgSlug } });
+  expect(res.status(), "the page's drain answers 200").toBe(200);
+  return (await res.json()) as DrainAnswer;
+}
+
+/**
+ * Rule (a) of the file for a case that expects no mark: a mark found is
+ * sent by sendOwnAlert first, so none is left due, and the case then fails
+ * on it.
+ */
+async function noMarkLeft(orgId: string, what: string): Promise<void> {
+  const due = (await stateRow(orgId))?.alert_due_at ?? null;
+  if (due) await sendOwnAlert(orgId);
+  expect(due, `${what}: no alert is marked`).toBeNull();
+}
+
+/**
+ * How many mails each recipient has in the bot inbox, received since
+ * `since`, whose subject holds `token`: one read of the inbox's newest 200
+ * messages (their envelopes only) on a fresh connection. null when the read
+ * failed.
+ */
+async function inboxCounts(recipients: string[], token: string, since: Date): Promise<Map<string, number> | null> {
+  const want = new Map(recipients.map((r) => [r.toLowerCase(), 0]));
+  const floor = since.getTime() - 60_000;
+  const client = inboxClient();
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock("INBOX", { readOnly: true });
+    try {
+      const found = await client.search({ since: new Date(floor - 86_400_000) }, { uid: true });
+      const recent = (Array.isArray(found) ? found : []).slice(-200);
+      if (recent.length) {
+        for await (const m of client.fetch(recent.join(","), { uid: true, envelope: true, internalDate: true }, { uid: true })) {
+          const at = m.internalDate ? new Date(m.internalDate).getTime() : 0;
+          if (at < floor || !String(m.envelope?.subject ?? "").includes(token)) continue;
+          for (const a of m.envelope?.to ?? []) {
+            const to = String(a.address ?? "").toLowerCase();
+            if (want.has(to)) want.set(to, want.get(to)! + 1);
+          }
+        }
+      }
+    } finally {
+      lock.release();
+    }
+    return want;
+  } catch {
+    return null;
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}
+
+/**
+ * Every recipient has exactly one mail whose subject holds `token`: polled
+ * until each has one (180 s), then read once more after a pause, so a second
+ * copy close behind is seen. A failure gives counts only, never an address.
+ */
+async function oneMailEach(recipients: string[], token: string, since: Date): Promise<void> {
+  const end = Date.now() + 180_000;
+  let counts: Map<string, number> | null = null;
+  for (;;) {
+    counts = await inboxCounts(recipients, token, since);
+    if (counts && [...counts.values()].every((n) => n >= 1)) break;
+    if (Date.now() > end) break;
+    await sleep(5_000);
+  }
+  const missing = counts ? [...counts.values()].filter((n) => n === 0).length : recipients.length;
+  expect(missing, `${missing} of ${recipients.length} recipients have no mail in the bot inbox within 180 s`).toBe(0);
+  await sleep(10_000);
+  const last = await inboxCounts(recipients, token, since);
+  expect(last, "the bot inbox can be read").not.toBeNull();
+  const notOne = [...last!.values()].filter((n) => n !== 1).length;
+  expect(notOne, `${notOne} of ${recipients.length} recipients have other than exactly one mail`).toBe(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +646,7 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     if (failed > 0) throw new Error(`spec 79 clean-up: ${failed} step(s) failed; see the [spec 79 cleanup] line`);
   });
 
-  test("staging holds 0114 and 0117, takes no fallback, and leaves the account lookup room", async () => {
+  test("staging holds 0114, 0117 and 0118, takes no fallback, and leaves the account lookup room", async () => {
     expect(CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts)").not.toBe("");
 
     // The public routes' lookup reads one page of accounts (ADR 0027 slice 2 changes that).
@@ -470,14 +671,36 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     const links = await db().from("account_setup_links").select("id", { count: "exact", head: true }).limit(1);
     expect(links.error, "account_setup_links can be read").toBeNull();
 
+    // The waiting list's three functions. The claim names this organisation,
+    // which has no row, so it takes no other organisation's mail; its sweep
+    // ends only rows already past their lock or their life, as any drain's
+    // does.
+    const claim = await db().rpc("mail_outbox_claim", { p_limit: 1, p_org: org.id });
+    expect(claim.error, "mail_outbox_claim answers").toBeNull();
+    const claimed = (claim.data as { rows?: unknown } | null)?.rows;
+    expect(Array.isArray(claimed) && claimed.length === 0, "mail_outbox_claim claims nothing for an organisation with no row").toBe(true);
+    const outboxFinish = await db().rpc("mail_outbox_finish", { p_results: [] });
+    expect(outboxFinish.error, "mail_outbox_finish answers").toBeNull();
+    const summary = await db().rpc("mail_outbox_summary", { p_org: org.id });
+    expect(summary.error, "mail_outbox_summary answers").toBeNull();
+    expect(Array.isArray(summary.data) && summary.data.length === 1, "mail_outbox_summary answers one row for the organisation").toBe(true);
+
     const h = await health(true);
     expect([200, 503], "the health answer").toContain(h.status);
-    const checks = (h.body.email_checks ?? {}) as Record<string, { status?: string; detail?: { no_0114?: unknown } }>;
+    const checks = (h.body.email_checks ?? {}) as Record<string, { status?: string; detail?: { no_0114?: unknown; no_0118?: unknown } }>;
     for (const name of ["tenant_smtp", "mail_jobs"]) {
       expect(checks[name]?.status, `${name} reads other than unknown`).toBeTruthy();
       expect(checks[name]?.status, `${name} reads other than unknown`).not.toBe("unknown");
       expect(checks[name]?.detail?.no_0114, `${name}: no_0114 is false`).toBe(false);
     }
+    expect(checks.mail_queue?.status, "mail_queue reads other than unknown").toBeTruthy();
+    expect(checks.mail_queue?.status, "mail_queue reads other than unknown").not.toBe("unknown");
+    expect(checks.mail_queue?.detail?.no_0118, "mail_queue: no_0118 is false").toBe(false);
+    // The email check answers unknown when the database refuses its filter
+    // on notification_log's error: a real build's answer proves the filter.
+    const emailCheck = ((h.body.checks ?? {}) as Record<string, { status?: string }>).email;
+    expect(emailCheck?.status, "the email check's filter is accepted by the database").toBeTruthy();
+    expect(emailCheck?.status, "the email check's filter is accepted by the database").not.toBe("unknown");
   });
 
   test("the health check with the secret: the new checks sit under email_checks, none under checks", async () => {
@@ -485,7 +708,7 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     const checks = Object.keys((h.body.checks ?? {}) as object).sort();
     const email = Object.keys((h.body.email_checks ?? {}) as object);
     expect(checks, "checks hold the five checks they held").toEqual(["crons", "db", "email", "lrs_outbox", "storage"]);
-    for (const name of ["platform_email", "tenant_smtp", "mail_jobs"]) {
+    for (const name of ["platform_email", "tenant_smtp", "mail_jobs", "mail_queue"]) {
       expect(email, `${name} is under email_checks`).toContain(name);
       expect(checks, `${name} is not under checks`).not.toContain(name);
     }
@@ -852,6 +1075,12 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
       expect(res.status(), "the broadcast is accepted (200)").toBe(200);
       await until(() => stateRow(org.id), (s) => !!s?.alert_due_at, "one alert is due once routine mail stops");
       expect(ofEvent(await tenantRows(org.id, learner.id), "custom_broadcast").filter(attempted).length, "the routine mail is not attempted").toBe(0);
+      // The broadcast's mail waits on the waiting list: the request's own
+      // claim met the line and handed it back, with no row of mail. It goes
+      // with the organisation at the clean-up.
+      const waiting = await until(() => outboxRows(org.id, { userId: learner.id }), (r) => r.length === 1 && r[0].status === "pending", "one row waits for the learner");
+      expect(statusCounts(waiting), "one waiting row for the learner").toEqual({ pending: 1 });
+      expect(ofEvent(await tenantRows(org.id, learner.id), "custom_broadcast").filter(attempted).length, "still no attempted row").toBe(0);
       const page = await ctx.newPage();
       await page.goto(`/${org.slug}/attention`);
       // The item in the Attention Center's list, not the admin banner that
@@ -1005,5 +1234,149 @@ test.describe.serial("ADR 0029 spec 79: tenant mail and platform mail kept apart
     await until(() => tenantRows(org.id, b.id), (r) => ofEvent(r, "magic_link").some(attempted), "the second learner's link is attempted");
     expect((await tenantRows(org.id)).some((r) => r.error === "daily_limit"), "no daily-limit row").toBe(false);
     expect((await stateRow(org.id))?.alert_due_at ?? null, "no alert is due").toBeNull();
+  });
+
+  test("the waiting list: one broadcast to the inbox's aliases; the request sends the first four, the page's drain the rest; one mail each, nothing left waiting (mail)", async ({ browser }) => {
+    test.skip(!MAIL_READY, MAIL_SKIP);
+    expect(QUEUE_SIZE_OK, "SPEC79_QUEUE_SIZE is a whole number from 5 to 60").toBe(true);
+    const org = await newOrg("queue");
+    await configureOrgSmtp(org.id);
+    const admin = await member(org, "queue-admin", "admin");
+    const people: Account[] = [];
+    for (let i = 1; i <= QUEUE_SIZE; i++) people.push(await member(org, `queue${i}`, "user", { alias: true }));
+    const token = `S79Q${rand(6)}`;
+    const since = new Date(Date.now() - 60_000);
+
+    const ctx = await authedContext(browser, BASE, admin.email, admin.password);
+    try {
+      const res = await ctx.request.post("/api/notifications/broadcast", {
+        data: { orgSlug: org.slug, subject: `Spec 79 waiting list ${token}`, body_md: "Spec 79: mail through the waiting list.", audience: "users", user_ids: people.map((p) => p.id) },
+      });
+      expect(res.status(), "the broadcast answers 200").toBe(200);
+      const b = (await res.json()) as { total?: unknown; sent?: unknown; failed?: unknown; queued?: unknown; batch_id?: unknown };
+      expect([b.total, b.sent, b.queued, b.failed], "the request sends one claim of four and the rest wait: total, sent, waiting, failed").toEqual([QUEUE_SIZE, CLAIM_MAX, QUEUE_SIZE - CLAIM_MAX, 0]);
+      expect(typeof b.batch_id === "string" && UUID.test(b.batch_id), "the answer names its batch").toBe(true);
+      const batchId = String(b.batch_id);
+      expect(statusCounts(await outboxRows(org.id, { batchId })), "as the request left them: four sent, the rest waiting").toEqual({ pending: QUEUE_SIZE - CLAIM_MAX, sent: CLAIM_MAX });
+
+      // The page's drain route, call after call, until the batch is done.
+      const maxCalls = Math.ceil(QUEUE_SIZE / CLAIM_MAX) + 3;
+      let last: DrainAnswer = {};
+      let sentByDrain = 0;
+      for (let call = 1; call <= maxCalls; call++) {
+        last = await pageDrain(ctx.request, org.slug, batchId);
+        expect(last.not_ready ?? null, `drain call ${call}: the organisation is ready`).toBeNull();
+        sentByDrain += typeof last.sent_now === "number" ? last.sent_now : 0;
+        if (last.done === true) break;
+        expect(last.progress, `drain call ${call}: it sent or ended mail`).toBe(true);
+      }
+      expect(last.done, `the batch is done within ${maxCalls} drain calls`).toBe(true);
+      expect(sentByDrain, "the page's drain sent the rest").toBe(QUEUE_SIZE - CLAIM_MAX);
+      expect(last.batch, "the batch: every mail sent, none failed, not confirmed, waiting or not sent").toEqual({ total: QUEUE_SIZE, sent: QUEUE_SIZE, failed: 0, not_confirmed: 0, waiting: 0, not_sent: 0 });
+      expect(last.org_waiting, "nothing of the organisation waits").toBe(0);
+    } finally {
+      await ctx.close();
+    }
+
+    const rows = await outboxRows(org.id);
+    expect(statusCounts(rows), "one row for each recipient, every one sent").toEqual({ sent: QUEUE_SIZE });
+    const ids = new Set(people.map((p) => p.id));
+    expect(new Set(rows.map((r) => r.to_user_id)).size === QUEUE_SIZE && rows.every((r) => ids.has(r.to_user_id)), "the rows are the recipients', one each").toBe(true);
+    expect(rows.every((r) => r.to_address === null && r.payload === null), "an ended row keeps no address and no text").toBe(true);
+    const logs = ofEvent(await tenantRows(org.id), "custom_broadcast");
+    expect(people.filter((p) => logs.filter((l) => l.to_user_id === p.id).length !== 1).length, "each recipient has exactly one row of mail").toBe(0);
+    expect(logs.length === QUEUE_SIZE && logs.every((l) => l.status === "sent"), "every row of mail is sent").toBe(true);
+    await oneMailEach(people.map((p) => p.email), token, since);
+  });
+
+  test("the waiting list: a row left sending past its lock ends unconfirmed, a row past its life ends expired, each with one failed row, and neither is sent", async ({ browser }) => {
+    const org = await newOrg("queue-sweep");
+    await brokenSmtp(org.id);
+    const admin = await member(org, "queue-sweep-admin", "admin");
+    const learner = await member(org, "queue-sweep");
+    const lockPassed = await writeWaitingRow(org, learner, { status: "sending", created_at: ago(20 * 60_000), locked_until: ago(10 * 60_000) });
+    const lifePassed = await writeWaitingRow(org, learner, { status: "pending", created_at: ago(25 * 3_600_000), expires_at: ago(3_600_000) });
+
+    const ctx = await authedContext(browser, BASE, admin.email, admin.password);
+    try {
+      const first = await pageDrain(ctx.request, org.slug);
+      expect([first.sent_now, first.org_waiting, first.not_ready ?? null, first.done], "the drain sends nothing and nothing waits: sent now, waiting, not ready, done").toEqual([0, 0, null, true]);
+      const rows = await outboxRows(org.id);
+      const row = (id: string) => rows.find((r) => r.id === id);
+      expect([row(lockPassed)?.status, row(lockPassed)?.error_code], "the row past its lock").toEqual(["unconfirmed", "queue_unconfirmed"]);
+      expect([row(lifePassed)?.status, row(lifePassed)?.error_code, row(lifePassed)?.dedupe_key ?? null], "the row past its life, its key freed").toEqual(["expired", "queue_expired", null]);
+      expect(rows.every((r) => r.to_address === null && r.payload === null), "an ended row keeps no address and no text").toBe(true);
+
+      // Not sent again: a second drain finds nothing to send, and the rows stand.
+      const again = await pageDrain(ctx.request, org.slug);
+      expect([again.sent_now, again.org_waiting, again.done], "the second drain sends nothing: sent now, waiting, done").toEqual([0, 0, true]);
+      expect(statusCounts(await outboxRows(org.id)), "the two rows as they ended").toEqual({ expired: 1, unconfirmed: 1 });
+    } finally {
+      await ctx.close();
+    }
+    const logs = await tenantRows(org.id, learner.id);
+    expect(logs.map((r) => `${r.event_type} ${r.status} ${r.error}`).sort(), "one failed row each, and no other").toEqual([
+      "custom_broadcast failed queue_expired",
+      "custom_broadcast failed queue_unconfirmed",
+    ]);
+    await noMarkLeft(org.id, "the swept rows");
+  });
+
+  test("the waiting list at the daily line: with the count brought to the line by sent rows, the page's drain sends nothing and the rows wait", async ({ browser }) => {
+    const org = await newOrg("queue-line");
+    await brokenSmtp(org.id);
+    const admin = await member(org, "queue-line-admin", "admin");
+    const learners = [await member(org, "queue-line1"), await member(org, "queue-line2")];
+    // A limit of 30 keeps a reserve of 25, so routine mail stops at 5.
+    await stateWithAlertSent(org.id, { daily_limit: 30 });
+    await sentRowsToCount(org.id, 5);
+    for (const l of learners) await writeWaitingRow(org, l, { status: "pending" });
+
+    const ctx = await authedContext(browser, BASE, admin.email, admin.password);
+    try {
+      const a = await pageDrain(ctx.request, org.slug);
+      expect([a.sent_now, a.not_ready, a.org_waiting, a.done], "sent now, not ready, waiting, done").toEqual([0, "daily_limit", learners.length, false]);
+    } finally {
+      await ctx.close();
+    }
+    expect(statusCounts(await outboxRows(org.id)), "every row still waits").toEqual({ pending: learners.length });
+    for (const l of learners) expect((await tenantRows(org.id, l.id)).length, "no row of mail for the learner").toBe(0);
+    await noMarkLeft(org.id, "at the daily line");
+  });
+
+  test("the waiting list with a broken SMTP: the page's drain tries one probe, answers not ready, and the rest wait", async ({ browser }) => {
+    const org = await newOrg("queue-broken");
+    await brokenSmtp(org.id);
+    const admin = await member(org, "queue-broken-admin", "admin");
+    const learners = [await member(org, "queue-broken1"), await member(org, "queue-broken2"), await member(org, "queue-broken3")];
+    // Already failing, with an alert sent just now, so the probe's failure marks none.
+    const hourAgo = ago(3_600_000);
+    await stateWithAlertSent(org.id, { state: "failing", state_changed_at: hourAgo, last_failure_at: hourAgo, last_error_code: "unreachable" });
+    // Oldest first: the first row is the one the probe takes.
+    const ids: string[] = [];
+    for (const [k, l] of learners.entries()) ids.push(await writeWaitingRow(org, l, { status: "pending", created_at: ago((learners.length - k) * 60_000) }));
+
+    const ctx = await authedContext(browser, BASE, admin.email, admin.password);
+    let answer: DrainAnswer = {};
+    try {
+      answer = await pageDrain(ctx.request, org.slug);
+    } finally {
+      await ctx.close();
+    }
+    expect([answer.sent_now, answer.not_ready, answer.done], "sent now, not ready, done").toEqual([0, "failing", false]);
+    const rows = await outboxRows(org.id);
+    // A probe that did not leave (the host never resolves) waits again with no
+    // row of mail; one that may have left ends unconfirmed and is never sent
+    // again. Either way every other row waits.
+    const ended = rows.filter((r) => r.status !== "pending");
+    test.info().annotations.push({ type: "probe", description: ended.length ? `the probe's row ended ${ended[0].status}` : "the probe's row waits again" });
+    expect(ended.length <= 1 && ended.every((r) => r.id === ids[0] && r.status === "unconfirmed"), "the rest wait: at most the probe's own row ended, and only as unconfirmed").toBe(true);
+    expect(statusCounts(rows).pending, "the rows that wait").toBe(learners.length - ended.length);
+    expect(answer.org_waiting, "the drain's count of what waits").toBe(learners.length - ended.length);
+    const logs = (await tenantRows(org.id)).filter((r) => r.event_type === "custom_broadcast");
+    expect(logs.filter((r) => r.status === "sent").length, "no sent row").toBe(0);
+    expect(logs.filter(attempted).length, "one attempted row at most: the probe's, when it may have left").toBe(ended.length);
+    expect((await stateRow(org.id))?.state, "the organisation still reads failing").toBe("failing");
+    await noMarkLeft(org.id, "a broken SMTP");
   });
 });

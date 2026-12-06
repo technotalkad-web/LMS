@@ -2,9 +2,11 @@ import { NextResponse } from "next/server";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import {
   EMAIL_CHECK_IGNORED_EVENTS,
+  EMAIL_CHECK_NOT_COUNTED_ERRORS,
   classifyCrons,
   classifyMailCrons,
   classifyMailJobs,
+  classifyMailQueue,
   classifyMailRecipients,
   classifyTenantSmtp,
   overallStatus,
@@ -14,6 +16,7 @@ import {
 } from "@/lib/ops/health-status";
 import { readPlatformEmailHealth } from "@/lib/email/platform-health";
 import { readMailJobCounts, readTenantSmtpOverview } from "@/lib/notifications/smtp-state";
+import { readOutboxSummary } from "@/lib/notifications/outbox";
 
 export const dynamic = "force-dynamic";
 
@@ -33,7 +36,8 @@ export const dynamic = "force-dynamic";
  *   lrs_outbox  pending/failed backlog + dead letters         breach → WARN
  *   email       notification_log failures in last 24h,        breach → WARN
  *               password_reset and magic_link not counted, nor
- *               rows with the error daily_limit
+ *               rows with the error daily_limit or queue_expired
+ *               (a row ended queue_unconfirmed is counted)
  *
  * Under email_checks, not checks (ADR 0029 section H), with the secret only:
  *   platform_email   the platform sender (lib/email/platform-health.ts)
@@ -51,6 +55,13 @@ export const dynamic = "force-dynamic";
  *                    run, failure details and pending reminders. Its
  *                    status repeats what crons reads for them; it is no
  *                    input of the overall status
+ *   mail_queue       the tenant mail waiting list, from one call of
+ *                    mail_outbox_summary for every organisation: warn
+ *                    while an organisation's oldest waiting mail (on hold
+ *                    or not) is older than 60 minutes, or when mail
+ *                    expired or ended unconfirmed in 24 hours; unknown
+ *                    without migration 0118 or when the read fails; never
+ *                    fail. Counts and one age only
  * tenant_smtp and mail_jobs read unknown without migration 0114, and
  * unknown moves nothing. The watchdog's public summary prints checks only,
  * so it never names them. The unauthenticated { status } is computed
@@ -246,7 +257,10 @@ const EMAIL_CHECK_EVENTS_FILTER = `(${EMAIL_CHECK_IGNORED_EVENTS.join(",")})`;
 // A failed row whose error is daily_limit is a stop at an organisation's
 // daily limit, not a failed send: tenant_smtp carries it (rule FP8). A row
 // with no error is counted, as before.
-const EMAIL_CHECK_NOT_DAILY_LIMIT = "error.is.null,error.neq.daily_limit";
+// A failed row whose error is queue_expired is mail of the waiting list that
+// waited past its life and was never tried: mail_queue carries it. A row
+// ended queue_unconfirmed may have been sent, and is counted.
+const EMAIL_CHECK_NOT_COUNTED = `error.is.null,error.not.in.(${EMAIL_CHECK_NOT_COUNTED_ERRORS.join(",")})`;
 
 async function checkEmail(): Promise<Check> {
   return timed(async () => {
@@ -257,7 +271,7 @@ async function checkEmail(): Promise<Check> {
       .select("id", { count: "exact", head: true })
       .eq("status", "failed")
       .not("event_type", "in", EMAIL_CHECK_EVENTS_FILTER)
-      .or(EMAIL_CHECK_NOT_DAILY_LIMIT)
+      .or(EMAIL_CHECK_NOT_COUNTED)
       .gte("sent_at", sinceIso);
     if (error) return { status: "unknown", detail: error.message };
     const { count: sent } = await db
@@ -318,13 +332,27 @@ async function checkMailJobs(): Promise<Check> {
   });
 }
 
+/**
+ * `mail_queue`: the tenant mail waiting list, from one call of
+ * mail_outbox_summary for every organisation. Counts and the oldest waiting
+ * mail's age in minutes; no organisation, address or database message.
+ */
+async function checkMailQueue(): Promise<Check> {
+  return timedUnknown(async () => {
+    const summary = await readOutboxSummary(svc(), null);
+    const r = classifyMailQueue(summary, Date.now());
+    if (!r.counts) return { status: r.status, detail: { no_0118: summary === "missing" } };
+    return { status: r.status, detail: { ...r.counts, no_0118: false } };
+  });
+}
+
 export async function GET(request: Request) {
   const expectCrons = process.env.OPS_EXPECT_CRONS === "1";
   const authed =
     !!process.env.CRON_SECRET &&
     request.headers.get("x-cron-secret") === process.env.CRON_SECRET;
 
-  const [db, storage, cronRead, lrsOutbox, email, platformEmail, tenantSmtp, mailJobs] = await Promise.all([
+  const [db, storage, cronRead, lrsOutbox, email, platformEmail, tenantSmtp, mailJobs, mailQueue] = await Promise.all([
     checkDb(),
     checkStorage(),
     checkCrons(expectCrons, authed),
@@ -333,6 +361,7 @@ export async function GET(request: Request) {
     authed ? checkPlatformEmail() : Promise.resolve(null),
     authed ? checkTenantSmtp() : Promise.resolve(null),
     authed ? checkMailJobs() : Promise.resolve(null),
+    authed ? checkMailQueue() : Promise.resolve(null),
   ]);
   const crons = cronRead.check;
 
@@ -344,7 +373,7 @@ export async function GET(request: Request) {
     email: email.status,
   };
 
-  if (!authed || !platformEmail || !tenantSmtp || !mailJobs) {
+  if (!authed || !platformEmail || !tenantSmtp || !mailJobs || !mailQueue) {
     // Without the email_checks: no unauthenticated request moves this status.
     const status = overallStatus(base);
     return NextResponse.json(
@@ -363,6 +392,7 @@ export async function GET(request: Request) {
     tenantSmtp: tenantSmtp.status,
     mailJobs: mailJobs.status,
     mailRecipients: mailRecipients.status,
+    mailQueue: mailQueue.status,
   });
   return NextResponse.json(
     {
@@ -376,6 +406,7 @@ export async function GET(request: Request) {
         mail_jobs: mailJobs,
         mail_recipients: mailRecipients,
         mail_crons: mailCrons,
+        mail_queue: mailQueue,
       },
     },
     { status: status === "down" ? 503 : 200 }

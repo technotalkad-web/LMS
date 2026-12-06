@@ -5,20 +5,27 @@
  * - Its address rule admits the staging Worker only: the address rows of
  *   scripts/check-auth-setup-link-proofs.mjs, with the retired Cloud Run
  *   address refused, and a Worker address with a path refused.
- * - Its routes: the two mail routes and the two refresh routes, and only the
- *   refresh routes are limited to --once.
+ * - Its routes: the three mail routes (reminders, journey-nudges and
+ *   mail-drain) and the two refresh routes. mail-drain and the refresh
+ *   routes are limited to --once (onceRefusal, checked before any setting is
+ *   read: the script run without --once and without settings exits 2 with
+ *   that refusal); only the refresh routes have the 150 s limit, the extra
+ *   printed parts and the not-JSON line (REFRESH_ROUTES).
  * - A refresh answer prints key names and counts only: never an id, a view
- *   name, a list member or a message. A mail route's line is today's line.
+ *   name, a list member or a message. A mail route's line, mail-drain's
+ *   included, is its top-level numbers and booleans, with no keys=.
  * - A refresh answer that is not JSON prints only whether it holds "1102".
  * - The script names no Cloud Run address.
  *
- * Pure functions and a source read only; no network, no settings.
+ * Pure functions, a source read and one run of the script that is refused
+ * before any setting or call; no network, no settings.
  *
  * Run:  npx tsx tests/unit/staging-cron-post.test.ts   (or npm run test:unit)
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { ONCE_ONLY, ROUTES, isStagingAppUrl, notJsonLine, printable } from "../../scripts/staging-cron-post.mjs";
+import { ONCE_ONLY, REFRESH_ROUTES, ROUTES, isStagingAppUrl, notJsonLine, onceRefusal, printable } from "../../scripts/staging-cron-post.mjs";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -48,8 +55,26 @@ eq("https://my-lms.mentora.workers.dev/x refused (a path)", isStagingAppUrl("htt
 // (b) The routes.
 // ---------------------------------------------------------------------------
 console.log("(b) the routes");
-eq("ROUTES: the two mail routes and the two refresh routes", [...ROUTES].sort(), ["gamification-refresh", "journey-nudges", "refresh-report-views", "reminders"]);
-eq("ONCE_ONLY: the two refresh routes", [...ONCE_ONLY].sort(), ["gamification-refresh", "refresh-report-views"]);
+eq("ROUTES: the three mail routes and the two refresh routes", [...ROUTES].sort(), ["gamification-refresh", "journey-nudges", "mail-drain", "refresh-report-views", "reminders"]);
+eq("ONCE_ONLY: the two refresh routes and mail-drain", [...ONCE_ONLY].sort(), ["gamification-refresh", "mail-drain", "refresh-report-views"]);
+eq("REFRESH_ROUTES: the two refresh routes only (mail-drain gets no 150 s limit and no refresh parts)", [...REFRESH_ROUTES].sort(), ["gamification-refresh", "refresh-report-views"]);
+
+console.log("(b2) the refusal without --once");
+eq("mail-drain without --once is refused", onceRefusal("mail-drain", false), "mail-drain runs only with --once");
+eq("mail-drain with --once is not", onceRefusal("mail-drain", true), null);
+eq("a refresh route without --once is refused", onceRefusal("refresh-report-views", false), "refresh-report-views runs only with --once");
+eq("a refresh route with --once is not", onceRefusal("gamification-refresh", true), null);
+eq("reminders and journey-nudges may repeat: no refusal", [onceRefusal("reminders", false), onceRefusal("journey-nudges", false)], [null, null]);
+{
+  // The script itself, with no staging setting at all: the refusal comes
+  // first, so it exits 2 with it, before any setting is read or call made.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.STAGING_BASE_URL;
+  delete env.STAGING_CRON_SECRET;
+  const r = spawnSync(process.execPath, [path.join(root, "scripts/staging-cron-post.mjs"), "mail-drain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  eq("node scripts/staging-cron-post.mjs mail-drain: exit 2, refused for --once (not for a missing setting), nothing printed to stdout",
+    [r.status, r.stderr.trim(), r.stdout], [2, "refused: mail-drain runs only with --once", ""]);
+}
 
 // Planted values that must never be printed.
 const ID_1 = "3f6c1d2e-8a4b-4c5d-9e0f-1a2b3c4d5e6f";
@@ -116,6 +141,18 @@ eq("reminders: today's form", printable({ ok: true, sent: 3, left: 0, ids: [ID_1
 eq("reminders: a refresh-shaped answer gets no refresh parts", printable(gamification, "reminders"), "ok=true total_ms=812");
 eq("reminders: no answer body", printable(null, "reminders"), "(no answer body)");
 eq("journey-nudges: an array is no answer body", printable([1, 2], "journey-nudges"), "(no answer body)");
+{
+  const drain = {
+    alert: 1, retried: 2, cancelled: 0, on_hold: 4, held: 1, progress: true, no_0118: false,
+    v: 1, failed_steps: 0, unreadable_orgs: 0, stopped_before_send: false, due: 8, sent: 6, failed: 0, left: 3, left_complete: true, no_0114: false, ok: true,
+    org: ID_1, note: MESSAGE,
+  };
+  const dLine = printable(drain, "mail-drain");
+  eq("mail-drain: its top-level numbers and booleans, in the answer's order",
+    dLine,
+    "alert=1 retried=2 cancelled=0 on_hold=4 held=1 progress=true no_0118=false v=1 failed_steps=0 unreadable_orgs=0 stopped_before_send=false due=8 sent=6 failed=0 left=3 left_complete=true no_0114=false ok=true");
+  eq("mail-drain: no keys=, no refresh part, no id and no message", ["keys=", "entries=", "drain.", ID_1, MESSAGE].filter((x) => dLine.includes(x)), []);
+}
 
 // ---------------------------------------------------------------------------
 // (f) A refresh answer that is not JSON.

@@ -128,6 +128,12 @@ export const MAIL_CALL_COSTS = {
   reRead: 1,
   /** Marking an alert: one conditional update, two when the state row is not there yet. */
   alertMark: 2,
+  /** One claim of the waiting list (mail_outbox_claim). */
+  claim: 1,
+  /** One read of whether the claimed rows' people still count as members. */
+  membersRead: 1,
+  /** One insert of mail onto the waiting list. */
+  enqueue: 1,
 } as const;
 
 /**
@@ -1094,10 +1100,44 @@ export type RunMailIO<T> = {
    */
   needsTemplate?: (item: T) => boolean;
   hooks?: GroupHooks<T>;
+  /**
+   * Which first send goes alone. "call" (unset): the first send of each
+   * runMail call, so a caller that calls it several times on one run starts
+   * each call with one send alone. "run": only the run's first send, the one
+   * made while the run has attempted nothing; the waiting list's drain uses
+   * it, so a later claim on the same run goes out as one group.
+   */
+  firstAlone?: "call" | "run";
 };
 
 /** The calls a group of `sends` may need, beyond the sends: its log insert, a state write and an alert mark. */
 export const GROUP_TAIL_CALLS = MAIL_CALL_COSTS.logInsert + MAIL_CALL_COSTS.stateWrite + MAIL_CALL_COSTS.alertMark;
+
+/**
+ * The room one claim of the waiting list needs before it is made: the
+ * claim, the members read, a template, its sends, and one group tail for
+ * each group runMail will make of it. A claim of two to four makes two
+ * groups while the run has attempted nothing or its probe is open (the first
+ * send goes alone), and one otherwise; a claim of one makes one. So 15 for a
+ * fresh run's first claim of four, 11 for a later claim of four, 8 for a
+ * claim of one. Opening the run is not in it.
+ */
+export function claimRoomCalls(sends: number, firstAloneAhead: boolean): number {
+  const n = Math.max(0, Math.floor(sends));
+  const tails = n >= 2 && firstAloneAhead ? 2 : 1;
+  return MAIL_CALL_COSTS.claim + MAIL_CALL_COSTS.membersRead + MAIL_CALL_COSTS.template + n * MAIL_CALL_COSTS.send + tails * GROUP_TAIL_CALLS;
+}
+
+/**
+ * The largest claim, at most SENDS_AT_ONCE, whose room (claimRoomCalls) and
+ * `extra` calls fit the budget now; 0 when not even a claim of one fits.
+ */
+export function claimSize(b: MailBudget, firstAloneAhead: boolean, extra = 0): number {
+  for (let n = SENDS_AT_ONCE; n >= 1; n--) {
+    if (hasRoom(b, claimRoomCalls(n, firstAloneAhead) + Math.max(0, extra))) return n;
+  }
+  return 0;
+}
 
 /**
  * The run's one loop (rule T4): every loop of tenant mail goes through it,
@@ -1114,7 +1154,7 @@ export async function runMail<T>(run: MailRun, items: readonly T[], io: RunMailI
   const hookCalls = (hooks.before ? Math.max(0, hooks.beforeCalls ?? 0) : 0) + (hooks.after ? Math.max(0, hooks.afterCalls ?? 0) : 0);
   const readsTemplate = (item: T) => (io.needsTemplate ? io.needsTemplate(item) : true);
   let i = 0;
-  let first = true;
+  let first = io.firstAlone === "run" ? run.report.attempted === 0 : true;
   while (i < items.length) {
     const causes = new Set<AlertCause>();
     const rows: Array<{ item: T; result: RunItemResult }> = [];

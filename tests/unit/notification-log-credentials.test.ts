@@ -47,6 +47,12 @@
  * in_flight and no context, or the platform's in_flight row. None of them
  * holds a credential.
  *
+ * The waiting list: mail a drain sends from the list is logged by its
+ * finishing call (rpc/mail_outbox_finish), whose log rows are read here with
+ * the inserts. Queued mail whose context carries a launch link with a token
+ * is finished by the request's own claim: the mail carries the link, and
+ * neither the finish's log rows nor the row's logged values hold it.
+ *
  * Every credential check is a boolean or a count: a failing check never
  * prints a value.
  *
@@ -106,6 +112,9 @@ const handed: Array<() => unknown> = [];
 const runHanded = async () => { for (const t of handed.splice(0)) await t(); };
 let created = 0;
 let codeRows = 0;
+/** mail_outbox's rows, for the waiting-list case. */
+let outbox: Row[] = [];
+let outboxIds = 0;
 /** tenant_mail_status's one row (ADR 0029, migration 0114): the state and the 24-hour count. */
 let mailStatus: Row = {};
 const statusRow = (over: Row = {}): Row => ({ state: null, state_changed_at: null, last_success_at: null, last_failure_at: null, last_error_code: null, failed_recipients: [], last_alert_at: null, alert_due_at: null, daily_limit: null, sent_24h: 0, ...over });
@@ -146,13 +155,27 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (p === "/rest/v1/notification_settings") return json([settings]);
   if (p === "/rest/v1/notification_templates") return json(template ? [template] : []);
   if (p === "/rest/v1/notification_log") return json([], 201);
+  // The waiting list: an insert answers its ids and keys; a claim takes the waiting rows; a finish answers.
+  if (p === "/rest/v1/mail_outbox" && method === "POST") {
+    const added: Row[] = (Array.isArray(body) ? body : [body]).map((r) => ({ ...(r as Row), id: `0c000000-0000-4000-8000-${String(++outboxIds).padStart(12, "0")}`, status: "pending" }));
+    outbox.push(...added);
+    return json(added.map((r) => ({ id: r.id, dedupe_key: r.dedupe_key })), 201);
+  }
+  if (p === "/rest/v1/rpc/mail_outbox_claim") {
+    const limit = Number((body as Row | null)?.p_limit ?? 1);
+    const rows = outbox.filter((r) => r.status === "pending").slice(0, limit);
+    for (const r of rows) r.status = "sending";
+    return json({ org: ORG, rows, workable: outbox.filter((r) => r.status === "pending").length, on_hold: 0, swept: { unconfirmed: 0, expired: 0 } });
+  }
+  if (p === "/rest/v1/rpc/mail_outbox_finish") return json({ finished: ((body as Row | null)?.p_results as unknown[] | undefined)?.length ?? 0, retried: 0, skipped: 0 });
   if (p === "/rest/v1/organizations") return json([{ id: ORG, name: "Org", slug: "org", allowed_email_domains: [], deleted_at: null }]);
   if (p === "/rest/v1/organization_members") {
     if (method !== "GET") return json([], 201);
     // The caller's own row (lib/auth/org-membership.ts: role and status).
     if (select === "role,status" && eqOf(url.searchParams, "user_id") === ME.id) return json([{ role: "super_owner", status: "active" }]);
     if (select.includes("organizations(")) return json([{ organization_id: ORG, organizations: { name: "Org" } }]);
-    // Every row of the accounts named (lib/users/attach-guard.ts): each member's row in this organisation.
+    // Every row of the accounts named (lib/users/attach-guard.ts), and the waiting list's members read
+    // (countingAmong in lib/auth/org-membership.ts): each member's row in this organisation.
     const named = /^in\.\((.*)\)$/.exec(url.searchParams.get("user_id") ?? "")?.[1];
     if (named !== undefined) {
       const ids = named.split(",").map((x) => x.replace(/^"|"$/g, ""));
@@ -173,7 +196,11 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
 
 /* ---------------- what each run wrote ---------------- */
 // A group of a run is one insert of several rows (ADR 0029); a single send inserts one object.
-const logRows = () => requests.filter((q) => q.path === "/rest/v1/notification_log" && q.method === "POST").flatMap((q) => (Array.isArray(q.body) ? (q.body as Row[]).map((b) => ({ body: b, raw: JSON.stringify(b) })) : [{ body: q.body as Row, raw: q.raw }]));
+// Mail sent from the waiting list is logged by its finishing call: each entry's log row.
+const logRows = () => [
+  ...requests.filter((q) => q.path === "/rest/v1/notification_log" && q.method === "POST").flatMap((q) => (Array.isArray(q.body) ? (q.body as Row[]).map((b) => ({ body: b, raw: JSON.stringify(b) })) : [{ body: q.body as Row, raw: q.raw }])),
+  ...requests.filter((q) => q.path === "/rest/v1/rpc/mail_outbox_finish").flatMap((q) => (((q.body as Row | null)?.p_results ?? []) as Row[]).filter((e) => e.log && typeof e.log === "object").map((e) => ({ body: e.log as Row, raw: JSON.stringify(e.log) }))),
+];
 const smtpRaw = () => requests.filter((q) => q.path === "/functions/v1/send-smtp").map((q) => q.raw).join("\n");
 const smtpPayloads = () => requests.filter((q) => q.path === "/functions/v1/send-smtp").map((q) => q.body as { subject: string; text: string });
 
@@ -207,6 +234,7 @@ function reset(opts: { users?: Array<{ id: string; email: string }>; members?: s
   members = new Set(opts.members ?? []);
   admins = new Set(opts.admins ?? []);
   handed.length = 0;
+  outbox = [];
   settings = opts.settings ?? { smtp_host: "smtp.stub.test", smtp_port: 587, smtp_secure: false, from_email: "noreply@example.test", from_name: "Org", email_paused: false, event_paused: {} };
   template = opts.template ?? null;
 }
@@ -307,6 +335,26 @@ async function main() {
       eq("…the first alone, then the two others in one insert", inserts.length, 2);
       eq("…the second insert holds two rows", Array.isArray(inserts[1]?.body) ? (inserts[1].body as Row[]).length : 0, 2);
       await checkLog("sendMany", { rows: 3, secrets: people.map((p) => p.password), storedKeys: ["course_name", "org_name"] });
+    }
+
+    console.log("\nthe waiting list: mail its drain sends is logged by the finish, with no credential");
+    {
+      const people = [1, 2, 3].map((n) => ({ id: `0b000000-0000-4000-8000-00000000000${n}`, email: `q${n}@example.test` }));
+      reset({ members: people.map((p) => p.id) });
+      const { openRun } = await import("../../lib/notifications/smtp-state");
+      const run = await openRun({ organizationId: ORG });
+      const link = `https://lms.test/org/courses/c-1/launch?token_hash=${TOKEN_HASH}`;
+      const results = await send.sendMany(run, people, (p) => ({
+        event: "asset_assignment", to: { user_id: p.id, email: p.email },
+        context: { learner_email: p.email, course_name: "Home loans", org_name: "Org", direct_link: link },
+      }), { deliver: "first_group" });
+      eq("three queued and sent by the request's own claim", results.every((r) => r.status === "sent"), true);
+      eq("…with one finishing call", requests.filter((q) => q.path === "/rest/v1/rpc/mail_outbox_finish").length, 1);
+      eq("…no notification_log insert: the finish carries the rows", requests.filter((q) => q.path === "/rest/v1/notification_log" && q.method === "POST").length, 0);
+      await checkLog("the finish's log rows", { rows: 3, secrets: [TOKEN_HASH], storedKeys: ["course_name", "org_name"] });
+      const inserted = requests.filter((q) => q.path === "/rest/v1/mail_outbox" && q.method === "POST").flatMap((q) => q.body as Row[]);
+      eq("…the values a row would log if it ended unsent hold no link and no address", inserted.some((r) => { const log = JSON.stringify((r.payload as Row).log); return log.includes(TOKEN_HASH) || log.includes("@"); }), false);
+      eq("…and the finish carries no address", requests.filter((q) => q.path === "/rest/v1/rpc/mail_outbox_finish").some((q) => q.raw.includes("@example.test")), false);
     }
 
     console.log("\nsendNotification: a subject naming credential tokens is logged with the tokens literal");

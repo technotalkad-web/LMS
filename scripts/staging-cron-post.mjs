@@ -16,8 +16,9 @@
 // retired). The production Worker is refused by name as well.
 //
 // Output: the route, each call's HTTP status and wall time (from the request
-// to the end of its answer), and the answer's numbers and booleans. For the
-// two refresh routes it also prints the top-level key names, the counts and
+// to the end of its answer), and the answer's top-level numbers and booleans
+// (the mail routes, mail-drain included, print only these). For the two
+// refresh routes it also prints the top-level key names, the counts and
 // stop word of completion_sweep_drain, the list lengths of webhook_sweep
 // (never the ids in them), and the number of refresh entries and of those
 // carrying an error; a refresh answer that is not JSON prints only whether it
@@ -28,20 +29,28 @@
 //   STAGING_CRON_SECRET   the staging app's cron secret
 //
 // USAGE:
-//   node scripts/staging-cron-post.mjs <reminders | journey-nudges | gamification-refresh | refresh-report-views> [--once]
-// The two refresh routes run only with --once: one request, never repeated,
-// with a 150 s limit (ADR 0037 section 5 and decision request 5).
+//   node scripts/staging-cron-post.mjs <reminders | journey-nudges | mail-drain | gamification-refresh | refresh-report-views> [--once]
+//   node scripts/staging-cron-post.mjs mail-drain --once
+// mail-drain and the two refresh routes run only with --once: one request,
+// never repeated (ADR 0037 section 5 and decision request 5). The refresh
+// routes' request has a 150 s limit; mail-drain's has no limit of its own.
+// A once-only route named without --once is refused before any setting is
+// read or any call is made.
 //
 // EXIT: 0 the last answer was ok; 1 an answer was not ok; 2 refused (not
-// staging, a setting or the route missing); 3 the call itself failed, or a
-// refresh route gave no answer within 150 s.
+// staging, a setting or the route missing, or a once-only route without
+// --once); 3 the call itself failed, or a refresh route gave no answer
+// within 150 s.
 // =============================================================================
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const ROUTES = new Set(["reminders", "journey-nudges", "gamification-refresh", "refresh-report-views"]);
-export const ONCE_ONLY = new Set(["gamification-refresh", "refresh-report-views"]);
+export const ROUTES = new Set(["reminders", "journey-nudges", "mail-drain", "gamification-refresh", "refresh-report-views"]);
+/** The routes refused without --once: one request each, never repeated. */
+export const ONCE_ONLY = new Set(["gamification-refresh", "refresh-report-views", "mail-drain"]);
+/** The refresh routes: their 150 s limit, their extra printed parts and their not-JSON line. */
+export const REFRESH_ROUTES = new Set(["gamification-refresh", "refresh-report-views"]);
 const CALL_LIMIT_MS = 150_000;
 const DRAIN_STOPS = new Set(["done", "busy", "time", "limit", "stalled", "error", "absent"]); // the DrainStop type, lib/ops/completion-sweep.ts:98
 const WORKER_HOST = "my-lms.mentora.workers.dev";
@@ -109,7 +118,7 @@ export function printable(body, route) {
   const parts = Object.entries(body)
     .filter(([, v]) => isNumber(v) || typeof v === "boolean")
     .map(([k, v]) => `${k}=${v}`);
-  if (ONCE_ONLY.has(route)) parts.push(...refreshParts(body));
+  if (REFRESH_ROUTES.has(route)) parts.push(...refreshParts(body));
   return parts.join(" ");
 }
 
@@ -118,11 +127,17 @@ export function notJsonLine(text) {
   return `(answer not JSON) cloudflare_1102=${/1102/.test(text)}`;
 }
 
+/** Why this route is refused as asked, or null: a once-only route named without --once. No setting is read. */
+export function onceRefusal(route, once) {
+  return ONCE_ONLY.has(route) && !once ? `${route} runs only with --once` : null;
+}
+
 async function main() {
   const route = process.argv[2];
   const once = process.argv.includes("--once");
   if (!route || !ROUTES.has(route)) refuse(`name one route: ${[...ROUTES].join(" or ")}`);
-  if (ONCE_ONLY.has(route) && !once) refuse(`${route} runs only with --once`);
+  const onlyOnce = onceRefusal(route, once);
+  if (onlyOnce) refuse(onlyOnce);
   const base = (process.env.STAGING_BASE_URL ?? "").trim().replace(/\/+$/, "");
   const secret = process.env.STAGING_CRON_SECRET ?? "";
   if (!base) refuse("STAGING_BASE_URL is not set");
@@ -138,12 +153,12 @@ async function main() {
     let text;
     try {
       const init = { method: "POST", headers: { "x-cron-secret": secret } };
-      if (ONCE_ONLY.has(route)) init.signal = AbortSignal.timeout(CALL_LIMIT_MS);
+      if (REFRESH_ROUTES.has(route)) init.signal = AbortSignal.timeout(CALL_LIMIT_MS);
       res = await fetch(`${base}/api/cron/${route}`, init);
       text = await res.text();
     } catch (e) {
       const name = e && typeof e === "object" ? e.name : "";
-      if (ONCE_ONLY.has(route) && (name === "TimeoutError" || name === "AbortError")) {
+      if (REFRESH_ROUTES.has(route) && (name === "TimeoutError" || name === "AbortError")) {
         console.error(`call ${calls}: no answer within 150 s wall_ms=${Date.now() - t0}`);
       } else {
         console.error(`call ${calls}: the request failed before an answer`);
@@ -157,7 +172,7 @@ async function main() {
     } catch {
       body = null;
     }
-    console.log(`${route} call ${calls}: HTTP ${res.status} wall_ms=${wallMs} ${body === null && ONCE_ONLY.has(route) ? notJsonLine(text) : printable(body, route)}`);
+    console.log(`${route} call ${calls}: HTTP ${res.status} wall_ms=${wallMs} ${body === null && REFRESH_ROUTES.has(route) ? notJsonLine(text) : printable(body, route)}`);
     if (res.status === 401 || res.status === 403) refuse("the secret was not accepted");
     const ok = res.ok && body?.ok !== false;
     if (!ok) process.exit(1);

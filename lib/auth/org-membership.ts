@@ -205,3 +205,51 @@ export async function countingMemberIds(
   }
   return out;
 }
+
+/**
+ * Which of `userIds` are members of the organisation that count today: one
+ * read of their rows (`user_id`, `role`, `status`, active only), each kept
+ * where membershipCounts says so. For a short list, such as the few people
+ * of one claim of the waiting list; the organisation is the caller's own
+ * read (its `deleted_at`), so a deleted organisation keeps nobody and makes
+ * no read. An empty set when nobody counts; "unreadable" when the read
+ * failed (never "nobody"); "no_room" when `beforeCall` refused the call.
+ */
+export function countingAmong(
+  serviceClient: SupabaseClient,
+  organisation: { id: string; deleted_at: string | null },
+  userIds: readonly string[],
+  beforeCall?: CallCounter
+): Promise<Set<string> | "unreadable">;
+export function countingAmong(
+  serviceClient: SupabaseClient,
+  organisation: { id: string; deleted_at: string | null },
+  userIds: readonly string[],
+  beforeCall?: CallGate
+): Promise<Set<string> | "unreadable" | "no_room">;
+export async function countingAmong(
+  serviceClient: SupabaseClient,
+  organisation: { id: string; deleted_at: string | null },
+  userIds: readonly string[],
+  beforeCall?: CallGate
+): Promise<Set<string> | "unreadable" | "no_room"> {
+  const ids = [...new Set(userIds)];
+  if (ids.length === 0 || organisation.deleted_at !== null) return new Set();
+  if (beforeCall && !beforeCall()) return "no_room";
+  try {
+    const { data, error } = await serviceClient
+      .from("organization_members")
+      .select("user_id, role, status")
+      .eq("organization_id", organisation.id)
+      .in("user_id", ids)
+      .eq("status", "active");
+    if (error || !Array.isArray(data)) return "unreadable";
+    const out = new Set<string>();
+    for (const r of data as Array<MembershipRow & { user_id: string }>) {
+      if (ids.includes(r.user_id) && membershipCounts(r, organisation)) out.add(r.user_id);
+    }
+    return out;
+  } catch {
+    return "unreadable";
+  }
+}

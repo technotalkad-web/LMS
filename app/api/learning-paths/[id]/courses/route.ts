@@ -228,7 +228,7 @@ export async function POST(
             org_name: orgInfo?.name ?? "your org",
             direct_link: directLink,
           },
-        }));
+        }), { deliver: "first_group" });
         return mailCounts(results, recipients.size - people.length);
       } catch (e) {
         console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "learning-paths/[id]/courses", org_id: orgId, error: e instanceof Error ? e.name : "unknown" }));

@@ -156,7 +156,7 @@ export async function DELETE(
             path_name: path?.name ?? "a learning path",
             org_name: orgInfo?.name ?? "your org",
           },
-        }));
+        }), { deliver: "first_group" });
         return mailCounts(results, recipients.size - people.length);
       } catch (e) {
         console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "learning-path-assignments/[id]", org_id: r.organization_id, error: e instanceof Error ? e.name : "unknown" }));

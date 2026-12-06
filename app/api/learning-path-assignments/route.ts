@@ -326,7 +326,7 @@ export async function POST(request: Request) {
               ? `Due ${new Date(dueAt).toISOString().slice(0, 10)}.`
               : "",
           },
-        }));
+        }), { deliver: "first_group" });
         return mailCounts(results, recipients.size - people.length);
       } catch (e) {
         console.warn(JSON.stringify({ event: "assignment_mail_failed", site: "learning-path-assignments", org_id: org.id, error: e instanceof Error ? e.name : "unknown" }));

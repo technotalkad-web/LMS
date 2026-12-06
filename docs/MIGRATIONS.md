@@ -352,3 +352,75 @@ Each file's header is the full rule; this is the cross-file summary.
   is never written back (the own-row policy keeps the repository's spelling,
   and the alias's spelling would make the next paste of 0115 roll back on
   A4).
+
+## Paste order: the tenant mail waiting list
+
+- **0118** (`0118_mail_outbox.sql`): adds `mail_outbox`, the waiting list
+  for tenant mail (one row for each mail waiting to be sent through the
+  organisation's own SMTP; never a credential event, never a password or a
+  one-time code in its values; the address and the values are emptied when
+  a row ends), and three functions: `mail_outbox_claim` (ends what can no
+  longer be sent, each with one failed `notification_log` row, then claims
+  up to 8 waiting rows of one organisation for 5 minutes),
+  `mail_outbox_finish` (ends claimed rows with their outcomes and log rows,
+  writes a reminder's state and a completion notice's sent stamp, and can
+  hold one organisation's waiting rows for at most 60 minutes) and
+  `mail_outbox_summary` (read-only counts). Written and rehearsed
+  (`scripts/migration-rehearsal`: `0118-defaults`, `0118-no-defaults`,
+  `0118-repaste`, `0118-without-0107`, `0118-drift`). **Pasted on
+  staging** on 2026-12-06, at the owner's sitting (the before-check read 13
+  rows with no `REFUSES`; the paste reported success; A1 to A8 each gave
+  the answer `ops/0118-after-checks.sql` names; the before-check read again gave `ok` or `info` on every
+  row and Q13 `pasted`). **Not pasted on production**; that sitting is not
+  approved yet. The table is deny-all and service-role only
+  (select, insert, update; never delete); the three functions are security
+  invoker with an empty `search_path`, and only the service role executes
+  them. It needs `organizations`, `auth.users`, `courses`,
+  `notification_log` and `reminder_state` (0001 to 0014) and the service
+  role's rights on them that its before-check lists; it reads
+  `completion_notices` (0107) only where that table exists, so it pastes on
+  a database without 0107, and it does not need 0114. Paste it **ahead of**
+  the code that uses it (code that comes first finds no list and sends as
+  it did before the list, less the one call each queueing action spends to
+  find that out). Rows finished more than 30 days ago are deleted
+  by hand with the statement in the file's header. Reverse with
+  `ops/0118-reverse.sql` once the code is rolled back, or with the owner
+  told in plain words that mail still waiting will not be sent; it drops the
+  list with every row (each row that ended already has its
+  `notification_log` row, which stays), and its header shows the read-only
+  count of what is still waiting, to run and save first. Until it commits it
+  holds `organizations` and `auth.users` against reads as well as writes
+  (sign-ins and most pages wait; the 5 s lock timeout applies to each lock
+  it asks for, so at worst a few times 5 s), so run it at a quiet moment.
+- **The 0118 sitting.** On staging, with the owner at the SQL editor (role
+  selector on postgres, never the Supabase CLI):
+  1. A quiet window: no e2e run, nightly or harness against staging, and
+     nothing is pushed.
+  2. Run `ops/0118-before-checks.sql` by itself. It only reads and always
+     gives 13 rows (Q1 to Q13); save them all as a file. If any row says
+     `REFUSES`, or anything looks unexpected, stop: paste nothing and send
+     the rows to the architect.
+  3. Paste 0118 in full. A success message means its built-in after-checks
+     passed; on any failure it rolls back whole and can be pasted again.
+  4. Run `ops/0118-after-checks.sql` (A1 to A8) and save the results.
+  5. Run the before-check again: every row `ok` or `info`, and Q13 reads
+     `pasted`. Note the date on this page.
+
+  The file's section 0 tests the facts the before-check reads as `REFUSES`
+  (Q1 to Q11) and stops before creating anything, and the file is a single
+  transaction, so a stopped or failed paste leaves no trace. Production
+  gets the same five steps in its own sitting, before the tag that carries
+  the code, after 0114 and 0117, run by the owner after it has been
+  explained. The rehearsal covers staging's baseline as `0118-defaults`,
+  `0118-no-defaults` and `0118-repaste`, and production's (no
+  `completion_notices`) as `0118-without-0107`.
+
+  The staging sitting comes before the pull request that carries the code
+  is merged, because the Workers staging deploys `main` at once. After it,
+  on staging: lifecycle spec 79's opening check calls the three functions
+  and fails on any error, its waiting-list cases write and read
+  `mail_outbox`, and `email_checks.mail_queue` reads other than `unknown`.
+  Specs 62 and 80 count a mail still on the list as well as one in
+  `notification_log`, and read a missing table as holding none. What to
+  read once it is pasted, and the 30-day delete, are in `ops/RUNBOOK.md`
+  §6.3c.
