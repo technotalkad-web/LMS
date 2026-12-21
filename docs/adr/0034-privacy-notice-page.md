@@ -244,6 +244,12 @@ One line per question. Nothing is built for a question before its line is filled
 
 Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.
 
+**Note 2026-12-21 (the owner's decision of that date, which changes answer 3; not an edit to it).** The page, with the sign-in and mail changes, is planned to reach production with an interim tag, v1.4.4, cut from `main` before ADR 0033's release (the big update). ADR 0024's note of 2026-12-21 holds the decision and its conditions. On this date the tag does not exist. No earlier text of this record is edited.
+
+- **Production timing.** This note is the current text at five places: Context ("Production"), decision 7, the last line of Consequences, decision request 3 and owner answer 3. "No backport to v1.4.3" still holds: v1.4.4 is a tag of `main`, not a branch from v1.4.3.
+- **Step 6, the name check on production.** Run read-only on production on 2026-12-21: no rows. It was read for v1.4.4, and it fills the production half of owner answer 6. If an organisation is added on production before the tag, it is read again. The line is no longer owed to ADR 0033's sitting runbook: from v1.4.4, creating an organisation refuses these names (decision 4).
+- **Verification, last line.** The signed-out load of `/privacy` on production is a check after the deploy of v1.4.4: a page load only, with no write.
+
 ## References
 
 - `docs/ARCHITECTURE.md` §1 (stack, roles, learning-data flow), §3 (principles 3 and 7) and §4.

@@ -396,6 +396,13 @@ What this note does not change. The six answers of 2026-11-25. No migration, tab
 
 **Note 2026-12-05 (the owner's answer to the question of the note of 2026-12-02).** The owner answered yes on 2026-12-05, in chat: a tag cut before the other rows of step 2 are built may carry the hourly job's build. Production holds no journey program, and Journeys are off there for the pilot. Such a tag no longer needs the paragraph "Between the two builds" explained before it is pushed. Every production tag stays owner-run and explained beforehand, as before. The note of 2026-12-02 is not edited.
 
+**Note 2026-12-21 (pointer: an interim production tag, v1.4.4, comes before the pilot release).** The owner decided on 2026-12-21 to cut an interim tag, v1.4.4, from `main` before the sitting. ADR 0024's note of 2026-12-21 holds the decision, what the tag carries and what waits. On this date the tag does not exist. No earlier text of this record is edited.
+
+- **v1.4.4 is not the pilot release.** Nothing in sections 1 to 8 changes: one sitting, D3's order, 0109 whole, the four preconditions, the first-learner gate. 0106 alone is planned for a small sitting before the tag, as ADR 0024 step 74 allows; in the sitting it then reads "already pasted".
+- **It is the tag that the notes of 2026-12-02 and 2026-12-05 allow.** On `main` only the hourly reminder job reads a switch. So from v1.4.4 until the pilot's tag, production is in the state of "Between the two builds": its journey pages are open and its hourly job sends no journey reminder. Open does not mean working: until the sitting, journey authoring there answers 503 and saves nothing (ADR 0024's note, point 5). The CRM switch is not built yet, so v1.4.4 closes no CRM entry point.
+- **The five counts of section 6** were read on production on 2026-12-21, read-only: each 0. They were read for the interim tag. They are not the gate's reading and not a weekly pilot check; both are read again when due.
+- **ADR 0034's name check** on production gave no rows the same day. It is no longer a line owed to this record's sitting runbook (ADR 0034, note of 2026-12-21).
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

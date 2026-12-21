@@ -592,6 +592,13 @@ Architect: Fable 5.2. This note states the owner's answer of 2026-12-02 on sign-
 - **The privacy notice.** Its line on email names the platform's email account "for some messages to administrators" (ADR 0034, Appendix A.2; `app/privacy/notice.ts`). Before the first existing account is given a second organisation on production, that line also names sign-in messages: "your organisation's own email service or, for some sign-in messages and some messages to administrators, the platform's email account." The owner agreed on 2026-12-05. It is a wording change with its version line, as ADR 0034 section 5 allows, made together with the next privacy-page change; this pull request does not change the notice.
 - **Step 17's first count** is also the number of accounts this rule serves today. It is read on production before the first learner, as step 17 says.
 
+### Note 2026-12-21: production timing, an interim tag before the big update
+
+- Not an edit to the text above. The owner decided on 2026-12-21 to cut an interim production tag, v1.4.4, from `main` before the big update (ADR 0024, note of 2026-12-21). On this date the tag does not exist.
+- This record's code is on `main`, so it is planned to reach production with v1.4.4, not with the big update's tag. That changes the "Production" lines of Context and of Deploy order, the tag line of "Steps for the executor", step 15 (the release notes are v1.4.4's) and the last line of the note of 2026-12-01.
+- Risks 11 and 15 say "the CRM is off". v1.4.4 builds no CRM switch (ADR 0033, note of 2026-12-21). On 2026-12-21 production was read with no active CRM key and no webhook address, and the lead advised the owner to create none before the big update.
+- Unchanged: there is no migration and no paste, no write is made on production to test it, and step 17's count still runs before the first learner.
+
 ## References
 
 - ADR 0033 (the pilot release; D3, the one big update; part 1, the CRM off). ADR 0035 (decision 4, the add paths). ADR 0037 (the Workers staging and its request budget).
