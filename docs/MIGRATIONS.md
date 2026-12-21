@@ -74,6 +74,12 @@ Each file's header is the full rule; this is the cross-file summary.
   `0108_drop_context_derive.sql`, 0109. 0112 goes directly after 0107, so
   no deployed route meets 0107's refresh bodies (the sweep with no time box)
   with learners.
+  Note 2026-12-21: the owner plans an interim tag, v1.4.4, before this
+  sitting, with 0113, 0114, 0117 and 0118 and then 0106 in two small
+  sittings (ADR 0024, note of 2026-12-21). A read-only check of that date
+  found none of the five on production. 0106 has no reverse file in
+  `ops/`; one was drafted and rehearsed for its sitting and is owed to
+  the repository.
 - **0112** (the completion sweep's time box and its own calls; five
   functions, no relation, no row write): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-then-0112` and
