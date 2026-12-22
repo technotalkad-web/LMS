@@ -36,6 +36,7 @@
  * Run:  npx tsx tests/unit/cron-cadence.test.ts   (or npm run test:unit)
  * (No DB.)
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -249,6 +250,36 @@ console.log("\ncron.yml: the mail drain posts again only on its own schedule, an
   const reads = at(/\/tmp\/body/).map((i) => body[i].trim());
   eq("the body is printed twice, each time by the same numbers-and-booleans filter", reads.filter((l) => l.startsWith("jq -c ")), [PRINT, PRINT]);
   eq("…and read nowhere else but curl's -o and the silent test", reads.filter((l) => !l.startsWith("jq -c ") && !/-o \/tmp\/body /.test(l) && !/^if ! jq -e '[^']*' \/tmp\/body >\/dev\/null 2>&1; then$/.test(l) && l !== "rm -f /tmp/body"), []);
+  // The same two programs under a real jq. The runner that posts has one, and
+  // so has the CI runner: there this part must run. A machine without jq skips
+  // it; the static checks above still hold.
+  const stopProgram = cont >= 0 ? (/if ! jq -e '([^']*)' \/tmp\/body/.exec(block[cont])?.[1] ?? "") : "";
+  const printProgram = /^jq -c '([^']*)' \/tmp\/body/.exec(PRINT)?.[1] ?? "";
+  const jq = (args: string[], input: string) => spawnSync("jq", args, { input, encoding: "utf8" });
+  if (jq(["--version"], "").status !== 0) {
+    eq("a real jq is there where CI runs (skipped on a machine without one)", process.env.CI ? "missing in CI" : "skipped", "skipped");
+  } else {
+    const goesOn = (answer: string) => jq(["-e", stopProgram], answer).status === 0;
+    eq("real jq: it goes on for left above 0 with progress true", ['{"left":3,"progress":true,"ok":true}', '{"left":1,"progress":true}'].map(goesOn), [true, true]);
+    const stops = [
+      '{"left":0,"progress":true}',
+      '{"left":3,"progress":false}',
+      '{"progress":true}',
+      '{"left":3}',
+      '{"left":"3","progress":true}',
+      '{"left":3,"progress":"true"}',
+      '{"left":-1,"progress":true}',
+      "[3,true]",
+      "null",
+      "<html>503</html>",
+      "",
+    ];
+    eq("real jq: it stops on left 0, progress false, a missing field, a wrong type, a non-object, a non-JSON body and an empty body", stops.filter(goesOn), []);
+    const printed = jq(["-c", printProgram], '{"left":3,"progress":true,"ok":true,"slug":"tenant-a","ids":["x"],"detail":{"error":"text"},"none":null}');
+    eq("real jq: the print keeps top-level numbers and booleans only", [printed.status, printed.stdout.trim()], [0, '{"left":3,"progress":true,"ok":true}']);
+    const page = jq(["-c", printProgram], "<html>an error page</html>");
+    eq("real jq: a non-JSON body prints nothing", [page.status !== 0, page.stdout], [true, ""]);
+  }
 }
 
 console.log("\nCRON_CADENCE_MIN: an entry only for a schedule that fires (ADR 0007 step 7)");
