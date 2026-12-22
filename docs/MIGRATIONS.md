@@ -80,6 +80,7 @@ Each file's header is the full rule; this is the cross-file summary.
   found none of the five on production. 0106 has no reverse file in
   `ops/`; one was drafted and rehearsed for its sitting and is owed to
   the repository.
+  Note 2026-12-22: both sittings have run on production, owner-run in the SQL editor (role postgres), each after a green on-demand run of the database backup workflow of the same day. The first, later on 2026-12-21 (about 17:43 to 17:52 UTC): 0113, 0114, 0117 and then 0118; their paragraphs below hold the checks. The workflow "Scheduled crons (prod)" stayed green afterwards (11 runs before the second sitting); the health watchdog kept the failing reading it had before the first sitting. The second, on 2026-12-22 (about 10:40 to 10:44 UTC; its backup run started 10:25 UTC): 0106 alone, the entire file in one transaction, which answered success. Before it, the header's Q0 to Q3b read: not pasted, `xapi_statements` 0 rows, every count 0. After it, A1 and A3 to A5 read: the view answers with 0 rows, no differing privilege, `security_invoker` kept, the index as the file defines it and valid (read through one-result versions of the same checks, written for the sitting and first tried read-only on staging on 2026-12-21); `ops/0115-after-checks.sql` passed. Production now holds every migration up to 0104 (0099, 0100, 0103 and 0104 among them) and 0106, 0113, 0114, 0115, 0117, 0118 and 0121, and not 0105, 0107, 0108 or 0112; in the sitting above 0106 reads "already pasted". No tag was cut and nothing was deployed: production runs v1.4.3 and only the database objects are there. Still owed: the reverse file for 0106 in `ops/` (written, rehearsed and independently reviewed for the sitting; it comes to the repository after the tag); the rehearsal scenarios of both sittings at production's level (written; they come after the tag); the tag v1.4.4; the platform sender's settings on production.
 - **0112** (the completion sweep's time box and its own calls; five
   functions, no relation, no row write): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-then-0112` and
@@ -126,7 +127,7 @@ Each file's header is the full rule; this is the cross-file summary.
   (`scripts/migration-rehearsal`, scenarios `0113-defaults` and
   `0113-no-defaults`). **On staging**: present (a read-only check on
   2026-11-21 found the table; the paste date was not recorded here).
-  **Production**: not recorded; checked at the start of its own sitting. Independent of 0107 to 0112: it needs only
+  **Pasted on production** on 2026-12-21, at the owner's sitting, first of its four files (the header's before-questions read first; the paste reported success; A1 to A5 each as the header expects, with 0 rows in the table, read through one-result versions of the same checks, written for the sitting and first tried read-only on staging that day; the sitting is recorded under "The 0114 and 0117 sitting" below). Independent of 0107 to 0112: it needs only
   `public.organizations` and `auth.users`. Pasted **before** the code of
   ADR 0029 pull request A on each environment (decision 7); code that
   arrives first sends no platform mail and its health check reads `fail`
@@ -143,7 +144,7 @@ Each file's header is the full rule; this is the cross-file summary.
   `0114-at-0104`, `0114-with-0115`, `0114-then-0115`, `0114-drift`).
   **Pasted on staging 2026-11-19** in the sitting below (the pre-check read
   27 rows of ok or info before and after; `ops/0115-after-checks.sql`
-  passed); **not on production yet**. The two tables are
+  passed). **Pasted on production** on 2026-12-21, at the owner's sitting, after 0113 (the pre-check read 27 rows with no `REFUSES` before; the paste reported success; `ops/0115-after-checks.sql` passed after 0117; the pre-check, read again at about 18:00 UTC, after the sitting's last paste and not between 0117 and 0118 as planned, gave 27 rows with no `REFUSES` and P19 "pasted" for both files). The two tables are
   deny-all and service-role only (select, insert, update; never delete); the
   two functions are security invoker and only the service role executes
   them. It needs nothing past 0021, and 0115 may be pasted before or after
@@ -160,8 +161,7 @@ Each file's header is the full rule; this is the cross-file summary.
   `service_role` may select the table, insert five named columns and update
   two, and has no delete, so only the database decides when a link expires.
   Written and rehearsed (`0117-defaults`, `0117-no-defaults`). **Pasted on
-  staging 2026-11-19**, right after 0114 in the same sitting; **not on
-  production yet**. It needs only
+  staging 2026-11-19**, right after 0114 in the same sitting. **Pasted on production** on 2026-12-21, right after 0114 in the owner's sitting (the checks are in 0114's line above). It needs only
   `public.organizations` and `auth.users`. It **must** be pasted ahead of
   pull request B's code (code that comes first turns away an add with no
   password before creating any account). Rows older than 90 days are
@@ -206,6 +206,8 @@ Each file's header is the full rule; this is the cross-file summary.
   4 only if 0115 is on production by then. The rehearsal covers staging's
   sitting as `0114-0117-sitting` and production's as `0114-0117-at-0104`
   and `0114-0117-at-0104-with-0115`.
+
+  Production's sitting, 2026-12-21, owner-run (SQL editor, role postgres). The gate: an on-demand run of the database backup workflow on `main`, started 17:32 UTC, green (dump, GPG encryption, upload), no artifact. It opened with the read-only before-checks: this pre-check (27 rows), `ops/0118-before-checks.sql` (13 rows) and the before-questions of 0113's header; no `REFUSES`, and the same answers as a read earlier that day. Then 0113, 0114, 0117 and 0118 in that order, between about 17:43 and 17:52 UTC, each reporting success, with the after-checks each file's paragraph records. Three departures from the plan, no harm seen: the run of `ops/0118-before-checks.sql` between 0117 and 0118 was not saved; the second read of this pre-check was made after the last paste (about 18:00 UTC), not between 0117 and 0118; and three of the pastes appear to have run outside the sitting's quiet minutes (each succeeded, and no scheduled production job started between 17:32 and 17:57 UTC). No tag or deploy followed.
 
 ## Paste order: invitation writes (ADR 0039)
 
@@ -379,8 +381,7 @@ Each file's header is the full rule; this is the cross-file summary.
   staging** on 2026-12-06, at the owner's sitting (the before-check read 13
   rows with no `REFUSES`; the paste reported success; A1 to A8 each gave
   the answer `ops/0118-after-checks.sql` names; the before-check read again gave `ok` or `info` on every
-  row and Q13 `pasted`). **Not pasted on production**; that sitting is not
-  approved yet. The table is deny-all and service-role only
+  row and Q13 `pasted`). **Pasted on production** on 2026-12-21, at the owner's sitting, after 0113, 0114 and 0117 (the before-check read 13 rows with no `REFUSES` at the sitting's opening; the paste reported success; A1 to A8 each as expected, with 0 rows in the table, read through one-result versions of the same checks, written for the sitting and first tried read-only on staging that day; `ops/0115-after-checks.sql` passed; the before-check read again gave `ok` or `info` on every row and Q13 `pasted`). The table is deny-all and service-role only
   (select, insert, update; never delete); the three functions are security
   invoker with an empty `search_path`, and only the service role executes
   them. It needs `organizations`, `auth.users`, `courses`,
