@@ -10,7 +10,8 @@
  *     its heartbeat under that exact name (else the entry reads never-seen);
  *   - every scheduled job has a cadence entry, except the jobs listed in
  *     PENDING_NEXT_TAG, whose entry waits for the next tag (report-card-refresh:
- *     its route reaches production only with v1.3.0);
+ *     its route reaches production only with v1.3.0; mail-drain: its entry
+ *     comes in a later change, once its schedule fires);
  *   - each threshold is longer than its schedule's nominal interval;
  *   - every schedule line has exactly one case arm and every arm a schedule;
  *   - SUBDAILY_STALE_WARN is exactly the cadence entries whose schedule fires
@@ -22,7 +23,12 @@
  *     (mail-recipients-unreadable, ADR 0029 note of 2026-11-19) is in none of
  *     the three lists and in no arm of cron.yml: it is no job;
  *   - the console's copy of the two mail crons' rules (MAIL_CRON_SCHEDULE in
- *     lib/ops/health-status.ts) equals the route's entries for them.
+ *     lib/ops/health-status.ts) equals the route's entries for them;
+ *   - the step of cron.yml posts the mail drain again only on the drain's own
+ *     schedule (never on a manual run or another schedule), in one bounded
+ *     loop that stops at left 0, at progress false, at a missing field or a
+ *     non-JSON body, at 4 minutes and at 120 repeats, and prints only the
+ *     same numbers and booleans.
  *
  * A job scheduled outside cron.yml (pg_cron, ADR 0007 step 11) would need its
  * own list here.
@@ -45,7 +51,7 @@ const HEALTH_ROUTE = "app/api/ops/health/route.ts";
 const CRON_YML = ".github/workflows/cron.yml";
 
 /** Scheduled jobs whose cadence entry ships in the next tag (ADR 0007 step 7). */
-const PENDING_NEXT_TAG = ["report-card-refresh"];
+const PENDING_NEXT_TAG = ["report-card-refresh", "mail-drain"];
 
 // ── CRON_CADENCE_MIN, read with the TypeScript parser ────────────────────────
 function numeric(e: ts.Expression): number {
@@ -148,6 +154,102 @@ eq("every schedule line has exactly one case arm", schedules.filter((s) => arms.
 // arm in the same push (docs/release/v1.3.0.md §2.1 item 4).
 eq("every case arm has a schedule line", arms.filter((a) => !schedules.includes(a.expr)).map((a) => a.job), []);
 eq("no job has two case arms", scheduledJobs.filter((j, i) => scheduledJobs.indexOf(j) !== i), []);
+
+// The mail drain's waiting list can hold more than one call takes, so the step
+// posts it again while rows are left. The workflow runs on production and its
+// log is public: the repeat must be bounded, tied to the drain's own schedule
+// (a manual run posts once, so a proof call is one call) and print only
+// numbers and booleans.
+console.log("\ncron.yml: the mail drain posts again only on its own schedule, and stops");
+{
+  const lines = yml.replace(/\r\n/g, "\n").split("\n");
+  const runAt = lines.flatMap((l, i) => (/^\s*run:\s*\|\s*$/.test(l) ? [i] : []));
+  eq("the workflow has one run step", runAt.length, 1);
+  const indent = (l: string) => l.length - l.trimStart().length;
+  const body: string[] = [];
+  for (let i = (runAt[0] ?? lines.length) + 1; i < lines.length; i++) {
+    if (lines[i].trim() !== "" && indent(lines[i]) <= indent(lines[runAt[0]])) break;
+    body.push(lines[i]);
+  }
+  const script = body.join("\n");
+  const at = (re: RegExp) => body.flatMap((l, i) => (re.test(l) ? [i] : []));
+
+  const loops = at(/^\s*(while|until|for|select)\b/);
+  eq("the step has exactly one loop", loops.length, 1);
+  const gates = body.flatMap((l, i) => {
+    const m = /^\s*if \[ "\$\{SCHEDULE\}" = "([^"]+)" \]; then\s*$/.exec(l);
+    return m ? [{ i, expr: m[1] }] : [];
+  });
+  eq("one gate on the schedule", gates.length, 1);
+  const gate = gates[0];
+  eq("…it is the mail drain's schedule", [gate?.expr, exprByJob.get("mail-drain") !== undefined], [exprByJob.get("mail-drain"), true]);
+  eq("…it names neither the manual endpoint nor the path", /MANUAL|\$\{?P\}?/.test(body[gate?.i ?? 0] ?? ""), false);
+  eq("SCHEDULE is the schedule that fired (empty on a manual run)", /^\s*SCHEDULE:\s*\$\{\{\s*github\.event\.schedule\s*\}\}\s*$/m.test(yml.replace(/\r\n/g, "\n")), true);
+  // The gate's block: from its line to the fi at its indentation.
+  const end = gate ? body.findIndex((l, i) => i > gate.i && indent(l) === indent(body[gate.i]) && l.trim() === "fi") : -1;
+  eq("…the gate's block is closed", end > (gate?.i ?? 0), true);
+  eq("…and the loop is inside it", loops.length === 1 && gate !== undefined && loops[0] > gate.i && loops[0] < end, true);
+  const block = gate && end > gate.i ? body.slice(gate.i, end + 1) : [];
+  const blockText = block.join("\n");
+  const loopLine = loops.length === 1 ? body[loops[0]].trim() : "";
+  eq("the loop is capped at 120 repeats", [loopLine, /^\s*n=\$\(\( n \+ 1 \)\)\s*$/m.test(blockText)], ['while [ "${n}" -lt 120 ]; do', true]);
+
+  // Each pass first reads the last answer: on to the next post only while it
+  // is an object whose left is a number above 0 and whose progress is true.
+  // left 0, progress false, a missing field and a body jq cannot read (jq -e
+  // fails) all break.
+  const cont = block.findIndex((l) => l.includes("if ! jq -e "));
+  eq(
+    "it goes on only while left is a number above 0 and progress is true",
+    cont >= 0 ? /'type == "object" and \(\.left \| type\) == "number" and \(\.progress \| type\) == "boolean" and \.left > 0 and \.progress == true' \/tmp\/body/.test(block[cont]) : false,
+    true
+  );
+  eq("…and stops otherwise (left 0, progress false, a missing field, a non-JSON body)", cont >= 0 ? block.slice(cont, cont + 4).some((l) => l.trim() === "break") : false, true);
+  // The 4 minutes from the start of the step, by bash's own clock, bound when
+  // a repeat may start: only with 90 s or more left of the 240 s, so that a
+  // whole call fits. No call in flight is cut at the 4 minutes: a cut call can
+  // leave claimed mail unsent for good. Every drain post carries the same
+  // 300 s --max-time, a hang guard above the longest call the route is built
+  // for.
+  const capAt = block.findIndex((l) => l.trim() === "rem=$(( 240 - 2 - SECONDS ))");
+  eq("no repeat starts with less than 90 s left of the 4 minutes (bash's SECONDS), and none is cut short", [
+    capAt > cont && cont >= 0,
+    capAt >= 0 && block[capAt + 1]?.trim() === 'if [ "${rem}" -lt 90 ]; then' && block.slice(capAt + 1, capAt + 5).some((l) => l.trim() === "break"),
+    (blockText.match(/--max-time /g) ?? []).length === 1 && /--max-time 300 -o \/tmp\/body /.test(blockText),
+    /\$\{?(rem|mt)\}?"? -o /.test(blockText),
+  ], [true, true, true, false]);
+  const sleepAt = block.findIndex((l) => l.trim() === "sleep 2");
+  const curlAt = block.findIndex((l) => /=\$\(curl /.test(l));
+  eq("…2 s apart: the pause comes before the repeat's post", sleepAt > capAt && curlAt > sleepAt, true);
+  // curl writes no file for an empty body: the last answer is removed before each repeat.
+  const clearAt = block.findIndex((l) => l.trim() === "rm -f /tmp/body");
+  eq("…and the last answer is removed before each repeat's post", clearAt > sleepAt && clearAt < curlAt, true);
+  eq("a repeat fails the run on a non-200", /if \[ "\$\{code\}" != "200" \]; then\n\s*echo "::error::[^"\n]*"\n\s*exit 1\n/.test(block.slice(curlAt).join("\n")), true);
+
+  // The existing rules hold for every post of the step.
+  const curls = at(/=\$\(curl /).map((i) => body[i] + body[i + 1]);
+  eq("two posts in the step, each https only, no redirect, the secret in the header", curls.map((c) => [/--proto =https --max-redirs 0 /.test(c), c.includes('-H "x-cron-secret: ${CRON_SECRET}"')]), [[true, true], [true, true]]);
+  // The drain's first post carries the same hang guard, on its schedule only:
+  // every other job's post keeps its arguments (an empty MT adds none).
+  const drainExpr = exprByJob.get("mail-drain") ?? "";
+  eq("the drain's first post has a --max-time, on its schedule only", [
+    at(/^\s*MT=/).map((i) => body[i].trim()),
+    at(/\bMT=\(--max-time/).map((i) => body[i].trim()),
+    curls.map((c) => c.includes('"${MT[@]}"') || /--max-time 300 /.test(c)),
+    curls.length > 0 && curls[0].includes('--max-redirs 0 "${MT[@]}" -o /tmp/body '),
+  ], [["MT=()"], [`[ "\${SCHEDULE}" != "${drainExpr}" ] || MT=(--max-time 300)`], [true, true], true]);
+  // The gate reads the schedule that fired. Nothing in the step may set it,
+  // or a manual run could be made to repeat.
+  eq("the step never sets SCHEDULE", at(/\bSCHEDULE(:|\+)?=|\b(read|unset|declare|local|export|typeset|printf -v)\b.*\bSCHEDULE\b/).map((i) => body[i].trim()), []);
+  eq("the secret appears in no other line", body.filter((l) => l.includes("CRON_SECRET") && !l.includes('-H "x-cron-secret: ${CRON_SECRET}"')).length, 0);
+  eq("set -euo pipefail and the endpoint guard stay", [/^\s*set -euo pipefail\s*$/m.test(script), script.includes('[[ "$P" =~ ^/api/cron/[a-z0-9-]+$ ]]')], [true, true]);
+  // The log is public: the body is read only by curl's -o, the print filter
+  // (numbers and booleans) and the repeat's test, which prints nothing.
+  const PRINT = `jq -c 'with_entries(select(.value|type=="number" or type=="boolean"))' /tmp/body 2>/dev/null || echo '(non-JSON body suppressed)'`;
+  const reads = at(/\/tmp\/body/).map((i) => body[i].trim());
+  eq("the body is printed twice, each time by the same numbers-and-booleans filter", reads.filter((l) => l.startsWith("jq -c ")), [PRINT, PRINT]);
+  eq("…and read nowhere else but curl's -o and the silent test", reads.filter((l) => !l.startsWith("jq -c ") && !/-o \/tmp\/body /.test(l) && !/^if ! jq -e '[^']*' \/tmp\/body >\/dev\/null 2>&1; then$/.test(l) && l !== "rm -f /tmp/body"), []);
+}
 
 console.log("\nCRON_CADENCE_MIN: an entry only for a schedule that fires (ADR 0007 step 7)");
 eq("every cadence entry has a cron.yml schedule", cadenceJobs.filter((j) => !exprByJob.has(j)), []);
