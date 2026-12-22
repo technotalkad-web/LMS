@@ -98,7 +98,7 @@ call site to it.
   nothing, holds no credential and is never counted as sent. A reset code's
   own row is written closed and opened only after every limit, and only then
   are the address's older codes closed.
-- **Without migration 0114** (production until its sitting): no state is
+- **Without migration 0114** (production until its sitting of 2026-12-21): no state is
   stored, every organisation with complete settings is treated as ready, and
   no daily limit applies; the send is attempted as before.
 - Operations: `ops/RUNBOOK.md` §6.3 and §6.3b.
