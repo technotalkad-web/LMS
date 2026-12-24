@@ -14,10 +14,10 @@ Supabase lets a project have several secret keys at the same time, so that a key
 
 1. The function accepts a bearer that equals any key in `SUPABASE_SECRET_KEYS` (the dictionary of the project's current secret keys that the platform gives every function) or the value of `SUPABASE_SERVICE_ROLE_KEY`. Both are read on every request.
 2. Every candidate is compared by SHA-256 digest, over all bytes, with no early exit.
-3. Each request writes one log line with the name of the key that matched, types and lengths, never a key. A name that could be key text is replaced by its position.
+3. An accepted request writes one log line with the name of the key that matched, types and lengths, never a key. Refused requests write at most one line per 10 seconds, with a count of the lines held back. A name that is not a short lower-case label could be key text and is replaced by its position.
 4. Only the function changes. The Worker sends the same header as before, so every released version keeps working with it.
 5. The order for replacing a key is: create the new key; redeploy the function; prove from the log line that the function knows the new key; switch the Worker; prove from the log line that the Worker uses it; move every other user of the key; only then delete the old key. On staging first, completely.
-6. A project has one secret key, and two only while a key is being replaced. A key name is a plain label.
+6. A project has one secret key, and two only while a key is being replaced. A key name is a short lower-case label.
 7. After any change of a Worker secret, going back to an older release is a run of the production deploy on the older tag, never a Cloudflare version rollback: an older Worker version is treated as holding the older secret values.
 
 ## Alternatives

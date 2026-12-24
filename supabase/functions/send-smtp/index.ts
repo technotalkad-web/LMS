@@ -53,8 +53,9 @@
 //   later offers secret keys with narrower rights, such a key would open this
 //   function too: look at this rule again then.
 //
-//   Each request writes one log line: the NAME of the key that matched, and
-//   types and lengths. Never a key. Refused requests write at most one line
+//   An accepted request writes one log line: the NAME of the key that matched,
+//   and types and lengths. Never a key; a name that is not a short lower-case
+//   label is written as its position. Refused requests write at most one line
 //   per 10 seconds, with a count of the lines held back.
 //
 // DEPLOY:
@@ -222,13 +223,15 @@ function keyType(text: string): "none" | "jwt" | "secret" | "publishable" | "oth
   return "other";
 }
 
-/** A key's name as it may be logged. A name that could be key text is replaced by its position. */
+/**
+ * A key's name as it may be logged: a short lower-case label. Anything else
+ * could be key text, whole or in part, and is replaced by its position.
+ */
 function printableName(name: string, position: number): string {
   const plain =
-    name.length <= 32 &&
-    /^[A-Za-z0-9_.-]+$/.test(name) &&
-    !/^(sb_|re_|eyJ)/i.test(name) &&
-    !/^[0-9a-f]{24,}$/i.test(name);
+    /^[a-z][a-z0-9_-]{0,23}$/.test(name) &&
+    !/^(sb_|re_|eyj)/.test(name) &&
+    !/^[0-9a-f]{12,}$/.test(name);
   return plain ? name : `name#${position}`;
 }
 

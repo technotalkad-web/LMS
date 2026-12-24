@@ -216,11 +216,11 @@ async function main() {
   {
     const long = "l".repeat(33);
     const keyLike = ["re", "f".repeat(20)].join("_");
-    const dict = JSON.stringify({ plain: K1, [K2.slice(0, 30)]: K2, [long]: K3, [keyLike]: secret("g"), "two words": secret("h"), [JWT_SHAPED.slice(0, 20)]: secret("i"), ["l".repeat(32)]: secret("j") });
-    const names = `names=[plain,name#2,name#3,name#4,name#5,name#6,${"l".repeat(32)}]`;
+    const dict = JSON.stringify({ plain: K1, [K2.slice(0, 30)]: K2, [long]: K3, [keyLike]: secret("g"), "two words": secret("h"), [JWT_SHAPED.slice(0, 20)]: secret("i"), ["l".repeat(24)]: secret("j") });
+    const names = `names=[plain,name#2,name#3,name#4,name#5,name#6,${"l".repeat(24)}]`;
     const lines: string[] = [];
     for (const b of [K1, K2, K3, secret("k"), PUBLISHABLE, JWT_SHAPED, "", "hello"]) lines.push((await ask(b, dict, JWT_SHAPED)).line);
-    eq("names that look like a key, are over 32 characters or hold other characters are printed by position", lines.every((l) => l.includes(names)), true);
+    eq("names that look like a key, are over 24 characters or hold other characters are printed by position", lines.every((l) => l.includes(names)), true);
     eq("a match on such a name is reported by position too", [lines[1].includes("slot=key:name#2 "), lines[2].includes("slot=key:name#3 ")], [true, true]);
     const parts = [K1, K2, K3, secret("k"), PUBLISHABLE, JWT_SHAPED].flatMap((k) => [k, k.slice(0, 14), k.slice(-8)]);
     eq("no line holds a key, its start or its end", lines.filter((l) => parts.some((p) => l.includes(p))), []);
@@ -228,8 +228,15 @@ async function main() {
     eq("what was presented is a type word and a length", lines.slice(3, 8).map((l) => /presented=(\S+)/.exec(l)?.[1] ?? ""), ["secret,len=41", `publishable,len=${PUBLISHABLE.length}`, "", "none,len=0", "other,len=5"]);
 
     const nameShown = async (name: string) => /names=\[(.*?)\]/.exec((await ask(K1, JSON.stringify({ [name]: K1 }), undefined)).line)?.[1];
-    eq("a name of 24 hex digits or more is printed by position", [await nameShown("0a1b2c3d".repeat(4)), await nameShown("0A1B2C3D".repeat(4)), await nameShown("0a1b2c3d".repeat(3))], ["name#1", "name#1", "name#1"]);
-    eq("a shorter hex name, or a long one with another letter, is a plain label", [await nameShown("0a1b2c3d".repeat(3).slice(1)), await nameShown("0a1b2c3d".repeat(3) + "x")], ["0a1b2c3d".repeat(3).slice(1), "0a1b2c3d".repeat(3) + "x"]);
+    eq("a name of 12 hex digits or more is printed by position", [await nameShown("a0b1c2d3".repeat(4)), await nameShown("A0B1C2D3".repeat(4)), await nameShown("a0b1c2d3e4f5")], ["name#1", "name#1", "name#1"]);
+    eq("a shorter hex name, or one with another letter, is a plain label", [await nameShown("a0b1c2d3e4f"), await nameShown("a0b1c2d3e4f5x")], ["a0b1c2d3e4f", "a0b1c2d3e4f5x"]);
+    // Parts of a key with mixed letters, as real keys have: without the type word, the end only, the start behind a label.
+    const body = "Zq7Rk2Xw9Lm4Tb6Vn1Yc8Hd3Pf5Gs0J";
+    const mixed = ["sb", "secret", body].join("_");
+    const partShown = async (name: string) => (await ask(mixed, JSON.stringify({ [name]: mixed }), undefined)).line;
+    const partLines = [await partShown(body), await partShown(mixed.slice(-20)), await partShown(`my_${mixed.slice(0, 20)}`), await partShown(body.slice(0, 6))];
+    eq("part of a key used as a name is printed by position", partLines.map((l) => /slot=(\S+)/.exec(l)?.[1]), Array(4).fill("key:name#1"));
+    eq("usual labels are printed", [await nameShown("default"), await nameShown("mail_2026_12"), await nameShown("web-app")], ["default", "mail_2026_12", "web-app"]);
   }
 
   console.log("\n11b. the refused lines held back (the clock is passed in)");
@@ -253,6 +260,9 @@ async function main() {
     eq("the function file is clean", scan(SOURCE), []);
     const count = (SOURCE.match(/Deno\.env\.get\("SUPABASE_SERVICE_ROLE_KEY"\)/g) ?? []).length;
     eq("the service variable is read once", count, 1);
+    const block = SOURCE.slice(SOURCE.indexOf("// AUTH-BLOCK-START"), SOURCE.indexOf("// AUTH-BLOCK-END"));
+    eq("the digest comparison covers all 32 bytes", (block.match(/for \(let i = 0; i < 32; i\+\+\) diff \|= a\[i\] \^ b\[i\];/g) ?? []).length, 1);
+    eq("no loop over the candidates ends early", /\bbreak\b/.test(block), false);
     const plant = (extra: string) => SOURCE.replace("  // ---- body ----\n", () => `${extra}\n  // ---- body ----\n`);
     eq("planted: a bearer compared by operator", scan(plant("  if (bearer !== serviceVar) return;")), ["compared by operator: bearer !== serviceVar"]);
     eq("planted: the same under other names", scan(plant("  if (x.y === z) return;")), ["compared by operator: x.y === z"]);

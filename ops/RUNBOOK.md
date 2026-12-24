@@ -652,8 +652,9 @@ must be in `names=[...]` before anything is switched to that key.
   `service-var` is the service variable, when its value is not in the
   dictionary.
 - `dict`: `ok` (at least one usable key), `empty`, `unreadable` or
-  `absent`. `names`: the usable keys. A name that could be key text is
-  printed as `name#<position>`; key names are plain labels, never key text.
+  `absent`. `names`: the usable keys. A name that is not a short
+  lower-case label (at most 24 of `a-z 0-9 _ -`, a letter first) is printed as
+  `name#<position>`, because it could be key text; key names are plain labels.
 - `service_var`: the type of the variable's value (`jwt`, `secret`, `other`)
   or `absent`. `in_dict`: whether that value is in the dictionary too.
 - `held`: refused requests whose line was held back. One running copy of the
