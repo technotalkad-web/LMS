@@ -627,6 +627,39 @@ address or a text):
   the organisation's id and the database's error code. The call stops; its
   rows stay `sending` and end `unconfirmed` at the next claim.
 
+#### 6.3d The mail function's key check (`supabase/functions/send-smtp/index.ts`)
+
+**What it accepts.** The bearer must be a current secret key of the same
+Supabase project: any key in the `SUPABASE_SECRET_KEYS` dictionary the platform
+gives the function, or the value of `SUPABASE_SERVICE_ROLE_KEY`. The LMS sends
+the key it holds as its own `SUPABASE_SERVICE_ROLE_KEY`. No such key set on the
+function: HTTP 500. Any other bearer: HTTP 401.
+
+**Deploy** from the Supabase dashboard (Edge Functions, `send-smtp`), with the
+repository's file, never from the command line. JWT verification is OFF: look
+before and after each deploy, because the function checks the key itself.
+
+**After a new secret key is created**, redeploy the function, send a test mail
+and read the log line (Edge Functions, `send-smtp`, Logs). The new key's name
+must be in `names=[...]` before anything is switched to that key.
+
+```
+[send-smtp] auth ok slot=<slot> dict=<state> names=[...] service_var=<type> in_dict=<true|false>
+[send-smtp] auth refused presented=<type>,len=<n> dict=<state> names=[...] service_var=<type> in_dict=<true|false> held=<n>
+```
+
+- `slot`: what matched. `key:<name>` is a key of the dictionary;
+  `service-var` is the service variable, when its value is not in the
+  dictionary.
+- `dict`: `ok` (at least one usable key), `empty`, `unreadable` or
+  `absent`. `names`: the usable keys. A name that could be key text is
+  printed as `name#<position>`; key names are plain labels, never key text.
+- `service_var`: the type of the variable's value (`jwt`, `secret`, `other`)
+  or `absent`. `in_dict`: whether that value is in the dictionary too.
+- `held`: refused requests whose line was held back. One running copy of the
+  function writes at most one refused line per 10 seconds.
+- The lines hold names, types and lengths, never a key.
+
 ### 6.4 RLS audit FAILED (P2, security)
 - Usually a **new org-scoped table with RLS on and zero policies** — the audit can't certify isolation (not necessarily a leak: policy-less = deny-all). Fix: migration adding `for select using (is_org_admin(organization_id))`-style policies; apply to staging (audit runs against staging live) then prod. *(Lived: 0044 → fixed by 0045.)*
 - A **runtime leak** (cross-tenant rows visible) is a real P1: pull the offending policy immediately, then root-cause.
@@ -649,7 +682,8 @@ address or a text):
 - **Hand-made databases (ADR 0030, note of 2026-11-18).** A database set up by hand before the repository's migrations can carry other policy names. 0115's before-check marks two closed lists: `RENAMES` (the aliases "members_view_their_orgs" on `organizations` and "View own membership" on `organization_members`; the paste gives them the repository's names, and nobody's access changes by that) and `DROPS` (only "admins_view_org_enrollments" on `public.enrollments`, a table outside the repository; the paste removes that one policy and its `B11` row keeps its whole text). Both rows go to the owner before every paste. Anything off the lists still reads `REFUSES` or `UNEXPECTED`: no paste, back to the architect; a list is widened only by a dated note under ADR 0030 with its rehearsal, never at the SQL editor. Row security off on `public.enrollments` is a finding of its own for the owner (the before-check's `B12` row reads `LIST` and prints the table's select, insert, update and delete grants for `anon` and `authenticated` and its other permissive policies by name); it does not hold the paste. The reverse renames nothing back and never restores the removed policy; after it, only the `B11` row of "members_view_their_orgs" is run; that of "View own membership" is printed in parts, not as a statement, and is never written back.
 
 ### 6.8 Bad deploy / rollback (P1 path)
-- Prod deploys are tag-driven: **rollback = re-run deploy-prod on the previous good tag** (Actions → deploy-prod → run on tag `vX.Y.(Z-1)`), or `wrangler rollback` for the worker alone.
+- Prod deploys are tag-driven: **rollback = run the production deploy on the previous good tag** (Actions → **Deploy to production** → **Run workflow**, with the tag `vX.Y.(Z-1)` as the ref; not "Re-run" of an old run).
+- **Never a Cloudflare version rollback** (the dashboard's Rollback or `wrangler rollback`): after any change of a Worker secret, treat an older Worker version as holding the older secret values.
 - DB migrations don't auto-rollback — that's why DDL ships **before** the tag (expand-contract): new code must tolerate old schema for one release.
 - After rollback: watchdog should flip the incident to recovered within 10 min; then diagnose on staging.
 
