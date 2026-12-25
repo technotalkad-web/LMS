@@ -194,7 +194,7 @@ if (res.status === 401) {
   die(2, "Edge Function rejected the bearer token. Confirm SUPABASE_SERVICE_ROLE_KEY in .dev.vars matches the project that hosts the function.");
 }
 if (res.status === 404) {
-  die(2, "Edge Function returned 404 — most likely it's not deployed to this project, or the URL is wrong. Run `npx supabase functions deploy send-smtp --no-verify-jwt`.");
+  die(2, "Edge Function returned 404 — most likely it's not deployed to this project, or the URL is wrong. Deploy it from the Supabase dashboard, with JWT verification off (ops/RUNBOOK.md 6.3d).");
 }
 if (res.status >= 500) {
   die(2, `Edge Function returned ${res.status} — check Supabase Dashboard → Edge Functions → Logs for the stack trace.`);

@@ -16,7 +16,7 @@
 //
 // CONTRACT:
 //   POST /functions/v1/send-smtp
-//   Header: Authorization: Bearer <SUPABASE_SERVICE_ROLE_KEY>
+//   Header: Authorization: Bearer <a current secret key of this project>
 //   Body  (application/json):
 //     {
 //       host: string,            // smtp.example.com
@@ -38,19 +38,32 @@
 //   (function timed out, function not deployed, etc.).
 //
 // SECURITY:
-//   We require the SUPABASE_SERVICE_ROLE_KEY as a bearer token. The main
-//   app already holds that key (it's how it talks to the DB as service
-//   role), so the same secret is reused — no new key to provision.
+//   The bearer must be a current secret key of this project. Two injected
+//   variables say which those are, and both are read on every request:
+//     - SUPABASE_SECRET_KEYS: a JSON object of key name to key. Every key in
+//       it is accepted, whatever its name.
+//     - SUPABASE_SERVICE_ROLE_KEY: accepted too, whenever it is set.
+//   The main app already holds such a key (it's how it talks to the DB as
+//   service role), so the same secret is reused — no new key to provision.
 //   This function MUST NOT be invokable by anon/authenticated tokens
 //   because a logged-in user could otherwise use it to send mail with
 //   arbitrary From/To headers (spam / spoofing).
 //
-// DEPLOY:
-//   npx supabase functions deploy send-smtp --no-verify-jwt
+//   Every key accepted here already has full database access. If the platform
+//   later offers secret keys with narrower rights, such a key would open this
+//   function too: look at this rule again then.
 //
-//   --no-verify-jwt is REQUIRED because we do our own bearer check below;
-//   leaving JWT verification on would force a Supabase user JWT and the
-//   service-role key (which has no JWT shape) would be rejected.
+//   An accepted request writes one log line: the NAME of the key that matched,
+//   and types and lengths. Never a key; a name that is not a short lower-case
+//   label is written as its position. Refused requests write at most one line
+//   per 10 seconds, with a count of the lines held back.
+//
+// DEPLOY:
+//   From the Supabase dashboard (Edge Functions → send-smtp), with this file.
+//
+//   JWT verification must be OFF, before and after the deploy, because we do
+//   our own bearer check below: a secret key is not a JWT, so the platform's
+//   check would refuse it.
 //
 // =============================================================================
 // v2 HARDENING (2026-05-23):
@@ -89,8 +102,6 @@ interface SendPayload {
   html: string;
   text: string;
 }
-
-const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
 // Hard cap for the SMTP conversation. The function's overall request
 // budget is ~60s; we leave headroom for the response write and the
@@ -175,6 +186,149 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
+// -----------------------------------------------------------------------------
+// The bearer check.
+// -----------------------------------------------------------------------------
+// The text between the two markers is evaluated on its own by
+// tests/unit/send-smtp-auth.test.ts: no import and no Deno reference inside.
+// The handler passes in the raw header and the two raw variables.
+
+// AUTH-BLOCK-START
+/** A shorter bearer is never accepted, and a shorter dictionary value is ignored. */
+const MIN_KEY_CHARS = 32;
+/** At most one "refused" line in this time, per isolate. */
+const REFUSED_LINE_EVERY_MS = 10_000;
+
+/**
+ * absent: the variable is not set; unreadable: not a JSON object;
+ * empty: no usable key in it; ok: at least one usable key.
+ */
+type DictionaryState = "absent" | "unreadable" | "empty" | "ok";
+type NamedKey = { name: string; value: string };
+type AuthResult = {
+  outcome: "ok" | "refused" | "unconfigured";
+  /** The line to log, or null when it is held back. */
+  line: string | null;
+};
+
+let lastRefusedLineAt: number | null = null;
+let refusedLinesHeld = 0;
+
+/** The leading type word of a key, never more of it. */
+function keyType(text: string): "none" | "jwt" | "secret" | "publishable" | "other" {
+  if (text.length === 0) return "none";
+  if (text.startsWith("eyJ")) return "jwt";
+  if (text.startsWith("sb_secret_")) return "secret";
+  if (text.startsWith("sb_publishable_")) return "publishable";
+  return "other";
+}
+
+/**
+ * A key's name as it may be logged: a short lower-case label. Anything else
+ * could be key text, whole or in part, and is replaced by its position.
+ */
+function printableName(name: string, position: number): string {
+  const plain =
+    /^[a-z][a-z0-9_-]{0,23}$/.test(name) &&
+    !/^(sb_|re_|eyj)/.test(name) &&
+    !/^[0-9a-f]{12,}$/.test(name);
+  return plain ? name : `name#${position}`;
+}
+
+/** Reads the key dictionary. Never throws; what cannot be used is ignored. */
+function readDictionary(raw: string | undefined): { state: DictionaryState; keys: NamedKey[] } {
+  if (raw === undefined) return { state: "absent", keys: [] };
+  if (raw.trim().length === 0) return { state: "empty", keys: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { state: "unreadable", keys: [] };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { state: "unreadable", keys: [] };
+  }
+  const keys: NamedKey[] = [];
+  Object.entries(parsed).forEach(([name, value], i) => {
+    if (typeof value !== "string" || value.length < MIN_KEY_CHARS) return;
+    keys.push({ name: printableName(name, i + 1), value });
+  });
+  return { state: keys.length > 0 ? "ok" : "empty", keys };
+}
+
+async function sha256(text: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+}
+
+/** Compares two SHA-256 digests over all 32 bytes, in constant time. */
+function sameDigest(a: Uint8Array, b: Uint8Array): boolean {
+  let diff = 0;
+  for (let i = 0; i < 32; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/**
+ * Accepts a bearer that equals a key of the dictionary or the service
+ * variable. Every candidate is compared, with no early exit; the first match
+ * is reported, so a key that is in both is reported by its dictionary name.
+ */
+async function checkAuthorization(
+  authorization: string | null,
+  rawDictionary: string | undefined,
+  rawServiceVar: string | undefined,
+  nowMs: number
+): Promise<AuthResult> {
+  const header = authorization ?? "";
+  const bearer = header.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+  const serviceVar = rawServiceVar ?? "";
+  const dictionary = readDictionary(rawDictionary);
+
+  const slots: Array<{ label: string; digest: Uint8Array }> = [];
+  for (const key of dictionary.keys) {
+    slots.push({ label: `key:${key.name}`, digest: await sha256(key.value) });
+  }
+  let serviceVarInDictionary = false;
+  if (serviceVar.length > 0) {
+    const digest = await sha256(serviceVar);
+    for (const slot of slots) {
+      if (sameDigest(slot.digest, digest)) serviceVarInDictionary = true;
+    }
+    slots.push({ label: "service-var", digest });
+  }
+
+  const presentedDigest = await sha256(bearer);
+  let matched: string | null = null;
+  for (const slot of slots) {
+    const same = sameDigest(slot.digest, presentedDigest);
+    if (same && matched === null) matched = slot.label;
+  }
+
+  const serviceVarType = keyType(serviceVar);
+  const serviceVarWord =
+    serviceVarType === "none" ? "absent" : serviceVarType === "publishable" ? "other" : serviceVarType;
+  const tail =
+    `dict=${dictionary.state} names=[${dictionary.keys.map((k) => k.name).join(",")}]` +
+    ` service_var=${serviceVarWord} in_dict=${serviceVarInDictionary}`;
+
+  if (matched !== null && bearer.length >= MIN_KEY_CHARS) {
+    return { outcome: "ok", line: `[send-smtp] auth ok slot=${matched} ${tail}` };
+  }
+
+  const outcome = slots.length === 0 ? "unconfigured" : "refused";
+  const sinceLast = lastRefusedLineAt === null ? REFUSED_LINE_EVERY_MS : nowMs - lastRefusedLineAt;
+  // A clock that stepped back (a negative time) writes the line.
+  if (sinceLast >= 0 && sinceLast < REFUSED_LINE_EVERY_MS) {
+    refusedLinesHeld++;
+    return { outcome, line: null };
+  }
+  const line =
+    `[send-smtp] auth refused presented=${keyType(bearer)},len=${bearer.length} ${tail} held=${refusedLinesHeld}`;
+  lastRefusedLineAt = nowMs;
+  refusedLinesHeld = 0;
+  return { outcome, line };
+}
+// AUTH-BLOCK-END
+
 Deno.serve(async (req: Request) => {
   // ---- method ----
   if (req.method !== "POST") {
@@ -182,15 +336,20 @@ Deno.serve(async (req: Request) => {
   }
 
   // ---- auth ----
-  const auth = req.headers.get("authorization") ?? "";
-  const presented = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : "";
-  if (!SERVICE_ROLE_KEY) {
+  const auth = await checkAuthorization(
+    req.headers.get("authorization"),
+    Deno.env.get("SUPABASE_SECRET_KEYS"),
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
+    Date.now()
+  );
+  if (auth.line !== null) console.log(auth.line);
+  if (auth.outcome === "unconfigured") {
     return json(500, {
       ok: false,
       error: "SUPABASE_SERVICE_ROLE_KEY env var missing on the function.",
     });
   }
-  if (!presented || presented !== SERVICE_ROLE_KEY) {
+  if (auth.outcome !== "ok") {
     return json(401, { ok: false, error: "Invalid bearer token." });
   }
 

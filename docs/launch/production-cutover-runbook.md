@@ -86,13 +86,11 @@ The audit script (`scripts/audit.sql` — same one used on staging) checks tenan
 
 The Edge Function is what actually sends mail via the per-org SMTP creds. It must exist on the prod Supabase project, not just staging.
 
-```
-npx supabase functions deploy send-smtp --no-verify-jwt --project-ref alkfrcglmseksweqhwzq
-```
+Deploy it from the Supabase dashboard of the prod project (Edge Functions → `send-smtp`), with the content of `supabase/functions/send-smtp/index.ts`. Do not deploy it from the command line.
 
-The `--no-verify-jwt` flag is required (the function does its own bearer check against `SUPABASE_SERVICE_ROLE_KEY`, which is not a JWT).
+JWT verification must be **off** (the function does its own bearer check against the project's secret keys, which are not JWTs; `ops/RUNBOOK.md` §6.3d).
 
-- [ ] Deploy succeeded.
+- [ ] Deploy succeeded, and JWT verification is still off after it.
 - [ ] Smoke-test it directly (proves the function is reachable on prod):
   ```
   node scripts/test-send-smtp.mjs --url https://alkfrcglmseksweqhwzq.supabase.co --service-key PROD_SERVICE_KEY --host smtp.gmail.com --port 465 --secure true --user <SMTP_USER> --pass "<GMAIL_APP_PASSWORD>" --from "Mentora <SMTP_USER>" --to <TEST_RECIPIENT>
@@ -274,9 +272,9 @@ Corrected 2026-11-21 (ADR 0029): this step read "Cloudflare crons", with a check
 
 ## 11. Rollback procedure (if Step 7 or Step 9 explodes)
 
-**The fastest rollback is to redeploy the previous Worker version.** Cloudflare keeps every prior deploy.
+**Going back is a run of the production deploy on the older release tag**, never a Cloudflare version rollback (`ops/RUNBOOK.md` §6.8).
 
-1. Dashboard → Workers & Pages → `my-lms-prod` → **Deployments** → find the last green deployment → click **⋯ → Rollback**.
+1. GitHub → Actions → **Deploy to production** → **Run workflow**, with the older tag as the ref (not "Re-run" of an old run).
 2. If this is the *very first* prod deploy and there's nothing to roll back to: just delete the Worker (Dashboard → ⋯ → Delete) and re-do Step 7 once the bug is fixed. The Worker URL will become inaccessible — which is the right behavior if you have no working version.
 
 **If the issue is database-side** (a bad migration applied to prod):
@@ -313,7 +311,7 @@ Corrected 2026-11-21 (ADR 0029): this step read "Cloudflare crons", with a check
 | Supabase URL | `https://zeaclbapadosqqttexxh.supabase.co` | `https://alkfrcglmseksweqhwzq.supabase.co` |
 | wrangler deploy | `npm run cf:deploy` | `npx wrangler deploy --env production` |
 | wrangler secret | `npx wrangler secret put NAME` | `npx wrangler secret put NAME --env production` |
-| Edge Function deploy | `npx supabase functions deploy send-smtp --no-verify-jwt --project-ref zeaclbapadosqqttexxh` | `npx supabase functions deploy send-smtp --no-verify-jwt --project-ref alkfrcglmseksweqhwzq` |
+| Edge Function deploy | from the Supabase dashboard, JWT verification off | from the Supabase dashboard, JWT verification off |
 
 ---
 
