@@ -38,6 +38,11 @@
  * readWithContextFilter(), the one fallback both filters read through, reads
  * today's select once on a database without the column.
  *
+ * individualResultOf() makes no read: it scores rows a page already holds by
+ * the Individual context's rule (ADR 0024 step 42), with the same undivided
+ * reading on a database without 0107
+ * (tests/unit/individual-result.test.ts).
+ *
  * Server-side by use, but free of next/* and Supabase runtime imports (the
  * shape of lib/scoring/attempt-kind.ts), so every branch is unit-tested with
  * a stub client (tests/unit/learning-context.test.ts).
@@ -322,6 +327,84 @@ export async function readContextResult(
   } catch (e) {
     // A thrown read (a network failure) or a row the rule refuses.
     return fail(e instanceof ContextKeyError ? "rule" : "attempts_read");
+  }
+}
+
+/**
+ * A learner's attempt row as a page holds it: `select("*")`, or a select that
+ * names the attempt columns, is_revision and context_key. A select that names
+ * no column of 0107 looks like a database without it, so it is not enough.
+ */
+export type HeldAttempt = { id: string; course_version_id: string };
+/** An approved grant as a page holds it (readGrantRows, grantSnapshotFor, or a raw row). */
+export type HeldGrant = { id: string };
+
+export type IndividualResult<A extends HeldAttempt = HeldAttempt, G extends HeldGrant = HeldGrant> =
+  | {
+      ok: true;
+      /** The caller's rows with their other columns kept (`progress_pct` for one). */
+      result: ContextResult<A & ContextAttempt, G & ContextGrant>;
+      /** false: the rows come from a database without 0107, read as one undivided context. True also when there is no row to tell by. */
+      contextColumns: boolean;
+    }
+  | { ok: false; reason: Extract<ContextReadFailure, "empty_answer" | "rule"> };
+
+/**
+ * The learner's Individual result on one course, from rows the caller already
+ * holds (ADR 0024 step 42: the course cards and the course page read the
+ * Individual context only). Pure: no read, no clock but `now`'s default. It
+ * is contextResult() with the key `individual`, so a path's, a journey's and
+ * a preview's rows are ignored, and only an Individual grant can be the
+ * unused one.
+ *
+ * `attempts` are the learner's rows on the versions of ONE course and
+ * `grants` their approved grants on that course, both in every context (a
+ * retake is found by the grant that names it, note N9).
+ *
+ * The rows say which database they come from. No row carries a column of
+ * 0107: a database without it, and every row and grant is read as Individual,
+ * today's undivided reading (the header). With no attempt, the grants say it.
+ * With neither, nothing depends on it, and the answer is "not started".
+ *
+ * It never throws, and it never reads a failure as "not started":
+ *   empty_answer  `attempts` or `grants` is null or undefined, as a failed
+ *                 read leaves `data`: pass that through, never `?? []`;
+ *   rule          the rows contradict each other (some with a context key and
+ *                 some without, a path's grant beside rows with no key) or a
+ *                 row is not one. Read as undivided, a path's attempt would
+ *                 become an Individual result.
+ */
+export function individualResultOf<A extends HeldAttempt, G extends HeldGrant>(i: {
+  attempts: readonly A[] | null | undefined;
+  grants: readonly G[] | null | undefined;
+  /** The course's own rule (courses.pass_required). */
+  passRequired: boolean;
+  /** ISO; for grant expiry. */
+  now?: string;
+}): IndividualResult<A, G> {
+  if (i.attempts == null || i.grants == null) return { ok: false, reason: "empty_answer" };
+  const key = "individual";
+  try {
+    const attempts = i.attempts as ReadonlyArray<Record<string, unknown>>;
+    const grants = i.grants as ReadonlyArray<Record<string, unknown>>;
+    const has0107 = (r: Record<string, unknown>) => CONTEXT_COLUMNS_0107.some((c) => r[c] !== undefined);
+    const contextColumns = attempts.length > 0 ? attempts.some(has0107) : grants.length === 0 || grants.some(has0107);
+    // The grant readers write `individual` for a database without the column
+    // (step 8); any other key can only come from a database with 0107.
+    if (!contextColumns && grants.some((g) => g.context_key !== undefined && g.context_key !== key)) return { ok: false, reason: "rule" };
+    const undivided = contextColumns ? {} : { context_kind: key, context_key: key };
+    const result = contextResult({
+      key,
+      attempts: attempts.map((r) => ({ ...r, ...toAttempt({ ...r, ...undivided }) }) as A & ContextAttempt),
+      grants: grants.map((r) => ({ ...r, ...toGrant(contextColumns ? r : { ...r, context_key: key }) }) as G & ContextGrant),
+      policy: DEFAULT_POLICY,
+      passRequired: i.passRequired,
+      now: i.now ?? new Date().toISOString(),
+    });
+    return { ok: true, result, contextColumns };
+  } catch {
+    // A row the rule refuses (ContextKeyError), or one that is not a row.
+    return { ok: false, reason: "rule" };
   }
 }
 
