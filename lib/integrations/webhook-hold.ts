@@ -214,6 +214,16 @@ export const WEBHOOK_HOLD_SWEEP_FROM = "2026-11-05T00:00:00.000Z";
  * commit route sent its message without the latch. The far-future value is
  * the safe default: no SCORM 1.2 row is swept. Too early a value sends
  * messages twice; too late only loses the sweep's retry for a few rows.
+ *
+ * The commit that sets the real value changes, together:
+ *   - the constant below;
+ *   - the word PLACEHOLDER and its sentences, in this comment (this list
+ *     too) and in the header above;
+ *   - tests/unit/webhook-hold.test.ts: the literal and the name of the
+ *     "PLACEHOLDER: the far-future literal" check, and the whole block of
+ *     "the PLACEHOLDER sweeps no scorm12 row at all", which goes. Both turn
+ *     red as soon as the value is real. The check that main must have a real
+ *     value stays as it is.
  */
 export const SCORM_LATCH_FROM = "9999-12-31T00:00:00.000Z";
 

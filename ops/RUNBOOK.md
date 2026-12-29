@@ -637,9 +637,22 @@ address or a text):
   then: it is not sent when the first call did its work and only its answer
   was lost. Two lines of one attempt together mean that both calls failed,
   and in that request nothing followed. The attempt's next save calls the
-  writer again and sends the completion mail; when no save follows, the
-  completion sweep repairs the points, the credit and the completion, and
-  the mail is never sent. The webhook is another matter:
+  writer again; when no save follows, the completion sweep repairs the
+  points, the credit and the completion. The completion mail goes with that
+  next save only if nobody has claimed it yet. A call that did its work and
+  lost only its answer has claimed it, and so has the sweep: that mail is
+  then never sent. To tell the two apart, look in `completion_notices` for
+  the learner's row of the course, path or journey enrolment
+  (`product_kind`, `instance_id`):
+  - no row: nothing is claimed, and the next save that completes it sends
+    the mail;
+  - a row with `origin` `learner` and an empty `sent_at`, claimed at about
+    the time of the lines: the mail is lost, unless it is still waiting
+    (`mail_outbox` has a `pending` or `sending` row whose `dedupe_key` is
+    `notice:` and the notice's id) or was tried and failed
+    (`notification_log` has the row). Do not delete the notice to force a
+    mail; tell the learner by hand if it matters.
+  The webhook is another matter:
   - the first message goes later, from the webhook's own sweep, but not for
     a SCORM course completed before `SCORM_LATCH_FROM`
     (`lib/integrations/webhook-hold.ts`), which that sweep leaves out;

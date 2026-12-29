@@ -28,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { ADDRESS_CHUNK, COMPLETION_NOT_QUEUED_EVENT, NOTICE_LIST_MAX, NOTICE_UNSTAMPED_EVENT, NO_ADDRESS, queueCompletionNoticeList, queueCompletionNotices, type CompletionNoticeListArgs, type CompletionNoticesArgs, type LearnerNotice } from "../../lib/notifications/completion-notices";
+import { DEFAULT_CTAS, DEFAULT_TEMPLATES } from "../../lib/notifications/templates";
 import { ADMIN_REQUEST_OWN_CALLS, CALL_SUM_LIMIT, requestBudget } from "../../lib/notifications/smtp-state";
 import type { WriterNotice } from "../../lib/attempts/learning-activity";
 import { ORG, captureLogs, eq, finish, freshWorld, installStub, removeStub, requests, world, type Row, type World } from "./mail-world";
@@ -244,6 +245,15 @@ function listedForAdmins() {
     ["app/[org]/(admin)/settings/settings-client.tsx", "const PAUSE_EVENTS"],
   ]) {
     eq(`${f}: ${from.slice(6)}`, ["asset_completion", "path_completion", "journey_completion"].map((e) => listOf(f, from).includes(`"${e}"`)), [true, true, true]);
+  }
+  // The template preview: a token without a sample value would show as itself.
+  const client = read("app/[org]/(admin)/settings/settings-client.tsx");
+  const from = client.indexOf("const sampleCtx");
+  const samples = new Set([...client.slice(from, client.indexOf("[orgName]", from)).matchAll(/^\s+([a-z_]+):/gm)].map((m) => m[1]));
+  for (const e of ["asset_completion", "path_completion", "journey_completion"] as const) {
+    const t = DEFAULT_TEMPLATES[e];
+    const tokens = [...`${t.subject} ${t.body_md} ${DEFAULT_CTAS[e] ?? ""}`.matchAll(/\{([A-Za-z_]+)\}/g)].map((m) => m[1].toLowerCase());
+    eq(`${e}: the preview has a sample for every token of the default mail`, [tokens.length > 0, tokens.filter((k) => !samples.has(k))], [true, []]);
   }
 }
 

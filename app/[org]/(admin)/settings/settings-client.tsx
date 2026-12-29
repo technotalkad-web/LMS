@@ -871,6 +871,7 @@ function TemplatesEditor({
       learner_email: "jane@example.com",
       course_name: "Workplace Safety 101",
       path_name: "Onboarding Path",
+      journey_name: "First 30 Days",
       username: "jane@example.com",
       login_id: "jane@example.com",
       password: "TempPass-1234",
