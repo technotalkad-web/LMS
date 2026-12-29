@@ -341,7 +341,7 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
       expect(await launchLinks(page, slug(), B), "the plain Start only").toEqual([launchUrl(B)]);
     });
     s.bOwn = (await openAttempt(req, s.r!, B, launchUrl(B), "individual")).id;
-    await finish(req, s.r!, s.bOwn, "passed", 0.8);
+    await finish(req, s.r!, s.bOwn, "passed", 0.85);
 
     /** The card and the course page after the pass on its own: the same before and after the path's result. */
     const ownResult = async (when: string) => {
@@ -349,13 +349,13 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
         await onPage(s.rCtx!, url, async (page) => {
           const card = cardOf(page, B.title);
           await expect(card, `${when}, ${url}`).toContainText("Passed");
-          await expect(card, `${when}, ${url}`).toContainText("80%");
+          await expect(card, `${when}, ${url}`).toContainText("85%");
           await expect(linkIn(card, "Review")).toHaveAttribute("href", courseUrl(B));
         });
       }
       await onPage(s.rCtx!, courseUrl(B), async (page) => {
         await expect(page.getByText("Official score", { exact: true }), when).toBeVisible();
-        await expect(page.getByText("80%", { exact: true }).first(), when).toBeVisible();
+        await expect(page.getByText("85%", { exact: true }).first(), when).toBeVisible();
         await expect(page.getByText("Review only. Your result does not change.", { exact: true }), when).toBeVisible();
         await expect(linkIn(page, "Review course"), when).toHaveAttribute("href", launchUrl(B));
         await expect(page.getByRole("heading", { name: "My attempts" }), when).toBeVisible();
@@ -567,7 +567,7 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
     }
     expect(restoreError, "the course reactivated").toBeNull();
     await onPage(s.rCtx!, dashboard(), async (page) => {
-      await expect(cardOf(page, B.title), "active again: the saved result is back").toContainText("80%");
+      await expect(cardOf(page, B.title), "active again: the saved result is back").toContainText("85%");
     });
   });
 
@@ -581,7 +581,7 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
       await onPage(s.rCtx!, dashboard(), async (page) => {
         await expect(cardOf(page, two.name), "the other path stays").toHaveCount(1);
         await expect(cardOf(page, one.name), "no tile").toHaveCount(0);
-        await expect(cardOf(page, B.title), "B keeps its own card and result").toContainText("80%");
+        await expect(cardOf(page, B.title), "B keeps its own card and result").toContainText("85%");
       });
       for (const url of [pathUrl(one), attemptUrl(B, s.bPath!)]) {
         const r = await noFollow(req, url);
