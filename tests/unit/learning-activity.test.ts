@@ -172,6 +172,12 @@ function theOfficialRule() {
     [["partition by cv.course_id, ca.user_id, ca.context_key"], true]);
   eq("…and leaves out a revision visit, a Preview and an abandoned row",
     ["not ca.is_revision", "ca.context_kind <> 'preview'", "ca.status <> 'abandoned'"].map((x) => completed.includes(x)), [true, true, true]);
+  // The attempt number is the writer's own count, not the view's column.
+  const count = part("select count(*) into v_attempt_number", ";");
+  eq("the writer's attempt number counts over the course, the learner and the context",
+    ["on cv2.id = ca2.course_version_id", "cv2.course_id = v_att.course_id", "ca2.user_id = v_att.user_id", "ca2.context_key = v_att.context_key"].map((x) => count.includes(x)), [true, true, true, true]);
+  eq("…and leaves out the same three kinds of row",
+    ["not ca2.is_revision", "ca2.context_kind <> 'preview'", "ca2.status <> 'abandoned'"].map((x) => count.includes(x)), [true, true, true]);
 }
 
 async function calling() {
