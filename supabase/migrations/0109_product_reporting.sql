@@ -260,7 +260,9 @@
 -- same form, for the same reason: with a filter on the organisation and on
 -- overdue the planner expected one enrolment and scored the whole database
 -- again for each one it met, about a second at 1,000 attempts and ten at
--- 4,000, with fresh statistics too. In attention_overdue_count (section 6) the
+-- 4,000, with fresh statistics too. It takes the enrolments and their due dates
+-- from one view, not from two joined: with statistics older than an
+-- organisation's assignments the join took over a second at 20,000. In attention_overdue_count (section 6) the
 -- list of overdue enrolments is materialized, so it is made once and not once
 -- per member. v_path_step_status (section 2b) reads the context summary in the
 -- same form: the path arm of that count, the nightly run and the function of
@@ -843,7 +845,11 @@ grant select on public.report_refresh_log to service_role;
 -- ---------------------------------------------------------------------------
 -- 2. public.v_individual_enrollment_status (step 52): the Individual status
 -- ---------------------------------------------------------------------------
--- One row per (course, learner) of v_course_enrollments_expanded. organization_id
+-- One row per (course, learner) of v_course_enrollments_expanded. The
+-- enrolments are read from v_course_enrollment_terms, which has a row exactly
+-- where that view has one (0107, section 4e) and carries the due date as well:
+-- joining the two made the due dates again for every enrolment whenever the
+-- planner expected few of them (TIME, in the header). organization_id
 -- and pass_required are the course's (courses, by join; no view calls
 -- instance_pass_required, whose execute a learner does not hold). The
 -- official result is v_course_attempt_summary's, the Individual context of
@@ -889,9 +895,9 @@ select
   s.official_score,
   sa.started_at,
   case when d.done then oa.completed_at end as completed_at,
-  t.due_at,
-  (t.due_at is not null and t.due_at < now() and not d.done) as overdue
-from public.v_course_enrollments_expanded e
+  e.due_at,
+  (e.due_at is not null and e.due_at < now() and not d.done) as overdue
+from public.v_course_enrollment_terms e
 join public.courses c on c.id = e.course_id
 left join lateral (
   select v.official_status, v.official_score, v.official_attempt_id, v.live_attempt_count
@@ -899,8 +905,6 @@ left join lateral (
    where v.course_id = e.course_id and v.user_id = e.user_id
   offset 0
 ) s on true
-left join public.v_course_enrollment_terms t
-  on t.course_id = e.course_id and t.user_id = e.user_id
 left join public.course_attempts oa
   on oa.id = s.official_attempt_id
 left join (

@@ -1800,6 +1800,16 @@ const viewLateralProblems = (sql: string, view: string) => {
   if (s.split(`public.${summary}`).length !== 2) out.push(`${view} reads ${summary} ${s.split(`public.${summary}`).length - 1} times`);
   return out;
 };
+/** (u): the Individual status takes the enrolments and their due dates from one view, not from two joined. */
+const enrolmentReads = (sql: string) => {
+  const st = rawStatementAt(sql, /create\s+or\s+replace\s+view\s+public\.v_individual_enrollment_status\s/i);
+  return st === null ? [] : [...collapse(st).matchAll(/\b(from|join) public\.(v_course_enrollment\w*)/g)].map((m) => `${m[1]} ${m[2]}`);
+};
+/** (u): the arms (from to the release date, the last condition of each) of an enrolment view of 0107. */
+const enrolmentArms = (sql: string, view: string) => {
+  const s = collapse(rawStatementAt(sql, new RegExp(`create\\s+or\\s+replace\\s+view\\s+public\\.${view}\\s`, "i")) ?? "");
+  return [...s.matchAll(/from public\.course_assignments ca .*?ca\.release_at <= now\(\)\)/g)].map((m) => m[0].trim());
+};
 /** (u): the list of overdue enrolments is made once, not once per member. */
 const overdueOnceProblems = (sql: string) => {
   const st = rawStatementAt(sql, /create\s+or\s+replace\s+function\s+public\.attention_overdue_count\(/i);
@@ -1824,6 +1834,15 @@ console.log("\n(u) the journey state and the status views read one learner's res
     eq(`control: ${view} with a second read of ${summary} is caught`,
       viewLateralProblems(at(view, ") s on true\n", `) s on true\nleft join public.${summary} s2 on s2.user_id = s.user_id\n`), view).length, 1);
   }
+  eq("the enrolments and their due dates come from one view", enrolmentReads(mig), ["from v_course_enrollment_terms"]);
+  eq("control: the due dates joined to the enrolments are caught", enrolmentReads(at("v_individual_enrollment_status", "from public.v_course_enrollment_terms e\n",
+    "from public.v_course_enrollments_expanded e\nleft join public.v_course_enrollment_terms t on t.course_id = e.course_id and t.user_id = e.user_id\n")).length, 2);
+  const mig107 = read("supabase/migrations/0107_learning_contexts.sql");
+  const arms = enrolmentArms(mig107, "v_course_enrollments_expanded");
+  eq("0107's enrolment view and its due dates view hold the same four arms", [arms.length, enrolmentArms(mig107, "v_course_enrollment_terms")], [4, arms]);
+  const terms = mig107.indexOf("view public.v_course_enrollment_terms ");
+  eq("control: an arm changed in one of the two is caught", JSON.stringify(enrolmentArms(mig107.slice(0, terms)
+    + mig107.slice(terms).replace("and ca.group_id is not null", () => "and ca.group_id is null"), "v_course_enrollment_terms")) === JSON.stringify(arms), false);
   eq("the overdue list is made once", overdueOnceProblems(mig), []);
   eq("control: the list without materialized is caught", overdueOnceProblems(mig.replace("overdue as materialized (", () => "overdue as (")).length, 1);
 }
