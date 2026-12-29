@@ -1584,7 +1584,11 @@ grant execute on function public.course_feedback_summary(uuid) to service_role;
 --   blocked_failed (step 45): the open day's course, in the day's own
 --   context, has an official result that failed and does not satisfy the
 --   rule, with no live granted retake (the reading of v_path_step_status)
---   and no approved, unused, unexpired grant of that context.
+--   and no approved, unused, unexpired grant of that context. The summary is
+--   read in a lateral subquery that ends in offset 0, so the three keys of
+--   this one read reach the attempts (0122) and the database's other
+--   attempts are not scored; as a plain join the summary was built whole for
+--   every enrolment.
 --   late_days: the credited required days whose credit row reads late.
 --   journey_score: the mean of the scores of the attempts on the credit rows
 --   of the credited required days, where the credit row names a journey
@@ -1709,10 +1713,14 @@ as $$
       select 1
         from od
         cross join e
-        join public.v_context_attempt_summary s
-          on s.course_id = od.course_id
-         and s.user_id = e.user_id
-         and s.context_key = od.context_key
+        cross join lateral (
+          select v.official_attempt_id, v.official_status
+            from public.v_context_attempt_summary v
+           where v.course_id = od.course_id
+             and v.user_id = e.user_id
+             and v.context_key = od.context_key
+          offset 0
+        ) s
        where s.official_attempt_id is not null
          and s.official_status = 'failed'
          and not public.journey_attempt_satisfies(s.official_attempt_id, od.pass_required)
