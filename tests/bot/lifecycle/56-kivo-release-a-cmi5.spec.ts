@@ -3159,7 +3159,7 @@ test.describe("KIVO Release A — cmi5 real-LMS run: 56A extras after PR 1b (16,
     await sleep(3000);
     const course = await bodyText(o.ctx, `/${S.org!.slug}/courses/${S.courseId}`, /Official result history/);
     check("18", "the course page's history opens with \"Official retake in progress\" and keeps the standing pass", course.includes("Official retake in progress") && /your previous result \(\d+ %, Passed, /.test(course), { around: course.slice(Math.max(0, course.indexOf("Official result history")), course.indexOf("Official result history") + 300) });
-    check("18", "the CTA reads \"Resume course\" and no \"Revision\" pill shows while the retake runs", course.includes("Resume course"), {});
+    check("18", "the CTA reads \"Resume course\" and no \"Review only\" line shows while the retake runs", course.includes("Resume course") && !course.includes("Review only. Your result does not change."), {});
     const lp = await bodyText(actx, `/${S.org!.slug}/library/${S.courseId}/learners`, /Revisits/);
     check("18", "the admin Learners row reads \"Passed N % → retake in progress\"", /Passed \d+ % → retake in progress/.test(lp), {});
     await actx.close();
