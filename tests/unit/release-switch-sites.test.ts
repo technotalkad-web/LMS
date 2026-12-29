@@ -4,27 +4,50 @@
  * CRM half adds one entry to HALVES (its closed and inert lists) with the
  * build of ADR 0033 step 3; rules 4 and 5 cover both switches already.
  *
- *   1. Every route file under the half's folder is closed: each HTTP method
- *      it exports calls the switch (or another call the half accepts), or
- *      the file is a named exception.
- *   2. Every file whose code names one of the half's marks (a journey table
- *      or function, a journey route, page or mail event, the manager's
- *      reminder) is on exactly one list: closed, inert (with the reason
- *      nothing happens there while the switch is off) or core. A file on no
- *      list fails, and so does a listed file that names nothing. Comments
- *      and import paths are not code that names a mark.
+ *   1. In every route file under the half's folder, each HTTP method calls the
+ *      switch (or another call the half accepts), or the file is a named
+ *      exception.
+ *   2. A file whose code names one of the half's marks (a journey table or
+ *      function, a journey route, page or mail event, a journey reader, the
+ *      manager's reminder) is on exactly one list: closed, inert (with the
+ *      reason nothing happens there while the switch is off) or core. A
+ *      listed file that names nothing fails too. An inert or core file
+ *      inserts only into a table it names on the spot, never a journey one.
  *   3. In a closed file the switch is read after the file's own access calls
  *      and before anything else is awaited or written ("answer"), or every
- *      mark in the function stands inside the arm the switch opens ("hide").
+ *      mark in the function stands inside an arm the switch opens ("hide").
+ *      No other function of the file is exported or names a mark, except a
+ *      helper listed with its reason.
  *   4. No "use client" file imports a switch module, and neither name
  *      appears with NEXT_PUBLIC_.
  *   5. The core never imports either switch.
  *
+ * Forms the scan cannot read are forbidden in the folder and in the closed
+ * files: a re-export, export *, a destructured export, and a default export
+ * that is not a function declaration.
+ *
+ * "Inert" holds only while there are 0 journey programs. Where a program
+ * exists (staging), an inert file still reads and shows it with the switch
+ * off. The release's count of programs watches for that, not this test.
+ *
+ * What it does not see, so a new entry point can still pass:
+ *   - a file that reaches journeys without a mark in its own code: through a
+ *     helper of another module, a view, a database function or trigger, or a
+ *     name put together or held in a variable;
+ *   - what an inert or core file does with a mark, beyond the insert rule:
+ *     the reason beside each inert file is a person's reading, not a check;
+ *   - a comment or an import path that names a mark;
+ *   - what a route of the folder does with the switch when the route is not
+ *     on the closed list (rule 1 looks for the call only), and the order
+ *     inside the file held by another test (`heldBy`);
+ *   - anything outside app/, lib/ and components/, and a write made straight
+ *     to the database.
+ *
  * It reads the source with TypeScript's parser: no type checker, no network.
- * It is a tripwire. The off answers themselves are held by
- * journeys-switch.test.ts, manager-remind-calls.test.ts and
- * journey-nudges-switch.test.ts. Planted sources at the end prove that each
- * rule fails.
+ * It is a tripwire for the common mistakes. The off answers themselves are
+ * held by journeys-switch.test.ts, manager-remind-calls.test.ts and
+ * journey-nudges-switch.test.ts. The planted sources at the end are the
+ * forms it is known to catch.
  *
  * Run:  node scripts/run-unit-tests.mjs release-switch-sites   (or npm run test:unit)
  */
@@ -49,6 +72,8 @@ type Site = {
   how: "answer" | "hide";
   /** The rest of the condition, for a switch that closes one case of the function only. */
   only?: string;
+  /** Other functions of the file that may name a mark, each with its reason. An "answer" function uses them after the switch. */
+  helpers?: Record<string, string>;
 };
 type Half = {
   /** The function that reads the switch, and its module. */
@@ -59,7 +84,9 @@ type Half = {
   closedBy: string[];
   exceptions: string[];
   marks: RegExp;
-  /** A mark that is a property and its value. */
+  /** The tables: an inert or core file never inserts into one. */
+  tables: RegExp;
+  /** A mark that is a property and a text somewhere in its value. */
   property?: [string, string];
   /** `heldBy`: the test that holds a file whose switch does not come first, with the reason. */
   closed: Record<string, Site | { heldBy: string; why: string }>;
@@ -79,7 +106,8 @@ const JOURNEYS: Half = {
   folder: "app/api/journey/",
   closedBy: ["journeysEnabled"],
   exceptions: [],
-  marks: /\bjourney_(?:programs|days|enrollments|versions|day_progress|save_days|repin_enrollments|reminder_counts|record_completion|credit_state|nudge|escalation)\b|\/api\/journey\/|\bjourney-admin\b|\/journey(?=[/?#]|$)|\bsendReminders\b/,
+  marks: /\bjourney_(?:programs|days|enrollments|versions|day_progress|save_days|repin_enrollments|reminder_counts|record_completion|credit_state|nudge|escalation)\b|\/api\/journey\/|\bjourney-admin\b|\/journey(?=[/?#]|$)|\b(?:sendReminders|readJourneyCredits|readDraftDays)\b/,
+  tables: /^journey_/,
   property: ["target", "journey"],
   closed: {
     [`${LEARNER}layout.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide" },
@@ -87,8 +115,8 @@ const JOURNEYS: Half = {
     [`${LEARNER}journey/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "answer" },
     [`${LEARNER}journey/certificate/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "answer" },
     [`${ADMIN}journey-admin/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess", "canManage"], how: "answer" },
-    [`${LEARNER}dashboard/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide" },
-    "app/api/journey/program/route.ts": { fns: "methods", after: ["ctx"], how: "answer" },
+    [`${LEARNER}dashboard/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide", helpers: { JourneyBanner: "drawn from the banner's data, which only the switch's arm sets" } },
+    "app/api/journey/program/route.ts": { fns: "methods", after: ["ctx"], how: "answer", helpers: { readDraft: "the draft the publish and its dry run read" } },
     "app/api/journey/enrollments/route.ts": { fns: "methods", after: ["ctx"], how: "answer" },
     "app/api/manager/remind/route.ts": { fns: "methods", after: ["authorizeManager"], how: "answer", only: 'body.target === "journey"' },
     "app/api/cron/journey-nudges/route.ts": { heldBy: "tests/unit/journey-nudges-switch.test.ts", why: "its alert step runs before the switch (ADR 0033, the note of 2026-12-02)" },
@@ -117,6 +145,7 @@ const JOURNEYS: Half = {
     "lib/lrs/sweep.ts": `forwards journey completions: ${NEEDS_PROGRAM}`,
     "lib/manager/actions.ts": "the reminder's sender, called by the closed remind route only",
     "lib/manager/insights.ts": `the Report Card's journeys: ${NEEDS_PROGRAM}`,
+    "lib/manager/report-card.ts": "the Report Card's second journey reminder button; the route it calls is closed",
     "lib/notifications/routing.ts": "the list of mail events",
     "lib/notifications/templates.ts": "the default mail texts",
     "lib/notifications/types.ts": "the names of the mail events",
@@ -164,21 +193,19 @@ function under(n: ts.Node): ts.Node[] {
   visit(n);
   return out;
 }
+/** A call's own name: f(), x.f() and x["f"]() are all "f". */
 const calleeName = (c: ts.CallExpression) =>
-  ts.isIdentifier(c.expression) ? c.expression.text : ts.isPropertyAccessExpression(c.expression) ? c.expression.name.text : "";
+  ts.isIdentifier(c.expression) ? c.expression.text
+    : ts.isPropertyAccessExpression(c.expression) ? c.expression.name.text
+      : ts.isElementAccessExpression(c.expression) && ts.isStringLiteralLike(c.expression.argumentExpression) ? c.expression.argumentExpression.text : "";
 const callsOf = (n: ts.Node, names: string[]) =>
   under(n).filter((x): x is ts.CallExpression => ts.isCallExpression(x) && names.includes(calleeName(x)));
 
-/** The functions at the top of a file by name; "default" for the default export. */
+const has = (n: ts.Node, k: ts.SyntaxKind) => ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === k);
+/** The functions and constants at the top of a file by name; "default" for the default export. */
 function functionsOf(sf: ts.SourceFile): Fn[] {
-  const has = (n: ts.Node, k: ts.SyntaxKind) => ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === k);
   const out: Fn[] = [];
   for (const s of sf.statements) {
-    if (ts.isExportDeclaration(s)) {
-      // A re-export hides its body: named here with no body, so it reads as calling nothing.
-      if (s.exportClause && ts.isNamedExports(s.exportClause)) for (const e of s.exportClause.elements) out.push({ name: e.name.text, body: e, exported: true });
-      continue;
-    }
     const exported = has(s, ts.SyntaxKind.ExportKeyword);
     if (ts.isFunctionDeclaration(s) && s.body) out.push({ name: has(s, ts.SyntaxKind.DefaultKeyword) ? "default" : s.name?.text ?? "", body: s.body, exported });
     if (ts.isVariableStatement(s)) {
@@ -192,13 +219,17 @@ function functionsOf(sf: ts.SourceFile): Fn[] {
   return out;
 }
 
+/** Whether a file exports in a form functionsOf cannot read (types aside). */
+const exportsUnread = (sf: ts.SourceFile) => sf.statements.some((s) =>
+  (ts.isExportDeclaration(s) && !s.isTypeOnly) || ts.isExportAssignment(s)
+  || (ts.isVariableStatement(s) && has(s, ts.SyntaxKind.ExportKeyword) && s.declarationList.declarations.some((d) => !ts.isIdentifier(d.name))));
 const methodsOf = (sf: ts.SourceFile) => functionsOf(sf).filter((f) => f.exported && METHODS.includes(f.name));
 
 /** The nodes of a source that name one of the half's marks. */
 function marksIn(root: ts.Node, half: Half): ts.Node[] {
   return under(root).filter((n) => {
     if (half.property && ts.isPropertyAssignment(n) && n.name.getText() === half.property[0]
-      && ts.isStringLiteralLike(n.initializer) && n.initializer.text === half.property[1]) return true;
+      && under(n.initializer).some((x) => ts.isStringLiteralLike(x) && x.text === half.property![1])) return true;
     if (ts.isStringLiteral(n) && (ts.isImportDeclaration(n.parent) || ts.isExportDeclaration(n.parent))) return false;
     const text = ts.isStringLiteralLike(n) || ts.isIdentifier(n) || ts.isTemplateHead(n) || ts.isTemplateMiddleOrTemplateTail(n) || ts.isJsxText(n) ? n.text : null;
     return text !== null && half.marks.test(text);
@@ -231,10 +262,15 @@ function leaves(s: ts.Statement): boolean {
   if (ts.isBlock(s)) return s.statements.length > 0 && leaves(s.statements[s.statements.length - 1]);
   return ts.isReturnStatement(s) || ts.isThrowStatement(s) || (ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && calleeName(s.expression) === "notFound");
 }
-/** Whether a node stands in the arm that only an ON switch opens. */
+/** The parts of a condition joined by &&; anything else is one part. */
+function parts(cond: ts.Expression): ts.Expression[] {
+  if (ts.isParenthesizedExpression(cond)) return parts(cond.expression);
+  if (ts.isBinaryExpression(cond) && cond.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [...parts(cond.left), ...parts(cond.right)];
+  return [cond];
+}
+/** Whether a node stands in an arm that only an ON switch opens: the plain call is one of the condition's && parts. */
 function insideOnArm(node: ts.Node, stop: ts.Node, sw: string): boolean {
-  const on = (cond: ts.Expression) => callsOf(cond, [sw]).length > 0 && !under(cond).some((x) => ts.isPrefixUnaryExpression(x) && callsOf(x, [sw]).length > 0)
-    && !under(cond).some((x) => ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.BarBarToken);
+  const on = (cond: ts.Expression) => parts(cond).some((x) => flat(x) === `${sw}()`);
   for (let n = node; n !== stop && n.parent; n = n.parent) {
     const p = n.parent;
     if (ts.isIfStatement(p) && p.thenStatement === n && on(p.expression)) return true;
@@ -242,6 +278,12 @@ function insideOnArm(node: ts.Node, stop: ts.Node, sw: string): boolean {
     if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && p.right === n && on(p.left)) return true;
   }
   return false;
+}
+/** What a function may await before the switch: the page's inputs, the request's body and the access calls. */
+function isInput(a: ts.AwaitExpression, access: string[]): boolean {
+  if (ts.isIdentifier(a.expression)) return ["params", "searchParams"].includes(a.expression.text);
+  if (!ts.isCallExpression(a.expression)) return false;
+  return access.includes(calleeName(a.expression)) || /^request\.json\(\)(\.catch\(\(\) => \(\{\}\)\))?$/.test(flat(a.expression));
 }
 /** What is wrong with the switch in one function; [] when nothing is. */
 function siteProblems(fn: Fn, site: Site, half: Half): string[] {
@@ -258,11 +300,37 @@ function siteProblems(fn: Fn, site: Site, half: Half): string[] {
   const at = reads[0].getStart();
   const before = under(fn.body).filter((n) => n.getStart() < at);
   if (before.some((n) => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && WRITES.includes(n.expression.name.text))) out.push("writes before the switch");
-  if (before.some((n) => ts.isAwaitExpression(n) && n.getStart() > accessEnd)) out.push("awaits something between the access check and the switch");
+  if (before.some((n) => ts.isAwaitExpression(n) && !isInput(n, site.after))) out.push("awaits something else before the switch");
+  if (before.some((n) => ts.isIdentifier(n) && n.text in (site.helpers ?? {}))) out.push("uses a helper before the switch");
   const want = site.only ? `${site.only} && !${half.switch}()` : `!${half.switch}()`;
   const ends = ts.isBlock(fn.body) && fn.body.statements.some((s) => ts.isIfStatement(s) && flat(s.expression) === want && s.getStart() <= at && at < s.getEnd() && leaves(s.thenStatement));
   if (!ends) out.push(`does not end on if (${want})`);
   return out;
+}
+
+/** What is wrong in a closed file outside its checked functions. */
+function restProblems(sf: ts.SourceFile, checked: Fn[], site: Site, half: Half): string[] {
+  const out: string[] = [];
+  const literal = (n: ts.Node) => ts.isLiteralExpression(n) || n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword;
+  const all = functionsOf(sf);
+  for (const f of all) if (f.exported && !checked.some((c) => c.body === f.body) && !literal(f.body)) out.push(`exports ${f.name}, which is not checked`);
+  const helpers = all.filter((f) => f.name in (site.helpers ?? {}));
+  for (const h of Object.keys(site.helpers ?? {})) if (!helpers.some((f) => f.name === h && marksIn(f.body, half).length > 0)) out.push(`the helper ${h} names nothing`);
+  const seen = new Set([...checked, ...helpers].flatMap((f) => under(f.body)));
+  const outside = sf.statements.filter((s) => !ts.isImportDeclaration(s)).flatMap((s) => marksIn(s, half)).filter((m) => !seen.has(m));
+  if (outside.length > 0) out.push("names a mark outside its checked functions");
+  return out;
+}
+
+/** Whether a file inserts into one of the half's tables, or into a table it does not name on the spot. */
+function insertsUnnamed(sf: ts.SourceFile, half: Half): boolean {
+  return callsOf(sf, ["insert", "upsert"]).some((c) => {
+    // Down the chain to its from("table").
+    let x: ts.Expression = c;
+    while (ts.isCallExpression(x) && calleeName(x) !== "from" && (ts.isPropertyAccessExpression(x.expression) || ts.isElementAccessExpression(x.expression))) x = x.expression.expression;
+    const table = ts.isCallExpression(x) && calleeName(x) === "from" ? x.arguments[0] : undefined;
+    return !table || !ts.isStringLiteralLike(table) || half.tables.test(table.text);
+  });
 }
 
 /* ---------------- the scan ---------------- */
@@ -284,6 +352,7 @@ function problems(tree: Tree): string[] {
     // 1. the folder
     for (const { rel, sf } of sources) {
       if (!rel.startsWith(half.folder) || !rel.endsWith("/route.ts") || half.exceptions.includes(rel)) continue;
+      if (exportsUnread(sf)) out.push(`1 ${rel}: exports in a form the scan does not read`);
       const methods = methodsOf(sf);
       for (const m of methods) if (callsOf(m.body, half.closedBy).length === 0) out.push(`1 ${rel} ${m.name}: calls none of ${half.closedBy.join(", ")}`);
     }
@@ -295,6 +364,7 @@ function problems(tree: Tree): string[] {
       if (lists.length > 1) out.push(`2 ${rel}: on ${lists.join(" and ")}`);
       if (!names && (rel in half.closed || rel in half.inert)) out.push(`2 ${rel}: listed, names nothing`);
       if (rel in half.inert && moduleOf.get(rel)!.includes(half.module)) out.push(`2 ${rel}: inert, imports the switch`);
+      if ((rel in half.inert || inCore(rel)) && insertsUnnamed(sf, half)) out.push(`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`);
     }
     for (const rel of [...Object.keys(half.closed), ...Object.keys(half.inert)]) if (!tree.has(rel)) out.push(`2 ${rel}: listed, no such file`);
     // 3. the closed files
@@ -302,6 +372,7 @@ function problems(tree: Tree): string[] {
       if (!tree.has(rel)) continue;
       const sf = parse(rel, tree.get(rel)!);
       if (!moduleOf.get(rel)!.includes(half.module)) out.push(`3 ${rel}: does not import ${half.module}`);
+      if (exportsUnread(sf) && !rel.startsWith(half.folder)) out.push(`3 ${rel}: exports in a form the scan does not read`);
       if ("heldBy" in site) {
         if (callsOf(sf, [half.switch]).length === 0) out.push(`3 ${rel}: does not read the switch`);
         continue;
@@ -309,6 +380,7 @@ function problems(tree: Tree): string[] {
       const fns = site.fns === "methods" ? methodsOf(sf) : functionsOf(sf).filter((f) => site.fns.includes(f.name));
       if (fns.length < (site.fns === "methods" ? 1 : site.fns.length)) out.push(`3 ${rel}: a listed function is not there`);
       for (const f of fns) for (const p of siteProblems(f, site, half)) out.push(`3 ${rel} ${f.name}: ${p}`);
+      for (const p of restProblems(sf, fns, site, half)) out.push(`3 ${rel}: ${p}`);
     }
   }
   // 4 and 5
@@ -366,11 +438,32 @@ function main() {
   eq("1 and 2: a new journey route that reads no switch", plant("app/api/journey/new/route.ts", 'export async function GET() { return db.from("journey_programs").select("id"); }'),
     ["1 app/api/journey/new/route.ts GET: calls none of journeysEnabled", "2 app/api/journey/new/route.ts: on no list"]);
   eq("1: …one of its methods only", plant("app/api/journey/new/route.ts", `${FLAG}export async function GET() { journeysEnabled(); }\nexport const POST = async () => null;`), ["1 app/api/journey/new/route.ts POST: calls none of journeysEnabled"]);
-  eq("1: …a method re-exported from elsewhere", plant("app/api/journey/new/route.ts", 'export { GET } from "@/lib/x";'), ["1 app/api/journey/new/route.ts GET: calls none of journeysEnabled"]);
+  eq("1: …a method re-exported from elsewhere", plant("app/api/journey/new/route.ts", 'export { GET } from "@/lib/x";'), ["1 app/api/journey/new/route.ts: exports in a form the scan does not read"]);
+  for (const [name, src] of [
+    ["everything re-exported", 'export * from "@/lib/x";'],
+    ["a destructured export", 'import { handlers } from "@/lib/x";\nexport const { GET, POST } = handlers;'],
+    ["a list export", "const GET = async () => null;\nexport { GET };"],
+  ]) {
+    eq(`1: …${name}, in a new route`, plant("app/api/journey/new/route.ts", src), ["1 app/api/journey/new/route.ts: exports in a form the scan does not read"]);
+    eq(`1: …${name}, beside a listed route's methods`, plant(ENROL, (s) => s + src.replace("{ GET, POST }", "{ GET }")), [`1 ${ENROL}: exports in a form the scan does not read`]);
+  }
   eq("2: a new page that reads a journey table", plant("app/[org]/(learner)/new/page.tsx", 'export default async function P() { await db.from("journey_enrollments").select("id"); return null; }'), ["2 app/[org]/(learner)/new/page.tsx: on no list"]);
   eq("2: a new link to the journey page", plant("components/new.tsx", "export const L = ({ s }: { s: string }) => <a href={`/${s}/journey`}>x</a>;"), ["2 components/new.tsx: on no list"]);
   eq("2: a new caller of the manager's reminder", plant("lib/new.ts", 'import { sendReminders } from "@/lib/manager/actions";\nexport const go = (a: never) => sendReminders(a, {});'), ["2 lib/new.ts: on no list"]);
   eq("2: a new reminder button for a journey", plant("components/new.tsx", 'export const a = { kind: "remind", target: "journey" };'), ["2 components/new.tsx: on no list"]);
+  eq("2: …written as const", plant("components/new.tsx", 'export const a = { kind: "remind" as const, target: "journey" as const };'), ["2 components/new.tsx: on no list"]);
+  eq("2: …or chosen", plant("components/new.tsx", 'export const a = (j: boolean) => ({ target: j ? "journey" : "course" });'), ["2 components/new.tsx: on no list"]);
+  for (const [name, code] of [
+    ["a program insert", 'await db.from("journey_programs").insert({ name: "x" });'],
+    ["…an upsert, with a filter between", 'await db.from("journey_programs").select("id").upsert({ name: "x" });'],
+    ["…a table held in a variable", 'const t = "journey_programs"; await db.from(t).insert({ name: "x" });'],
+    ["…a query held in a variable", 'const q = db.from("journey_programs"); await q.insert({ name: "x" });'],
+    ["…the method by its name", 'await db.from("journey_programs")["insert"]({ name: "x" });'],
+  ]) {
+    for (const rel of ["app/api/content-scopes/route.ts", "lib/scoring/policy.ts"]) {
+      eq(`2: ${name}, in ${rel}`, plant(rel, (s) => `${s}\nexport async function planted(db: any) { ${code} }\n`), [`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`]);
+    }
+  }
   eq("2: a comment and an import path name nothing", plant("lib/new.ts", '// journey_programs, /api/journey/\nimport { todayStr } from "@/lib/journey/journey";\nexport const t = todayStr;'), []);
   eq("2: a listed file that names nothing", plant("lib/reference-codes.ts", "export const a = 1;"), ["2 lib/reference-codes.ts: listed, names nothing"]);
   eq("2: an inert file that reads the switch", plant("lib/tickets/context.ts", (s) => FLAG + s), ["2 lib/tickets/context.ts: inert, imports the switch"]);
@@ -384,21 +477,37 @@ function main() {
   const move = (anchor: string) => (s: string) => { const i = s.indexOf(GATE); const t = s.slice(0, i) + s.slice(i + GATE.length); const j = t.indexOf(anchor); return j < 0 ? s : t.slice(0, j) + GATE + t.slice(j); };
   const ENDS = "does not end on if (!journeysEnabled())";
   eq("3: the switch before the access check", plant(ENROL, move("  const c = await ctx(body.orgSlug);\n")), [`3 ${ENROL} POST: reads the switch before the access check`]);
-  eq("3: the switch after a read", plant(ENROL, move("  const versionId = ")), [`3 ${ENROL} POST: awaits something between the access check and the switch`]);
-  eq("3: the switch after a write", plant(ENROL, move("  return NextResponse.json({\n    ok: true,\n    enrolled")), [`3 ${ENROL} POST: writes before the switch`, `3 ${ENROL} POST: awaits something between the access check and the switch`]);
+  eq("3: the switch after a read", plant(ENROL, move("  const versionId = ")), [`3 ${ENROL} POST: awaits something else before the switch`]);
+  eq("3: the switch after a write", plant(ENROL, move("  return NextResponse.json({\n    ok: true,\n    enrolled")), [`3 ${ENROL} POST: writes before the switch`, `3 ${ENROL} POST: awaits something else before the switch`]);
   eq("3: one method without it", plant(PROGRAM, (s) => { const i = s.indexOf(GATE, s.indexOf("export async function DELETE")); return s.slice(0, i) + s.slice(i + GATE.length); }),
     [`1 ${PROGRAM} DELETE: calls none of journeysEnabled`, `3 ${PROGRAM} DELETE: does not read the switch`]);
   eq("3: read, and nothing done with it", plant(ENROL, (s) => s.replace(GATE, "  journeysEnabled();\n")), [`3 ${ENROL} POST: ${ENDS}`]);
   eq("3: the wrong way round", plant(ENROL, (s) => s.replace(GATE, GATE.replace("!journeysEnabled", "journeysEnabled"))), [`3 ${ENROL} POST: ${ENDS}`]);
   eq("3: in one branch only", plant(ENROL, (s) => s.replace(GATE, `  if (body.program_id) {\n  ${GATE}  }\n`)), [`3 ${ENROL} POST: ${ENDS}`]);
   eq("3: a page that reads before the switch", plant(`${LEARNER}journey/page.tsx`, (s) => s.replace("  if (!journeysEnabled()) notFound();\n", "").replace("  const all = ((enrRows", "  if (!journeysEnabled()) notFound();\n  const all = ((enrRows")),
-    [`3 ${LEARNER}journey/page.tsx default: awaits something between the access check and the switch`]);
+    [`3 ${LEARNER}journey/page.tsx default: awaits something else before the switch`]);
   eq("3: the admin page's switch before the role check", plant(`${ADMIN}journey-admin/page.tsx`, (s) => s.replace("  if (!journeysEnabled()) notFound();\n", "").replace("  if (!canManage(role))", "  if (!journeysEnabled()) notFound();\n  if (!canManage(role))")),
     [`3 ${ADMIN}journey-admin/page.tsx default: reads the switch before the access check`]);
   eq("3: the reminder closed for every target", plant("app/api/manager/remind/route.ts", (s) => s.replace('body.target === "journey" && !journeysEnabled()', "!journeysEnabled()")),
     ['3 app/api/manager/remind/route.ts POST: does not end on if (body.target === "journey" && !journeysEnabled())']);
   eq("3: a menu item outside the switch", plant(`${ADMIN}layout.tsx`, (s) => s.replace("{manage && journeysEnabled() && <NavItem", "{journeysEnabled() && null}{manage && <NavItem")), [`3 ${ADMIN}layout.tsx default: names a mark outside the switch's arm`]);
   eq("3: …or in an arm that opens without it", plant(`${ADMIN}layout.tsx`, (s) => s.replace("{manage && journeysEnabled() && <NavItem", "{(manage || journeysEnabled()) && <NavItem")), [`3 ${ADMIN}layout.tsx default: names a mark outside the switch's arm`]);
+  for (const cond of ["journeysEnabled() === false", "!journeysEnabled()", "journeysEnabled() || manage", "journeysEnabled() !== true", "Boolean(journeysEnabled)"]) {
+    eq(`3: …or in the arm of ${cond}`, plant(`${ADMIN}layout.tsx`, (s) => s.replace("{manage && journeysEnabled() && <NavItem", `{journeysEnabled() && null}{(${cond}) && <NavItem`)), [`3 ${ADMIN}layout.tsx default: names a mark outside the switch's arm`]);
+  }
+  eq("3: the dashboard's arm turned round", plant(`${LEARNER}dashboard/page.tsx`, (s) => s.replace("  if (journeysEnabled()) {\n", "  if (journeysEnabled() === false) {\n")), [`3 ${LEARNER}dashboard/page.tsx default: names a mark outside the switch's arm`]);
+  {
+    const PAGE = `${LEARNER}journey/page.tsx`, OUTSIDE = `3 ${PAGE}: names a mark outside its checked functions`;
+    const add = (code: string) => plant(PAGE, (s) => `${s}\n${code}\n`);
+    eq("3: a closed page's generateMetadata that reads a journey", add('export async function generateMetadata() { const { data } = await db.from("journey_programs").select("name"); return { title: data }; }'), [`3 ${PAGE}: exports generateMetadata, which is not checked`, OUTSIDE]);
+    eq("3: …through a helper of another module", add("export const generateMetadata = async () => ({ title: await journeyTitle() });"), [`3 ${PAGE}: exports generateMetadata, which is not checked`]);
+    eq("3: a closed page's helper that reads a journey", add('async function title() { return db.from("journey_programs").select("name"); }'), [OUTSIDE]);
+    eq("3: …through the journey reader", add("const title = () => readJourneyCredits(db, []);"), [OUTSIDE]);
+    eq("3: a closed page's default export re-exported", add('export { x } from "@/lib/x";'), [`3 ${PAGE}: exports in a form the scan does not read`]);
+    eq("3: a read before the access check", plant(PAGE, (s) => s.replace("  const { user, org, role } = await requireOrgAccess(orgSlug);\n", "  await titleOf(orgSlug);\n  const { user, org, role } = await requireOrgAccess(orgSlug);\n")), [`3 ${PAGE} default: awaits something else before the switch`]);
+    eq("3: a listed helper used before the switch", plant(PROGRAM, (s) => s.replace(GATE, "  void readDraft;\n" + GATE)), [`3 ${PROGRAM} POST: uses a helper before the switch`]);
+    eq("3: a listed helper that names nothing", plant(`${LEARNER}dashboard/page.tsx`, (s) => s.replace("href={`/${orgSlug}/journey`}", 'href="/"')), [`3 ${LEARNER}dashboard/page.tsx: the helper JourneyBanner names nothing`]);
+  }
   eq("3: the dashboard's read outside the switch", plant(`${LEARNER}dashboard/page.tsx`, (s) => s.replace("  if (journeysEnabled()) {\n", "  journeysEnabled();\n  {\n")), [`3 ${LEARNER}dashboard/page.tsx default: names a mark outside the switch's arm`]);
 
   for (const s of SWITCHES) {
