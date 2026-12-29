@@ -56,7 +56,7 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
   | The other reads | none | none | none | none, all recorded |
 
   With `--wide` the nightly run's limit is 3.0 s at any size. The plan of the overdue count's body, prepared, must hold the learner's key on every scan of `course_attempts`.
-- Two reads take over a minute with stale statistics and many path enrolments: `v_path_progress` and `v_product_enrollments` by organisation and `overdue`. No page makes them, so they run with `--noted` only; `tests/unit/scoring-view-readers.test.ts` fails when the app starts to read one of these views.
+- Two reads take about 30 s with stale statistics and many path enrolments at 1,000 attempts (PGlite): every column of `v_path_progress` and of `v_product_enrollments`, by organisation and `overdue`. No page makes them; the overdue count filters `v_path_progress` the same way for fewer columns, and the gate judges it. So the two run with `--noted` only; `tests/unit/scoring-view-readers.test.ts` fails when the app starts to read one of these views.
 - 600,000 and 6 million attempts are capacity runs: they are recorded when a machine can hold them, and they decide nothing about the paste.
 - Before 0109 the two functions of 0112 give a duration's seconds field only (`extract(milliseconds …)`), so a view that takes 75 s reads as 15,000 ms. Read the wall time of such a call. 0109's functions give the whole elapsed time.
 - The seed marks every completed row as settled, the way 0107's backfill marks history. The completion sweep at the start of each function therefore finds no candidate, and the timing is the views' own. The sweep's entry is still printed.
