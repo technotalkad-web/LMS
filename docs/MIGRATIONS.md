@@ -70,10 +70,13 @@ Each file's header is the full rule; this is the cross-file summary.
 
 - Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2,
   recommended and awaiting the owner's answer): 0105, 0106,
-  `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`, the release tag,
+  `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`,
+  `0122_scoring_one_pass.sql` (its place is recommended and awaits the
+  owner's answer as well), the release tag,
   `0108_drop_context_derive.sql`, 0109. 0112 goes directly after 0107, so
   no deployed route meets 0107's refresh bodies (the sweep with no time box)
-  with learners.
+  with learners; 0122 goes directly after 0112, so none meets 0107's scoring
+  views, where one official result scores every attempt.
   Note 2026-12-21: the owner plans an interim tag, v1.4.4, before this
   sitting, with 0113, 0114, 0117 and 0118 and then 0106 in two small
   sittings (ADR 0024, note of 2026-12-21). A read-only check of that date
@@ -97,6 +100,18 @@ Each file's header is the full rule; this is the cross-file summary.
   scheduled, `select cron.unschedule('completion-sweep');` comes first,
   before `ops/0112-reverse.sql` or `ops/0107-reverse.sql`, in the same
   sitting.
+- **0122** (`v_context_attempt_scoring` and `v_course_attempt_scoring` read
+  the scored rows once, so a read of one learner and context no longer scores
+  every attempt; the same rows, columns, option, comment and grants; no
+  relation, no row write): written and rehearsed
+  (`scripts/migration-rehearsal`, scenarios `0107-0112-then-0122` and
+  `0121-then-0105-0107-0112-0122-0108`; the times, `scripts/scoring-timing`).
+  **Not pasted on staging or production.** The file compares both views' rows
+  before and after itself and changes nothing if one differs; an attempt
+  written meanwhile can cause that, so paste it again once. Before the first
+  paste the plans and the times are owed on Postgres 17 (the rehearsal runs
+  18); record the paste dates here. Reverse: `ops/0122-reverse.sql`
+  (0107's two bodies); `ops/0107-reverse.sql` needs no change.
 - **0108** (the end of 0107's paste window: the derive trigger, its function
   and `context_derive_log` are dropped, and so is the paste-window trigger
   that fills `journey_versions.day_ids`; `day_ids` becomes not null).
@@ -112,7 +127,9 @@ Each file's header is the full rule; this is the cross-file summary.
 - After 0112, every later paste of 0107 (staging, until 0109) is followed by
   0112, and by 0108 if 0108 was pasted: 0107's refresh bodies run the sweep
   without the time box. On production 0107 is never pasted again after
-  0112.
+  0112. After 0122, every later paste of 0107 is followed by 0112 and then by
+  0122: 0107 puts its own two scoring bodies back (the answers stay right,
+  the cost returns).
 - 0112 refuses after 0109 (it would strip 0109's views from the refresh
   functions). After 0109 neither 0107 nor 0112 is pasted again. 0109 (not
   written yet) recreates both refresh functions calling

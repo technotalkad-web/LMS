@@ -76,7 +76,7 @@
 -- After 0112, any paste of this file is followed by 0112 (this file's
 -- refresh bodies run the sweep without a time box, ADR 0024 note of
 -- 2026-11-16); on production this file is never pasted again after 0112.
---
+-- After 0122, any paste of this file is followed by 0112 and then by 0122.
 -- FIRST PASTE AND RE-PASTE (ADR 0024 step 4). The file is idempotent and
 -- retry-safe: a second paste changes nothing. One transaction: on a lock
 -- timeout or a deadlock nothing changed, paste it again. The FIRST paste is
