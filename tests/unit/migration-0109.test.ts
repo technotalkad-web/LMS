@@ -172,8 +172,9 @@
  *       snapshot_date, product_kind, instance_id) do nothing`, joins
  *       organizations, reads no clock (now(, current_date,
  *       current_timestamp, clock_timestamp) and holds no `do update`; it and
- *       the two refresh functions (rule (s)) are the file's only statements
- *       that insert into a public table; neither
+ *       the two refresh functions (rule (s)) and the path completion (rule
+ *       (t)) are the file's only statements that insert into a public table;
+ *       neither
  *       function body holds `--`; product_metrics_daily has no generated
  *       column, organization_id cascades on delete, the split check is
  *       there, and its one trigger is before update or delete for each row;
@@ -197,7 +198,21 @@
  *       interval (extract(milliseconds), an error's detail
  *       (pg_exception_detail), or deletes or updates a row; the 15-minute
  *       body names no snapshot. The reverse holds 0112's two statements,
- *       comments and grants byte for byte, before its first drop of part 3.
+ *       comments and grants byte for byte, before its first drop of part 3;
+ *   (t) the path completion after a removed step (ADR 0024 step 14; the
+ *       owner's answer to P2-Q3): learning_path_complete_finished is
+ *       security definer with a pinned search_path and the literal revoke
+ *       and grant lines; its steps expression is 0107's writer's
+ *       (whitespace collapsed) and its two inserts have the writer's column
+ *       lists and conflict targets; it reads the step view and the stored
+ *       completions only, asks for no stored completion and every step done,
+ *       takes the score as v_path_progress does, and names no attempt table, no status, no pass rule and no clock; its
+ *       body holds no `--`; no statement of the file calls it; the reverse
+ *       drops it once and creates it nowhere;
+ *   (u) journey_enrollment_state reads the scored attempts of the open day
+ *       through a lateral subquery whose three keys stand inside it and that
+ *       ends in `offset 0`, so the planner cannot join the whole summary
+ *       (ADR 0024 step 9).
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -1329,7 +1344,8 @@ const OV_VIEW_NOT = ["course_attempts", "completion_status", "success_status", "
 const OV_CLOCK = ["now(", "current_date", "current_timestamp", "clock_timestamp"];
 /** (r) and (s): the only statements that insert into a public table, each with the tables it writes (the after-checks' DO block only names the text). */
 const OV_INSERTS = ["snapshot_product_metrics > product_metrics_daily", "refresh_report_views > report_refresh_log",
-  "refresh_gamification_views > report_refresh_log"];
+  "refresh_gamification_views > report_refresh_log",
+  "learning_path_complete_finished > learning_path_completions > completion_notices"];
 const OV_CONFLICT = "on conflict (organization_id, snapshot_date, product_kind, instance_id) do nothing";
 const OV_FUNCTIONS = ["public.overview_unique_learners(uuid)", "public.snapshot_product_metrics()",
   "public.product_metrics_daily_append_only()"];
@@ -1626,6 +1642,88 @@ console.log("\n(s) the two refresh functions");
   const revChanged = plant(rev, "extract(milliseconds from (clock_timestamp() - t0))", "extract(epoch from (clock_timestamp() - t0))");
   eq("control: a changed 0112 body in the reverse is caught", reverseRefreshProblems(revChanged),
     ["the reverse does not hold 0112's two refresh functions unchanged"]);
+}
+
+const FN_DONE = "public.learning_path_complete_finished(uuid)";
+const FN_DONE_CREATE = /create\s+or\s+replace\s+function\s+public\.learning_path_complete_finished\(/i;
+/** (t): the writer's steps expression, from 0107's record_learning_activity, whitespace collapsed. */
+const WRITER = collapse(read("supabase/migrations/0107_learning_contexts.sql"));
+const STEPS_EXPR = (() => {
+  const a = WRITER.indexOf("coalesce(jsonb_agg(jsonb_build_object('step_number', st.step_number,");
+  const end = "order by st.step_number, st.course_id), '[]'::jsonb)";
+  const b = WRITER.indexOf(end, a);
+  return a < 0 || b < 0 ? "" : WRITER.slice(a, b + end.length);
+})();
+/** (t): the path score, as v_path_progress of 0107 makes it of the same rows. */
+const SCORE_EXPR = "avg(st.latest_score) filter (where st.latest_score is not null) as path_score";
+const DONE_HOLDS = [
+  "insert into public.learning_path_completions (organization_id, path_id, user_id, path_score, steps)",
+  "on conflict (path_id, user_id) do nothing",
+  "(organization_id, user_id, product_kind, instance_id, attempt_id, event_type, origin)",
+  "on conflict (user_id, product_kind, instance_id) do nothing",
+];
+const DONE_ASKS = ["from public.v_path_step_status st where st.path_id = p_path_id and not exists (select 1 from public.learning_path_completions lc where lc.path_id = st.path_id and lc.user_id = st.user_id)",
+  "having count(*) filter (where st.done) = count(*)", SCORE_EXPR,
+  "'path', i.path_id, null, 'path_completion', 'learner' from ins i"];
+const DONE_NOT = /\b(course_attempts|status|passed_by_rule|passed_ever|pass_required|completion_status|success_status|now\(|clock_timestamp|update|delete)\b/;
+
+/** (t): where the path completion leaves its form. */
+const completeProblems = (sql: string) => {
+  const out: string[] = [];
+  const st = rawStatementAt(sql, FN_DONE_CREATE);
+  if (st === null) return ["no create statement of the function"];
+  const s = collapse(st);
+  const body = collapse(fnBody(st));
+  for (const x of [" security definer ", "set search_path = pg_catalog, public", " language sql ", " volatile "]) {
+    if (!s.includes(x)) out.push(`the function lacks "${x.trim()}"`);
+  }
+  for (const x of [...DONE_HOLDS, ...DONE_ASKS, STEPS_EXPR]) if (!body.includes(x)) out.push(`the body lacks "${x.slice(0, 60)}"`);
+  const views = [...new Set([...body.matchAll(/\b(?:from|join) public\.(\w+)/g)].map((m) => m[1]))].sort();
+  if (JSON.stringify(views) !== JSON.stringify(["learning_path_completions", "v_path_step_status"])) out.push(`the body reads ${JSON.stringify(views)}`);
+  const hit = DONE_NOT.exec(body);
+  if (hit) out.push(`the body holds "${hit[1]}"`);
+  if (fnBody(st).includes("--")) out.push('the body holds "--"');
+  const grants = statements(sql).filter((x) => /^(grant|revoke)\b/i.test(x) && x.includes(FN_DONE)).map(collapse);
+  if (JSON.stringify(grants) !== JSON.stringify([`revoke all on function ${FN_DONE} from public, anon, authenticated, service_role`,
+    `grant execute on function ${FN_DONE} to service_role`])) out.push(`the grants read ${JSON.stringify(grants)}`);
+  const calls = statements(sql).filter((x) => /learning_path_complete_finished/.test(x) && !/^(do|create|comment|grant|revoke)\b/i.test(x));
+  if (calls.length) out.push(`called by ${short(calls[0])}`);
+  return out;
+};
+
+console.log("\n(t) a path whose last open step was removed");
+{
+  eq("the writer's steps expression was found in 0107", STEPS_EXPR.length > 150, true);
+  eq("the writer holds the same column lists and conflict targets", DONE_HOLDS.filter((x) => !WRITER.includes(x)), []);
+  eq("v_path_progress makes the score and the count of done steps of the same rows",
+    [SCORE_EXPR, "(count(*) filter (where st.done))::integer as steps_done", "(count(*))::integer as steps_total"].filter((x) => !WRITER.includes(x)), []);
+  eq("the function keeps its form, its reads and its grants", completeProblems(mig), []);
+  const drops = statements(rev).map(collapse).filter((s) => /learning_path_complete_finished/.test(s) && !/^do\b/i.test(s));
+  eq("the reverse drops it once and nothing else", drops, [`drop function if exists ${FN_DONE}`]);
+  const plant = (from: string, to: string) => {
+    const p = mig.replace(from, () => to);
+    if (p === mig) throw new Error(`the planted text was not found: ${from}`);
+    return p;
+  };
+  eq("control: one done step taken for all is caught", completeProblems(plant("filter (where st.done) = count(*)", "filter (where st.done) > 0")).length, 1);
+  eq("control: done read from the rule in force is caught", completeProblems(plant("filter (where st.done) = count(*)", "filter (where st.passed_by_rule) = count(*)")).length, 2);
+  eq("control: another order of the steps is caught", completeProblems(plant("'score', st.latest_score)\n                              order by st.step_number, st.course_id",
+    "'score', st.latest_score)\n                              order by st.course_id")).length, 1);
+  eq("control: a grant to authenticated is caught", completeProblems(`${mig}\ngrant execute on function ${FN_DONE} to authenticated;`).length, 1);
+}
+
+/** (u): the keys of the lateral read, inside the subquery. */
+const LATERAL = "cross join lateral ( select v.official_attempt_id, v.official_status from public.v_context_attempt_summary v "
+  + "where v.course_id = od.course_id and v.user_id = e.user_id and v.context_key = od.context_key offset 0 ) s";
+const lateralProblems = (sql: string) => {
+  const st = rawStatementAt(sql, /create\s+or\s+replace\s+function\s+public\.journey_enrollment_state\(/i);
+  if (st === null) return ["no create statement of the function"];
+  return collapse(fnBody(st)).includes(LATERAL) ? [] : ["the open day's result is not read through the lateral subquery"];
+};
+console.log("\n(u) the journey state reads one learner's result, not the whole summary");
+{
+  eq("the three keys stand inside the lateral subquery, which ends in offset 0", lateralProblems(mig), []);
+  eq("control: offset 0 removed is caught", lateralProblems(mig.replace("     offset 0\n", () => "")).length, 1);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

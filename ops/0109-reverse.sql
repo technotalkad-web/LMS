@@ -60,7 +60,9 @@
 --       0109 recreates ends with the definition it had on a database at
 --       0107 + 0112 + 0108.
 --   (3) Drops every object 0109 creates, each `if exists`, none with
---       cascade: first the Overview objects, in the order their dependants
+--       cascade: first learning_path_complete_finished(uuid) (the path
+--       completions and claims it wrote stay, as ADR 0024 step 14 never
+--       undoes a completion); then the Overview objects, in the order their dependants
 --       require (snapshot_product_metrics(), overview_unique_learners(uuid),
 --       mv_product_dashboard_agg, mv_product_dashboard,
 --       v_product_enrollments, product_metrics_daily, whose drop takes its
@@ -135,8 +137,8 @@
 -- refresh_report_views() and refresh_gamification_views() end with execute
 -- for service_role and nothing for public, anon or authenticated, which is
 -- what 0112 states.
--- The journey SQL's four objects and the seven Overview objects take their
--- grants with them.
+-- The journey SQL's four objects, the seven Overview objects and
+-- learning_path_complete_finished(uuid) take their grants with them.
 
 begin;
 
@@ -169,7 +171,8 @@ begin
                       'public.product_metrics_daily', 'public.v_product_enrollments',
                       'public.mv_product_dashboard', 'public.mv_product_dashboard_agg',
                       'public.overview_unique_learners(uuid)', 'public.snapshot_product_metrics()',
-                      'public.product_metrics_daily_append_only()']) r
+                      'public.product_metrics_daily_append_only()',
+                      'public.learning_path_complete_finished(uuid)']) r
    where case when r like '%(%' then to_regprocedure(r) is not null else to_regclass(r) is not null end;
   -- the daily counts go with the table: say how many (dynamic SQL, so the
   -- block also runs once the table is gone)
@@ -909,7 +912,9 @@ grant execute on function public.refresh_gamification_views() to service_role;
 -- view, and the view reads v_journey_progress and
 -- v_individual_enrollment_status, dropped below. The table's drop takes its
 -- trigger, its access rule, its constraints and its index; its trigger
--- function goes after it.
+-- function goes after it. learning_path_complete_finished is read by nothing;
+-- the completions and claims it wrote stay.
+drop function if exists public.learning_path_complete_finished(uuid);
 drop function if exists public.snapshot_product_metrics();
 drop function if exists public.overview_unique_learners(uuid);
 drop materialized view if exists public.mv_product_dashboard_agg;
@@ -940,6 +945,10 @@ begin
      or to_regclass('public.report_refresh_log') is not null
      or to_regclass('public.mv_product_leaderboard') is not null then
     bad := bad || 'an object of 0109 is still present'::text;
+  end if;
+
+  if to_regprocedure('public.learning_path_complete_finished(uuid)') is not null then
+    bad := bad || 'public.learning_path_complete_finished(uuid) of 0109 is still present'::text;
   end if;
 
   -- the journey SQL's four objects are absent; journey_day_funnel(uuid) of

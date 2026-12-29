@@ -175,13 +175,25 @@
 --      duration is the whole elapsed time: 0112 read the seconds field of
 --      the interval, which loses every full minute. Execute for service_role
 --      only.
---  12. After-checks, in this file (section 11): they read the catalog only
---      and compare no row. They cover sixteen relations and ten functions:
+--  12. public.learning_path_complete_finished(uuid) (step 14; the owner's
+--      answer to P2-Q3), new, security definer: completes a learning path
+--      for every enrolled learner who has no stored completion and whose
+--      steps, at least one, all read done (v_path_step_status). One statement
+--      inserts one row per such learner into learning_path_completions, with
+--      the steps as the completion writer stores them, and claims one
+--      completion notice for each row it inserted; it returns the claims it
+--      made. Both inserts are on conflict do nothing, so a second call
+--      returns nothing. The step editor's delete route calls it after it
+--      removed a step; nothing in this file calls it, and the paste
+--      completes no path. Execute for service_role only.
+--  13. After-checks, in this file (section 12): they read the catalog only
+--      and compare no row. They cover sixteen relations and eleven functions:
 --      attention_overdue_count(uuid), the two forms of
 --      course_feedback_summary, journey_enrollment_state(uuid),
 --      journey_day_funnel_svc(uuid, uuid), overview_unique_learners(uuid),
 --      snapshot_product_metrics(), product_metrics_daily_append_only(),
---      refresh_report_views() and refresh_gamification_views().
+--      refresh_report_views(), refresh_gamification_views() and
+--      learning_path_complete_finished(uuid).
 --      The relations: report_refresh_log, v_individual_enrollment_status,
 --      mv_path_enrollment_status, mv_path_performance,
 --      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
@@ -215,6 +227,20 @@
 -- v_context_attempt_summary, whose scoring view scores every attempt before
 -- it is filtered, so the two matviews that read v_journey_progress cost one
 -- whole scoring (or two) per journey enrolment.
+--
+-- learning_path_complete_finished(uuid) completes every enrolled learner of
+-- the path whose steps all read done, not only those the removed step held
+-- back: a learner who finished before 0107 (note N22), and one whose steps
+-- all read done with no completion for another reason (a rule relaxed since,
+-- a completion the sweep has not reached), are completed by the next step
+-- removed from that path. completed_at is the time of the call, so such a
+-- learner gets that day's date and one late mail, and a learner past the due
+-- date reads as finished late. Its claims carry origin 'learner' and no
+-- attempt: 0107 describes that word as the learner's own completion, and this
+-- is its second use. It does not run for a step that goes in another way: a
+-- course deleted (its steps go by cascade), a step row deleted directly, or
+-- a course hidden, which removes no step. Those paths stay in progress until
+-- a step is removed through the editor.
 --
 -- journey_day_funnel(uuid) of 0059 is not touched.
 --
@@ -318,6 +344,7 @@
 -- Slice 10 replaces the two refresh functions in place and locks no table. A
 -- run that began before the commit ends on the earlier body. From then on
 -- the nightly run refreshes four matviews more and writes two tables.
+-- Slice 11 creates one function and locks no table.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -361,6 +388,9 @@
 -- service_role. refresh_report_views() and refresh_gamification_views():
 -- execute revoked from public, anon and authenticated and granted to
 -- service_role, 0112's statements restated.
+-- learning_path_complete_finished(uuid): every privilege revoked from public,
+-- anon, authenticated and service_role, then execute granted to
+-- service_role.
 --
 -- RETENTION: report_refresh_log grows by about 200 rows a day (two for each
 -- 15-minute run, eleven for the nightly one). Its rows are kept 90 days. The
@@ -410,7 +440,7 @@
 --   (expected: 0 on each of the three rows; a duplicate makes the paste fail
 --   at the dashboard's unique index and changes nothing)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 11 run
+-- AFTER the apply (grows with each slice): the after-checks of section 12 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
@@ -527,6 +557,11 @@
 --   product_metrics_snapshot)
 --   select r.rol, has_table_privilege(r.rol, 'public.product_metrics_daily', 'select') as on_daily, has_table_privilege(r.rol, 'public.v_product_enrollments', 'select') as on_view, has_table_privilege(r.rol, 'public.mv_product_dashboard', 'select') as on_dashboard, has_table_privilege(r.rol, 'public.mv_product_dashboard_agg', 'select') as on_agg, has_function_privilege(r.rol, 'public.overview_unique_learners(uuid)', 'execute') as on_learners, has_function_privilege(r.rol, 'public.snapshot_product_metrics()', 'execute') as on_snapshot from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
+--   select r.rol, has_function_privilege(r.rol, 'public.learning_path_complete_finished(uuid)', 'execute') as may_call from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   (true only for service_role)
+--   the learners the next step removal on each path would complete, besides
+--   those whose last open step it takes away (no row is written):
+--   select p.path_id, count(*) as learners from public.v_path_progress p where not p.completed and p.steps_total > 0 and p.steps_done = p.steps_total group by 1 order by 1;
 --
 -- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
@@ -542,7 +577,8 @@
 -- refresh_report_views() and refresh_gamification_views() from 0112, each
 -- statement, comment and grant copied without a change, before the matviews
 -- and the function they name are dropped. It drops
--- snapshot_product_metrics(), overview_unique_learners(uuid),
+-- learning_path_complete_finished(uuid) (the completions and claims it wrote
+-- stay: a path completion is never undone), snapshot_product_metrics(), overview_unique_learners(uuid),
 -- mv_product_dashboard_agg, mv_product_dashboard, v_product_enrollments,
 -- product_metrics_daily and product_metrics_daily_append_only(), then
 -- mv_journey_enrollment_status, v_journey_progress,
@@ -2373,7 +2409,74 @@ revoke execute on function public.refresh_gamification_views() from public, anon
 grant execute on function public.refresh_gamification_views() to service_role;
 
 -- ---------------------------------------------------------------------------
--- 11. After-checks (from the catalog; the paste handles no row)
+-- 11. Complete a path whose last open step was removed (step 14; P2-Q3)
+-- ---------------------------------------------------------------------------
+-- The completion writer (0107, section 6j) completes a path on a learner's
+-- own official completion. When an admin removes the last step a learner had
+-- open, no such completion can follow, so the step editor's delete route
+-- calls this function after the delete. Done is v_path_step_status's done and
+-- nothing else is judged here: no attempt, status or pass rule is read. A
+-- path with no step left has no row in that view, so it completes for nobody.
+-- The count of the steps and the score are the ones v_path_progress makes of
+-- the same rows; that view is not read, because it scores the database a
+-- second time for its status. steps is built as the writer builds it, from
+-- the same view and in the same order. A claim is made only
+-- for a completion this call inserted; where a claim exists already the
+-- completion is stored and no notice is returned, so no second mail follows.
+create or replace function public.learning_path_complete_finished(p_path_id uuid)
+returns table (
+  notice_id       uuid,
+  organization_id uuid,
+  user_id         uuid,
+  path_score      numeric
+)
+language sql
+volatile
+security definer
+set search_path = pg_catalog, public
+as $$
+  with done as (
+    select st.organization_id, st.path_id, st.user_id,
+           avg(st.latest_score) filter (where st.latest_score is not null) as path_score,
+           coalesce(jsonb_agg(jsonb_build_object('step_number', st.step_number, 'course_id', st.course_id,
+                                                 'attempt_id', st.official_attempt_id, 'score', st.latest_score)
+                              order by st.step_number, st.course_id), '[]'::jsonb) as steps
+      from public.v_path_step_status st
+     where st.path_id = p_path_id
+       and not exists (select 1 from public.learning_path_completions lc
+                        where lc.path_id = st.path_id and lc.user_id = st.user_id)
+     group by st.organization_id, st.path_id, st.user_id
+    having count(*) filter (where st.done) = count(*)
+  ),
+  ins as (
+    insert into public.learning_path_completions (organization_id, path_id, user_id, path_score, steps)
+    select d.organization_id, d.path_id, d.user_id, d.path_score, d.steps
+      from done d
+    on conflict (path_id, user_id) do nothing
+    returning organization_id, path_id, user_id, path_score
+  ),
+  cl as (
+    insert into public.completion_notices
+      (organization_id, user_id, product_kind, instance_id, attempt_id, event_type, origin)
+    select i.organization_id, i.user_id, 'path', i.path_id, null, 'path_completion', 'learner'
+      from ins i
+    on conflict (user_id, product_kind, instance_id) do nothing
+    returning id, user_id
+  )
+  select cl.id, i.organization_id, i.user_id, i.path_score
+    from cl
+    join ins i on i.user_id = cl.user_id
+   order by i.user_id
+$$;
+
+comment on function public.learning_path_complete_finished(uuid) is
+  'Completes a learning path for every enrolled learner with no stored completion whose steps, at least one, all read done (ADR 0024 step 14; the owner''s answer to P2-Q3): one learning_path_completions row and one completion_notices claim each, on conflict do nothing; returns the claims this call made. Called by the step editor''s delete route after a step was removed. Service role only.';
+
+revoke all on function public.learning_path_complete_finished(uuid) from public, anon, authenticated, service_role;
+grant execute on function public.learning_path_complete_finished(uuid) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 12. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -3424,6 +3527,51 @@ begin
       bad := bad || format('%s does not write report_refresh_log', m.sig);
     end if;
   end loop;
+
+  -- the path completion (section 11): one function of that name, with its
+  -- argument, result, language, volatility, security definer, set-returning,
+  -- no argument default and its search_path; its body reads the step view,
+  -- writes the two tables on conflict do nothing and names no attempt row, no
+  -- status and no pass rule; execute for service_role only,
+  -- from the matrix and from the ACL. No call: a call would write rows.
+  select count(*) into n from pg_proc p
+   where p.pronamespace = 'public'::regnamespace and p.proname = 'learning_path_complete_finished';
+  if n <> 1 or to_regprocedure('public.learning_path_complete_finished(uuid)') is null then
+    bad := bad || format('public.learning_path_complete_finished: %s function(s) of that name, not the one (uuid)', n);
+  else
+    select concat_ws('|', pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname,
+                     p.provolatile, p.prosecdef::text, p.proretset::text, p.pronargdefaults,
+                     ('search_path=pg_catalog, public' = any(coalesce(p.proconfig, '{}')))::text)
+      into v
+      from pg_proc p
+      join pg_language l on l.oid = p.prolang
+     where p.oid = to_regprocedure('public.learning_path_complete_finished(uuid)');
+    if v is distinct from 'p_path_id uuid|TABLE(notice_id uuid, organization_id uuid, user_id uuid, path_score numeric)'
+                          || '|sql|v|true|true|0|true' then
+      bad := bad || format('public.learning_path_complete_finished(uuid) reads %s', coalesce(v, 'none'));
+    end if;
+    select p.prosrc into v from pg_proc p
+     where p.oid = to_regprocedure('public.learning_path_complete_finished(uuid)');
+    if not (v ~ '\mfrom public\.v_path_step_status\M' and v ~ '\mnot exists \(select 1 from public\.learning_path_completions\M'
+            and v ~ 'insert into public\.learning_path_completions\M' and v ~ 'insert into public\.completion_notices\M'
+            and v ~ 'having count\(\*\) filter \(where st\.done\) = count\(\*\)'
+            and v ~ 'on conflict \(path_id, user_id\) do nothing'
+            and v ~ 'on conflict \(user_id, product_kind, instance_id\) do nothing')
+       or v ~ '\m(course_attempts|pass_required|success_status|completion_status|status|do update|delete)\M' then
+      bad := bad || 'public.learning_path_complete_finished(uuid) does not read the step view and write the two tables once, or reads a rule of its own'::text;
+    end if;
+    for q in
+      select ro.rol from (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+       where has_function_privilege(ro.rol, 'public.learning_path_complete_finished(uuid)', 'execute')
+             is distinct from (ro.rol = 'service_role')
+    loop
+      bad := bad || format('public.learning_path_complete_finished(uuid): execute for %s differs from the expectation', q.rol);
+    end loop;
+    if exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                where p.oid = to_regprocedure('public.learning_path_complete_finished(uuid)') and x.grantee = 0) then
+      bad := bad || 'public.learning_path_complete_finished(uuid): PUBLIC holds a privilege'::text;
+    end if;
+  end if;
 
   -- journey_day_funnel(uuid) of 0059 is still there: 0109 does not touch it
   if to_regprocedure('public.journey_day_funnel(uuid)') is null then

@@ -172,7 +172,7 @@
 --       search_path, a comment that names the three steps, execute for
 --       service_role only and nothing for PUBLIC; as anon and as
 --       authenticated a call of each raises 42501, and service_role calls
---       both (undone with the savepoint). 101 role cases (pinned)
+--       both (undone with the savepoint). 104 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -387,6 +387,18 @@
 --       (only its entry carries the error, its message and not its detail);
 --       the run log cannot be written (one more entry says so, nothing else
 --       is undone)
+--   (15) a path whose last open step was removed (ADR 0024 step 14; the
+--       owner's answer to P2-Q3): organisations OF and OG, paths X, Y, W and
+--       V, ten learners. Before the step goes, and after the delete alone,
+--       nobody completes; the call then completes the five learners whose
+--       steps all read done (one by its stored fact, one with a live granted
+--       retake, one inactive, one whose claim exists already, who gets no
+--       notice), dated now, with the steps and score of a sixth whom the
+--       completion writer completes; a learner with an open or failed step,
+--       one already completed, one not enrolled, another path, another
+--       organisation and a path with no step left are untouched; a second
+--       call, and the writer's calls afterwards, add nothing; attempts, step
+--       facts, grants, points and journey rows are the same by count and md5
 -- The fixture rows have ids whose last group starts 000109; (5)'s and (12)'s
 -- rows are the parity files', ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -1855,7 +1867,8 @@ from (values
   ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
   ('call the daily snapshot', 'select public.snapshot_product_metrics()'),
   ('call the nightly refresh', 'select public.refresh_report_views()'),
-  ('call the 15-minute refresh', 'select public.refresh_gamification_views()')
+  ('call the 15-minute refresh', 'select public.refresh_gamification_views()'),
+  ('call the path completion', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
 reset role;
 
@@ -1888,7 +1901,8 @@ from (values
   ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
   ('call the daily snapshot', 'select public.snapshot_product_metrics()'),
   ('call the nightly refresh', 'select public.refresh_report_views()'),
-  ('call the 15-minute refresh', 'select public.refresh_gamification_views()')
+  ('call the 15-minute refresh', 'select public.refresh_gamification_views()'),
+  ('call the path completion', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
 reset role;
 
@@ -2086,7 +2100,8 @@ from (values
   ('update the daily table', 'update public.product_metrics_daily set overdue = overdue'),
   ('delete from the daily table', 'delete from public.product_metrics_daily'),
   ('call the nightly refresh (control)', 'select public.refresh_report_views()'),
-  ('call the 15-minute refresh (control)', 'select public.refresh_gamification_views()')
+  ('call the 15-minute refresh (control)', 'select public.refresh_gamification_views()'),
+  ('call the path completion (control)', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
 reset role;
 
@@ -2125,8 +2140,8 @@ declare
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 101 then
-    bad := bad || format('%s of the 101 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 104 then
+    bad := bad || format('%s of the 104 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -2169,6 +2184,7 @@ begin
       when 'service_role/call the daily snapshot (control)' then 'no error, 1 row(s)'
       when 'service_role/call the nightly refresh (control)' then 'no error, 1 row(s)'
       when 'service_role/call the 15-minute refresh (control)' then 'no error, 1 row(s)'
+      when 'service_role/call the path completion (control)' then 'no error, 0 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then
@@ -7145,5 +7161,297 @@ begin
 end
 $$;
 rollback to savepoint s14d;
+
+-- ---------------------------------------------------------------------------
+-- (15) a path whose last open step was removed (step 14; the owner's answer
+-- to P2-Q3)
+-- ---------------------------------------------------------------------------
+-- learning_path_complete_finished(uuid) on two fixture organisations, OF =
+-- ...000109a00001 with learners G1 to G9 (...000109a101nn, G8 inactive) and
+-- OG = ...000109a00002 with G10. Courses A (a pass required), B and C (none)
+-- of OF. Path X holds A, B and C; path Y holds A; path W holds C alone; path
+-- V of OG holds its own course D. Before C leaves X nobody has started it.
+--   G1  A passed 0.9, B passed 0.7: completes. G1 is also on Y (A passed
+--       there) and on W (nothing started)
+--   G2  A passed, B open: not done; later the writer completes G2 with the
+--       same scores (the twin)
+--   G3  as G1, with a stored completion of 2000: unchanged
+--   G4  as G1, no enrolment: nothing
+--   G5  A passed, B failed while B required no pass, then B's rule is
+--       tightened: done by the stored fact, completes
+--   G6  as G1, then the retake of A a grant names, open: completes
+--   G7  as G1, with a claim of 2000 and no completion: completes, no notice
+--   G8  as G1, inactive: completes, as the writer completes an inactive
+--       member
+--   G9  A failed, B passed: not done
+--   G10 D passed on V, no completion: another organisation, untouched
+create function pg_temp.f_0109(p_tail text) returns uuid language sql immutable as $$
+  select pg_temp.id_0109('000109a' || p_tail)
+$$;
+create function pg_temp.att_0109f(p_n int, p_course int, p_user int, p_path int, p_kind text, p_minutes int,
+                                  p_score numeric, p_grant int default null) returns void
+language plpgsql as $$
+declare
+  v_id   uuid := pg_temp.f_0109('50' || lpad(p_n::text, 3, '0'));
+  v_user uuid := pg_temp.f_0109('10' || lpad(p_user::text, 3, '0'));
+  v_org  uuid := pg_temp.f_0109(case when p_user = 10 then '00002' else '00001' end);
+  v_st   timestamptz := now() - make_interval(mins => p_minutes);
+  v_done boolean := p_kind in ('passed', 'failed');
+begin
+  insert into public.course_attempts (id, course_version_id, user_id, organization_id, status, completion_status,
+                                      success_status, score, started_at, completed_at, context_kind, is_preview,
+                                      learning_path_id, launch_mode)
+  values (v_id, pg_temp.f_0109('22' || lpad(p_course::text, 3, '0')), v_user, v_org, p_kind,
+          case when v_done then 'completed' else 'in_progress' end, case when v_done then p_kind else 'unknown' end,
+          p_score, v_st, case when v_done then v_st + interval '1 minute' end, 'path', false,
+          pg_temp.f_0109('30' || lpad(p_path::text, 3, '0')), 'Normal');
+  if p_grant is not null then
+    insert into public.attempt_requests (id, organization_id, course_id, user_id, status, decided_at, used_at,
+                                         used_attempt_id)
+    values (pg_temp.f_0109('60' || lpad(p_grant::text, 3, '0')), v_org, pg_temp.f_0109('20' || lpad(p_course::text, 3, '0')),
+            v_user, 'approved', now() - interval '6 hours', now() - interval '5 hours', v_id);
+  end if;
+end
+$$;
+
+do $$
+declare
+  oo constant uuid := pg_temp.f_0109('00001');
+  og constant uuid := pg_temp.f_0109('00002');
+  i  int;
+begin
+  insert into public.organizations (id, name, slug) values (oo, 'OF (0109)', 'of-0109'), (og, 'OG (0109)', 'og-0109');
+  for i in 1..10 loop
+    insert into auth.users (id, email)
+    values (pg_temp.f_0109('10' || lpad(i::text, 3, '0')), format('learner-g%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role, status)
+    values (case when i = 10 then og else oo end, pg_temp.f_0109('10' || lpad(i::text, 3, '0')), 'user',
+            case when i = 8 then 'inactive' else 'active' end);
+  end loop;
+  insert into public.courses (id, organization_id, title, slug, pass_required)
+  select pg_temp.f_0109('20' || lpad(t.n::text, 3, '0')), case when t.n = 4 then og else oo end,
+         t.name || ' (0109)', 'of-' || lower(t.name) || '-0109', t.n = 1
+    from (values (1, 'A'), (2, 'B'), (3, 'C'), (4, 'D')) as t(n, name);
+  insert into public.course_packages (id, course_id, language, is_active)
+  select pg_temp.f_0109('21' || lpad(n::text, 3, '0')), pg_temp.f_0109('20' || lpad(n::text, 3, '0')), null, true
+    from generate_series(1, 4) n;
+  insert into public.course_versions (id, course_id, package_id, version_number, manifest_type, launch_url,
+                                      storage_prefix, manifest_data)
+  select pg_temp.f_0109('22' || lpad(n::text, 3, '0')), pg_temp.f_0109('20' || lpad(n::text, 3, '0')),
+         pg_temp.f_0109('21' || lpad(n::text, 3, '0')), 1, 'scorm12', 'index.html',
+         format('courses/of-%s-0109/v1/', n), '{}'::jsonb
+    from generate_series(1, 4) n;
+  insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility)
+  select pg_temp.f_0109('30' || lpad(t.n::text, 3, '0')), case when t.n = 4 then og else oo end,
+         t.name || ' (0109)', 'of-p' || lower(t.name) || '-0109', true, 'private'
+    from (values (1, 'X'), (2, 'Y'), (3, 'W'), (4, 'V')) as t(n, name);
+  insert into public.learning_path_courses (path_id, course_id, step_number)
+  select pg_temp.f_0109('30' || lpad(t.p::text, 3, '0')), pg_temp.f_0109('20' || lpad(t.c::text, 3, '0')), t.s
+    from (values (1, 1, 1), (1, 2, 2), (1, 3, 3), (2, 1, 1), (3, 3, 1), (4, 4, 1)) as t(p, c, s);
+  -- G4 is on no list
+  insert into public.learning_path_assignments (id, path_id, organization_id, assignee_type, user_id, due_at)
+  select pg_temp.f_0109('41' || lpad(row_number() over ()::text, 3, '0')), pg_temp.f_0109('30' || lpad(t.p::text, 3, '0')),
+         case when t.p = 4 then og else oo end, 'user', pg_temp.f_0109('10' || lpad(t.u::text, 3, '0')),
+         '2999-01-01 00:00:00+00'
+    from (values (1, 1), (1, 2), (1, 3), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9), (2, 1), (3, 1), (4, 10)) as t(p, u);
+
+  perform pg_temp.att_0109f(10 * u + 1, 1, u, 1, case when u = 9 then 'failed' else 'passed' end, 600, 0.9)
+    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9]) u;
+  perform pg_temp.att_0109f(10 * u + 2, 2, u, 1,
+                            case u when 2 then 'in_progress' when 5 then 'failed' else 'passed' end, 500,
+                            case when u = 2 then null else 0.7 end)
+    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9]) u;
+  perform pg_temp.att_0109f(63, 1, 6, 1, 'in_progress', 300, null, 1);
+  perform pg_temp.att_0109f(14, 1, 1, 2, 'passed', 400, 0.9);
+  perform pg_temp.att_0109f(101, 4, 10, 4, 'passed', 400, 0.8);
+
+  insert into public.learning_path_completions (organization_id, path_id, user_id, completed_at, path_score, steps)
+  values (oo, pg_temp.f_0109('30001'), pg_temp.f_0109('10003'), '2000-01-01 00:00:00+00', 0.1, '[]');
+  insert into public.completion_notices (organization_id, user_id, product_kind, instance_id, event_type, origin,
+                                         claimed_at, sent_at)
+  values (oo, pg_temp.f_0109('10007'), 'path', pg_temp.f_0109('30001'), 'path_completion', 'learner',
+          '2000-01-01 00:00:00+00', '2000-01-01 00:00:00+00');
+  -- B's rule is tightened: the trigger stores the fact of every learner
+  -- whose B reads done, G5's failed one among them
+  update public.learning_path_courses set pass_required = true
+   where path_id = pg_temp.f_0109('30001') and course_id = pg_temp.f_0109('20002');
+end
+$$;
+
+-- Everything the function must not touch, as one line
+create function pg_temp.rest_0109f() returns text language sql stable as $$
+  select concat_ws(' ',
+    (select format('attempts %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.course_attempts t),
+    (select format('facts %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.learning_path_step_completions t),
+    (select format('grants %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.attempt_requests t),
+    (select format('events %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.xp_events t),
+    (select format('points %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t::text), ''))) from public.user_gamification t),
+    (select format('enrolments %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.journey_enrollments t),
+    (select format('credits %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t.id), ''))) from public.journey_day_progress t),
+    (select format('steps %s %s', count(*), md5(coalesce(string_agg(t::text, '|' order by t::text), ''))) from public.learning_path_courses t))
+$$;
+-- The completions and the path claims, G for the learner's number
+create function pg_temp.done_0109f() returns text language sql stable as $$
+  select 'done ' || coalesce((select string_agg(format('%s/%s %s %s', right(c.path_id::text, 1), right(c.user_id::text, 2),
+                                                       coalesce(round(c.path_score, 4)::text, '-'),
+                                                       case when c.completed_at = now() then 'now' else to_char(c.completed_at at time zone 'UTC', 'YYYY') end),
+                                                ', ' order by c.path_id, c.user_id)
+                                from public.learning_path_completions c where c.path_id::text like '%000109a30%'), 'none')
+      || '; claims ' || coalesce((select string_agg(format('%s/%s %s %s %s %s', right(n.instance_id::text, 1), right(n.user_id::text, 2),
+                                                           n.event_type, n.origin,
+                                                           case when n.claimed_at = now() then 'now' else to_char(n.claimed_at at time zone 'UTC', 'YYYY') end,
+                                                           case when n.attempt_id is null then 'no attempt' else right(n.attempt_id::text, 3) end
+                                                           || case when n.sent_at is null then '' else ' sent' end),
+                                                    ', ' order by n.instance_id, n.user_id)
+                                    from public.completion_notices n
+                                   where n.product_kind = 'path' and n.instance_id::text like '%000109a30%'), 'none')
+$$;
+-- One call, as "learner score true": true when the notice returned is the
+-- learner's own claim (read after the call: its own statement cannot see it)
+create function pg_temp.call_0109f(p_path int) returns text language plpgsql volatile as $$
+declare
+  got text[] := '{}';
+  r   record;
+begin
+  for r in select * from public.learning_path_complete_finished(pg_temp.f_0109('30' || lpad(p_path::text, 3, '0'))) loop
+    got := got || format('%s %s %s', right(r.user_id::text, 2), round(r.path_score, 4),
+                         (r.organization_id = pg_temp.f_0109('00001')
+                          and exists (select 1 from public.completion_notices n
+                                       where n.id = r.notice_id and n.user_id = r.user_id))::text);
+  end loop;
+  return coalesce(nullif(array_to_string(got, ', '), ''), 'nothing');
+end
+$$;
+
+do $$
+declare
+  bad    text[] := '{}';
+  got    text;
+  before text;
+  steps1 jsonb;
+  steps2 jsonb;
+  score1 numeric;
+  score2 numeric;
+  r      record;
+  x      constant uuid := pg_temp.f_0109('30001');
+  start  constant text := 'done 1/03 0.1000 2000; claims 1/07 path_completion learner 2000 no attempt sent';
+  after1 constant text := 'done 1/01 0.8000 now, 1/03 0.1000 2000, 1/05 0.8000 now, 1/06 0.8000 now, 1/07 0.8000 now, 1/08 0.8000 now; '
+    || 'claims 1/01 path_completion learner now no attempt, 1/05 path_completion learner now no attempt, '
+    || '1/06 path_completion learner now no attempt, 1/07 path_completion learner 2000 no attempt sent, '
+    || '1/08 path_completion learner now no attempt';
+begin
+  -- the fixtures read as written, C still in X
+  select string_agg(format('%s/%s %s of %s %s', right(p.path_id::text, 1), right(p.user_id::text, 2), p.steps_done,
+                           p.steps_total, p.completed), ', ' order by p.path_id, p.user_id)
+    into got from public.v_path_progress p where p.path_id::text like '%000109a30%';
+  if got is distinct from '1/01 2 of 3 f, 1/02 1 of 3 f, 1/03 2 of 3 t, 1/05 2 of 3 f, 1/06 2 of 3 f, 1/07 2 of 3 f, '
+                          || '1/08 2 of 3 f, 1/09 1 of 3 f, 2/01 1 of 1 f, 3/01 0 of 1 f, 4/10 1 of 1 f' then
+    bad := bad || format('the fixtures read %s', got);
+  end if;
+  if not exists (select 1 from public.v_path_step_status s
+                  where s.path_id = x and right(s.user_id::text, 2) = '05' and s.step_number = 2
+                    and s.done and not s.passed_by_rule and s.done_recorded_at is not null) then
+    bad := bad || 'G5''s step B is not done by its stored fact alone'::text;
+  end if;
+  if not exists (select 1 from public.v_path_step_status s
+                  where s.path_id = x and right(s.user_id::text, 2) = '06' and s.step_number = 1
+                    and s.done and s.retake_live) then
+    bad := bad || 'G6''s step A is not done with a live granted retake'::text;
+  end if;
+  if pg_temp.done_0109f() is distinct from start then
+    bad := bad || format('before any call: %s', pg_temp.done_0109f());
+  end if;
+
+  -- with C still there nobody is finished
+  before := pg_temp.rest_0109f();
+  got := pg_temp.call_0109f(1);
+  if got <> 'nothing' or pg_temp.done_0109f() is distinct from start then
+    bad := bad || format('with C in the path the call returns %s and leaves %s', got, pg_temp.done_0109f());
+  end if;
+
+  -- C goes; the delete itself completes nobody
+  delete from public.learning_path_courses where path_id = x and course_id = pg_temp.f_0109('20003');
+  if pg_temp.done_0109f() is distinct from start then
+    bad := bad || format('the delete alone leaves %s', pg_temp.done_0109f());
+  end if;
+
+  -- the call: G1, G5, G6 and G8 with a notice, G7 without one
+  before := pg_temp.rest_0109f();
+  got := pg_temp.call_0109f(1);
+  if got is distinct from '01 0.8000 true, 05 0.8000 true, 06 0.8000 true, 08 0.8000 true' then
+    bad := bad || format('the call returns %s', got);
+  end if;
+  if pg_temp.done_0109f() is distinct from after1 then
+    bad := bad || format('after the call: %s', pg_temp.done_0109f());
+  end if;
+  -- the same call again
+  got := pg_temp.call_0109f(1);
+  if got <> 'nothing' or pg_temp.done_0109f() is distinct from after1 then
+    bad := bad || format('the second call returns %s and leaves %s', got, pg_temp.done_0109f());
+  end if;
+  if pg_temp.rest_0109f() is distinct from before then
+    bad := bad || format('another table changed: %s, before %s', pg_temp.rest_0109f(), before);
+  end if;
+
+  -- the only step of W goes: no step left, nobody completes. No path and an
+  -- unknown one: nothing
+  delete from public.learning_path_courses where path_id = pg_temp.f_0109('30003');
+  if not exists (select 1 from public.v_path_progress p where p.path_id = pg_temp.f_0109('30003') and p.steps_total = 0) then
+    bad := bad || 'W does not read as a path with no step'::text;
+  end if;
+  got := concat_ws(' / ', pg_temp.call_0109f(3), pg_temp.call_0109f(999),
+                   (select count(*) from public.learning_path_complete_finished(null)));
+  if got <> 'nothing / nothing / 0' or pg_temp.done_0109f() is distinct from after1 then
+    bad := bad || format('W, an unknown path and null return %s and leave %s', got, pg_temp.done_0109f());
+  end if;
+
+  -- G2, the twin: the learner's own completion, through the writer, stores
+  -- the same steps and score as G1's
+  update public.course_attempts set status = 'passed', completion_status = 'completed', success_status = 'passed',
+         score = 0.7, completed_at = now() - interval '10 minutes'
+   where id = pg_temp.f_0109('50022');
+  got := public.record_learning_activity(pg_temp.f_0109('50022'), false) ->> 'path_completed';
+  select c.steps, c.path_score into steps1, score1 from public.learning_path_completions c
+   where c.path_id = x and c.user_id = pg_temp.f_0109('10001');
+  select c.steps, c.path_score into steps2, score2 from public.learning_path_completions c
+   where c.path_id = x and c.user_id = pg_temp.f_0109('10002');
+  if got is distinct from 'true' or score1 is distinct from score2
+     or steps1 is distinct from jsonb_build_array(
+          jsonb_build_object('step_number', 1, 'course_id', pg_temp.f_0109('20001'), 'attempt_id', pg_temp.f_0109('50011'), 'score', 0.9),
+          jsonb_build_object('step_number', 2, 'course_id', pg_temp.f_0109('20002'), 'attempt_id', pg_temp.f_0109('50012'), 'score', 0.7))
+     or replace(replace(steps1::text, pg_temp.f_0109('50011')::text, pg_temp.f_0109('50021')::text),
+                pg_temp.f_0109('50012')::text, pg_temp.f_0109('50022')::text)::jsonb is distinct from steps2 then
+    bad := bad || format('the writer''s twin: completed %s, G1 %s %s, G2 %s %s', got, score1, steps1, score2, steps2);
+  end if;
+
+  -- the sweep's writer call on every attempt of X, afterwards: each is
+  -- handled and stamped, and no completion or claim is added
+  before := pg_temp.done_0109f();
+  for r in select ca.id from public.course_attempts ca
+            where ca.learning_path_id = x and ca.completion_status = 'completed' order by ca.id
+  loop
+    if public.record_learning_activity(r.id, false) ? 'skipped' then
+      bad := bad || format('the writer skipped %s', r.id);
+    end if;
+  end loop;
+  if exists (select 1 from public.course_attempts ca where ca.learning_path_id = x and ca.completion_status = 'completed'
+                and ca.side_effects_sig is distinct from ca.settle_sig) then
+    bad := bad || 'an attempt of X is not stamped after the writer''s call'::text;
+  end if;
+  if pg_temp.done_0109f() is distinct from before
+     or before is distinct from replace(replace(after1, '1/03 0.1000', '1/02 0.8000 now, 1/03 0.1000'),
+                                        '1/05 path_completion', '1/02 path_completion learner now 022, 1/05 path_completion') then
+    bad := bad || format('after the writer''s calls: %s, before them: %s', pg_temp.done_0109f(), before);
+  end if;
+  got := pg_temp.call_0109f(1);
+  if got <> 'nothing' then
+    bad := bad || format('a last call returns %s', got);
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (15) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
 
 rollback;
