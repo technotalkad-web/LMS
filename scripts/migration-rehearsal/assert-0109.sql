@@ -339,6 +339,34 @@
 --       clock at or after the file's now; a control case with state.pct and
 --       state.behind_days changed reports exactly those two fields; 17 cases
 --       (pinned), and nothing left behind
+--   (13) the Overview objects on fixtures (ADR 0024 steps 21, 49 and 52):
+--       organisation OV, whose learners hold Individual and path enrolments
+--       in every status (a live granted retake after a fail and over a
+--       stored path completion, a fail on a course that requires no pass, a
+--       path with no step, an inactive member), OE with no member, and in OS
+--       a second enrolment of one learner on one program. First the database
+--       is as the section expects: no daily row, and OI, OP and OS of (9)
+--       and (11) each in one product only. Then, after a plain refresh, the
+--       13 dashboard rows of OV and every aggregate row of OV, OS, OI, OP and
+--       OE, compared whole, and overview_unique_learners of the five (0 for
+--       OE, a random uuid and null). The controls: OV with its learners
+--       summed over the products differs; the products' learners sum to 11
+--       and 12 where the all rows read 8 and 11; the Overview's 6 overdue
+--       enrolments of OI beside the Attention Center's 3 learners. Over
+--       every organisation: the dashboard, the view and a second projection
+--       of the three views hold the same rows; one row per enrolment; no
+--       null and no fifth status; every aggregate row equals a recount from
+--       the three views, adds up and follows from its parts; four roll-up
+--       rows each; the counts agree with the course, path and journey
+--       enrolment matviews (a path with no step has no row there); a
+--       concurrent refresh, the dashboard first, changes nothing. Then the
+--       snapshot: the first call copies the aggregate whole, dated by its
+--       refreshed_at; a second call, and one after a course assigned later
+--       the same day, add and change nothing; an organisation created later
+--       that day gets its four zero rows; one removed after the refresh gets
+--       none and raises nothing; an update and a delete raise P0001 for the
+--       owner too; the two checks, the key and the instance default hold;
+--       removing an organisation takes its daily rows and no other
 -- The fixture rows have ids whose last group starts 000109; (5)'s and (12)'s
 -- rows are the parity files', ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -6081,6 +6109,708 @@ begin
     raise exception 'assert-0109: (12) the parity rows were not all undone';
   end if;
   raise notice 'assert-0109: (12) parity, the SQL side: % journey cases agree', n_ran;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
+-- (13) the Overview objects on fixtures (steps 21, 49 and 52)
+-- ---------------------------------------------------------------------------
+-- v_product_enrollments, mv_product_dashboard, mv_product_dashboard_agg,
+-- overview_unique_learners, product_metrics_daily and
+-- snapshot_product_metrics, on two fixture organisations, on OI, OP and OS
+-- of (9) and (11), and over every organisation. OV = ...000109900001 with
+-- learners Z1 to Z8 (...0001099101nn, Z8 inactive), courses C1 (a pass
+-- required), C2 (none) and, later, C3, and paths P1 (C1, C2), P2 (C1) and P0
+-- (no step). OE = ...000109900002 has no member and no course.
+--   Individual, C1: Z1 passed; Z2 failed; Z3 failed, then the retake a grant
+--     names, open; Z4 open, due in the future; Z5 no row, no due date
+--   Individual, C2: Z2 failed (no pass required: done); Z8 no row
+--   P1: Z1 both passed, a stored completion; Z2 C1 failed; Z6 as Z1, then
+--     the C1 retake a grant names, open; Z7 C1 open, no due date
+--   P2: Z1 no row, due in the future. P0: Z5
+-- OS gains a second enrolment of Y6 on program GA (its first is completed),
+-- so one learner holds two enrolments of one program, and one course
+-- assignment of Y1. Every count is of enrolments; unique_learners counts a
+-- learner once within its row and is not the sum of other rows.
+
+-- The aggregate's rows of one organisation: kind/instance ('-' for the zero
+-- uuid) enrolled not_started/in_progress/completed/failed, overdue, behind
+-- and unique learners
+create function pg_temp.ovw_0109(p_org uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s/%s %s %s/%s/%s/%s od=%s bh=%s ul=%s', a.product_kind,
+                                    case when a.instance_id = '00000000-0000-0000-0000-000000000000' then '-'
+                                         else right(a.instance_id::text, 6) end,
+                                    a.enrolled, a.not_started, a.in_progress, a.completed, a.failed, a.overdue,
+                                    a.behind, a.unique_learners),
+                             '; ' order by a.product_kind, a.instance_id), 'none')
+    from public.mv_product_dashboard_agg a
+   where a.organization_id = p_org
+$$;
+
+-- The dashboard's rows of one organisation
+create function pg_temp.ovd_0109(p_org uuid) returns text language sql stable as $$
+  select coalesce(string_agg(format('%s/%s/%s %s od=%s bh=%s due=%s st=%s co=%s', d.product_kind,
+                                    right(d.instance_id::text, 6), right(d.user_id::text, 6), d.status,
+                                    d.overdue::text, d.behind::text,
+                                    coalesce(to_char(d.due_at at time zone 'UTC', 'YYYY-MM-DD'), '-'),
+                                    (d.started_at is not null)::text, (d.completed_at is not null)::text),
+                             '; ' order by d.product_kind, d.instance_id, d.user_id, d.enrollment_id), 'none')
+    from public.mv_product_dashboard d
+   where d.organization_id = p_org
+$$;
+
+-- One attempt row of OV, in the form of (6)'s att_0109p; p_grant (null for
+-- none) adds the approved grant this attempt used
+create function pg_temp.att_0109z(p_n int, p_course int, p_user int, p_path uuid, p_kind text, p_minutes int,
+                                  p_score numeric, p_grant int default null) returns void
+language plpgsql as $$
+declare
+  v_id   uuid := pg_temp.id_0109('0001099500' || lpad(p_n::text, 2, '0'));
+  v_user uuid := pg_temp.id_0109('0001099101' || lpad(p_user::text, 2, '0'));
+  v_org  uuid := pg_temp.id_0109('000109900001');
+  v_st   timestamptz := now() - make_interval(mins => p_minutes);
+  v_done boolean := p_kind in ('passed', 'failed');
+begin
+  insert into public.course_attempts (id, course_version_id, user_id, organization_id, status, completion_status,
+                                      success_status, score, started_at, completed_at, context_kind, is_preview,
+                                      learning_path_id, launch_mode)
+  values (v_id, pg_temp.id_0109('0001099220' || lpad(p_course::text, 2, '0')), v_user, v_org, p_kind,
+          case when v_done then 'completed' else 'in_progress' end,
+          case when v_done then p_kind else 'unknown' end,
+          p_score, v_st, case when v_done then v_st + interval '1 minute' end,
+          case when p_path is null then 'individual' else 'path' end, false, p_path, 'Normal');
+  if p_grant is not null then
+    insert into public.attempt_requests (id, organization_id, course_id, user_id, status, decided_at, used_at,
+                                         used_attempt_id)
+    values (pg_temp.id_0109('0001099600' || lpad(p_grant::text, 2, '0')), v_org,
+            pg_temp.id_0109('0001099200' || lpad(p_course::text, 2, '0')), v_user, 'approved',
+            now() - interval '6 hours', now() - interval '5 hours', v_id);
+  end if;
+end
+$$;
+
+-- The opening check, by counts only: the database is as this section expects
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  r   record;
+  oi  constant uuid := pg_temp.id_0109('000109300001');
+  op  constant uuid := pg_temp.id_0109('000109300002');
+  os  constant uuid := pg_temp.id_0109('000109600001');
+begin
+  if exists (select 1 from public.product_metrics_daily) then
+    bad := bad || 'product_metrics_daily holds a row'::text;
+  end if;
+  if exists (select 1 from public.organizations where id::text like '00000000-0000-0000-0000-0001099%') then
+    bad := bad || 'an organisation of this section exists already'::text;
+  end if;
+  for r in
+    select * from (values
+      ('OI', oi, '8 rows 8/0/0/0 overdue 6', 'no row', 'no row'),
+      ('OP', op, 'no row', '6 rows 5/0/1/0 overdue 4', 'no row'),
+      ('OS', os, 'no row', 'no row', '11 rows 6/3/1/1 overdue 5')
+    ) as t(what, org, individual, path, journey)
+  loop
+    select string_agg(k.kind || ' ' || coalesce(x.got, 'no row'), ', ' order by k.kind) into got
+      from (values ('individual'), ('path'), ('journey')) as k(kind)
+      left join (
+        select s.kind, format('%s rows %s/%s/%s/%s overdue %s', count(*),
+                              count(*) filter (where s.status = 'not_started'),
+                              count(*) filter (where s.status = 'in_progress'),
+                              count(*) filter (where s.status = 'completed'),
+                              count(*) filter (where s.status = 'failed'), count(*) filter (where s.overdue)) as got
+          from (select 'individual' as kind, v.status, v.overdue
+                  from public.v_individual_enrollment_status v where v.organization_id = r.org
+                union all
+                select 'path', v.status, v.overdue from public.v_path_progress v where v.organization_id = r.org
+                union all
+                select 'journey', v.status, v.overdue
+                  from public.v_journey_progress v where v.organization_id = r.org) s
+         group by s.kind) x on x.kind = k.kind;
+    if got is distinct from format('individual %s, journey %s, path %s', r.individual, r.journey, r.path) then
+      bad := bad || format('%s reads %s', r.what, got);
+    end if;
+  end loop;
+  if exists (select 1 from public.course_assignments where organization_id in (op, os))
+     or exists (select 1 from public.learning_path_assignments where organization_id in (oi, os))
+     or exists (select 1 from public.journey_enrollments where organization_id in (oi, op)) then
+    bad := bad || 'OI, OP or OS holds an enrolment of another product'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (13) the database is not as this section expects: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- The fixtures. Members first (the auto-enrol trigger fires on a new member)
+do $$
+declare
+  ov constant uuid := pg_temp.id_0109('000109900001');
+  oe constant uuid := pg_temp.id_0109('000109900002');
+  os constant uuid := pg_temp.id_0109('000109600001');
+  c1 constant uuid := pg_temp.id_0109('000109920001');
+  c2 constant uuid := pg_temp.id_0109('000109920002');
+  p1 constant uuid := pg_temp.id_0109('000109930001');
+  p2 constant uuid := pg_temp.id_0109('000109930002');
+  p0 constant uuid := pg_temp.id_0109('000109930003');
+  i  int;
+begin
+  insert into public.organizations (id, name, slug) values
+    (ov, 'OV (0109)', 'ov-0109'), (oe, 'OE (0109)', 'oe-0109');
+  for i in 1..8 loop
+    -- a synthetic login name, not an address (profiles.email is not null)
+    insert into auth.users (id, email)
+    values (pg_temp.id_0109('0001099101' || lpad(i::text, 2, '0')), format('learner-z%s-0109', i));
+    insert into public.organization_members (organization_id, user_id, role, status)
+    values (ov, pg_temp.id_0109('0001099101' || lpad(i::text, 2, '0')), 'user',
+            case when i = 8 then 'inactive' else 'active' end);
+  end loop;
+  insert into public.courses (id, organization_id, title, slug, pass_required) values
+    (c1, ov, 'C1 (0109)', 'ov-c1-0109', true),
+    (c2, ov, 'C2 (0109)', 'ov-c2-0109', false);
+  insert into public.course_packages (id, course_id, language, is_active) values
+    (pg_temp.id_0109('000109921001'), c1, null, true),
+    (pg_temp.id_0109('000109921002'), c2, null, true);
+  insert into public.course_versions (id, course_id, package_id, version_number, manifest_type, launch_url,
+                                      storage_prefix, manifest_data) values
+    (pg_temp.id_0109('000109922001'), c1, pg_temp.id_0109('000109921001'), 1, 'scorm12',
+     'index.html', 'courses/ov-c1-0109/v1/', '{"title":"C1 (0109)"}'),
+    (pg_temp.id_0109('000109922002'), c2, pg_temp.id_0109('000109921002'), 1, 'scorm12',
+     'index.html', 'courses/ov-c2-0109/v1/', '{"title":"C2 (0109)"}');
+  insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, due_at)
+  select pg_temp.id_0109('0001099400' || lpad(t.n::text, 2, '0')), t.c, ov, 'user',
+         pg_temp.id_0109('0001099101' || lpad(t.z::text, 2, '0')), t.due::timestamptz
+    from (values
+      (1, c1, 1, '2000-01-01 00:00:00+00'),
+      (2, c1, 2, '2000-01-01 00:00:00+00'),
+      (3, c1, 3, '2000-01-01 00:00:00+00'),
+      (4, c1, 4, '2999-01-01 00:00:00+00'),
+      (5, c1, 5, null),
+      (6, c2, 2, '2000-01-01 00:00:00+00'),
+      (7, c2, 8, '2000-01-01 00:00:00+00')
+    ) as t(n, c, z, due);
+  insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility) values
+    (p1, ov, 'P1 (0109)', 'ov-p1-0109', true, 'private'),
+    (p2, ov, 'P2 (0109)', 'ov-p2-0109', true, 'private'),
+    (p0, ov, 'P0 (0109)', 'ov-p0-0109', true, 'private');
+  insert into public.learning_path_courses (path_id, course_id, step_number) values
+    (p1, c1, 1), (p1, c2, 2), (p2, c1, 1);
+  insert into public.learning_path_assignments (id, path_id, organization_id, assignee_type, user_id, due_at)
+  select pg_temp.id_0109('0001099410' || lpad(t.n::text, 2, '0')), t.p, ov, 'user',
+         pg_temp.id_0109('0001099101' || lpad(t.z::text, 2, '0')), t.due::timestamptz
+    from (values
+      (1, p1, 1, '2000-01-01 00:00:00+00'),
+      (2, p1, 2, '2000-01-01 00:00:00+00'),
+      (3, p1, 6, '2000-01-01 00:00:00+00'),
+      (4, p1, 7, null),
+      (5, p2, 1, '2999-01-01 00:00:00+00'),
+      (6, p0, 5, '2000-01-01 00:00:00+00')
+    ) as t(n, p, z, due);
+
+  -- the Individual attempts
+  perform pg_temp.att_0109z(1, 1, 1, null, 'passed', 300, 0.9);
+  perform pg_temp.att_0109z(2, 1, 2, null, 'failed', 300, 0.2);
+  perform pg_temp.att_0109z(3, 1, 3, null, 'failed', 300, 0.2);
+  perform pg_temp.att_0109z(4, 1, 3, null, 'in_progress', 60, null, 1);
+  perform pg_temp.att_0109z(5, 1, 4, null, 'in_progress', 60, null);
+  perform pg_temp.att_0109z(6, 2, 2, null, 'failed', 200, 0.2);
+  -- path P1's
+  perform pg_temp.att_0109z(7, 1, 1, p1, 'passed', 300, 0.9);
+  perform pg_temp.att_0109z(8, 2, 1, p1, 'passed', 200, 0.9);
+  perform pg_temp.att_0109z(9, 1, 2, p1, 'failed', 300, 0.2);
+  perform pg_temp.att_0109z(10, 1, 6, p1, 'passed', 300, 0.9);
+  perform pg_temp.att_0109z(11, 2, 6, p1, 'passed', 200, 0.9);
+  perform pg_temp.att_0109z(12, 1, 6, p1, 'in_progress', 60, null, 2);
+  perform pg_temp.att_0109z(13, 1, 7, p1, 'in_progress', 60, null);
+  insert into public.learning_path_completions (id, organization_id, path_id, user_id, completed_at) values
+    (pg_temp.id_0109('000109970001'), ov, p1, pg_temp.id_0109('000109910101'), now() - interval '150 minutes'),
+    (pg_temp.id_0109('000109970002'), ov, p1, pg_temp.id_0109('000109910106'), now() - interval '150 minutes');
+
+  -- OS: Y6's second enrolment on GA, and Y1 assigned SC1
+  perform pg_temp.p109_put('journey_enrollments', jsonb_build_object(
+    'id', pg_temp.je_0109(13), 'program_id', pg_temp.id_0109('000109680001'),
+    'version_id', pg_temp.id_0109('000109700001'), 'organization_id', os, 'user_id', pg_temp.y_0109(6),
+    'start_date', '2999-01-01', 'status', 'active'));
+  insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, due_at)
+  values (pg_temp.id_0109('000109940008'), pg_temp.id_0109('000109620001'), os, 'user', pg_temp.y_0109(1), null);
+end
+$$;
+
+refresh materialized view public.mv_product_dashboard;
+refresh materialized view public.mv_product_dashboard_agg;
+refresh materialized view public.mv_path_enrollment_status;
+refresh materialized view public.mv_course_enrollment_status;
+refresh materialized view public.mv_journey_enrollment_status;
+
+-- The rows of the five organisations, exactly
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  r   record;
+  n   bigint;
+  m   bigint;
+  ov  constant uuid := pg_temp.id_0109('000109900001');
+  oe  constant uuid := pg_temp.id_0109('000109900002');
+  oi  constant uuid := pg_temp.id_0109('000109300001');
+  op  constant uuid := pg_temp.id_0109('000109300002');
+  os  constant uuid := pg_temp.id_0109('000109600001');
+begin
+  got := pg_temp.ovd_0109(ov);
+  if got is distinct from concat_ws('; ',
+       'individual/920001/910101 completed od=false bh=false due=2000-01-01 st=true co=true',
+       'individual/920001/910102 failed od=true bh=false due=2000-01-01 st=true co=false',
+       'individual/920001/910103 in_progress od=true bh=false due=2000-01-01 st=true co=false',
+       'individual/920001/910104 in_progress od=false bh=false due=2999-01-01 st=true co=false',
+       'individual/920001/910105 not_started od=false bh=false due=- st=false co=false',
+       'individual/920002/910102 failed od=false bh=false due=2000-01-01 st=true co=true',
+       'individual/920002/910108 not_started od=true bh=false due=2000-01-01 st=false co=false',
+       'path/930001/910101 completed od=false bh=false due=2000-01-01 st=true co=true',
+       'path/930001/910102 failed od=true bh=false due=2000-01-01 st=true co=false',
+       'path/930001/910106 in_progress od=false bh=false due=2000-01-01 st=true co=true',
+       'path/930001/910107 in_progress od=false bh=false due=- st=true co=false',
+       'path/930002/910101 not_started od=false bh=false due=2999-01-01 st=false co=false',
+       'path/930003/910105 not_started od=true bh=false due=2000-01-01 st=false co=false') then
+    bad := bad || format('the dashboard reads %s in OV', got);
+  end if;
+
+  -- the aggregate; the last row is the control: OV with its learners summed
+  -- over the products (11) in place of counted once (8) must differ
+  for r in
+    select * from (values
+      ('OV', ov, true, 'all/- 13 4/4/2/3 od=5 bh=0 ul=8; individual/- 7 2/2/1/2 od=3 bh=0 ul=6; '
+         || 'individual/920001 5 1/2/1/1 od=2 bh=0 ul=5; individual/920002 2 1/0/0/1 od=1 bh=0 ul=2; '
+         || 'journey/- 0 0/0/0/0 od=0 bh=0 ul=0; path/- 6 2/2/1/1 od=2 bh=0 ul=5; '
+         || 'path/930001 4 0/2/1/1 od=1 bh=0 ul=4; path/930002 1 1/0/0/0 od=0 bh=0 ul=1; '
+         || 'path/930003 1 1/0/0/0 od=1 bh=0 ul=1'),
+      ('OS', os, true, 'all/- 13 8/3/1/1 od=5 bh=5 ul=11; individual/- 1 1/0/0/0 od=0 bh=0 ul=1; '
+         || 'individual/620001 1 1/0/0/0 od=0 bh=0 ul=1; journey/- 12 7/3/1/1 od=5 bh=5 ul=11; '
+         || 'journey/680001 7 2/3/1/1 od=4 bh=3 ul=6; journey/680002 1 1/0/0/0 od=0 bh=0 ul=1; '
+         || 'journey/680003 4 4/0/0/0 od=1 bh=2 ul=4; path/- 0 0/0/0/0 od=0 bh=0 ul=0'),
+      ('OI', oi, true, 'all/- 8 8/0/0/0 od=6 bh=0 ul=6; individual/- 8 8/0/0/0 od=6 bh=0 ul=6; '
+         || 'individual/320001 5 5/0/0/0 od=3 bh=0 ul=5; individual/320002 3 3/0/0/0 od=3 bh=0 ul=3; '
+         || 'journey/- 0 0/0/0/0 od=0 bh=0 ul=0; path/- 0 0/0/0/0 od=0 bh=0 ul=0'),
+      ('OP', op, true, 'all/- 6 5/0/1/0 od=4 bh=0 ul=6; individual/- 0 0/0/0/0 od=0 bh=0 ul=0; '
+         || 'journey/- 0 0/0/0/0 od=0 bh=0 ul=0; path/- 6 5/0/1/0 od=4 bh=0 ul=6; '
+         || 'path/350001 5 4/0/1/0 od=3 bh=0 ul=5; path/350002 1 1/0/0/0 od=1 bh=0 ul=1'),
+      ('OE', oe, true, 'all/- 0 0/0/0/0 od=0 bh=0 ul=0; individual/- 0 0/0/0/0 od=0 bh=0 ul=0; '
+         || 'journey/- 0 0/0/0/0 od=0 bh=0 ul=0; path/- 0 0/0/0/0 od=0 bh=0 ul=0'),
+      ('control: OV, learners summed', ov, false, 'all/- 13 4/4/2/3 od=5 bh=0 ul=11; individual/- 7 2/2/1/2 od=3 bh=0 ul=6; '
+         || 'individual/920001 5 1/2/1/1 od=2 bh=0 ul=5; individual/920002 2 1/0/0/1 od=1 bh=0 ul=2; '
+         || 'journey/- 0 0/0/0/0 od=0 bh=0 ul=0; path/- 6 2/2/1/1 od=2 bh=0 ul=5; '
+         || 'path/930001 4 0/2/1/1 od=1 bh=0 ul=4; path/930002 1 1/0/0/0 od=0 bh=0 ul=1; '
+         || 'path/930003 1 1/0/0/0 od=1 bh=0 ul=1')
+    ) as t(what, org, agrees, want)
+  loop
+    got := pg_temp.ovw_0109(r.org);
+    if (got is not distinct from r.want) is distinct from r.agrees then
+      bad := bad || format('%s: the aggregate reads %s', r.what, got);
+    end if;
+  end loop;
+
+  -- the learners of an organisation, each once: OV's products sum to 11 and
+  -- OS's to 12
+  for r in
+    select * from (values ('OV', ov, 8), ('OS', os, 11), ('OI', oi, 6), ('OP', op, 6), ('OE', oe, 0),
+                          ('a random uuid', gen_random_uuid(), 0), ('null', null::uuid, 0)) as t(what, org, want)
+  loop
+    if public.overview_unique_learners(r.org) is distinct from r.want then
+      bad := bad || format('%s: overview_unique_learners reads %s (expected %s)', r.what,
+                           coalesce(public.overview_unique_learners(r.org)::text, 'null'), r.want);
+    end if;
+  end loop;
+  for r in select * from (values ('OV', ov, 11), ('OS', os, 12)) as t(what, org, want) loop
+    select sum(a.unique_learners) filter (where a.product_kind <> 'all'),
+           sum(a.unique_learners) filter (where a.product_kind = 'all')
+      into n, m
+      from public.mv_product_dashboard_agg a
+     where a.organization_id = r.org and a.instance_id = '00000000-0000-0000-0000-000000000000';
+    if n is distinct from r.want or n is not distinct from m then
+      bad := bad || format('control: %s''s learners sum to %s over the products (expected %s), its all row reads %s',
+                           r.what, n, r.want, m);
+    end if;
+  end loop;
+
+  -- the Overview's overdue counts enrolments, an inactive member's among
+  -- them (6 in OI); the Attention Center counts active learners once (3)
+  bad := bad || array_remove(array[pg_temp.att_0109k('OI', oi, 3, '2000-09-01 00:00:00+00')], null);
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (13) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- Over every organisation. The three views' rows, projected a second time by
+-- hand, outside v_product_enrollments
+create temporary table ovu_0109 as
+select v.organization_id, 'individual' as product_kind, v.course_id as instance_id, v.user_id,
+       '00000000-0000-0000-0000-000000000000'::uuid as enrollment_id, v.status, v.overdue, false as behind,
+       v.due_at, v.started_at, v.completed_at
+  from public.v_individual_enrollment_status v
+union all
+select v.organization_id, 'path', v.path_id, v.user_id, '00000000-0000-0000-0000-000000000000'::uuid, v.status,
+       v.overdue, false, v.due_at, v.started_at, v.completed_at
+  from public.v_path_progress v
+union all
+select v.organization_id, 'journey', v.program_id, v.user_id, v.enrollment_id, v.status, v.overdue,
+       case when v.finished or v.enrollment_status <> 'active' then false else v.behind_days > 0 end,
+       v.deadline_at, v.started_at, v.completed_at
+  from public.v_journey_progress v;
+
+do $$
+declare
+  bad  text[] := '{}';
+  n    bigint;
+  zero constant uuid := '00000000-0000-0000-0000-000000000000';
+  was  text;
+  got  text;
+begin
+  -- the comparisons below are not of empty sets
+  select count(distinct product_kind) into n from ovu_0109;
+  if n <> 3 or (select count(distinct organization_id) from ovu_0109) < 5 then
+    bad := bad || 'the three views hold too few rows for this check'::text;
+  end if;
+
+  -- the dashboard is the view
+  select count(*) into n from (
+    (select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.mv_product_dashboard
+     except all
+     select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.v_product_enrollments)
+    union all
+    (select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.v_product_enrollments
+     except all
+     select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.mv_product_dashboard)) x;
+  if n <> 0 then
+    bad := bad || format('%s row(s) differ between the dashboard and the view', n);
+  end if;
+  -- the view is the three views
+  select count(*) into n from (
+    (select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.v_product_enrollments
+     except all select * from ovu_0109)
+    union all
+    (select * from ovu_0109
+     except all
+     select organization_id, product_kind, instance_id, user_id, enrollment_id, status, overdue, behind, due_at,
+            started_at, completed_at from public.v_product_enrollments)) x;
+  if n <> 0 then
+    bad := bad || format('%s row(s) differ between v_product_enrollments and the three views', n);
+  end if;
+
+  -- one row per enrolment
+  if exists (select 1 from public.mv_product_dashboard d
+              group by d.organization_id, d.product_kind, d.instance_id, d.user_id, d.enrollment_id
+             having count(*) > 1) then
+    bad := bad || 'the dashboard holds a key twice'::text;
+  end if;
+  if exists (select 1 from public.mv_product_dashboard d where d.product_kind in ('individual', 'path')
+              group by d.organization_id, d.product_kind, d.instance_id, d.user_id
+             having count(*) > 1 or bool_or(d.enrollment_id <> zero)) then
+    bad := bad || 'an Individual or path learner has two rows on one instance, or an enrolment id'::text;
+  end if;
+  if exists (select 1 from public.mv_product_dashboard d
+              where d.product_kind = 'journey'
+                and not exists (select 1 from public.journey_enrollments e
+                                 where e.id = d.enrollment_id and e.program_id = d.instance_id
+                                   and e.user_id = d.user_id and e.status <> 'reset')) then
+    bad := bad || 'a journey row names no enrolment that is not reset'::text;
+  end if;
+  if (select count(*) from public.mv_product_dashboard d
+       where d.product_kind = 'journey' and d.instance_id = pg_temp.id_0109('000109680001')
+         and d.user_id = pg_temp.y_0109(6)) <> 2 then
+    bad := bad || 'Y6 does not have two rows on GA'::text;
+  end if;
+  if exists (select 1 from public.mv_product_dashboard d
+              where d.organization_id is null or d.product_kind is null or d.instance_id is null or d.user_id is null
+                 or d.enrollment_id is null or d.overdue is null or d.behind is null
+                 or d.status is null or d.status not in ('not_started', 'in_progress', 'completed', 'failed')) then
+    bad := bad || 'a dashboard row has a null or a status outside the four words'::text;
+  end if;
+
+  -- every row of the aggregate equals a recount from the three views: the
+  -- instances, the product roll-ups and the all rows
+  with want as (
+    select u.organization_id, u.product_kind, u.instance_id, count(*) as enrolled,
+           sum((u.status = 'not_started')::int) as not_started, sum((u.status = 'in_progress')::int) as in_progress,
+           sum((u.status = 'completed')::int) as completed, sum((u.status = 'failed')::int) as failed,
+           sum(u.overdue::int) as overdue, sum(u.behind::int) as behind, count(distinct u.user_id) as unique_learners
+      from (select organization_id, product_kind, instance_id, user_id, status, overdue, behind from ovu_0109
+            union all
+            select organization_id, product_kind, zero, user_id, status, overdue, behind from ovu_0109
+            union all
+            select organization_id, 'all', zero, user_id, status, overdue, behind from ovu_0109) u
+     group by u.organization_id, u.product_kind, u.instance_id
+  ),
+  have as (
+    select a.organization_id, a.product_kind, a.instance_id, a.enrolled, a.not_started, a.in_progress, a.completed,
+           a.failed, a.overdue, a.behind, a.unique_learners
+      from public.mv_product_dashboard_agg a
+     where a.enrolled > 0
+  )
+  select count(*) into n
+    from ((select * from want except all select * from have) union all (select * from have except all select * from want)) x;
+  if n <> 0 then
+    bad := bad || format('%s row(s) differ between the aggregate and a recount from the three views', n);
+  end if;
+  if exists (select 1 from public.mv_product_dashboard_agg a where a.instance_id <> zero and a.enrolled < 1) then
+    bad := bad || 'an instance row counts no enrolment'::text;
+  end if;
+  if exists (select 1 from public.mv_product_dashboard_agg a
+              where (a.not_started + a.in_progress + a.completed + a.failed = a.enrolled
+                     and a.overdue <= a.enrolled and a.behind <= a.enrolled and a.unique_learners <= a.enrolled
+                     and (a.behind = 0 or a.product_kind in ('journey', 'all'))
+                     and a.refreshed_at is not null) is not true) then
+    bad := bad || 'an aggregate row does not add up, or holds a null'::text;
+  end if;
+
+  -- the roll-ups: enrolment counts are sums of their parts, learners are not
+  if exists (
+    select 1
+      from public.mv_product_dashboard_agg r
+      cross join lateral (
+        select coalesce(sum(p.enrolled), 0) as enrolled, coalesce(sum(p.not_started), 0) as not_started,
+               coalesce(sum(p.in_progress), 0) as in_progress, coalesce(sum(p.completed), 0) as completed,
+               coalesce(sum(p.failed), 0) as failed, coalesce(sum(p.overdue), 0) as overdue,
+               coalesce(sum(p.behind), 0) as behind, coalesce(sum(p.unique_learners), 0) as ul_sum,
+               coalesce(max(p.unique_learners), 0) as ul_max
+          from public.mv_product_dashboard_agg p
+         where p.organization_id = r.organization_id
+           and case when r.product_kind = 'all' then p.product_kind <> 'all' and p.instance_id = zero
+                    else p.product_kind = r.product_kind and p.instance_id <> zero end) p
+     where r.instance_id = zero
+       and ((r.enrolled, r.not_started, r.in_progress, r.completed, r.failed, r.overdue, r.behind)
+            is distinct from (p.enrolled, p.not_started, p.in_progress, p.completed, p.failed, p.overdue, p.behind)
+            or r.unique_learners < p.ul_max or r.unique_learners > p.ul_sum)) then
+    bad := bad || 'a roll-up row does not follow from its parts'::text;
+  end if;
+  -- every organisation has exactly its four roll-up rows
+  if exists (select 1 from public.organizations o
+              where (select string_agg(a.product_kind, ',' order by a.product_kind)
+                       from public.mv_product_dashboard_agg a
+                      where a.organization_id = o.id and a.instance_id = zero)
+                    is distinct from 'all,individual,journey,path') then
+    bad := bad || 'an organisation has not exactly its four roll-up rows'::text;
+  end if;
+  if exists (select 1 from public.organizations o
+              join public.mv_product_dashboard_agg a on a.organization_id = o.id and a.product_kind = 'all'
+              where public.overview_unique_learners(o.id) is distinct from a.unique_learners::integer) then
+    bad := bad || 'overview_unique_learners differs from an all row'::text;
+  end if;
+
+  -- the report matviews count the same enrolments
+  with want as (
+    select x.organization_id, x.program_id, sum(x.total_enrolled) as enrolled, sum(x.not_started) as not_started,
+           sum(x.in_progress) as in_progress, sum(x.completed) as completed, sum(x.failed) as failed,
+           sum(x.overdue) as overdue, sum(x.behind) as behind
+      from public.mv_journey_enrollment_status x
+     group by x.organization_id, x.program_id
+  ),
+  have as (
+    select a.organization_id, a.instance_id, a.enrolled::numeric, a.not_started::numeric, a.in_progress::numeric,
+           a.completed::numeric, a.failed::numeric, a.overdue::numeric, a.behind::numeric
+      from public.mv_product_dashboard_agg a
+     where a.product_kind = 'journey' and a.instance_id <> zero
+  )
+  select count(*) into n
+    from ((select * from want except all select * from have) union all (select * from have except all select * from want)) x;
+  if n <> 0 then
+    bad := bad || format('%s journey row(s) differ from mv_journey_enrollment_status', n);
+  end if;
+  select count(*) into n
+    from public.mv_path_enrollment_status x
+    full join (select a.instance_id, a.enrolled from public.mv_product_dashboard_agg a
+                where a.product_kind = 'path' and a.instance_id <> zero) a on a.instance_id = x.path_id
+   where case when x.path_id is null
+              then exists (select 1 from public.learning_path_courses s where s.path_id = a.instance_id)
+              else a.enrolled is distinct from x.total_enrolled end;
+  if n <> 0 then
+    bad := bad || format('%s path row(s) differ from mv_path_enrollment_status (a path with no step has none there)', n);
+  end if;
+  select count(*) into n
+    from public.mv_course_enrollment_status x
+    full join (select a.instance_id, a.enrolled from public.mv_product_dashboard_agg a
+                where a.product_kind = 'individual' and a.instance_id <> zero) a on a.instance_id = x.course_id
+   where a.enrolled is distinct from x.total_enrolled;
+  if n <> 0 then
+    bad := bad || format('%s Individual row(s) differ from mv_course_enrollment_status', n);
+  end if;
+
+  -- a concurrent refresh, the dashboard first, gives the same rows
+  select string_agg(format('%s: %s | %s', o.id, pg_temp.ovd_0109(o.id), pg_temp.ovw_0109(o.id)), E'\n' order by o.id)
+    into was from public.organizations o;
+  refresh materialized view concurrently public.mv_product_dashboard;
+  refresh materialized view concurrently public.mv_product_dashboard_agg;
+  select string_agg(format('%s: %s | %s', o.id, pg_temp.ovd_0109(o.id), pg_temp.ovw_0109(o.id)), E'\n' order by o.id)
+    into got from public.organizations o;
+  if was is null or got is distinct from was then
+    bad := bad || 'the concurrent refresh changed a row'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (13) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
+-- The daily snapshot, as the table's owner. now() is the transaction's, so
+-- every refresh here has one refreshed_at and every call is on one day
+do $$
+declare
+  bad  text[] := '{}';
+  got  text;
+  n    bigint;
+  m    bigint;
+  r    record;
+  zero constant uuid := '00000000-0000-0000-0000-000000000000';
+  ov   constant uuid := pg_temp.id_0109('000109900001');
+  oe   constant uuid := pg_temp.id_0109('000109900002');
+  onew constant uuid := pg_temp.id_0109('000109900003');
+  odel constant uuid := pg_temp.id_0109('000109900004');
+  c3   constant uuid := pg_temp.id_0109('000109920003');
+begin
+  -- the first call copies the aggregate whole
+  select count(*) into m from public.mv_product_dashboard_agg;
+  n := public.snapshot_product_metrics();
+  if n <> m or m = 0 then
+    bad := bad || format('the first call returns %s (the aggregate holds %s rows)', n, m);
+  end if;
+  with want as (
+    select a.organization_id, (a.refreshed_at at time zone 'UTC')::date as snapshot_date, a.product_kind,
+           a.instance_id, a.enrolled, a.not_started, a.in_progress, a.completed, a.failed, a.overdue, a.behind,
+           a.unique_learners, a.refreshed_at
+      from public.mv_product_dashboard_agg a
+  ),
+  have as (
+    select p.organization_id, p.snapshot_date, p.product_kind, p.instance_id, p.enrolled, p.not_started,
+           p.in_progress, p.completed, p.failed, p.overdue, p.behind, p.unique_learners, p.refreshed_at
+      from public.product_metrics_daily p
+  )
+  select count(*) into n
+    from ((select * from want except all select * from have) union all (select * from have except all select * from want)) x;
+  if n <> 0 then
+    bad := bad || format('%s row(s) differ between the daily table and the aggregate', n);
+  end if;
+
+  -- the second call on the same day adds and changes nothing
+  create temporary table ovp_0109 as select * from public.product_metrics_daily;
+  n := public.snapshot_product_metrics();
+  if n <> 0 then
+    bad := bad || format('the second call returns %s (expected 0)', n);
+  end if;
+
+  -- a course assigned later the same day: the aggregate counts it, the day's
+  -- set stays as it was written
+  insert into public.courses (id, organization_id, title, slug, pass_required)
+  values (c3, ov, 'C3 (0109)', 'ov-c3-0109', false);
+  insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, due_at)
+  values (pg_temp.id_0109('000109940009'), c3, ov, 'user', pg_temp.id_0109('000109910101'), null);
+  refresh materialized view public.mv_product_dashboard;
+  refresh materialized view public.mv_product_dashboard_agg;
+  select a.enrolled into m from public.mv_product_dashboard_agg a
+   where a.organization_id = ov and a.product_kind = 'individual' and a.instance_id = zero;
+  n := public.snapshot_product_metrics();
+  if m is distinct from 8 or n <> 0 then
+    bad := bad || format('after C3 the Individual roll-up of OV reads %s and the call returns %s (expected 8 and 0)', m, n);
+  end if;
+  select p.enrolled into m from public.product_metrics_daily p
+   where p.organization_id = ov and p.product_kind = 'individual' and p.instance_id = zero;
+  if m is distinct from 7 or exists (select 1 from public.product_metrics_daily where instance_id = c3) then
+    bad := bad || format('after C3 the stored roll-up of OV reads %s (expected 7), or C3 has a stored row', m);
+  end if;
+  select count(*) into n
+    from ((select * from ovp_0109 except all select * from public.product_metrics_daily)
+          union all
+          (select * from public.product_metrics_daily except all select * from ovp_0109)) x;
+  if n <> 0 then
+    bad := bad || format('%s stored row(s) changed after the first call', n);
+  end if;
+
+  -- an organisation created later the same day gets its four rows, all zero
+  insert into public.organizations (id, name, slug) values (onew, 'ON (0109)', 'on-0109');
+  refresh materialized view public.mv_product_dashboard;
+  refresh materialized view public.mv_product_dashboard_agg;
+  n := public.snapshot_product_metrics();
+  select count(*) into m from public.product_metrics_daily p
+   where p.organization_id = onew and p.instance_id = zero
+     and p.enrolled + p.not_started + p.in_progress + p.completed + p.failed + p.overdue + p.behind
+         + p.unique_learners = 0;
+  if n <> 4 or m <> 4 then
+    bad := bad || format('the late organisation: the call returns %s and %s zero rows are stored (expected 4 and 4)', n, m);
+  end if;
+
+  -- an organisation removed after the refresh: the aggregate still holds it,
+  -- the call raises nothing and writes no row for it
+  insert into public.organizations (id, name, slug) values (odel, 'OD (0109)', 'od-0109');
+  refresh materialized view public.mv_product_dashboard;
+  refresh materialized view public.mv_product_dashboard_agg;
+  delete from public.organizations where id = odel;
+  select count(*) into m from public.mv_product_dashboard_agg where organization_id = odel;
+  begin
+    got := public.snapshot_product_metrics()::text;
+  exception when others then
+    got := format('error %s: %s', sqlstate, sqlerrm);
+  end;
+  if m <> 4 or got is distinct from '0' or exists (select 1 from public.product_metrics_daily where organization_id = odel) then
+    bad := bad || format('the removed organisation: the aggregate holds %s rows (expected 4), the call gives %s (expected 0), or a row was written',
+                         m, got);
+  end if;
+
+  -- append-only, for the owner too; the shape of a row
+  for r in
+    select * from (values
+      ('an update', 'update public.product_metrics_daily set overdue = overdue', 'P0001 product_metrics_daily is append-only'),
+      ('a delete', 'delete from public.product_metrics_daily', 'P0001 product_metrics_daily is append-only'),
+      ('an unknown product kind',
+       'insert into public.product_metrics_daily values (%1$L, date ''2000-01-01'', ''x'', %2$L, 0, 0, 0, 0, 0, 0, 0, 0, now())',
+       '23514 new row for relation "product_metrics_daily" violates check constraint "product_metrics_daily_product_kind_check"'),
+      ('a split that does not add up',
+       'insert into public.product_metrics_daily values (%1$L, date ''2000-01-01'', ''all'', %2$L, 2, 1, 0, 0, 0, 0, 0, 1, now())',
+       '23514 new row for relation "product_metrics_daily" violates check constraint "product_metrics_daily_split_check"'),
+      ('a row with no instance',
+       'insert into public.product_metrics_daily (organization_id, snapshot_date, product_kind, enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, refreshed_at) values (%1$L, date ''2000-01-01'', ''all'', 1, 1, 0, 0, 0, 0, 0, 1, now())',
+       'no error'),
+      ('a repeated key',
+       'insert into public.product_metrics_daily values (%1$L, date ''2000-01-01'', ''all'', %2$L, 1, 1, 0, 0, 0, 0, 0, 1, now())',
+       '23505 duplicate key value violates unique constraint "product_metrics_daily_pkey"')
+    ) as t(what, stmt, want)
+  loop
+    begin
+      execute format(r.stmt, oe, zero);
+      got := 'no error';
+    exception when others then
+      got := sqlstate || ' ' || sqlerrm;
+    end;
+    if left(got, length(r.want)) is distinct from r.want then
+      bad := bad || format('%s gives %s (expected %s)', r.what, got, r.want);
+    end if;
+  end loop;
+  if (select count(*) from public.product_metrics_daily
+       where snapshot_date = date '2000-01-01' and organization_id = oe and instance_id = zero) <> 1 then
+    bad := bad || 'the row with no instance does not hold the zero uuid'::text;
+  end if;
+
+  -- removing an organisation takes its daily rows and no other
+  select count(*) into m from public.product_metrics_daily;
+  begin
+    delete from public.organizations where id = onew;
+    got := 'no error';
+  exception when others then
+    got := sqlstate || ' ' || sqlerrm;
+  end;
+  select count(*) into n from public.product_metrics_daily;
+  if got <> 'no error' or n <> m - 4 or exists (select 1 from public.product_metrics_daily where organization_id = onew) then
+    bad := bad || format('removing the late organisation gives %s and leaves %s of %s daily rows (expected 4 fewer)', got, n, m);
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (13) the daily snapshot: %', array_to_string(bad, '; ');
+  end if;
 end
 $$;
 
