@@ -29,6 +29,7 @@ import { afterConsumeGrant, rowAction } from "../../lib/attempts/launch-kind";
 import { processStatement } from "../../lib/xapi/process-statement";
 import { updateProgressFromState } from "../../lib/courses/progress";
 import { isAttemptAbandonedError } from "../../lib/attempts/abandon";
+import { writerAnswer } from "./writer-answer";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -189,6 +190,7 @@ async function main() {
       const parsed = JSON.parse(body) as { statement_id: string } | Array<{ statement_id: string }>;
       return json((Array.isArray(parsed) ? parsed : [parsed]).map((r) => ({ statement_id: r.statement_id })), 201);
     }
+    if (p === "/rest/v1/rpc/record_learning_activity") return json(writerAnswer(row));
     if (p.startsWith("/rest/v1/rpc/")) return json(null);
     return json([]);
   }) as typeof fetch;
@@ -227,7 +229,7 @@ async function main() {
     eq("…only initialized and terminated are stored", stored(), ["initialized", "terminated"]);
     eq("…processStatement runs for the two bookends only", derives(), 2);
     eq("…each bookend's write is last_activity_at only", patches(), [["last_activity_at"], ["last_activity_at"]]);
-    eq("…no RPC (gamification_record_activity, journey_record_completion)", rpcs(), []);
+    eq("…no call of the completion writer, and no other RPC", rpcs(), []);
     eq("…no webhook latch", webhookLatch(), 0);
     eq("…two revision_ignored lines, ids and the verb only", logs.filter((l) => l.includes('"revision_ignored"')).map((l) => Object.keys(JSON.parse(l)).sort()), [
       ["attempt_id", "event", "statement_id", "verb"], ["attempt_id", "event", "statement_id", "verb"],
@@ -249,6 +251,7 @@ async function main() {
     reset(attemptRow({ is_revision: false }));
     const closed = await post([stmt("initialized"), stmt("answered", `${AU}/q1`), stmt("terminated")]);
     eq("closed before Results → 200, all three stored", [closed.status, stored()], [200, ["initialized", "answered", "terminated"]]);
+    eq("…one call of the completion writer", rpcs(), ["record_learning_activity"]);
     eq("…nothing completes and no webhook fires", [patches().some((k) => k.includes("completion_status") || k.includes("completed_at")), webhookLatch()], [false, 0]);
 
     // A sub-activity passed sets nothing on the attempt.

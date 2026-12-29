@@ -395,25 +395,18 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
     }), Object.keys(PAGED_OTHER).map(() => true));
 }
 
-console.log("\n(ii) a revision visit reaches no side effect: the statements route's gate, the commit route's early return");
+console.log("\n(ii) a revision visit reaches no side effect: the commit route's early return, the statements route's gate");
 {
+  // ADR 0024 step 28: the completion writer alone records the activity.
   const sites = [...sources.entries()].filter(([, s]) => /\.rpc\(\s*"gamification_record_activity"/.test(s)).map(([f]) => f).sort();
-  eq("one gamification_record_activity call site: the xAPI statements route", sites, ["app/api/xapi/statements/route.ts"]);
-  const GATES: Record<string, RegExp> = {
-    "app/api/xapi/statements/route.ts": /const officialRun = !isRevision && \(!nowComplete \|\| !kind \|\| kind\.official\);/,
-  };
-  for (const f of sites) {
-    const src = sources.get(f) ?? "";
-    eq(`${f}: officialRun starts with the row's revision flag`, GATES[f]?.test(src) ?? false, true);
-    const at = src.search(/\.rpc\(\s*"gamification_record_activity"/);
-    const gate = src.lastIndexOf("if (officialRun) {", at);
-    eq(`${f}: the RPC sits under if (officialRun)`, gate > 0 && gate > src.indexOf("const officialRun ="), true);
-  }
-  // ADR 0024 step 28: the commit route's one side-effect call is the completion writer.
+  eq("no gamification_record_activity call site is left: both routes call the completion writer", sites, []);
   const commit = sources.get("app/api/scorm/[attemptId]/commit/route.ts") ?? "";
   const revisionReturn = commit.indexOf("if (decision.revisionOnly) {");
   eq("the SCORM commit calls the completion writer once, after the revision visit's return",
     [(commit.match(/recordLearningActivity\(svc, attemptId\)/g) ?? []).length, revisionReturn > 0 && revisionReturn < commit.indexOf("recordLearningActivity(svc, attemptId)")], [1, true]);
+  eq("the statements route never calls the writer on a revision row, and only its answer makes a run official",
+    [/const answer = isRevision \? null : await recordLearningActivity\(svc, session\.attemptId\);/, /const officialRun = written !== null && \(written\.official \|\| !after\.complete\);/]
+      .map((re) => re.test(sources.get("app/api/xapi/statements/route.ts") ?? "")), [true, true]);
   eq("the statements route reads isRevision from the bound row, never from the token",
     /const isRevision = row\.is_revision === true;/.test(sources.get("app/api/xapi/statements/route.ts") ?? ""), true);
 }

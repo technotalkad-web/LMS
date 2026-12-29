@@ -5,8 +5,10 @@ import { decideResend } from "@/lib/xapi/statement-equality";
 import { attemptAbandonedResponse, isAttemptAbandonedError } from "@/lib/attempts/abandon";
 import { processStatement } from "@/lib/xapi/process-statement";
 import { mirrorToExternalLrs } from "@/lib/lrs/enqueue";
-import { classifyAttempt } from "@/lib/scoring/attempt-kind";
+import { recordLearningActivity } from "@/lib/attempts/learning-activity";
 import { isCompletedAttempt } from "@/lib/scoring/policy";
+import { originFromRequest } from "@/lib/http/origin";
+import { queueCompletionNotices } from "@/lib/notifications/completion-notices";
 import { fireCompletionWebhookForAttempt } from "@/lib/integrations/webhook";
 import { decideCompletionWebhook, normalizeSuccess } from "@/lib/integrations/webhook-hold";
 import { VERBS, type XapiStatement } from "@/lib/xapi/types";
@@ -32,7 +34,8 @@ import { buildOfficialResult } from "@/lib/attempts/revision-seed";
  *   R-5  on a revision visit's row (is_revision) only `initialized` and
  *        `terminated` are stored; every other statement is answered with its
  *        id and not stored (log `revision_ignored`). Nothing on such a row
- *        moves XP, the streak, a journey day or the webhook (`officialRun`).
+ *        moves XP, the streak, a journey day or the webhook: the completion
+ *        writer is not called for it.
  *
  * ADR 0015 step 3: an AU completion without a result is held (log `webhook_held`)
  * until its pass/fail, a `terminated` or the cron sweep releases it; an attempt that
@@ -42,14 +45,21 @@ import { buildOfficialResult } from "@/lib/attempts/revision-seed";
  * score, LMS.OfficialResult is upserted for its own registration, last and fail-soft
  * (log `official_result_write_failed`). A result the guard held changes neither.
  *
- * ADR 0024 step 60 (phase 2, P2-5 item 5): a Preview's row (`context_kind =
- * 'preview'`, read from the same select("*") row) is never official. Its
- * statements are stored and derived as any learner's are, and the request ends
- * after the batch: no classification, no RPC (points, streak, journey credit), no
- * webhook decision, no tenant LRS mirror (which drops a Preview's statements
- * anyway, P2-3) and no LMS.OfficialResult. On a database without 0107 the key is
- * absent and every row reads as today's. Phase 3's writer replaces the check
- * with its own answer, which says the same.
+ * ADR 0024 steps 28, 31 and 32: after the batch, one call of the completion
+ * writer (record_learning_activity) pays the points and the streak, credits the
+ * journey day or the path step, claims the completion mail and says whether the
+ * attempt is the official one of its context. Then, in this order, each on its
+ * own (one that fails never fails the learner's statements and never stops the
+ * next): the mail of the claim, the webhook, the tenant LRS mirror and
+ * LMS.OfficialResult. The mail is first because nothing retries it; a webhook
+ * whose latch is null is retried by the cron sweep.
+ *   - A revision visit's row makes no call and is never official.
+ *   - A Preview's row is the writer's own answer (step 60): its statements are
+ *     stored and derived as any learner's are, and the request ends there.
+ *   - A call that fails, or whose answer cannot be read, is never official: no
+ *     mail, no webhook, no LMS.OfficialResult in this request. The statements
+ *     and the row stand, and the attempt's next request calls the writer again.
+ *     A database without 0107 answers every call that way (step 72).
  */
 export async function POST(request: Request) {
   // P4: an abandoned attempt (or its expired token) → 410 before any write.
@@ -87,6 +97,7 @@ export async function POST(request: Request) {
   }
   const row = boundRow as {
     user_id: string;
+    organization_id: string;
     course_version_id: string;
     completion_status?: string | null;
     success_status?: string | null;
@@ -94,7 +105,7 @@ export async function POST(request: Request) {
     completion_webhook_at?: string | null;
     is_revision?: boolean | null;
     /** 0107 (ADR 0024); undefined on a database without it. */
-    context_kind?: string | null;
+    webhook_skip_reason?: string | null;
   };
   // ADR 0015 step 3: the row before the batch, for the webhook decision below.
   // `webhookAt` is null on a 0082 database when not latched and undefined when
@@ -314,64 +325,70 @@ export async function POST(request: Request) {
     ids.push(statementId);
   }
 
-  // ADR 0024 step 60 (P2-5 item 5): a Preview is never official, so the
-  // request ends with its statements stored: nothing below runs for it.
-  if (row.context_kind === "preview") return NextResponse.json(ids, { status: 200 });
+  // ADR 0024 step 28: one call of the completion writer for the batch, whatever
+  // it held, because the call also pays the day's activity. Never on a revision
+  // visit's row (ADR 0014 step 4). It never throws and logs its own failure.
+  const answer = isRevision ? null : await recordLearningActivity(svc, session.attemptId);
+  // Step 60: a Preview ends here with its statements stored.
+  if (answer?.kind === "skipped" && answer.reason === "preview") return NextResponse.json(ids, { status: 200 });
+  const written = answer?.kind === "answered" ? answer : null;
 
-  // 0081 revision rule: once complete, only an OFFICIAL attempt (inside the
-  // scoring window) moves journey days, XP and the CRM webhook; a revision
-  // run changes nothing but its own row.
   const after = await afterStatus().catch(() => ({ complete: false, successStatus: null, row: null }));
-  const nowComplete = after.complete;
-  let kind: Awaited<ReturnType<typeof classifyAttempt>> = null;
-  if (nowComplete) {
-    try {
-      kind = await classifyAttempt(svc, session.attemptId);
-    } catch (e) {
-      console.warn("[xapi/statements] attempt classification failed (treated as official):", e);
-    }
-  }
-  // ADR 0014 step 4: a revision visit's row is never an official run, so
-  // neither RPC is called for it (gamification_record_activity moves the
-  // streak and last_active_day on every call) and no webhook fires.
-  const officialRun = !isRevision && (!nowComplete || !kind || kind.official);
+  // The writer calls a complete row official or not. A row that is not complete
+  // yet still takes the result note below. No answer is never official.
+  const officialRun = written !== null && (written.official || !after.complete);
 
-  // Gamification engine: one fail-isolated RPC per request (idempotent —
-  // dedupe keys make replays award-neutral). cmi5 parity with the SCORM
-  // commit hook; a failure here never affects the learner's statements.
-  if (officialRun) {
+  /** One step after the batch: a failure is logged by its name and stops neither the answer nor the next step. */
+  const step = async (name: string, run: () => Promise<unknown>) => {
     try {
-      await svc.rpc("gamification_record_activity", {
-        p_attempt_id: session.attemptId,
-      });
-      // Yoddha journey (0058): credits the tagged day; no-ops otherwise.
-      await svc.rpc("journey_record_completion", {
-        p_attempt_id: session.attemptId,
-      });
-    } catch (e) {
-      console.warn("[xapi/statements] gamification failed:", e);
+      await run();
+    } catch {
+      console.warn(JSON.stringify({ event: "after_batch_step_failed", attempt_id: session.attemptId, step: name }));
     }
+  };
+
+  // Step 32: the completion mail, of the claim this call made. The learner's
+  // address is read there: an xAPI request carries no session.
+  if (written && written.notices.length > 0) {
+    await step("mail", async () =>
+      queueCompletionNotices(svc, {
+        attemptId: session.attemptId,
+        organizationId: row.organization_id,
+        userId: row.user_id,
+        score: after.row?.score ?? null,
+        notices: written.notices,
+        portalBase: await originFromRequest().catch(() => ""),
+      })
+    );
   }
+
   // CRM completion webhook, official attempts only (ADR 0015 steps 3 and 4).
+  // A row that already carried a marker is never sent (ADR 0024 step 31).
   // The boolean the fire function answers is the sweep's, and is ignored here.
-  const decision = decideCompletionWebhook({
-    official: officialRun,
-    before,
-    after,
-    batch: { completingStatementCarriedSuccess, terminated },
-  });
-  if (decision === "fire") {
-    await fireCompletionWebhookForAttempt(session.attemptId, kind?.attemptNumber ?? null);
-  } else if (decision === "refire" && typeof before.webhookAt === "string") {
-    console.warn(JSON.stringify({ event: "webhook_refired", attempt_id: session.attemptId }));
-    await fireCompletionWebhookForAttempt(session.attemptId, kind?.attemptNumber ?? null, { refireFrom: before.webhookAt });
-  } else if (decision === "hold") {
-    console.warn(JSON.stringify({ event: "webhook_held", attempt_id: session.attemptId }));
+  if (written && !row.webhook_skip_reason) {
+    await step("webhook", async () => {
+      const decision = decideCompletionWebhook({
+        official: officialRun,
+        before,
+        after,
+        batch: { completingStatementCarriedSuccess, terminated },
+      });
+      const { attemptNumber, passedEver, passedByRule, doneRecordedAt } = written;
+      const pathFacts = written.context.kind === "path" ? { passedEver, passedByRule, doneRecordedAt } : undefined;
+      if (decision === "fire") {
+        await fireCompletionWebhookForAttempt(session.attemptId, attemptNumber, { pathFacts });
+      } else if (decision === "refire" && typeof before.webhookAt === "string") {
+        console.warn(JSON.stringify({ event: "webhook_refired", attempt_id: session.attemptId }));
+        await fireCompletionWebhookForAttempt(session.attemptId, attemptNumber, { refireFrom: before.webhookAt, pathFacts });
+      } else if (decision === "hold") {
+        console.warn(JSON.stringify({ event: "webhook_held", attempt_id: session.attemptId }));
+      }
+    });
   }
 
   // Fan-out: mirror these statements to the org's external LRS if configured.
   // Fail-isolated + non-blocking — never affects this response or our own copy.
-  await mirrorToExternalLrs(session.attemptId, mirror);
+  await step("mirror", () => mirrorToExternalLrs(session.attemptId, mirror));
 
   // ADR 0017 step 19: the result note on the official registration, the lock
   // source of the next engine release's pre-claim read; the A.1 engine reads it

@@ -2,9 +2,9 @@
  * Unit test for ADR 0015 steps 3, 4 and 5 on the real routes: the statements
  * route and the cron route run for real under a stubbed PostgREST fetch (the
  * precedent of revision-gate.test.ts), so the real processStatement, the real
- * classifyAttempt (the statements route's), the real client of the completion
- * writer (the cron's; the stub plays the SQL function), the real order of fireCompletionWebhookForAttempt, the real
- * latch predicate and the real payload are what is asserted.
+ * client of the completion writer (both routes'; the stub plays the SQL
+ * function), the real order of fireCompletionWebhookForAttempt, the real latch
+ * predicate and the real payload are what is asserted.
  *
  *   (i)   the statements route: the decision's every outcome, the two log lines,
  *         the order (every read, then the latch, then the POST), the predicate,
@@ -60,6 +60,7 @@ import {
 } from "../../lib/integrations/webhook-hold";
 import { classifyAttemptInContext } from "../../lib/scoring/attempt-kind";
 import { GAMIFICATION_DRAIN_MAX_CALLS } from "../../lib/ops/completion-sweep";
+import { isComplete, writerAnswer } from "./writer-answer";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -71,7 +72,7 @@ const eq = (n: string, got: unknown, want: unknown) => {
 type Row = Record<string, unknown>;
 type Req = { method: string; url: URL; path: string; select: string; body: string; headers: Headers };
 type Failure =
-  | "bound" | "after" | "afterThrow" | "payload" | "settings" | "held" | "refresh" | "classifyRead" | "classifyVersions" | "classifyList" | "no0103" | "no0107"
+  | "bound" | "after" | "afterThrow" | "payload" | "settings" | "held" | "refresh" | "no0103" | "no0107"
   | "writer" | "marker" | "orgRead" | "memberRead" | "memberAbsent" | "profileRead" | "codeRead";
 
 // The exact select strings (supabase-js strips the spaces of the code's own). An
@@ -84,8 +85,6 @@ const SETTINGS_BASE = "webhook_url,webhook_secret";
 const SETTINGS_SELECT = `${SETTINGS_BASE},webhook_contexts`;
 const HELD_SELECT = "id,completed_at,course_versions!inner(manifest_type)";
 const CONTEXT_KIND_SELECT = "user_id,is_revision,status,context_kind,context_key,completion_status,success_status,course_versions!inner(course_id)";
-const KIND_BASE = "id,user_id,organization_id,course_version_id,course_versions!inner(course_id)";
-const LIST_BASE = "id,score,started_at,completed_at,completion_status,success_status,status";
 const PROCESS_SELECT_PREFIX = "*,course_versions(";
 
 const SUPABASE = "http://stub.supabase.test";
@@ -93,6 +92,7 @@ const HOOK = "http://127.0.0.1:1/hook";
 const AU = "https://publisher.example/au/1";
 const BOUND = "a1";
 const SIB = "22222222-2222-4222-8222-222222222222";
+const PATH = "33333333-3333-4333-8333-333333333333";
 const T0 = "2026-11-04T01:00:00.000Z";
 const T1 = "2026-10-29T10:00:00.000Z";
 const PG_TIMEOUT = { code: "57014", message: "canceling statement due to statement timeout" };
@@ -100,7 +100,6 @@ const PG_READ_ONLY = { code: "25006", message: "cannot execute UPDATE in a read-
 const NO_LATCH_COLUMN = { code: "42703", message: "column course_attempts.completion_webhook_at does not exist" };
 const NO_LATCH_COLUMN_ON_WRITE = { code: "PGRST204", message: "Could not find the 'completion_webhook_at' column of 'course_attempts' in the schema cache" };
 const NO_OTHER_COLUMN = { code: "42703", message: "column course_attempts.some_other_column does not exist" };
-const NO_FLAG_COLUMN = { code: "42703", message: "column course_attempts.is_revision does not exist" };
 const NO_CONTEXT_COLUMN = { code: "42703", message: "column course_attempts.context_kind does not exist" };
 // engineVersion null: a third-party AU, so the fail-then-pass cases keep the one-time upgrade (ADR 0017 step 3).
 const VERSION_EMBED = { id: "v1", manifest_data: { raw: { auId: AU }, unitCount: 4, engineVersion: null }, package_id: null };
@@ -143,7 +142,7 @@ const reset = (...rows: Row[]) => {
 /** The row's place in its learner's completion order and whether it is official, as the SQL writer answers them (one context per learner here). */
 const verdictOf = (row: Row) => {
   const done = [...attempts.values()]
-    .filter((r) => r.user_id === row.user_id && r.is_revision !== true && r.completion_status === "completed")
+    .filter((r) => r.user_id === row.user_id && r.is_revision !== true && isComplete(r))
     .sort((a, b) => (String(a.completed_at) < String(b.completed_at) ? -1 : 1));
   const number = done.indexOf(row) + 1;
   return { number, official: number === 1 || retakeIds.includes(String(row.id)) };
@@ -231,8 +230,6 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       }]);
     }
     // ADR 0024 P2-5 item 5b: the preview filter, on a database without 0107.
-    // Postgres names the select list's missing column before the filter's, so
-    // the is_revision answers below come first.
     const noContext = (fails.has("no0107") || fails.has("no0103")) && url.searchParams.has("context_kind");
     if (select === HELD_SELECT) {
       if (fails.has("held")) return json(NO_LATCH_COLUMN, 400);
@@ -253,27 +250,6 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       if (fails.has("no0107")) return json(NO_CONTEXT_COLUMN, 400);
       return json(row ? [{ user_id: row.user_id, is_revision: row.is_revision ?? false, status: row.status, context_kind: "individual", context_key: "individual", completion_status: row.completion_status, success_status: row.success_status, course_versions: { course_id: "c1" } }] : []);
     }
-    if (select === `${KIND_BASE},is_revision` || select === KIND_BASE) {
-      if (select !== KIND_BASE && fails.has("no0103")) return json(NO_FLAG_COLUMN, 400);
-      if (fails.has("classifyRead")) return json(PG_TIMEOUT, 500);
-      if (!row) return json([]);
-      const a: Row = { id: row.id, user_id: row.user_id, organization_id: row.organization_id, course_version_id: row.course_version_id, course_versions: { course_id: "c1" } };
-      if (select !== KIND_BASE) a.is_revision = row.is_revision ?? false;
-      return json([a]);
-    }
-    if (select === `${LIST_BASE},is_revision` || select === LIST_BASE) {
-      if (select !== LIST_BASE && fails.has("no0103")) return json(NO_FLAG_COLUMN, 400);
-      if (noContext) return json(NO_CONTEXT_COLUMN, 400);
-      if (fails.has("classifyList")) return json(PG_TIMEOUT, 500);
-      // The version filter is honoured, so a failed versions read's narrowing is visible.
-      const versions = (url.searchParams.get("course_version_id") ?? "").replace(/^in\.\(|\)$/g, "").split(",");
-      const list = [...attempts.values()].filter((r) => r.user_id === eqParam("user_id") && versions.includes(String(r.course_version_id)));
-      return json(list.map((r) => {
-        const copy: Row = { ...r };
-        if (select === LIST_BASE) delete copy.is_revision;
-        return copy;
-      }));
-    }
     if (select === "id") return json([{ id: BOUND }, { id: SIB }]); // R-3's list of the learner's attempts
     unmatched.push(`${method} ${p} select=${select}`);
     return json([]);
@@ -290,7 +266,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (p === "/rest/v1/xapi_state" && method === "POST") return json([], 201); // ADR 0017 step 19
   if (p === "/rest/v1/course_versions") {
     if (select === "course_id") return json([{ course_id: "c1" }]);
-    return fails.has("classifyVersions") ? json(PG_TIMEOUT, 500) : json([{ id: "v0" }, { id: "v1" }]);
+    return json([{ id: "v0" }, { id: "v1" }]);
   }
   if (p === "/rest/v1/courses") return fails.has("codeRead") ? json(PG_TIMEOUT, 500) : json([{ id: "c1", reference_code: "MOD0001" }]);
   if (p === "/rest/v1/organizations") return fails.has("orgRead") ? json(PG_TIMEOUT, 500) : json([{ slug: "qa-org" }]);
@@ -303,7 +279,6 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (fails.has("settings")) return json(PG_TIMEOUT, 500);
     return json(settings ? [select === SETTINGS_SELECT ? { ...settings, webhook_contexts: contexts } : settings] : []);
   }
-  if (p === "/rest/v1/attempt_requests") return json(retakeIds.map((used_attempt_id) => ({ used_attempt_id })));
   if (p === "/rest/v1/tenant_lrs_config") return json([{ organization_id: "o1", enabled: false, endpoint: null }]);
   if (p === "/rest/v1/ops_heartbeats") return json([], 201);
   if (p === "/rest/v1/rpc/sweep_completion_side_effects_timed" && method === "POST") {
@@ -317,27 +292,20 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return fails.has("refresh") ? json({ code: "XX000", message: "refresh failed" }, 500) : json({ mv_leaderboard: "refreshed" });
   }
   if (p === "/rest/v1/v_path_step_status") return json([{ passed_ever: true, passed_by_rule: true, done_recorded_at: T0 }]);
-  // ADR 0024 step 12: the completion writer, in the hold sweep's retry form.
+  // ADR 0024 step 12: the completion writer: the statements route's form, and the hold sweep's retry form.
   if (p === "/rest/v1/rpc/record_learning_activity" && method === "POST") {
     if (fails.has("no0107") || fails.has("no0103")) return json(NO_FUNCTION, 404);
     if (fails.has("writer")) return json(PG_TIMEOUT, 500);
     const row = attempts.get(String((JSON.parse(body) as Row).p_attempt_id));
     if (!row) return json({ skipped: "no_attempt" });
-    if (row.is_revision) return json({ skipped: "revision" });
     const v = verdictOf(row);
-    const answer: Row = {
-      activity: false, official: v.official, attempt_number: v.number, done: true, passed_ever: null, passed_by_rule: null, done_recorded_at: null, xp: null,
-      context: { kind: "individual", learning_path_id: null, journey_enrollment_id: null, journey_day: null, journey_day_id: null },
-      journey_credited: false, journey_completed: false, path_completed: false, notices: [],
-    };
+    const answer = writerAnswer(row, { official: v.official, attemptNumber: v.number });
     return json(garble ? garble(answer) : answer);
   }
   if (p === "/rest/v1/rpc/official_attempt_in_context" && method === "POST") {
     const user = (JSON.parse(body) as Row).p_user;
     return json([...attempts.values()].find((r) => r.user_id === user && verdictOf(r).official)?.id ?? null);
   }
-  if (p === "/rest/v1/rpc/effective_attempt_policies") return json([]);
-  if (p === "/rest/v1/rpc/gamification_record_activity" || p === "/rest/v1/rpc/journey_record_completion") return json(null);
   unmatched.push(`${method} ${p} select=${select}`);
   return json([]);
 };
@@ -451,7 +419,7 @@ async function main() {
     }));
     eq("the event header, and no signature without a secret", [crm()[0].headers.get("x-ambak-event"), crm()[0].headers.get("x-ambak-signature")], ["course_completed", null]);
     noLogs("the pair");
-    eq("the journey and XP RPCs still run", rpcs().filter((r) => r !== "effective_attempt_policies"), ["gamification_record_activity", "journey_record_completion"]);
+    eq("one call of the completion writer, and no other RPC", rpcs(), ["record_learning_activity"]);
 
     console.log("\n  a lone completed: held");
     reset(attemptRow());
@@ -753,12 +721,12 @@ async function main() {
     noLatchNoPost("the sub-activity failed");
     noLogs("the sub-activity failed");
 
-    console.log("\n  an in-progress row with terminated only: nothing, and the XP RPC still runs");
+    console.log("\n  an in-progress row with terminated only: nothing, and the completion writer is still called");
     reset(attemptRow());
     await post([stmt("terminated")]);
     noLatchNoPost("terminated only");
     noLogs("terminated only");
-    eq("rpc/gamification_record_activity is called", rpcs().includes("gamification_record_activity"), true);
+    eq("one call of the completion writer", rpcs(), ["record_learning_activity"]);
 
     console.log("\n  a flagged row (ADR 0015 step 7): nothing");
     reset(attemptRow({ is_revision: true }));
@@ -833,7 +801,7 @@ async function main() {
     await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
     noLatchNoPost("a completion beyond the scored window");
     noLogs("a completion beyond the scored window");
-    eq("…no RPC moves XP", rpcs().filter((r) => r !== "effective_attempt_policies"), []);
+    eq("…the writer was asked once, and said not official", rpcs(), ["record_learning_activity"]);
     reset(
       attemptRow({ id: "older", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
       attemptRow()
@@ -842,51 +810,41 @@ async function main() {
     await post([stmt("completed"), stmt("failed", AU, { result: { success: false, score: { scaled: 0.4 } } })]);
     latchThenPost("a granted retake's completion", "is.null");
     eq("…a higher attempt number, passed false", [crmBodies()[0].attempt_number, crmBodies()[0].passed], [2, false]);
-    reset(attemptRow());
-    fails.add("classifyRead");
-    await post(pair);
-    latchThenPost("a failed classification is treated as official", "is.null");
-    eq("…attempt_number null", crmBodies()[0].attempt_number, null);
 
-    console.log("\n  a failed versions read is a failed list read: official with no number, never a wrong 1");
+    console.log("\n  no answer from the completion writer is never official: nothing is sent, and the row stays a candidate");
     {
-      // The learner's first attempt is on another version, so the bound row is beyond the window through it.
-      const onAnotherVersion = () => reset(
-        attemptRow({ id: "older", course_version_id: "v0", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
-        attemptRow()
-      );
-      onAnotherVersion();
-      await post(pair);
-      noLatchNoPost("the versions read healthy: beyond the window through another version");
-      eq("…no XP RPC", rpcs().includes("gamification_record_activity"), false);
-      onAnotherVersion();
-      fails.add("classifyVersions");
-      await post(pair);
-      latchThenPost("the versions read failing: official", "is.null");
-      eq("…attempt_number null, never 1", [crmBodies()[0]?.attempt_number, crmBodies()[0]?.official], [null, true]);
-      eq("…the XP RPC runs, as on any official run", rpcs().includes("gamification_record_activity"), true);
-      const failedVersions = crmBodies()[0];
-      onAnotherVersion();
-      fails.add("classifyList");
-      await post(pair);
-      eq("…the same message as a failed list read", [crmBodies()[0]?.attempt_number, crmBodies()[0]?.official, crmBodies()[0]?.passed], [failedVersions?.attempt_number, failedVersions?.official, failedVersions?.passed]);
-      // The same world on one version: the row that the narrowed list used to read as not official.
-      reset(
-        attemptRow({ id: "older", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
-        attemptRow()
-      );
-      fails.add("classifyVersions");
-      await post(pair);
-      eq("a repeat on the same version, the versions read failing: official with no number, as under a failed list read", [crm().length, crmBodies()[0]?.attempt_number], [1, null]);
-      reset(attemptRow());
-      fails.add("classifyVersions");
-      await post(pair);
-      eq("the learner's only attempt, the versions read failing: attempt_number null, never 1", [crm().length, crmBodies()[0]?.attempt_number], [1, null]);
-      // The second message on the same read: null, never a wrong 1, and not the first message's number.
+      const garbled: Array<[string, (a: Row) => unknown]> = [
+        ["official as a text", (a) => ({ ...a, official: "true" })],
+        ["an answer with no attempt_number", ({ attempt_number: _n, ...a }) => a],
+        ["an empty answer", () => null],
+      ];
+      const cases: Array<[string, () => void]> = [
+        ["the writer erroring", () => { fails.add("writer"); }],
+        ["a database without the writer", () => { fails.add("no0107"); }],
+        ...garbled.map(([name, g]): [string, () => void] => [name, () => { garble = g; }]),
+      ];
+      for (const [name, breakIt] of cases) {
+        reset(attemptRow());
+        breakIt();
+        res = await post(pair);
+        eq(`${name}: 200 with both ids`, [res.status, ((await res.json()) as string[]).length], [200, 2]);
+        noLatchNoPost(name);
+        noLogs(name);
+        eq("…the row complete, its latch and its marker null", [attempts.get(BOUND)?.completion_status, attempts.get(BOUND)?.completion_webhook_at, attempts.get(BOUND)?.webhook_skip_reason ?? null], ["completed", null, null]);
+        fails.clear();
+        garble = null;
+        requests = []; logs = [];
+        await post([stmt("terminated")]);
+        latchThenPost(`the next request, after ${name}`, "is.null");
+        eq("…with the writer's number", crmBodies()[0].attempt_number, 1);
+      }
+      // The second message too: with no answer it is not sent, and a repeat of the same passed is no change.
       reset(latchedFailed());
-      fails.add("classifyVersions");
+      fails.add("writer");
       await post([stmt("passed", AU, PASS_90)]);
-      eq("a re-fire, the versions read failing: one message, passed true, attempt_number null", [crm().length, crmBodies()[0]?.passed, crmBodies()[0]?.attempt_number, refiredLines().length], [1, true, null, 1]);
+      noLatchNoPost("a re-fire, the writer erroring");
+      noLogs("a re-fire, the writer erroring");
+      eq("…the latch keeps its value", attempts.get(BOUND)?.completion_webhook_at, T1);
     }
 
     console.log("\n  the after read failing: nothing this request");
@@ -1090,7 +1048,7 @@ async function main() {
       retakeIds = ["n0"];
       body = await cronBody(await cronPost());
       eq("a granted retake fires with the writer's number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["n0"], 2]);
-      reset(heldRow("p1", { context_kind: "path", learning_path_id: "path-1" }));
+      reset(heldRow("p1", { context_kind: "path", learning_path_id: PATH }));
       held = ["p1"];
       body = await cronBody(await cronPost());
       eq("an official path row under the default scope: a fire call that answers false, marked out_of_scope", [body.webhook_sweep.unfired, attempts.get("p1")?.webhook_skip_reason], [["p1"], "out_of_scope"]);
@@ -1177,7 +1135,7 @@ async function main() {
       const answer = await fn();
       return { answer, calls: requests.length - mark };
     };
-    const onPath = { context_kind: "path", learning_path_id: "path-1" };
+    const onPath = { context_kind: "path", learning_path_id: PATH };
     reset(heldRow("m1"), heldRow("m2", onPath), heldRow("m3", onPath));
     const provider = await cost(() => classifyAttemptInContext(svc, "m1"));
     eq("classifyAttemptInContext answers official", provider.answer, { official: true });
