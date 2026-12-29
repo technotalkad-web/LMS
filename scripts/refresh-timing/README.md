@@ -32,14 +32,15 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
 
 - A PGlite result is a **smoke run, not a timing**. PGlite is Postgres 18 in WebAssembly, in one process, while staging runs Postgres 17.6. It shows that the seed and both functions work at a given size, with every error null.
 - The gate's numbers come from a real Postgres 17: the manual job `.github/workflows/report-timing.yml` (a service container, no secret, never staging) runs `--server --with-0109 --gate` at 1,000, 20,000 and 60,000 attempts, then `scripts/scoring-timing`. It can be started once the file is on the default branch. Each result is recorded with its scale, engine, version and hardware.
-- `--gate` calls each function three times and judges the middle time (exit code 1 when one is over):
+- `--gate` calls each function three times, and the overdue count five times, and judges the middle time (exit code 1 when one is over). A limit missed on Postgres 17 means 0109 is not pasted on production:
 
-  | Middle of three | 1,000 | 20,000 | 60,000 |
+  | Middle time | 1,000 | 20,000 | 60,000 |
   |---|---|---|---|
   | `refresh_report_views()` (nightly) | 0.5 s | 3.0 s | recorded |
   | `refresh_gamification_views()` (every 15 minutes) | 0.5 s | 1.0 s | 3.0 s |
   | Full read of `v_journey_progress` | recorded | 0.5 s | 1.5 s |
   | `learning_path_complete_finished()` on the largest path | 0.2 s | 0.5 s | 1.5 s |
+  | `attention_overdue_count()` of the largest organisation, middle of five | recorded | 0.25 s | 0.5 s |
 
 - 600,000 and 6 million attempts are capacity runs: they are recorded when a machine can hold them, and they decide nothing about the paste.
 - Before 0109 the two functions of 0112 give a duration's seconds field only (`extract(milliseconds …)`), so a view that takes 75 s reads as 15,000 ms. Read the wall time of such a call. 0109's functions give the whole elapsed time.

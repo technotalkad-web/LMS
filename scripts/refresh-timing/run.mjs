@@ -32,7 +32,9 @@
 // 0109, for a scale of 1000, 20000 or 60000. Each function runs three times
 // and the middle one counts; so do a full read of v_journey_progress and
 // learning_path_complete_finished() on the path with the most learners, after
-// one of its steps was removed, in a transaction that is rolled back. On an
+// one of its steps was removed, in a transaction that is rolled back; and
+// attention_overdue_count() of the organisation with the most members, five
+// times, because the Attention Center calls it while a person waits. On an
 // engine other than Postgres 17 the figures are printed and prove nothing.
 //
 // Exit code: 0 every entry's error is null (and, with --gate, every limit
@@ -66,7 +68,10 @@ const LIMITS = {
   refresh_gamification_views: { 1000: 500, 20000: 1000, 60000: 3000 },
   v_journey_progress: { 1000: null, 20000: 500, 60000: 1500 },
   learning_path_complete_finished: { 1000: 200, 20000: 500, 60000: 1500 },
+  attention_overdue_count: { 1000: null, 20000: 250, 60000: 500 },
 };
+/** How often the overdue count is read; the middle one counts. */
+const OVERDUE_READS = 5;
 const LABEL = opt("label", "SMOKE, not a timing");
 
 function setupError(text) {
@@ -191,7 +196,15 @@ if (GATE) {
         await db.exec("rollback");
       }
     }
-    console.log(`\ngate at ${SCALE} attempts, ${counts.journey_enrolments} journey enrolments; the middle one of ${RUNS} runs, ms`);
+    const [o] = (await db.query(`select organization_id, count(*) as n from public.organization_members
+      where status = 'active' group by 1 order by 2 desc, 1 limit 1`)).rows;
+    let overdue = 0;
+    for (let read = 1; read <= OVERDUE_READS; read += 1) {
+      const [r] = await wallOf("attention_overdue_count", () =>
+        db.query("select overdue_count as n from public.attention_overdue_count($1)", [o.organization_id]));
+      overdue = Number(r.n);
+    }
+    console.log(`\ngate at ${SCALE} attempts, ${counts.journey_enrolments} journey enrolments; the middle one of ${RUNS} runs (of ${OVERDUE_READS} for the overdue count), ms`);
     for (const [key, byScale] of Object.entries(LIMITS)) {
       const all = walls[key] ?? [];
       const mid = [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
@@ -200,7 +213,7 @@ if (GATE) {
       if (bad) over += 1;
       console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${bad ? "  OVER" : ""}`);
     }
-    console.log(`  the completion call completed ${completed} learner(s)`);
+    console.log(`  the completion call completed ${completed} learner(s); the overdue count, of an organisation of ${o.n} active members, reads ${overdue}`);
     if (!db.version.startsWith("17")) console.log(`  Postgres ${db.version} is not the hosted version (17): a smoke run, which proves no limit`);
   } catch (e) {
     errors += 1;

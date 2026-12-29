@@ -390,14 +390,19 @@
 --       another matview cannot (the day is stored); the snapshot raises
 --       (only its entry carries the error, its message and not its detail);
 --       the run log cannot be written (one more entry says so, nothing else
---       is undone)
+--       is undone); a stored time zone name the database does not know, put
+--       there past the guard (only the views that read it fail, and neither
+--       that name nor a learner's value is in the log or the answer); a
+--       result.success that is no JSON boolean stops no question matview;
+--       an enrolment whose organisation is not its program's is in no
+--       journey count, no overdue count and no Overview row
 --   (15) a path whose last open step was removed (ADR 0024 step 14; the
 --       owner's answer to P2-Q3): organisations OF and OG, paths X, Y, W and
---       V, ten learners. Before the step goes, and after the delete alone,
---       nobody completes; the call then completes the five learners whose
+--       V, eleven learners. Before the step goes, and after the delete alone,
+--       nobody completes; the call then completes the six learners whose
 --       steps all read done (one by its stored fact, one with a live granted
---       retake, one inactive, one whose claim exists already, who gets no
---       notice), dated now, with the steps and score of a sixth whom the
+--       retake, one inactive and one removed, who get no notice, one whose
+--       claim exists already, who gets none either), dated now, with the steps and score of a sixth whom the
 --       completion writer completes; a learner with an open or failed step,
 --       one already completed, one not enrolled, another path, another
 --       organisation and a path with no step left are untouched; a second

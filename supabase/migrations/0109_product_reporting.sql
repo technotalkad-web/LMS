@@ -243,7 +243,9 @@
 -- passed on Postgres 17 (scripts/refresh-timing, --gate; the manual job
 -- .github/workflows/report-timing.yml): the 15-minute run within 3.0 s at
 -- 60,000 attempts, the nightly run within 3.0 s at 20,000 and recorded at
--- 60,000. That job has not run yet: its figures and the time of the paste
+-- 60,000, and the overdue count of the largest organisation, which the
+-- Attention Center reads while a person waits, within 250 ms at 20,000 and
+-- 500 ms at 60,000. That job has not run yet: its figures and the time of the paste
 -- itself are written here, with the date, before the first paste.
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the

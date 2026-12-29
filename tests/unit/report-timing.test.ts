@@ -7,7 +7,9 @@
  *       with both timers at 1,000, 20,000 and 60,000 attempts;
  *   (b) the timers' real-server path connects to 127.0.0.1 only, reads no
  *       connection string, and refuses a hosted server or one that holds a
- *       database of its own.
+ *       database of its own;
+ *   (c) the gate's limits, by scale, are the ones written in the folder's
+ *       README, and the overdue count is read five times.
  *
  * No database.
  *
@@ -40,6 +42,16 @@ const jobProblems = (yml: string) => {
   return out;
 };
 
+/** The gate's limits in ms, by scale; null is recorded only. */
+const LIMITS = {
+  refresh_report_views: [500, 3000, null], refresh_gamification_views: [500, 1000, 3000], v_journey_progress: [null, 500, 1500],
+  learning_path_complete_finished: [200, 500, 1500], attention_overdue_count: [null, 250, 500],
+};
+const limitsOf = (src: string) => Object.fromEntries([...(/const LIMITS = \{\n([\s\S]*?)\n\};/.exec(src)?.[1] ?? "")
+  .matchAll(/^ {2}(\w+): \{ 1000: (\w+), 20000: (\w+), 60000: (\w+) \},$/gm)].map((m) => [m[1], m.slice(2, 5).map((x) => (x === "null" ? null : Number(x)))]));
+const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| (.*?) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \|$/gm)]
+  .map((m) => [/`(\w+)/.exec(m[1])?.[1] ?? m[1], m.slice(2, 5).map((x) => (x === "recorded" ? null : Math.round(parseFloat(x) * 1000)))]));
+
 async function main() {
   console.log("\n(a) the job");
   const yml = read(".github/workflows/report-timing.yml");
@@ -63,6 +75,13 @@ async function main() {
   eq("a hosted project's database is refused", refusal(fresh, "127.0.0.1", true) === null, false);
   const made = [...read("scripts/migration-rehearsal/shim.sql").matchAll(/^create role (\w+)/gm), ...read("scripts/migration-rehearsal/shim-dashboard.sql").matchAll(/^create role (\w+)/gm)].map((m) => m[1]).sort();
   eq("it removes exactly the roles the rehearsal's shim creates", [...SHIM_ROLES].sort(), made);
+
+  console.log("\n(c) the gate's limits");
+  const timer = read("scripts/refresh-timing/run.mjs");
+  eq("the five limits", limitsOf(timer), LIMITS);
+  eq("the README's table says the same", tableOf(read("scripts/refresh-timing/README.md")), LIMITS);
+  eq("the overdue count is read five times", /^const OVERDUE_READS = (\d+);$/m.exec(timer)?.[1], "5");
+  eq("control: another limit is caught", JSON.stringify(limitsOf(timer.replace("20000: 250", "20000: 2500"))) === JSON.stringify(LIMITS), false);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail) process.exit(1);
