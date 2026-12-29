@@ -70,6 +70,21 @@
  *     what ops-watch.yml prints for a failed reminders run is crons: warn
  *     and nothing new.
  *
+ * The tenant mail waiting list (migration 0118):
+ *   - classifyMailQueue: warn when an organisation's oldest waiting mail, on
+ *     hold or not, is older than 60 minutes, or when mail expired or ended
+ *     unconfirmed in 24 hours; unknown without the function or when the
+ *     read fails; never fail; the overall status takes it at warn at most;
+ *     its counts show the rows being sent (claimed, not yet ended) apart,
+ *     and such rows give no oldest age;
+ *   - the route: mail_queue from one summary call, under email_checks with
+ *     the secret only, never under checks, never read without the secret;
+ *     ok, warn and unknown, and the unauthenticated status never moves; the
+ *     email check leaves out rows with the error queue_expired and counts
+ *     rows with the error queue_unconfirmed. Its fixtures are announcement
+ *     and assignment mail. The summary function answers as missing unless a
+ *     case sets it, so every other case runs on a database without 0118.
+ *
  * Run:  npx tsx tests/unit/ops-health-status.test.ts   (or npm run test:unit)
  * (No DB, no network.)
  */
@@ -79,7 +94,9 @@ import {
   CRON_ERROR_SENTENCES,
   CRON_ERROR_WORDS,
   EMAIL_CHECK_IGNORED_EVENTS,
+  EMAIL_CHECK_NOT_COUNTED_ERRORS,
   MAIL_CRON_JOBS,
+  MAIL_QUEUE_OLDEST_WARN_MIN,
   MAIL_RECIPIENTS_HEARTBEAT,
   MAIL_RECIPIENTS_WARN_HOURS,
   buildMailCronDetail,
@@ -88,6 +105,7 @@ import {
   classifyCrons,
   classifyMailCrons,
   classifyMailJobs,
+  classifyMailQueue,
   classifyMailRecipients,
   classifyPlatformEmail,
   classifyTenantSmtp,
@@ -101,6 +119,7 @@ import {
   pendingSentence,
   readMailCronDetail,
   type CheckStatus,
+  type MailQueueRow,
 } from "../../lib/ops/health-status";
 
 let pass = 0, fail = 0;
@@ -269,7 +288,7 @@ console.log("\nthe errored-run rule with the two mail crons in the list it is gi
 
 console.log("\nthe mail crons' detail: words, builder, reader, carry, pending");
 {
-  eq("the fixed word list", [...CRON_ERROR_WORDS], ["config_read", "members_read", "assignments_read", "progress_read", "state_read", "state_write", "profiles_read", "mail_status_read", "log_write", "alert", "call_limit", "unknown"]);
+  eq("the fixed word list", [...CRON_ERROR_WORDS], ["config_read", "members_read", "assignments_read", "progress_read", "state_read", "state_write", "profiles_read", "mail_status_read", "log_write", "queue", "alert", "call_limit", "unknown"]);
   const clean = buildMailCronDetail({ errors: {}, unreadableOrgs: 0, stoppedBeforeSend: false, due: 12, sent: 9, failed: 1, left: 2, leftComplete: true, leftDailyLimit: 0, leftOrgs: 0, no0114: false }, { courses: 3 });
   eq("a clean run: ok, v 1, no failed steps, the route's own counts kept in the answer", [clean.ok, clean.answer.v, clean.answer.failed_steps, clean.answer.courses], [true, 1, 0, 3]);
   eq("…the answer holds numbers and booleans only", Object.values(clean.answer).every((v) => typeof v === "number" || typeof v === "boolean"), true);
@@ -402,6 +421,33 @@ console.log("\nstage 4: the console's fixed sentences");
   eq("no sentence holds an address, an id or a database word", /@|[0-9a-f]{8}-|duplicate key|violates/i.test(all), false);
 }
 
+console.log("\nmail_queue: the tenant mail waiting list (never fail)");
+{
+  const row = (over: Partial<MailQueueRow> = {}): MailQueueRow => ({ pending: 0, on_hold: 0, sending: 0, oldest_pending_at: null, failed: 0, unconfirmed: 0, expired: 0, cancelled: 0, ...over });
+  const mq = (input: MailQueueRow[] | "missing" | "unreadable") => classifyMailQueue(input, NOW);
+  eq("its age line is 60 minutes, and the email check leaves out daily_limit and queue_expired only", [MAIL_QUEUE_OLDEST_WARN_MIN, [...EMAIL_CHECK_NOT_COUNTED_ERRORS]], [60, ["daily_limit", "queue_expired"]]);
+  eq("no organisation with rows → ok, every count 0 and no oldest age", mq([]), { status: "ok", counts: { organisations_waiting: 0, waiting: 0, sending: 0, on_hold: 0, oldest_waiting_min: null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 } });
+  eq("rows being sent and nothing else → ok: waiting and sending count them, and no oldest age (a claimed row does not age there)",
+    mq([row({ sending: 4 })]), { status: "ok", counts: { organisations_waiting: 1, waiting: 4, sending: 4, on_hold: 0, oldest_waiting_min: null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 } });
+  eq("mail waiting exactly 60 minutes → ok; 61 → warn", [mq([row({ pending: 3, oldest_pending_at: ago(60) })]).status, mq([row({ pending: 3, oldest_pending_at: ago(61) })]).status], ["ok", "warn"]);
+  eq("mail on hold only, its oldest 90 minutes → warn (held or not)", mq([row({ on_hold: 2, oldest_pending_at: ago(90) })]).status, "warn");
+  eq("one organisation's fresh mail beside another's old mail → warn (any organisation)", mq([row({ pending: 1, oldest_pending_at: ago(5) }), row({ pending: 1, oldest_pending_at: ago(120) })]).status, "warn");
+  eq("one mail expired in 24 hours, nothing waiting → warn", mq([row({ expired: 1 })]).status, "warn");
+  eq("one mail ended unconfirmed in 24 hours, nothing waiting → warn", mq([row({ unconfirmed: 1 })]).status, "warn");
+  eq("failed and cancelled mail alone → ok (the email check counts failed sends)", mq([row({ failed: 9, cancelled: 4, pending: 2, oldest_pending_at: ago(10) })]).status, "ok");
+  eq("the function not on the database, or a read that failed → unknown, no counts", [mq("missing"), mq("unreadable")], [{ status: "unknown", counts: null }, { status: "unknown", counts: null }]);
+  const many = mq([
+    row({ pending: 3, on_hold: 0, sending: 1, oldest_pending_at: ago(30), failed: 1 }),
+    row({ on_hold: 4, oldest_pending_at: ago(200), expired: 2, cancelled: 1 }),
+    row({ unconfirmed: 3 }),
+  ]);
+  eq("the counts: organisations waiting, waiting (held and being sent included), being sent, held, the oldest age over every organisation, and the four ended counts",
+    many, { status: "warn", counts: { organisations_waiting: 2, waiting: 8, sending: 1, on_hold: 4, oldest_waiting_min: 200, failed_24h: 1, unconfirmed_24h: 3, expired_24h: 2, cancelled_24h: 1 } });
+  eq("never fail, whatever the rows say", [mq([row({ pending: 999, oldest_pending_at: ago(99999), expired: 999, unconfirmed: 999 })]).status, mq([row({ pending: -1, oldest_pending_at: "garbage" })]).status], ["warn", "ok"]);
+  eq("overallStatus: mailQueue warn → warn, unknown → ok, ok → ok, never degraded", [op({ mailQueue: "warn" }), op({ mailQueue: "unknown" }), op({ mailQueue: "ok" })], ["warn", "ok", "ok"]);
+  eq("…db fail → down, and the rules of before without it", [op({ db: "fail", mailQueue: "warn" }), op({ crons: "fail", mailQueue: "ok" }), op({})], ["down", "degraded", "ok"]);
+}
+
 /* ---------------- recordHeartbeat's fourth argument ---------------- */
 
 async function heartbeatCarryTests() {
@@ -465,6 +511,10 @@ let settingsRows: Array<Record<string, unknown>> = [];
 let memberRows: LogRow[] = [];
 /** mail_job_counts: its rows, or no 0114, or another failure. */
 let jobCounts: "missing" | "fail" | Array<Record<string, unknown>> = [];
+/** mail_outbox_summary for every organisation: its rows, or no 0118 (the default), or another failure. */
+let outboxSummary: "missing" | "fail" | Array<Record<string, unknown>> = "missing";
+/** The bodies of the summary calls, in order. */
+let summaryCalls: string[] = [];
 
 function splitTop(s: string): string[] {
   const out: string[] = [];
@@ -532,6 +582,12 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (jobCounts === "fail") return jsonRes({ code: "XX000", message: "stub read failure" }, 500);
     return jsonRes(jobCounts.filter((r) => matches(r as LogRow, url.searchParams)));
   }
+  if (p === "/rest/v1/rpc/mail_outbox_summary") {
+    summaryCalls.push(typeof init?.body === "string" ? init.body : "");
+    if (outboxSummary === "missing") return jsonRes({ code: "PGRST202", message: "Could not find the function public.mail_outbox_summary(p_batch, p_org) in the schema cache" }, 404);
+    if (outboxSummary === "fail") return jsonRes({ code: "57014", message: "canceling statement due to statement timeout for org acme" }, 500);
+    return jsonRes(outboxSummary);
+  }
   if (p === "/rest/v1/lrs_forward_outbox") return countRes(0);
   if (p === "/rest/v1/notification_log" && method === "HEAD") return countRes(notificationRows.filter((r) => matches(r, url.searchParams)).length);
   if (p === "/rest/v1/platform_email_log") {
@@ -573,6 +629,7 @@ async function routeTests() {
     const fresh = () => {
       notificationRows = []; platformRows = []; platformTableMissing = false;
       heartbeatRows = []; tenantStatus = []; settingsRows = []; memberRows = []; jobCounts = [];
+      outboxSummary = "missing"; summaryCalls = [];
       delete process.env.OPS_EXPECT_CRONS;
     };
     const platformStatus = (b: Record<string, unknown>) => ((b.email_checks as Record<string, { status: string }>)?.platform_email?.status);
@@ -587,9 +644,9 @@ async function routeTests() {
       const full = await call(true);
       eq("with the secret: degraded while the sender is not configured", full.body.status, "degraded");
       eq("…checks holds exactly the five checks of before", Object.keys(full.body.checks as object).sort(), ["crons", "db", "email", "lrs_outbox", "storage"]);
-      eq("…email_checks holds platform_email and the four checks of pull request B, and nothing of them is under checks",
-        [Object.keys(full.body.email_checks as object).sort(), /platform|tenant_smtp|mail_jobs|mail_recipients|mail_crons/.test(JSON.stringify(full.body.checks))],
-        [["mail_crons", "mail_jobs", "mail_recipients", "platform_email", "tenant_smtp"], false]);
+      eq("…email_checks holds platform_email, tenant_smtp, mail_jobs, mail_recipients, mail_crons and mail_queue, and nothing of them is under checks",
+        [Object.keys(full.body.email_checks as object).sort(), /platform|tenant_smtp|mail_jobs|mail_recipients|mail_crons|mail_queue/.test(JSON.stringify(full.body.checks))],
+        [["mail_crons", "mail_jobs", "mail_queue", "mail_recipients", "platform_email", "tenant_smtp"], false]);
       const pe = (full.body.email_checks as Record<string, { status: string; detail: { missing: string[]; configured: boolean } }>).platform_email;
       eq("…platform_email reads fail, names the missing variables and holds no value", [pe.status, pe.detail.configured, pe.detail.missing.length], ["fail", false, 6]);
       configure(true);
@@ -658,7 +715,7 @@ async function routeTests() {
       platformRows = [{ sent_at: minutesAgo(5), status: "sent", error_code: null }];
       heartbeatRows = beats();
       const pub = await call(false);
-      const NEW_READS = ["/rest/v1/rpc/tenant_mail_status", "/rest/v1/mail_job_counts", "/rest/v1/notification_settings", "/rest/v1/organization_members"];
+      const NEW_READS = ["/rest/v1/rpc/tenant_mail_status", "/rest/v1/mail_job_counts", "/rest/v1/notification_settings", "/rest/v1/organization_members", "/rest/v1/rpc/mail_outbox_summary"];
       eq("without the secret: none of the new checks' reads is made", requests.filter((r) => NEW_READS.includes(r.path)).map((r) => r.path), []);
       eq("…and the heartbeats are read without last_detail", requests.filter((r) => r.path === "/rest/v1/ops_heartbeats").map((r) => r.query.get("select")), ["name,last_run_at,last_status"]);
       eq("…the answer is the status and the time only", Object.keys(pub.body).sort(), ["status", "ts"]);
@@ -770,10 +827,70 @@ async function routeTests() {
       const full = await call(true);
       const email = (full.body.checks as Record<string, { status: string; detail: { failed_24h: number } }>).email;
       eq("eight reminders stopped at a daily limit: the email check ok, failed_24h 0", [email.status, email.detail.failed_24h], ["ok", 0]);
-      eq("…the failed count carries the filter", requests.filter((r) => r.path === "/rest/v1/notification_log").map((r) => r.query.get("or")), ["(error.is.null,error.neq.daily_limit)", null]);
+      eq("…the failed count carries the filter", requests.filter((r) => r.path === "/rest/v1/notification_log").map((r) => r.query.get("or")), ["(error.is.null,error.not.in.(daily_limit,queue_expired))", null]);
       for (let i = 0; i < 6; i++) notificationRows.push({ event_type: "asset_reminder", status: "failed", error: "tenant SMTP failed: timeout", sent_at: minutesAgo(20 + i) });
       const after = await call(true);
       eq("…six failed sends beside them: warn, as before", (after.body.checks as Record<string, { status: string }>).email.status, "warn");
+    }
+
+    console.log("\nthe route: the email check and the waiting list's two fixed errors");
+    {
+      fresh(); configure(true);
+      platformRows = [{ sent_at: minutesAgo(5), status: "sent", error_code: null }];
+      for (let i = 0; i < 8; i++) notificationRows.push({ event_type: i % 2 ? "custom_broadcast" : "asset_assignment", status: "failed", error: "queue_expired", sent_at: minutesAgo(10 + i) });
+      const full = await call(true);
+      const email = (full.body.checks as Record<string, { status: string; detail: { failed_24h: number } }>).email;
+      eq("eight announcement and assignment mails that expired on the waiting list: the email check ok, failed_24h 0", [email.status, email.detail.failed_24h], ["ok", 0]);
+      for (let i = 0; i < 6; i++) notificationRows.push({ event_type: i % 2 ? "custom_broadcast" : "asset_assignment", status: "failed", error: "queue_unconfirmed", sent_at: minutesAgo(20 + i) });
+      const after = await call(true);
+      const afterEmail = (after.body.checks as Record<string, { status: string; detail: { failed_24h: number } }>).email;
+      eq("…six beside them that ended unconfirmed (they may have been sent): counted, warn, failed_24h 6", [afterEmail.status, afterEmail.detail.failed_24h], ["warn", 6]);
+    }
+
+    console.log("\nthe route: mail_queue, the tenant mail waiting list");
+    {
+      const ORG_A = "0a000000-0000-4000-8000-0000000000a1";
+      const ORG_B = "0a000000-0000-4000-8000-0000000000b1";
+      const summaryRow = (org: string, over: Record<string, unknown> = {}) => ({ organization_id: org, pending: 0, on_hold: 0, sending: 0, oldest_pending_at: null, hold_ends_at: null, sent: 0, failed: 0, unconfirmed: 0, expired: 0, cancelled: 0, ...over });
+      const arrange = () => { fresh(); configure(true); platformRows = [{ sent_at: minutesAgo(5), status: "sent", error_code: null }]; heartbeatRows = beats(); };
+      const queueOf = (b: Record<string, unknown>) => checkOf(b, "mail_queue");
+
+      arrange();
+      const no0118 = await call(true);
+      eq("without 0118: mail_queue reads unknown and says so, and the status does not move",
+        [queueOf(no0118.body).status, queueOf(no0118.body).detail, no0118.body.status], ["unknown", { no_0118: true }, "ok"]);
+      eq("…one summary call, for every organisation (no organisation, no batch)", summaryCalls.map((b) => JSON.parse(b)), [{ p_org: null, p_batch: null }]);
+
+      arrange(); outboxSummary = "fail";
+      const failed = await call(true);
+      eq("another failure: unknown, not no_0118, with no message, and the status does not move",
+        [queueOf(failed.body).status, queueOf(failed.body).detail, failed.body.status, /acme|statement/.test(JSON.stringify(failed.body))], ["unknown", { no_0118: false }, "ok", false]);
+
+      arrange(); outboxSummary = [summaryRow(ORG_A, { pending: 3, sending: 1, oldest_pending_at: minutesAgo(10), sent: 40, failed: 1, cancelled: 1 }), summaryRow(ORG_B, { sent: 12 })];
+      const ok = await call(true);
+      eq("announcements waiting 10 minutes, one failed and one cancelled: ok, the status ok",
+        [queueOf(ok.body).status, ok.body.status], ["ok", "ok"]);
+      eq("…the detail holds counts and one age only: no organisation's id",
+        [queueOf(ok.body).detail, JSON.stringify(queueOf(ok.body)).includes(ORG_A)],
+        [{ organisations_waiting: 1, waiting: 4, sending: 1, on_hold: 0, oldest_waiting_min: 10, failed_24h: 1, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 1, no_0118: false }, false]);
+
+      arrange(); outboxSummary = [summaryRow(ORG_A, { on_hold: 2, oldest_pending_at: minutesAgo(61), hold_ends_at: minutesAgo(-20) })];
+      const held = await call(true);
+      const pub = await call(false);
+      eq("an organisation on hold, its oldest waiting mail 61 minutes old: warn, the status warn; the unauthenticated status does not move",
+        [queueOf(held.body).status, held.body.status, pub.body.status], ["warn", "warn", "ok"]);
+      eq("…without the secret: exactly { status, ts }, and the summary is not read", [Object.keys(pub.body).sort(), requests.some((r) => r.path === "/rest/v1/rpc/mail_outbox_summary")], [["status", "ts"], false]);
+      eq("…mail_queue is never under checks", [Object.keys(held.body.checks as object).sort(), /mail_queue|organisations_waiting|oldest_waiting/.test(JSON.stringify(held.body.checks))], [["crons", "db", "email", "lrs_outbox", "storage"], false]);
+
+      for (const [label, over] of [["one assignment mail expired", { expired: 1 }], ["one announcement ended unconfirmed", { unconfirmed: 1 }]] as const) {
+        arrange(); outboxSummary = [summaryRow(ORG_B, { sent: 5, ...over })];
+        const r = await call(true);
+        eq(`${label} in 24 hours, nothing waiting: warn, the status warn, never degraded`, [queueOf(r.body).status, r.body.status], ["warn", "warn"]);
+      }
+
+      arrange(); outboxSummary = [summaryRow(ORG_A, { pending: 500, oldest_pending_at: minutesAgo(23 * 60), expired: 300, unconfirmed: 40 })];
+      const worst = await call(true);
+      eq("never fail: a full list a day old with mail expired and unconfirmed is still warn, the status warn", [queueOf(worst.body).status, worst.body.status], ["warn", "warn"]);
     }
   } finally {
     globalThis.fetch = realFetch;

@@ -205,6 +205,7 @@ export const CRON_ERROR_WORDS = [
   "profiles_read",
   "mail_status_read",
   "log_write",
+  "queue",
   "alert",
   "call_limit",
   "unknown",
@@ -212,7 +213,7 @@ export const CRON_ERROR_WORDS = [
 export type CronErrorWord = (typeof CRON_ERROR_WORDS)[number];
 export type CronErrorCounts = Partial<Record<CronErrorWord, number>>;
 
-/** The counts of one run of a mail cron (reminders, journey-nudges). An unknown number is left undefined. */
+/** The counts of one run of a mail cron (reminders, journey-nudges, mail-drain). An unknown number is left undefined. */
 export type MailCronRun = {
   errors: CronErrorCounts;
   unreadableOrgs: number;
@@ -234,7 +235,7 @@ const DETAIL_COUNT_KEYS = ["failed_steps", "unreadable_orgs", "due", "sent", "fa
 const DETAIL_FLAG_KEYS = ["stopped_before_send", "left_complete", "no_0114"] as const;
 
 /**
- * Builds what reminders and journey-nudges return to the scheduler and what
+ * Builds what reminders, journey-nudges and mail-drain return to the scheduler and what
  * they store in their heartbeat (ADR 0029). The scheduler's copy is printed
  * in a public workflow log, so it is flat: numbers and booleans, including a
  * total of failed steps but not their kinds. The heartbeat copy adds
@@ -455,12 +456,97 @@ export function classifyMailJobs(
 }
 
 /**
+ * The errors of a failed notification_log row that the `email` check does
+ * not count, besides a row with no error, which it counts: a stop at an
+ * organisation's daily limit (tenant_smtp shows it), and mail of the tenant
+ * mail waiting list (migration 0118) that waited past its life and was
+ * never tried (mail_queue shows it). A row the waiting list ended
+ * queue_unconfirmed may have been sent, and is still counted.
+ */
+export const EMAIL_CHECK_NOT_COUNTED_ERRORS = ["daily_limit", "queue_expired"] as const;
+
+/** `mail_queue` warns when an organisation's oldest waiting mail is older than this. */
+export const MAIL_QUEUE_OLDEST_WARN_MIN = 60;
+
+/** What the console says in place of the waiting list on a database without its migration. */
+export const MAIL_QUEUE_NEEDS_0118 =
+  "Migration 0118 is not on this database yet, so no mail waits in a list here and there are no waiting-list numbers to show.";
+
+/** One organisation's waiting list as mail_outbox_summary answers it (its finished counts cover 24 hours). */
+export type MailQueueRow = {
+  pending: number;
+  on_hold: number;
+  sending: number;
+  oldest_pending_at: string | null;
+  failed: number;
+  unconfirmed: number;
+  expired: number;
+  cancelled: number;
+};
+
+/**
+ * `mail_queue` (returned under email_checks with the secret): the tenant
+ * mail waiting list (migration 0118), from one read of every organisation's
+ * summary. Gives "warn" when any organisation's oldest waiting mail, on hold
+ * or not, is older than MAIL_QUEUE_OLDEST_WARN_MIN minutes, or when any mail
+ * expired (it waited 24 hours and was never tried) or ended unconfirmed (it
+ * may have been sent) in the last 24 hours. Gives "unknown" when the
+ * function is not on the database or the read failed. It never gives
+ * "fail": each organisation's mail waits for its own server. Counts and one
+ * age only: no organisation, address or text. `sending` counts the rows a
+ * call has claimed and not yet ended (they are in `waiting` too); the age
+ * is of waiting rows only, so a claim that was cut off shows there, not in
+ * the age, until the next claim's sweep ends its rows unconfirmed.
+ */
+export function classifyMailQueue(
+  input: readonly MailQueueRow[] | "missing" | "unreadable",
+  nowMs: number
+): {
+  status: "ok" | "warn" | "unknown";
+  counts: {
+    organisations_waiting: number;
+    waiting: number;
+    sending: number;
+    on_hold: number;
+    oldest_waiting_min: number | null;
+    failed_24h: number;
+    unconfirmed_24h: number;
+    expired_24h: number;
+    cancelled_24h: number;
+  } | null;
+} {
+  if (input === "missing" || input === "unreadable") return { status: "unknown", counts: null };
+  const n = (v: unknown) => (isCount(v) ? v : 0);
+  const counts = { organisations_waiting: 0, waiting: 0, sending: 0, on_hold: 0, oldest_waiting_min: null as number | null, failed_24h: 0, unconfirmed_24h: 0, expired_24h: 0, cancelled_24h: 0 };
+  let oldestMs: number | null = null;
+  for (const r of input) {
+    const waiting = n(r.pending) + n(r.on_hold) + n(r.sending);
+    if (waiting > 0) counts.organisations_waiting++;
+    counts.waiting += waiting;
+    counts.sending += n(r.sending);
+    counts.on_hold += n(r.on_hold);
+    counts.failed_24h += n(r.failed);
+    counts.unconfirmed_24h += n(r.unconfirmed);
+    counts.expired_24h += n(r.expired);
+    counts.cancelled_24h += n(r.cancelled);
+    const at = typeof r.oldest_pending_at === "string" ? Date.parse(r.oldest_pending_at) : NaN;
+    if (Number.isFinite(at) && (oldestMs === null || at < oldestMs)) oldestMs = at;
+  }
+  if (oldestMs !== null) counts.oldest_waiting_min = Math.max(0, Math.floor((nowMs - oldestMs) / 60_000));
+  const old = oldestMs !== null && nowMs - oldestMs > MAIL_QUEUE_OLDEST_WARN_MIN * 60_000;
+  const warn = old || counts.expired_24h > 0 || counts.unconfirmed_24h > 0;
+  return { status: warn ? "warn" : "ok", counts };
+}
+
+/**
  * db fail → down; storage, crons or platformEmail fail → degraded; any warn →
  * warn. platformEmail, tenantSmtp, mailJobs and mailRecipients are given only
  * for a caller that holds the secret: the unauthenticated status is computed
  * without them (ADR 0029 section H). The last three never read above warn,
  * so they never make the status degraded, and "unknown" moves nothing. The
  * mail_crons check is no input: its reading is the crons check's own.
+ * mailQueue (the tenant mail waiting list) is given in the same way, for the
+ * same caller only, and it too never reads above warn.
  */
 export function overallStatus(c: {
   db: CheckStatus;
@@ -472,10 +558,11 @@ export function overallStatus(c: {
   tenantSmtp?: CheckStatus;
   mailJobs?: CheckStatus;
   mailRecipients?: CheckStatus;
+  mailQueue?: CheckStatus;
 }): OverallStatus {
   if (c.db === "fail") return "down";
   if (c.storage === "fail" || c.crons === "fail" || c.platformEmail === "fail") return "degraded";
-  if ([c.crons, c.lrsOutbox, c.email, c.platformEmail, c.tenantSmtp, c.mailJobs, c.mailRecipients].includes("warn")) return "warn";
+  if ([c.crons, c.lrsOutbox, c.email, c.platformEmail, c.tenantSmtp, c.mailJobs, c.mailRecipients, c.mailQueue].includes("warn")) return "warn";
   return "ok";
 }
 
@@ -572,6 +659,7 @@ export const CRON_ERROR_SENTENCES: Record<Exclude<CronErrorWord, "call_limit">, 
   profiles_read: "The job could not read the learners' or managers' email addresses.",
   mail_status_read: "The job could not read an organisation's email state and daily count; its mail was still tried, with no daily limit.",
   log_write: "The job could not write the log of the mail it tried.",
+  queue: "The waiting list could not be read or written.",
   alert: "The job could not send an organisation's SMTP alert that was due.",
   unknown: "Another step of the job failed.",
 };

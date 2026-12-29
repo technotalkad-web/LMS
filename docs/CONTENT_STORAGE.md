@@ -180,7 +180,8 @@ learners. `STORAGE_DRIVER` on the Worker decides where **new** uploads go.
   publish (ADR 0011): the new version is published either way, and a failed
   reset (a 500 with `published: true`, the red banner in the Library) is
   retried per version with **Restart learners on this version**.
-- **Roll back the app:** Cloudflare Workers → Deployments → rollback, as before.
+- **Roll back the app:** run the production deploy on the older release tag
+  (`ops/RUNBOOK.md` §6.8), never a Cloudflare version rollback.
 
 ## Deployment (staging, then production)
 

@@ -1,7 +1,8 @@
 import Link from "next/link";
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
 import { createClient } from "@/lib/supabase/server";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { courseDaysOf } from "@/lib/journey/journey";
 import { JourneyIcon } from "@/components/ui/journey-icon";
 import { PrintButton } from "./print-button";
@@ -22,6 +23,8 @@ export default async function JourneyCertificatePage({
 }) {
   const { org: orgSlug } = await params;
   const { user, org } = await requireOrgAccess(orgSlug);
+  // Journeys switched off (ADR 0033 step 2).
+  if (!journeysEnabled()) notFound();
   const supabase = await createClient();
 
   const { data: enrRows } = await supabase

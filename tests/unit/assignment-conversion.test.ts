@@ -71,6 +71,8 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
  *         rows already there (a race): the read misses them, the insert
  *         meets their 23505.
  *   badInsert: a learner whose insert fails with another error (23503).
+ *   outbox: the waiting list (migration 0118); "missing" by default, as a
+ *         database without it answers, so the mail goes as it does there.
  */
 type World = {
   rows: Record<string, "self" | "admin">;
@@ -78,8 +80,9 @@ type World = {
   conversion: "ok" | "PGRST204" | "42703" | "42501";
   unseen: string[];
   badInsert: string | null;
+  outbox: "missing" | "present";
 };
-const base = (): World => ({ rows: {}, dupNonUser: false, conversion: "ok", unseen: [], badInsert: null });
+const base = (): World => ({ rows: {}, dupNonUser: false, conversion: "ok", unseen: [], badInsert: null, outbox: "missing" });
 let world: World = base();
 let requests: Req[] = [];
 
@@ -158,6 +161,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     const inList = /id=in\.\(([^)]*)\)/.exec(query)?.[1] ?? "";
     return json(inList.split(",").filter(Boolean).map((id) => ({ id, email: `${id}@example.test`, first_name: null, last_name: null })));
   }
+  if (table === "mail_outbox") return world.outbox === "present" ? json((Array.isArray(body) ? (body as Row[]) : [body as Row]).map((r, i) => ({ id: `0c000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, dedupe_key: r.dedupe_key })), 201) : json({ code: "PGRST205", message: "Could not find the table 'public.mail_outbox' in the schema cache" }, 404);
   // The notification path: paused, so each send is one log row and nothing leaves.
   if (table === "notification_settings") return json([{ email_paused: true, event_paused: {} }]);
   if (table === "notification_log") return json([], 201);
@@ -259,6 +263,13 @@ async function main() {
         [200, 2, ["insert u-new,u-gone"], ["u-new"], ["u-new"]]);
       const org = await course({}, { assignToOrg: true });
       eq("an org-wide row: every active member emailed, the inactive one not", [org.status, logged(org.rs)], [200, ["u-adm", "u-new", "u-self"]]);
+      // The same with the waiting list present: this organisation's email is
+      // paused, and paused mail never waits on the list, so it is logged as
+      // without the list and nothing is queued.
+      const listed = await course({ outbox: "present" }, { userIds: ["u-new", "u-gone"] });
+      eq("…with the waiting list: the same, and nothing queued (paused mail never waits)",
+        [listed.status, listed.body.assigned, emailedOf(listed.rs), logged(listed.rs), listed.rs.filter((q) => q.table === "mail_outbox").length],
+        [200, 2, ["u-new"], ["u-new"], 0]);
     }
 
     console.log("\nPOST /api/assignments: without the column (today's sequence)");

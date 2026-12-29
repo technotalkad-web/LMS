@@ -16,6 +16,7 @@ import {
   todayStr,
   DEFAULT_JOURNEY_TZ,
 } from "@/lib/journey/journey";
+import { journeysEnabled } from "@/lib/journey/flag";
 
 /**
  *   POST /api/cron/journey-nudges
@@ -99,11 +100,21 @@ import {
  *     message, is answered or stored; the numbers for one organisation go to
  *     a Worker log line with its id.
  *
+ * Journeys switched off (ADR 0033, the note of 2026-12-02): the call does
+ * its alert step, at most one alert that is due, and ends there. It reads
+ * no journey program, enrolment or progress, takes no claim and sends no
+ * reminder and no escalation. It answers skipped "journeys_off" beside the
+ * usual counts (all 0) and alert (1 when it claimed one and started its
+ * mails); a failed alert step is this job's own failed step, as with
+ * Journeys on.
+ *
  * Scheduled hourly from .github/workflows/cron.yml.
  */
 
 const PAGE = 500;
 const MAX_REMINDERS_PER_RUN = 500; // bounded per invocation; hourly runs drain any backlog
+/** The answer's word when the Journeys switch is off (ADR 0033 step 2). */
+const JOURNEYS_OFF = "journeys_off" as const;
 
 function unauthorized() {
   return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -151,7 +162,7 @@ type Profile = { id: string; first_name: string | null; last_name: string | null
 /** A learner's nudge of one page: the mail's context, and the claim's previous value to give back. */
 type Nudge = { enrolment: string; userId: string; email: string; previous: string | null; context: Record<string, string> };
 
-async function run() {
+async function run(): Promise<ReturnType<typeof buildMailCronDetail> & { skipped?: typeof JOURNEYS_OFF }> {
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
@@ -246,6 +257,19 @@ async function run() {
   if (alert.kind === "failed") fail("alert");
   // The alert step did work the next call is spared.
   const alertProgress = alert.kind === "sent" || alert.kind === "dropped" || alert.kind === "taken";
+
+  // Journeys switched off (ADR 0033, the note of 2026-12-02): the alert step
+  // above is the call's whole work. Nothing of a journey is read, claimed or
+  // mailed, so nothing is owed: the counts are 0 and complete.
+  if (!journeysEnabled()) {
+    return {
+      ...buildMailCronDetail(
+        { errors, unreadableOrgs: 0, stoppedBeforeSend: false, no0114: false, due: 0, sent: 0, failed: 0, left: 0, leftComplete: true, leftDailyLimit: 0, leftOrgs: 0 },
+        { total_ms: Date.now() - t0, alert: alert.kind === "sent" ? 1 : 0 }
+      ),
+      skipped: JOURNEYS_OFF,
+    };
+  }
 
   // 2. The programs. A failed read is never "no programs".
   // `*` on the program keeps this deploy-safe across program-column
@@ -797,7 +821,9 @@ export async function POST(request: NextRequest) {
   }
   const detail = await run();
   await recordHeartbeat("journey-nudges", detail.heartbeat, detail.ok, { carryLastOk: true });
-  return NextResponse.json(detail.answer, { status: detail.ok ? 200 : 500 });
+  // The word goes beside the counts: the builder keeps numbers and booleans only.
+  const body = detail.skipped ? { skipped: detail.skipped, ...detail.answer } : detail.answer;
+  return NextResponse.json(body, { status: detail.ok ? 200 : 500 });
 }
 
 export const GET = POST;

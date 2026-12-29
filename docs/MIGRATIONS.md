@@ -70,10 +70,20 @@ Each file's header is the full rule; this is the cross-file summary.
 
 - Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2,
   recommended and awaiting the owner's answer): 0105, 0106,
-  `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`, the release tag,
+  `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`,
+  `0122_scoring_one_pass.sql` (its place is recommended and awaits the
+  owner's answer as well), the release tag,
   `0108_drop_context_derive.sql`, 0109. 0112 goes directly after 0107, so
   no deployed route meets 0107's refresh bodies (the sweep with no time box)
-  with learners.
+  with learners; 0122 goes directly after 0112, so none meets 0107's scoring
+  views, where one official result scores every attempt.
+  Note 2026-12-21: the owner plans an interim tag, v1.4.4, before this
+  sitting, with 0113, 0114, 0117 and 0118 and then 0106 in two small
+  sittings (ADR 0024, note of 2026-12-21). A read-only check of that date
+  found none of the five on production. 0106 has no reverse file in
+  `ops/`; one was drafted and rehearsed for its sitting and is owed to
+  the repository.
+  Note 2026-12-22: both sittings have run on production, owner-run in the SQL editor (role postgres), each after a green on-demand run of the database backup workflow of the same day. The first, later on 2026-12-21 (about 17:43 to 17:52 UTC): 0113, 0114, 0117 and then 0118; their paragraphs below hold the checks. The workflow "Scheduled crons (prod)" stayed green afterwards (11 runs before the second sitting); the health watchdog kept the failing reading it had before the first sitting. The second, on 2026-12-22 (about 10:40 to 10:44 UTC; its backup run started 10:25 UTC): 0106 alone, the entire file in one transaction, which answered success. Before it, the header's Q0 to Q3b read: not pasted, `xapi_statements` 0 rows, every count 0. After it, A1 and A3 to A5 read: the view answers with 0 rows, no differing privilege, `security_invoker` kept, the index as the file defines it and valid (read through one-result versions of the same checks, written for the sitting and first tried read-only on staging on 2026-12-21); `ops/0115-after-checks.sql` passed. Production now holds every migration up to 0104 (0099, 0100, 0103 and 0104 among them) and 0106, 0113, 0114, 0115, 0117, 0118 and 0121, and not 0105, 0107, 0108 or 0112; in the sitting above 0106 reads "already pasted". No tag was cut and nothing was deployed: production runs v1.4.3 and only the database objects are there. Still owed: the reverse file for 0106 in `ops/` (written, rehearsed and independently reviewed for the sitting; it comes to the repository after the tag); the rehearsal scenarios of both sittings at production's level (written; they come after the tag); the tag v1.4.4; the platform sender's settings on production.
 - **0112** (the completion sweep's time box and its own calls; five
   functions, no relation, no row write): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-then-0112` and
@@ -90,6 +100,21 @@ Each file's header is the full rule; this is the cross-file summary.
   scheduled, `select cron.unschedule('completion-sweep');` comes first,
   before `ops/0112-reverse.sql` or `ops/0107-reverse.sql`, in the same
   sitting.
+- **0122** (`v_context_attempt_scoring` and `v_course_attempt_scoring` read
+  the scored rows once, so a read of one learner and context no longer scores
+  every attempt; the same rows, columns, option, comment and grants; no
+  relation, no row write): written and rehearsed
+  (`scripts/migration-rehearsal`, scenarios `0107-0112-then-0122` and
+  `0121-then-0105-0107-0112-0122-0108`; the times, `scripts/scoring-timing`).
+  **Not pasted on staging or production.** The file compares both views' rows
+  before and after itself and changes nothing if one differs; an attempt
+  written meanwhile can cause that, so paste it again once. Staging
+  first, after 0112 and before 0109. Before the production paste, on staging
+  (Postgres 17): the file's own guard passed, the plans of the two keyed
+  reads show the key on the scan of `course_attempts`, the times of the
+  official call and of the path view's read recorded, and one nightly run
+  green. Record the paste dates here. Reverse: `ops/0122-reverse.sql`
+  (0107's two bodies); `ops/0107-reverse.sql` needs no change.
 - **0108** (the end of 0107's paste window: the derive trigger, its function
   and `context_derive_log` are dropped, and so is the paste-window trigger
   that fills `journey_versions.day_ids`; `day_ids` becomes not null).
@@ -105,7 +130,9 @@ Each file's header is the full rule; this is the cross-file summary.
 - After 0112, every later paste of 0107 (staging, until 0109) is followed by
   0112, and by 0108 if 0108 was pasted: 0107's refresh bodies run the sweep
   without the time box. On production 0107 is never pasted again after
-  0112.
+  0112. After 0122, every later paste of 0107 is followed by 0112 and then by
+  0122: 0107 puts its own two scoring bodies back (the answers stay right,
+  the cost returns).
 - 0112 refuses after 0109 (it would strip 0109's views from the refresh
   functions). After 0109 neither 0107 nor 0112 is pasted again. 0109 (not
   written yet) recreates both refresh functions calling
@@ -120,7 +147,7 @@ Each file's header is the full rule; this is the cross-file summary.
   (`scripts/migration-rehearsal`, scenarios `0113-defaults` and
   `0113-no-defaults`). **On staging**: present (a read-only check on
   2026-11-21 found the table; the paste date was not recorded here).
-  **Production**: not recorded; checked at the start of its own sitting. Independent of 0107 to 0112: it needs only
+  **Pasted on production** on 2026-12-21, at the owner's sitting, first of its four files (the header's before-questions read first; the paste reported success; A1 to A5 each as the header expects, with 0 rows in the table, read through one-result versions of the same checks, written for the sitting and first tried read-only on staging that day; the sitting is recorded under "The 0114 and 0117 sitting" below). Independent of 0107 to 0112: it needs only
   `public.organizations` and `auth.users`. Pasted **before** the code of
   ADR 0029 pull request A on each environment (decision 7); code that
   arrives first sends no platform mail and its health check reads `fail`
@@ -137,7 +164,7 @@ Each file's header is the full rule; this is the cross-file summary.
   `0114-at-0104`, `0114-with-0115`, `0114-then-0115`, `0114-drift`).
   **Pasted on staging 2026-11-19** in the sitting below (the pre-check read
   27 rows of ok or info before and after; `ops/0115-after-checks.sql`
-  passed); **not on production yet**. The two tables are
+  passed). **Pasted on production** on 2026-12-21, at the owner's sitting, after 0113 (the pre-check read 27 rows with no `REFUSES` before; the paste reported success; `ops/0115-after-checks.sql` passed after 0117; the pre-check, read again at about 18:00 UTC, after the sitting's last paste and not between 0117 and 0118 as planned, gave 27 rows with no `REFUSES` and P19 "pasted" for both files). The two tables are
   deny-all and service-role only (select, insert, update; never delete); the
   two functions are security invoker and only the service role executes
   them. It needs nothing past 0021, and 0115 may be pasted before or after
@@ -154,8 +181,7 @@ Each file's header is the full rule; this is the cross-file summary.
   `service_role` may select the table, insert five named columns and update
   two, and has no delete, so only the database decides when a link expires.
   Written and rehearsed (`0117-defaults`, `0117-no-defaults`). **Pasted on
-  staging 2026-11-19**, right after 0114 in the same sitting; **not on
-  production yet**. It needs only
+  staging 2026-11-19**, right after 0114 in the same sitting. **Pasted on production** on 2026-12-21, right after 0114 in the owner's sitting (the checks are in 0114's line above). It needs only
   `public.organizations` and `auth.users`. It **must** be pasted ahead of
   pull request B's code (code that comes first turns away an add with no
   password before creating any account). Rows older than 90 days are
@@ -201,6 +227,55 @@ Each file's header is the full rule; this is the cross-file summary.
   sitting as `0114-0117-sitting` and production's as `0114-0117-at-0104`
   and `0114-0117-at-0104-with-0115`.
 
+  Production's sitting, 2026-12-21, owner-run (SQL editor, role postgres). The gate: an on-demand run of the database backup workflow on `main`, started 17:32 UTC, green (dump, GPG encryption, upload), no artifact. It opened with the read-only before-checks: this pre-check (27 rows), `ops/0118-before-checks.sql` (13 rows) and the before-questions of 0113's header; no `REFUSES`, and the same answers as a read earlier that day. Then 0113, 0114, 0117 and 0118 in that order, between about 17:43 and 17:52 UTC, each reporting success, with the after-checks each file's paragraph records. Three departures from the plan, no harm seen: the run of `ops/0118-before-checks.sql` between 0117 and 0118 was not saved; the second read of this pre-check was made after the last paste (about 18:00 UTC), not between 0117 and 0118; and three of the pastes appear to have run outside the sitting's quiet minutes (each succeeded, and no scheduled production job started between 17:32 and 17:57 UTC). No tag or deploy followed.
+
+## Paste order: invitation writes (ADR 0039)
+
+- **0121** (`0121_invitation_writes.sql`): the write rule of
+  `public.invitations`. An administrator's session creates an invitation in
+  its own name, for a role up to Admin, naming four columns
+  (`organization_id`, `email`, `role`, `invited_by`), and cancels one by
+  delete. No session updates one. Accepting, and the platform console's
+  invitation, stay with the service role. No relation, no row write, no app
+  code. Written and rehearsed (`scripts/migration-rehearsal`:
+  `0121-defaults`, `0121-no-defaults`, `0121-repaste`, `0121-refused`).
+  **Pasted on staging** on 2026-12-06, at the owner's sitting (the
+  before-check read 32 rows with no `REFUSES` or `LIST`; both after-checks
+  returned no rows); lifecycle spec 81 passed by hand there the same day
+  on an in-runner build (9 passed, 0 failed). **Pasted on
+  production** on 2026-12-17, at the owner's sitting, straight after 0115
+  (the before-check read 32 rows with no `REFUSES` or `LIST`; both
+  after-checks returned no rows).
+- It needs only 0005, the role labels of 0009 and `is_org_admin`, so it is
+  pasted before or after any file from 0105 on. Safe in both orders with
+  the code: every route already writes rows that meet the rule.
+- **The 0121 sitting.** On staging, with the owner at the SQL editor (role
+  selector on postgres, never the Supabase CLI) and while no spec, CI e2e
+  run or harness is running:
+  1. Run `ops/0121-before-checks.sql` by itself. It only reads; save every
+     row. If any row says `REFUSES`, stop: paste nothing and send the rows
+     to the architect. The owner reads each `LIST` row first; on production
+     a `LIST` row means no paste until the architect has read it.
+  2. Paste 0121 in full. A success message means its built-in after-checks
+     passed.
+  3. Run `ops/0121-after-checks.sql` by itself (a pass reads "Success. No
+     rows returned").
+  4. Run `ops/0115-after-checks.sql` by itself, once, where 0115 is on the
+     database.
+  5. Staging only: lifecycle spec 81 by hand on an in-runner build
+     (`tests/bot/lifecycle/81-invitation-writes.spec.ts`; on a database
+     without 0121 it stops with a clear message and never skips). Record
+     the date here.
+
+  Production gets its own small sitting (steps 1 to 4), run by the owner
+  after it has been explained, once spec 81 is green on staging and before
+  the first administrator who is not a platform owner is added there.
+- The re-paste rule: After 0121, 0005 is not pasted again on that database. If it is, 0121 is pasted again directly after it, in the same sitting, and `ops/0121-after-checks.sql` is read.
+- Reverse: `ops/0121-reverse.sql`, for a paste that went wrong only. It
+  brings back 0005's write policy, gives `authenticated` select, insert and
+  delete on the table and the service role every privilege, and gives a
+  signed-out caller nothing. A code rollback needs no reverse.
+
 ## Paste order: membership status (ADR 0030)
 
 - **0115** (`0115_membership_status_enforced.sql`: the four membership
@@ -218,8 +293,9 @@ Each file's header is the full rule; this is the cross-file summary.
   database group then ran green by hand on staging with 0115 pasted, the
   same day (`scripts/lifecycle-nightly.sh`, pull request 280), and
   `ops/0115-after-checks.sql` passed there in the 0114 and 0117 sitting of
-  2026-11-19 (above); the paste date was not recorded here. **Not yet
-  applied on production** (2026-11-18). Before each paste the owner runs its before-check (section
+  2026-11-19 (above); the paste date was not recorded here. **Pasted on
+  production** on 2026-12-17, at the owner's sitting; its after-checks
+  returned no rows. Before each paste the owner runs its before-check (section
   0b of the file, one read-only select) and answers every row whose verdict
   is not `ok` or `info`, and keeps the `B11` rows whole with the record of
   the sitting (the stored definitions, the reverse's source for an object
@@ -306,3 +382,74 @@ Each file's header is the full rule; this is the cross-file summary.
   is never written back (the own-row policy keeps the repository's spelling,
   and the alias's spelling would make the next paste of 0115 roll back on
   A4).
+
+## Paste order: the tenant mail waiting list
+
+- **0118** (`0118_mail_outbox.sql`): adds `mail_outbox`, the waiting list
+  for tenant mail (one row for each mail waiting to be sent through the
+  organisation's own SMTP; never a credential event, never a password or a
+  one-time code in its values; the address and the values are emptied when
+  a row ends), and three functions: `mail_outbox_claim` (ends what can no
+  longer be sent, each with one failed `notification_log` row, then claims
+  up to 8 waiting rows of one organisation for 5 minutes),
+  `mail_outbox_finish` (ends claimed rows with their outcomes and log rows,
+  writes a reminder's state and a completion notice's sent stamp, and can
+  hold one organisation's waiting rows for at most 60 minutes) and
+  `mail_outbox_summary` (read-only counts). Written and rehearsed
+  (`scripts/migration-rehearsal`: `0118-defaults`, `0118-no-defaults`,
+  `0118-repaste`, `0118-without-0107`, `0118-drift`). **Pasted on
+  staging** on 2026-12-06, at the owner's sitting (the before-check read 13
+  rows with no `REFUSES`; the paste reported success; A1 to A8 each gave
+  the answer `ops/0118-after-checks.sql` names; the before-check read again gave `ok` or `info` on every
+  row and Q13 `pasted`). **Pasted on production** on 2026-12-21, at the owner's sitting, after 0113, 0114 and 0117 (the before-check read 13 rows with no `REFUSES` at the sitting's opening; the paste reported success; A1 to A8 each as expected, with 0 rows in the table, read through one-result versions of the same checks, written for the sitting and first tried read-only on staging that day; `ops/0115-after-checks.sql` passed; the before-check read again gave `ok` or `info` on every row and Q13 `pasted`). The table is deny-all and service-role only
+  (select, insert, update; never delete); the three functions are security
+  invoker with an empty `search_path`, and only the service role executes
+  them. It needs `organizations`, `auth.users`, `courses`,
+  `notification_log` and `reminder_state` (0001 to 0014) and the service
+  role's rights on them that its before-check lists; it reads
+  `completion_notices` (0107) only where that table exists, so it pastes on
+  a database without 0107, and it does not need 0114. Paste it **ahead of**
+  the code that uses it (code that comes first finds no list and sends as
+  it did before the list, less the one call each queueing action spends to
+  find that out). Rows finished more than 30 days ago are deleted
+  by hand with the statement in the file's header. Reverse with
+  `ops/0118-reverse.sql` once the code is rolled back, or with the owner
+  told in plain words that mail still waiting will not be sent; it drops the
+  list with every row (each row that ended already has its
+  `notification_log` row, which stays), and its header shows the read-only
+  count of what is still waiting, to run and save first. Until it commits it
+  holds `organizations` and `auth.users` against reads as well as writes
+  (sign-ins and most pages wait; the 5 s lock timeout applies to each lock
+  it asks for, so at worst a few times 5 s), so run it at a quiet moment.
+- **The 0118 sitting.** On staging, with the owner at the SQL editor (role
+  selector on postgres, never the Supabase CLI):
+  1. A quiet window: no e2e run, nightly or harness against staging, and
+     nothing is pushed.
+  2. Run `ops/0118-before-checks.sql` by itself. It only reads and always
+     gives 13 rows (Q1 to Q13); save them all as a file. If any row says
+     `REFUSES`, or anything looks unexpected, stop: paste nothing and send
+     the rows to the architect.
+  3. Paste 0118 in full. A success message means its built-in after-checks
+     passed; on any failure it rolls back whole and can be pasted again.
+  4. Run `ops/0118-after-checks.sql` (A1 to A8) and save the results.
+  5. Run the before-check again: every row `ok` or `info`, and Q13 reads
+     `pasted`. Note the date on this page.
+
+  The file's section 0 tests the facts the before-check reads as `REFUSES`
+  (Q1 to Q11) and stops before creating anything, and the file is a single
+  transaction, so a stopped or failed paste leaves no trace. Production
+  gets the same five steps in its own sitting, before the tag that carries
+  the code, after 0114 and 0117, run by the owner after it has been
+  explained. The rehearsal covers staging's baseline as `0118-defaults`,
+  `0118-no-defaults` and `0118-repaste`, and production's (no
+  `completion_notices`) as `0118-without-0107`.
+
+  The staging sitting comes before the pull request that carries the code
+  is merged, because the Workers staging deploys `main` at once. After it,
+  on staging: lifecycle spec 79's opening check calls the three functions
+  and fails on any error, its waiting-list cases write and read
+  `mail_outbox`, and `email_checks.mail_queue` reads other than `unknown`.
+  Specs 62 and 80 count a mail still on the list as well as one in
+  `notification_log`, and read a missing table as holding none. What to
+  read once it is pasted, and the 30-day delete, are in `ops/RUNBOOK.md`
+  §6.3c.

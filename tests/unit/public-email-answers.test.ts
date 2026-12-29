@@ -262,8 +262,10 @@ async function main() {
       base(kind);
       world.orgs.find((o) => o.id === OTHER_ORG)!.deleted_at = "2026-11-01T00:00:00Z";
       world.members.push({ organization_id: OTHER_ORG, user_id: U.invited.id, role: "user", status: "active" });
-      await job(U.invited.email, { orgSlug: SLUG }, {}, {}, true);
-      eq("…whose only membership is in a deleted organisation: the inviting organisation's mail", logInserts().map((r) => [r.event_type, r.status, r.to_user_id]), tenantRows(U.invited.id));
+      await job(U.invited.email, { orgSlug: SLUG }, {}, PLATFORM_ENV, true);
+      eq("…whose only membership is in a deleted organisation: the platform's mail for the inviting organisation, no tenant send",
+        [platformRows().map((r) => [r.event_type, r.status, r.error_code, r.organization_id, r.to_user_id]), tenantSent(), logInserts().length],
+        [[[kind.platformEvent, "suppressed", "pending", ORG, U.invited.id], [kind.platformEvent, "suppressed", "in_flight", ORG, U.invited.id], [kind.platformEvent, "sent", null, ORG, U.invited.id]], 0, 0]);
 
       for (const [label, over] of [["memberships", { failing: new Set(["organization_members"]) }], ["invitations", { failing: new Set(["invitations"]) }], ["platform owners", { failing: new Set(["platform_owners"]) }]] as Array<[string, Parameters<typeof freshWorld>[0]]>) {
         await job(U.member.email, { orgSlug: SLUG }, over, PLATFORM_ENV);

@@ -759,8 +759,8 @@ async function main() {
     {
       const admins = await import("../../app/api/super/tenants/[id]/admins/route");
       const ctx = { params: Promise.resolve({ id: ORG.id }) };
-      const add = async (email: string, role = "admin") => {
-        const res = await admins.POST(new Request(`https://lms.stub/api/super/tenants/${ORG.id}/admins`, { method: "POST", body: JSON.stringify({ email, role }) }), ctx);
+      const add = async (email: string, role = "admin", reason?: string) => {
+        const res = await admins.POST(new Request(`https://lms.stub/api/super/tenants/${ORG.id}/admins`, { method: "POST", body: JSON.stringify({ email, role, ...(reason ? { reason } : {}) }) }), ctx);
         return { status: res.status, body: (await res.json()) as Row };
       };
       const creates = () => requests.filter((q) => q.path === "/auth/v1/admin/users" && q.method === "POST");
@@ -835,8 +835,10 @@ async function main() {
         [editor.includes('const LATER_LINK_NOTE = "If you send a new setup link later, this one stops working."'), editor.includes("It is shown only now. {LATER_LINK_NOTE}"), /\{shownLink && \(/.test(editor)],
         [true, true, true]);
 
+      // An existing account with no row here is added with a reason (ADR 0038).
+      const REASON = "QA: an existing account added with a reason";
       world({ links: [], members: [] });
-      const found = await add(P.email);
+      const found = await add(P.email, "admin", REASON);
       eq("an account that already existed: added, no account made, no link, no mail, its flag not written",
         [found.status, creates().length, links.length, smtp().length, "must_change_password" in ((requests.find((q) => q.table === "profiles" && q.method === "POST")?.body as Row) ?? {}), "setup_link" in found.body],
         [200, 0, 0, 0, false, false]);
@@ -846,7 +848,7 @@ async function main() {
       eq("without 0117, a new account: refused before any account is made, with a message that names the migration",
         [refused.status, String(refused.body.error).includes("0117"), creates().length, requests.filter((q) => q.table === "organization_members" && q.method !== "GET").length], [503, true, 0, 0]);
       world({ table: "missing", links: [], members: [] });
-      const existing = await add(P.email);
+      const existing = await add(P.email, "admin", REASON);
       eq("…an account that already existed is added as before", [existing.status, members.map((m) => [m.user_id, m.status])], [200, [[P.id, "active"]]]);
       world({ table: "fail", links: [], members: [] });
       const unread = await add("first.admin@platform.stub");

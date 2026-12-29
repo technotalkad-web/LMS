@@ -24,6 +24,7 @@ import {
 } from "../_components/direct-upload";
 import { UploadProgressBar } from "../_components/upload-progress";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
+import { MailProgress } from "../../_components/mail-progress";
 
 type UploadState =
   | { kind: "idle" }
@@ -347,6 +348,12 @@ export default function CourseUploadPage() {
             <p role="status" className="text-sm mb-6">
               Update email to assigned learners: {mailOutcomeWords(state.updateEmail)}
             </p>
+          )}
+          {state.updateEmail && !state.updateEmail.recipients_unreadable && state.updateEmail.batch_id && (
+            // The rest of the update email waits on the waiting list: the page sends it.
+            <div className="mb-6">
+              <MailProgress key={state.updateEmail.batch_id} orgSlug={orgSlug} batchId={state.updateEmail.batch_id} label="Update email to assigned learners" />
+            </div>
           )}
           <div className="flex gap-3">
             <button

@@ -37,7 +37,10 @@
  * world, so a read left uncounted shows.
  *
  * A journey target does not use that read: 33 calls and 9 emailed, in
- * every world, as before.
+ * every world, as before. With Journeys switched off (ADR 0033) it answers a
+ * manager 404 journeys_off after the authorisation: nobody emailed, no day
+ * claimed, nothing more read. Who is refused, and the other two targets, are
+ * the same off and on.
  *
  * No database, no network.
  *
@@ -70,11 +73,13 @@ const NO_ROOM = "not sent: the request had no room left; try again";
 /** The words of a failed read of the reminder's (ADR 0029, note of 2026-11-25, part 1, point 9). */
 const UNREADABLE = "The learners' assignments could not be read. Nothing was sent; try again.";
 
+/** Whether the request carries a session. */
+let signedIn = true;
 const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._load;
 (Module as unknown as { _load: (...a: unknown[]) => unknown })._load = function (this: unknown, request: unknown, ...rest: unknown[]) {
   if (request === "next/headers") {
     return {
-      cookies: async () => ({ getAll: () => [{ name: "sb-stub-auth-token", value: SESSION }], set() {} }),
+      cookies: async () => ({ getAll: () => (signedIn ? [{ name: "sb-stub-auth-token", value: SESSION }] : []), set() {} }),
       headers: async () => new Headers({ host: "lms.test" }),
     };
   }
@@ -475,6 +480,38 @@ async function main() {
       const { budget, error } = await direct(bodyFor("journey", team));
       eq("the request answers", error, null);
       eq("the budget's count is the calls made, with the middleware's, and at most 40", [budget.calls, budget.calls <= 40], [calls.length + MIDDLEWARE_CALLS, true]);
+    }
+    {
+      console.log("\nJourneys switched off (ADR 0033): a journey target is closed after the authorisation, the others are not");
+      const saved = process.env.PRODUCT_JOURNEYS;
+      const as = async (value: string | undefined, body: Row, caller: "manager" | "anonymous" | "nobody's manager" = "manager") => {
+        if (value === undefined) delete process.env.PRODUCT_JOURNEYS; else process.env.PRODUCT_JOURNEYS = value;
+        const team = seed(5);
+        if (caller === "nobody's manager") for (const m of world.members) m.line_manager_id = null;
+        signedIn = caller !== "anonymous";
+        const r = await remind({ userIds: team, ...body });
+        signedIn = true;
+        const claimed = world.tables.journey_enrollments.filter((e) => e.last_daily_reminder_on !== null).length;
+        return { status: r.status, body: r.body, claimed, mails: calls.filter((c) => c.path === "/functions/v1/send-smtp").length, made: calls.map((c) => `${c.method} ${c.table}`) };
+      };
+      try {
+        const JOURNEY: Row = { target: "journey", contentId: PROGRAM };
+        const on = await as("on", JOURNEY), off = await as(undefined, JOURNEY);
+        eq("on: 200, the day claimed and mail sent", [on.status, on.claimed > 0, on.mails > 0], [200, true, true]);
+        eq("off: 404 journeys_off, no day claimed, no mail", [off.status, off.body, off.claimed, off.mails], [404, { error: "journeys_off" }, 0, 0]);
+        eq("…its calls are the authorisation's, the first of the same request on, and none writes or reads a journey",
+          [off.made, off.made.length < on.made.length, off.made.filter((c) => c.includes("journey_") || !c.startsWith("GET "))], [on.made.slice(0, off.made.length), true, []]);
+        for (const [caller, status] of [["anonymous", 401], ["nobody's manager", 403]] as const) {
+          const a = await as(undefined, JOURNEY, caller), b = await as("on", JOURNEY, caller);
+          eq(`${caller}: ${status}, the same answer and the same calls off and on`, [a.status, a.body, a.made], [status, b.body, b.made]);
+        }
+        for (const target of ["course", "start"]) {
+          const a = await as(undefined, { target, contentId: COURSE }), b = await as("on", { target, contentId: COURSE });
+          eq(`target ${target}: the same answer and mails off and on`, [a.status, a.body, a.mails > 0, a.mails], [200, b.body, true, b.mails]);
+        }
+      } finally {
+        if (saved === undefined) delete process.env.PRODUCT_JOURNEYS; else process.env.PRODUCT_JOURNEYS = saved;
+      }
     }
   } finally {
     console.warn = realWarn;

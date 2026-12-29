@@ -29,6 +29,7 @@ on:
     - cron: "30 0 1 * *"   # /api/cron/gamification-monthly   — 1st of month 00:30 UTC (= 06:00 IST close)
     - cron: "0 * * * *"    # /api/cron/journey-nudges         — hourly; each journey emails at its admin-set reminder hour (org-local), once/day
     - cron: "3-59/15 * * * *" # /api/cron/report-card-refresh — every 15 min (Manager Report Card precompute for L3 screens; offset from the gamification refresh)
+    - cron: "2-59/5 * * * *" # /api/cron/mail-drain           — every 5 min (tenant mail waiting list; offset from lrs-forward; posts again while rows are left, see the step)
   workflow_dispatch:
     inputs:
       endpoint:
@@ -64,6 +65,7 @@ jobs:
               "30 0 1 * *") P=/api/cron/gamification-monthly ;;
               "0 * * * *")  P=/api/cron/journey-nudges ;;
               "3-59/15 * * * *") P=/api/cron/report-card-refresh ;;
+              "2-59/5 * * * *") P=/api/cron/mail-drain ;;
               *) echo "Unknown schedule '${SCHEDULE}'"; exit 1 ;;
             esac
           else
@@ -73,8 +75,16 @@ jobs:
           # reach curl (no host, port, query or traversal), so the secret
           # header can only ever go to the prod Worker.
           [[ "$P" =~ ^/api/cron/[a-z0-9-]+$ ]] || { echo "::error::invalid endpoint"; exit 1; }
+          # The mail drain's posts carry a hang guard only: 300 s, above the
+          # longest call the route is built for (no send starts later than
+          # 240 s into a call, and one send waits at most 15 s). A call in
+          # flight is never cut short: a cut call can leave claimed mail
+          # unsent for good. Every other job's post keeps its arguments (MT
+          # stays empty).
+          MT=()
+          [ "${SCHEDULE}" != "2-59/5 * * * *" ] || MT=(--max-time 300)
           echo "POST ${BASE}${P}"
-          code=$(curl -sS --proto =https --max-redirs 0 -o /tmp/body -w "%{http_code}" -X POST \
+          code=$(curl -sS --proto =https --max-redirs 0 "${MT[@]}" -o /tmp/body -w "%{http_code}" -X POST \
             -H "x-cron-secret: ${CRON_SECRET}" "${BASE}${P}")
           echo "HTTP ${code}"
           # This log is public: print only the top-level numbers and booleans
@@ -86,4 +96,43 @@ jobs:
           if [ "${code}" != "200" ]; then
             echo "::error::Cron ${P} returned ${code}"
             exit 1
+          fi
+          # The mail drain's waiting list can hold more than one call takes.
+          # On its own schedule only (a manual run of it posts once), post it
+          # again while the answer's top-level left is above 0 and progress is
+          # true: 2 s apart and at most 120 repeats. The 4 min from the start
+          # of this step (bash's SECONDS, not date) bound when a repeat may
+          # START: only with 90 s or more left, so that a whole call fits. No
+          # call is cut at the 4 min (the 300 s --max-time is the hang guard
+          # above). Stop on left 0, on progress false, on a missing field or
+          # a non-JSON body. A repeat fails the run on a non-200 as above and
+          # prints only the same numbers and booleans.
+          if [ "${SCHEDULE}" = "2-59/5 * * * *" ]; then
+            n=0
+            why="the 120-repeat cap"
+            while [ "${n}" -lt 120 ]; do
+              if ! jq -e 'type == "object" and (.left | type) == "number" and (.progress | type) == "boolean" and .left > 0 and .progress == true' /tmp/body >/dev/null 2>&1; then
+                why="left 0, progress false, a missing field or a non-JSON body"
+                break
+              fi
+              rem=$(( 240 - 2 - SECONDS ))
+              if [ "${rem}" -lt 90 ]; then
+                why="the 4-minute cap"
+                break
+              fi
+              sleep 2
+              n=$(( n + 1 ))
+              # curl writes no file for an empty body: never read the last answer twice.
+              rm -f /tmp/body
+              echo "POST ${BASE}${P} (repeat ${n})"
+              code=$(curl -sS --proto =https --max-redirs 0 --max-time 300 -o /tmp/body -w "%{http_code}" -X POST \
+                -H "x-cron-secret: ${CRON_SECRET}" "${BASE}${P}")
+              echo "HTTP ${code}"
+              jq -c 'with_entries(select(.value|type=="number" or type=="boolean"))' /tmp/body 2>/dev/null || echo '(non-JSON body suppressed)'
+              if [ "${code}" != "200" ]; then
+                echo "::error::Cron ${P} returned ${code} (repeat ${n})"
+                exit 1
+              fi
+            done
+            echo "Repeats: ${n}; stopped on ${why}"
           fi

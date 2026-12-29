@@ -318,6 +318,9 @@ function main() {
     const r = scanRunHelper(planted, "app/planted/route.ts");
     eq("a planted builder's context keys are read, through a spread", r.sites.map((x) => x.keys.sort()), [["course_name", "direct_link", "learner_name"]]);
     eq("…a builder that is not an arrow returning an object literal fails, and a comment is not a call", r.errors.map((e) => e.replace(/^app\/planted\/route\.ts:\d+ /, "")), ["sendMany's mail is not an arrow function", "sendMany's builder does not return an object literal"]);
+    // A loop whose mail waits on the waiting list passes a fourth argument, the option deliver: its builder is read the same way.
+    const listed = scanRunHelper('await sendMany(run, people, (p) => ({ event: "asset_assignment", to: { user_id: p.id, email: p.email }, context: { course_id: c.id, direct_link: link } }), { deliver: "first_group" });', "app/planted/route.ts");
+    eq("…a builder followed by the waiting list's option (deliver) is read the same way", [listed.sites.map((x) => x.keys.sort()), listed.errors], [[["course_id", "direct_link"]], []]);
   }
 
   console.log("\nNotificationContext's named keys are classified");

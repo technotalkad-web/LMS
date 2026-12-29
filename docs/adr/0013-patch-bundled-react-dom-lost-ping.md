@@ -40,3 +40,5 @@ Deciders: owner; executor (diagnosis and fix on branch `fix/course-default-heade
 Note (2026-11-04; a pointer, not an edit): the loader was re-checked on Next 15.5.29, then the newest 15.x. Its bundled react-dom still has the broken form: the build patched it and `tests/unit/react-dom-ping-fix.test.ts` passes. The exit condition above is unchanged.
 
 Note (2026-11-05; a pointer, not an edit): ADR 0018, accepted 2026-11-05, adds two hunks to this loader, React's upstream fix for a hydration replay. All the fixes are in the canary Next 16.4.5 bundles; the replay fix arrived by Next 16.2.0 and this record's ping fix by 16.3.0. "Only `pingSuspendedRoot` is backported" under Limits describes this record's hunk alone, the loader's refusal names the record that owns the refused hunk, and each record's hunks leave on their own (ADR 0018 decision 4). This record's decisions, its safeguard and its exit condition are unchanged.
+
+Note 2026-12-01: Cloud Run staging is retired; this record's Cloud Run rule reads as ADR 0037 section 2 says.

@@ -39,6 +39,19 @@ the same CI settings (retries 2, workers 2, `forbidOnly`).
   Note 2026-11-05: no longer. `scripts/lifecycle-nightly.sh` sets `ALDS_P4=on`
   too (ADR 0005, note of that date), and no scheduled job that builds or tests
   the app runs with the flag absent.
+  Note 2026-12-02: both scripts also set `PRODUCT_JOURNEYS=on` (ADR 0033 step
+  4 and its note of that date), and `scripts/run-unit-tests.mjs` sets it for
+  every unit test file. A local server, or a unit test file run on its own
+  with `npx tsx`, reads the name from your own untracked env file or shell;
+  without it the hourly reminder job does its alert step only.
+  Note 2026-12-29: `CRM_INTEGRATION=on` is set in the same places. For local
+  development set both names to `on` in your own untracked env file: a name
+  that is absent reads off, as on production, whose settings carry neither.
+  With `PRODUCT_JOURNEYS` off the journey menu items, pages, routes and the
+  dashboard banner are closed (ADR 0033 step 2). With `CRM_INTEGRATION` off
+  no key works or is made, the embedded entry is closed and no webhook
+  address is saved (step 3); the completion webhook itself does not read the
+  name yet.
   `IMPERSONATION_SECRET` and `CRON_SECRET` are fresh random values per run,
   masked in the log; no deployed secret is added to GitHub. The
   `STAGING_NEXT_PUBLIC_SITE_URL` secret is no longer used by this job.

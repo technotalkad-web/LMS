@@ -73,6 +73,7 @@ const READS: Record<string, Entry> = {
   "lib/auth/org-membership.ts#memberRead#1": { cls: "own-access", reason: "resolveOrgMembership: the caller's own row (role, status)" },
   "lib/auth/org-membership.ts#listCountingMemberships#1": { cls: "own-access", reason: "listCountingMemberships: the caller's own rows in every org (role, status)" },
   "lib/auth/org-membership.ts#countingMemberIds#1": { cls: "recipient", status: "query", reason: "countingMemberIds: an org's active members, the rule 10 recipient filter" },
+  "lib/auth/org-membership.ts#countingAmong#1": { cls: "recipient", status: "query", reason: "countingAmong: which of a few people (one claim of the waiting list) are active members that count, read again before their mail is sent" },
 
   // ---- own row, another purpose (OWN_OTHER) ----
   "app/api/scorm/[attemptId]/commit/route.ts#POST#1": { cls: "own-other", reason: "the learner's employee id for the CRM webhook, after the resolver let the commit in" },
@@ -99,6 +100,7 @@ const READS: Record<string, Entry> = {
   "app/api/integrations/employees/route.ts#GET#1": { cls: "subject", reason: "API key: the managers' employee ids" },
   "app/api/integrations/employees/route.ts#exQ#1": { cls: "subject", reason: "API key: an existing row by employee id, any status" },
   "app/api/integrations/employees/route.ts#DELETE#1": { cls: "subject", reason: "API key: the row the deactivation changes" },
+  "app/api/invitations/accept/route.ts#POST#1": { cls: "subject", reason: "the invitee's row here, read before any write for the super owner rule" },
   "app/api/journey/enrollments/route.ts#POST#1": { cls: "subject", reason: "the named users are rows of the org" },
   "app/api/journey/program/route.ts#memQ#1": { cls: "subject", reason: "journey audience candidates (active rows)" },
   "app/api/learning-path-assignments/route.ts#POST#1": { cls: "subject", reason: "the named assignees are rows of the org" },
@@ -112,8 +114,10 @@ const READS: Record<string, Entry> = {
   "app/api/super/tenants/[id]/admins/route.ts#POST#1": { cls: "subject", reason: "platform console: the added person's row before the add sets it active, so the audit row can say it reactivated", notCaller: "`user` is the account found or created by the address in the form, not the platform owner who calls" },
   "app/api/super/tenants/[id]/admins/route.ts#readTenantRow#1": { cls: "subject", reason: "platform console, \"Send setup link again\" (ADR 0029 rule N12): the named administrator's role and status in the tenant", notCaller: "`userId` is the administrator named in the request, not the platform owner who calls" },
   "app/api/teams/[id]/members/route.ts#POST#1": { cls: "subject", reason: "the named users are rows of the org" },
+  "app/api/users/bulk/route.ts#POST#1": { cls: "subject", reason: "who holds a super owner role here, read once before the rows for the super owner rule" },
   "app/api/users/bulk/route.ts#pmQ#1": { cls: "subject", reason: "the uploaded person's prior row" },
-  "app/api/users/route.ts#POST#1": { cls: "subject", reason: "the added person is already a member" },
+  "app/api/users/route.ts#POST#1": { cls: "subject", reason: "the added person's role here, read before any write for the super owner rule" },
+  "app/api/users/route.ts#POST#2": { cls: "subject", reason: "the added person is already a member" },
   "app/api/users/search/route.ts#GET#1": { cls: "subject", reason: "people search" },
   "app/api/users/[userId]/route.ts#PATCH#1": { cls: "subject", reason: "the edited person's row" },
   "app/api/users/[userId]/route.ts#PATCH#2": { cls: "subject", reason: "the edited person's vertical and department" },
@@ -153,6 +157,7 @@ const READS: Record<string, Entry> = {
   "lib/org/groups.ts#q#3": { cls: "subject", reason: "the named learners' own fields for dynamic group rules (active rows), the strict reader for named people (ADR 0029, note of 2026-11-25): a failed read is never nobody" },
   "lib/org/reporting-line.ts#q#1": { cls: "subject", reason: "the whole hierarchy, every status by design" },
   "lib/tickets/actions.ts#actOnTicket#1": { cls: "subject", reason: "the people a ticket names (active rows)" },
+  "lib/users/attach-guard.ts#readMemberships#1": { cls: "subject", reason: "the memberships of accounts that an add, an import, an invitation, the employee sync, the console or a sign-in link names: every organisation, every status" },
   "lib/users/people.ts#memberIdsInOrg#1": { cls: "subject", reason: "ids that are rows of the org (fetchByIds)" },
 };
 

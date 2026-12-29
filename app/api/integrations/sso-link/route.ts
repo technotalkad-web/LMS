@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import type { User } from "@supabase/supabase-js";
 import { authenticateApiKey, resolveMember } from "@/lib/integrations/auth";
 import { originFromRequest } from "@/lib/http/origin";
+import { crmSignInRefused, isLearnerRole, readMemberships, readPlatformOwnerIds } from "@/lib/users/attach-guard";
 
 /**
  * SSO handoff — the heart of the "CRM is the front door" integration.
@@ -20,8 +21,16 @@ import { originFromRequest } from "@/lib/http/origin";
  * browser to login_url: one-time token → signed in → lands on target. No
  * password, no second login screen, nothing to remember.
  *
- * Security: LEARNER accounts only — admin/owner accounts can never be signed
- * in through the integration (a CRM compromise must not yield admin access).
+ * Who gets a link (ADR 0038, decision 3):
+ *   - learner accounts only: role `user`, or `member` in older organisations.
+ *     Any other role in the key's organisation (super_owner, owner, admin,
+ *     data_analyst, or a role added later) answers 403, with no further read;
+ *   - a learner who also has a row in any other organisation (any role, any
+ *     status, a deleted organisation included), or a platform_owners row,
+ *     gets the same answer as no member, and no link;
+ *   - those two reads come before the read of the account. If either fails,
+ *     or the memberships read holds no row of the key's organisation for the
+ *     member, the answer is 503 and no link is made.
  * Targets are confined to the key's own org paths. Links are single-use and
  * short-lived (Supabase OTP expiry).
  *
@@ -80,12 +89,31 @@ export async function POST(request: Request) {
 
   const member = await resolveMember(auth.svc, auth.orgId, body);
   if (!member) return noMember();
-  // Blocklist, not allowlist — legacy orgs store learners as 'member'.
-  if (["super_owner", "owner", "admin"].includes(member.role)) {
+  // Learner roles only: `user`, or `member` in older organisations.
+  if (!isLearnerRole(member.role)) {
     return NextResponse.json(
       { error: "Admin accounts cannot be signed in via the integration" },
       { status: 403 }
     );
+  }
+
+  // The member's rows in every organisation, and their platform_owners row.
+  // A failed read, or a memberships read without the row resolveMember has
+  // just found, makes no link.
+  const [ties, owners] = await Promise.all([
+    readMemberships(auth.svc, [member.userId]),
+    readPlatformOwnerIds(auth.svc, [member.userId]),
+  ]);
+  const rows = ties.ok ? ties.byUser.get(member.userId) ?? [] : [];
+  if (!ties.ok || !owners.ok || !rows.some((r) => r.organization_id === auth.orgId)) {
+    console.warn(JSON.stringify({ event: "sso_link_ties_unreadable" }));
+    return NextResponse.json({ error: "account_lookup_unavailable" }, { status: 503 });
+  }
+  // A row in another organisation, or a platform_owners row: the same answer
+  // as no member.
+  if (crmSignInRefused(rows, auth.orgId, owners.ids.has(member.userId))) {
+    console.warn(JSON.stringify({ event: "sso_link_other_ties" }));
+    return noMember();
   }
 
   // The CRM sign-in rule: the member's login address comes from the auth

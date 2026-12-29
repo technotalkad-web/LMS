@@ -163,6 +163,26 @@ export async function markPlatformOwner(userId: string): Promise<void> {
   if (error) throw new Error(`markPlatformOwner failed: ${error.message}`);
 }
 
+/**
+ * A CRM integration key for an organisation (an org_api_keys row with the
+ * sha256 of a fresh key, as hashApiKey stores it). The row is removed with
+ * its qa-* organisation by the purge (on delete cascade).
+ */
+export async function createIntegrationKey(organizationId: string): Promise<string> {
+  const key = `ambk_${randomBytes(24).toString("hex")}`;
+  const { error } = await svc()
+    .from("org_api_keys")
+    .insert({
+      organization_id: organizationId,
+      name: "QA key",
+      key_prefix: key.slice(0, 12),
+      key_hash: createHash("sha256").update(key).digest("hex"),
+      is_active: true,
+    });
+  if (error) throw new Error(`createIntegrationKey failed: ${error.message}`);
+  return key;
+}
+
 // ---------------------------------------------------------------------------
 // FORGOT-PASSWORD: read the latest OTP for an email so the test can submit it.
 // We read the hash and brute-force-compare against the recently-issued code

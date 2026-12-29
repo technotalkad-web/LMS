@@ -289,6 +289,16 @@ console.log("\nThe Attempt Requests page: the strict chain read, the request-tim
   eq("the source type admits restart", /source: "request" \| "bulk" \| "manager" \| "ticket" \| "restart";/.test(src), true);
 }
 
+console.log("\nThe administrators' mail of a learner's request waits on the waiting list; a decision's mail is sent as before");
+{
+  const src = code("lib/attempts/requests.ts");
+  const admins = src.slice(src.indexOf("export async function notifyAdminsOfRequest("), src.indexOf("export async function notifyLearnerOfDecision("));
+  eq("notifyAdminsOfRequest queues its one sendMany only (deliver queue_only): the learner's request sends none of it",
+    [(admins.match(/\bsendMany\(/g) ?? []).length, /\}\), \{ deliver: "queue_only" \}\);/.test(admins)], [1, true]);
+  eq("…and that is the file's one deliver: the decision mail and the re-issues are not put on the list",
+    (src.match(/\bdeliver:/g) ?? []).length, 1);
+}
+
 console.log("\nThe queue: CurrentScore, the confirmation box, the source label (ADR 0014 step 11 (4))");
 {
   const src = code(ARQ);

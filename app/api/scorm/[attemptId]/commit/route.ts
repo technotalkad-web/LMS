@@ -18,8 +18,10 @@ import {
 } from "@/lib/scorm/types";
 import { commitDecision } from "@/lib/scorm/commit-decision";
 import { appliedCommitRecord, frozenCommit } from "@/lib/scorm/commit-decision";
-import { notifyBackground } from "@/lib/notifications/send";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import { logNotQueued, sendNotification, type SendArgs } from "@/lib/notifications/send";
+import { openRun } from "@/lib/notifications/smtp-state";
+import { attemptKey, queueMail, type OutboxMail } from "@/lib/notifications/outbox";
+import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
 import { originFromRequest } from "@/lib/http/origin";
 import { fireCompletionWebhook } from "@/lib/integrations/webhook";
 
@@ -85,6 +87,22 @@ import { fireCompletionWebhook } from "@/lib/integrations/webhook";
  * made for it. The row comes from the select("*") above, so on a database
  * without 0107 the key is absent and every row reads as today's. Phase 3's
  * writer replaces the check with its own answer, which says the same.
+ *
+ * Completion mail (migration 0118, the tenant mail waiting list): the course's
+ * mail and one for each learning path this commit finished are put on the
+ * waiting list in one insert, after the attempt, the points, the journey
+ * credit, the webhook and the path reads, and nothing here waits for a send;
+ * the list's drain sends them. Each mail's key is
+ * `attempt:<attempt id>:<event>:<course or path id>`, so a second commit of
+ * the same attempt queues nothing more. One run of the organisation's mail is
+ * opened for them (its three reads). A mail the run's own gate refuses (no
+ * SMTP set up, a pause, settings that could not be read) is not queued: it
+ * goes through the run as it did before the list, which records it and sends
+ * nothing. On a database without the list the mail is sent here, last, as
+ * before it. Any other failed insert sends nothing, logs the attempt's id
+ * and a code, never an address, and writes one failed notification_log row
+ * for each mail it did not take (queue_unwritable), in one insert, while the
+ * run can still make a call.
  */
 export async function POST(
   request: NextRequest,
@@ -494,191 +512,116 @@ export async function POST(
         } catch (e) {
           console.warn("[scorm/commit] CRM webhook failed:", e);
         }
-        await notifyBackground({
-          organizationId: orgId,
-          event: "asset_completion",
-          to: { user_id: user.id, email: user.email ?? "" },
-          context: {
-            learner_name: user.email ?? "Learner",
-            learner_email: user.email ?? undefined,
-            course_name: courseTitle ?? "the course",
-            org_name: (orgRow as { name?: string } | null)?.name ?? "your org",
-            score:
-              typeof r?.score === "number"
-                ? `Final score: ${Math.round(r.score * 100)}%.`
-                : "",
-            portal_url: portalBase
-              ? `${portalBase}/${(orgRow as { slug?: string } | null)?.slug ?? ""}/dashboard`
+        // The completion mail. The attempt, the points, the journey credit and
+        // the webhook are all written above, and nothing below waits for a
+        // send. One run of the organisation's mail for every mail of this
+        // commit, opened as a single send opens its own (no request budget).
+        const run = await openRun({ organizationId: orgId, db: svc });
+        const orgName = (orgRow as { name?: string } | null)?.name ?? "your org";
+        const dashboard = portalBase
+          ? `${portalBase}/${(orgRow as { slug?: string } | null)?.slug ?? ""}/dashboard`
+          : "";
+        const learner = { user_id: user.id, email: user.email ?? "" };
+        const courseContext = {
+          learner_name: user.email ?? "Learner",
+          learner_email: user.email ?? undefined,
+          course_name: courseTitle ?? "the course",
+          org_name: orgName,
+          score:
+            typeof r?.score === "number"
+              ? `Final score: ${Math.round(r.score * 100)}%.`
               : "",
-          },
-        });
+          portal_url: dashboard,
+        };
+        const pathContext = {
+          learner_name: user.email ?? "Learner",
+          learner_email: user.email ?? undefined,
+          org_name: orgName,
+          portal_url: dashboard,
+          direct_link: dashboard,
+        };
 
         // ---- Did this completion close out a learning path? -----------
-        const courseId = (() => {
-          const cv = r?.course_versions;
-          if (!cv) return null;
-          return cv.course_id ?? null;
-        })();
-        if (!courseId) return;
-
-        // Find paths containing this course.
-        const { data: stepRows } = await svc
-          .from("learning_path_courses")
-          .select("path_id")
-          .eq("course_id", courseId);
-        const candidatePathIds = (stepRows ?? []).map(
-          (s) => s.path_id as string
-        );
-        if (candidatePathIds.length === 0) return;
-
-        // Which of those paths is this user actually assigned to?
-        // Reuse the assignment-expansion: direct, team, or org-wide.
-        const { data: teamRows2 } = await svc
-          .from("team_members")
-          .select("team_id, teams!inner(organization_id)")
-          .eq("user_id", user.id);
-        const teamIds = ((teamRows2 ?? []) as Array<{
-          team_id: string;
-          teams:
-            | { organization_id: string }
-            | Array<{ organization_id: string }>;
-        }>)
-          .filter((tr) => {
-            const t = Array.isArray(tr.teams) ? tr.teams[0] : tr.teams;
-            return t?.organization_id === orgId;
-          })
-          .map((tr) => tr.team_id);
-
-        const { data: paRows } = await svc
-          .from("learning_path_assignments")
-          .select("path_id, assignee_type, user_id, team_id")
-          .in("path_id", candidatePathIds);
-        const assignedPathIds = new Set(
-          ((paRows ?? []) as Array<{
-            path_id: string;
-            assignee_type: "user" | "team" | "org";
-            user_id: string | null;
-            team_id: string | null;
-          }>)
-            .filter(
-              (a) =>
-                (a.assignee_type === "user" && a.user_id === user.id) ||
-                a.assignee_type === "org" ||
-                (a.assignee_type === "team" &&
-                  a.team_id &&
-                  teamIds.includes(a.team_id))
-            )
-            .map((a) => a.path_id)
-        );
-        if (assignedPathIds.size === 0) return;
-
-        // For each assigned path, check whether the user has completed
-        // every course in it.
-        const { data: allSteps } = await svc
-          .from("learning_path_courses")
-          .select("path_id, course_id")
-          .in("path_id", Array.from(assignedPathIds));
-        const stepsByPath = new Map<string, string[]>();
-        for (const s of (allSteps ?? []) as Array<{
-          path_id: string;
-          course_id: string;
-        }>) {
-          const arr = stepsByPath.get(s.path_id) ?? [];
-          arr.push(s.course_id);
-          stepsByPath.set(s.path_id, arr);
-        }
-        const allCourseIds = Array.from(
-          new Set(Array.from(stepsByPath.values()).flat())
-        );
-        const { data: vRows } = await svc
-          .from("course_versions")
-          .select("id, course_id")
-          .in("course_id", allCourseIds);
-        const verToCourse = new Map(
-          ((vRows ?? []) as Array<{ id: string; course_id: string }>).map(
-            (v) => [v.id, v.course_id]
-          )
-        );
-        const verIds = Array.from(verToCourse.keys());
-        // ADR 0024 P2-5 item 5b: a Preview never completes a path step, so the
-        // read drops `context_kind = 'preview'` rows (a by-role row the 0107
-        // paste labelled keeps its path tag). On a database without 0107 the
-        // filter's missing-column error reads today's select once
-        // (readWithContextFilter). Phase 3's writer replaces this read.
-        const previews: ContextFilterState = { applies: null };
-        const { data: aRows } = verIds.length
-          ? await readWithContextFilter(previews, (apply) =>
-              withoutPreviews(
-                svc
-                  .from("course_attempts")
-                  .select(
-                    "course_version_id, completion_status, success_status, learning_path_id"
-                  )
-                  .eq("user_id", user.id)
-                  .in("course_version_id", verIds),
-                apply
-              )
-            )
-          : { data: [] };
-        // Path completion counts ONLY attempts launched from WITHIN the path
-        // (learning_path_id === that path). A standalone completion of the same
-        // module does not retroactively advance a path. (Product decision L2.)
-        // Done-courses are keyed per path.
-        const doneByPath = new Map<string, Set<string>>();
-        for (const a of (aRows ?? []) as Array<{
-          course_version_id: string;
-          completion_status: string;
-          success_status: string;
-          learning_path_id: string | null;
-        }>) {
-          if (!a.learning_path_id) continue;
-          if (
-            a.completion_status === "completed" ||
-            a.success_status === "passed"
-          ) {
-            const cid = verToCourse.get(a.course_version_id);
-            if (!cid) continue;
-            const set = doneByPath.get(a.learning_path_id) ?? new Set<string>();
-            set.add(cid);
-            doneByPath.set(a.learning_path_id, set);
+        // A path read that fails leaves the list empty: the course's mail is
+        // queued all the same.
+        const courseId = r?.course_versions?.course_id ?? null;
+        let finished: FinishedPath[] = [];
+        if (courseId) {
+          try {
+            finished = await finishedPathsOf(svc, user.id, orgId, courseId);
+          } catch (e) {
+            console.warn("[scorm/commit] path completion read failed:", e);
           }
         }
 
-        // Resolve names for any path the user has now finished within-path.
-        const finishedPathIds = Array.from(assignedPathIds).filter((pid) => {
-          const steps = stepsByPath.get(pid) ?? [];
-          const done = doneByPath.get(pid) ?? new Set<string>();
-          return steps.length > 0 && steps.every((cid) => done.has(cid));
-        });
-        if (finishedPathIds.length === 0) return;
+        // A completion mail through the run, as before the waiting list. The
+        // run's gate decides it as it always has, and writes its row.
+        const sendCourse = () =>
+          sendNotification(
+            { organizationId: orgId, event: "asset_completion", to: learner, context: courseContext },
+            { run }
+          );
+        const sendPath = (p: FinishedPath) =>
+          sendNotification(
+            { organizationId: orgId, event: "path_completion", to: learner, context: { ...pathContext, path_name: p.name, path_id: p.id } },
+            { run }
+          );
 
-        const { data: pathNameRows } = await svc
-          .from("learning_paths")
-          .select("id, name")
-          .in("id", finishedPathIds);
-        for (const p of (pathNameRows ?? []) as Array<{
-          id: string;
-          name: string;
-        }>) {
-          await notifyBackground({
-            organizationId: orgId,
-            event: "path_completion",
-            to: { user_id: user.id, email: user.email ?? "" },
-            context: {
-              learner_name: user.email ?? "Learner",
-              learner_email: user.email ?? undefined,
-              path_name: p.name,
-              path_id: p.id,
-              org_name: (orgRow as { name?: string } | null)?.name ?? "your org",
-              portal_url: portalBase
-                ? `${portalBase}/${(orgRow as { slug?: string } | null)?.slug ?? ""}/dashboard`
-                : "",
-              direct_link: portalBase
-                ? `${portalBase}/${(orgRow as { slug?: string } | null)?.slug ?? ""}/dashboard`
-                : "",
-            },
+        // One insert: the course's mail first, then each finished path's. A
+        // learner with no address cannot wait on the list, so their mail
+        // goes as it did before it.
+        const answer = learner.email
+          ? await queueMail(run, [
+              {
+                event: "asset_completion",
+                to: learner,
+                context: courseContext,
+                key: attemptKey(attemptId, "asset_completion", courseId ?? courseVersionId),
+              },
+              ...finished.map((p): OutboxMail => ({
+                event: "path_completion",
+                to: learner,
+                context: { ...pathContext, path_name: p.name, path_id: p.id },
+                key: attemptKey(attemptId, "path_completion", p.id),
+              })),
+            ])
+          : null;
+
+        if (!answer || answer.kind === "missing") {
+          // No waiting list on this database: sent here, last, as before it.
+          await sendCourse();
+          for (const p of finished) await sendPath(p);
+          return;
+        }
+        const notQueued = new Map<string, number>();
+        const notTaken: Array<{ args: SendArgs; error: string }> = [];
+        for (const [k, q] of answer.results.entries()) {
+          // Queued, or already waiting under its key: the drain sends it.
+          if (q.status === "queued" || q.status === "duplicate") continue;
+          if (q.status === "refused") {
+            // Not for the list (no SMTP set up, a pause, settings that could
+            // not be read): the same gate refuses it on the run, so no send
+            // starts, and its row and the not-sent alert are written as
+            // before the list.
+            if (k === 0) await sendCourse();
+            else await sendPath(finished[k - 1]);
+            continue;
+          }
+          // The list did not take it: nothing is sent.
+          notQueued.set(q.status, (notQueued.get(q.status) ?? 0) + 1);
+          notTaken.push({
+            args:
+              k === 0
+                ? { organizationId: orgId, event: "asset_completion", to: learner, context: courseContext }
+                : { organizationId: orgId, event: "path_completion", to: learner, context: { ...pathContext, path_name: finished[k - 1].name, path_id: finished[k - 1].id } },
+            error: q.error,
           });
         }
+        for (const [code, count] of notQueued) {
+          console.warn(JSON.stringify({ event: COMPLETION_NOT_QUEUED_EVENT, attempt_id: attemptId, code, count }));
+        }
+        // No administrator reads this answer: each mail not taken gets one failed log row, in one insert.
+        await logNotQueued(run, notTaken);
       } catch (e) {
         console.warn("[scorm/commit] notify failed:", e);
       }
@@ -701,4 +644,161 @@ export async function POST(
 function runtimeRefusalResponse(r: CommitRuntimeRefusal) {
   const { status, ...body } = r;
   return NextResponse.json(body, { status });
+}
+
+/** The fixed log line of a completion mail the waiting list did not take: the attempt's id, a code and a count, never an address. */
+const COMPLETION_NOT_QUEUED_EVENT = "completion_mail_not_queued";
+
+type FinishedPath = { id: string; name: string };
+
+/**
+ * The learning paths this learner has now finished within the path, each
+ * with its name: the paths that hold the course, those the learner is
+ * assigned to (directly, by a team of the organisation, or organisation-wide),
+ * and of those the ones whose every course has a completed or passed attempt
+ * launched from within that path. Empty when any step finds nothing; a read
+ * that fails reads as nothing, as before.
+ */
+async function finishedPathsOf(
+  svc: SupabaseClient,
+  userId: string,
+  orgId: string,
+  courseId: string
+): Promise<FinishedPath[]> {
+  // Find paths containing this course.
+  const { data: stepRows } = await svc
+    .from("learning_path_courses")
+    .select("path_id")
+    .eq("course_id", courseId);
+  const candidatePathIds = (stepRows ?? []).map(
+    (s) => s.path_id as string
+  );
+  if (candidatePathIds.length === 0) return [];
+
+  // Which of those paths is this user actually assigned to?
+  // Reuse the assignment-expansion: direct, team, or org-wide.
+  const { data: teamRows2 } = await svc
+    .from("team_members")
+    .select("team_id, teams!inner(organization_id)")
+    .eq("user_id", userId);
+  const teamIds = ((teamRows2 ?? []) as Array<{
+    team_id: string;
+    teams:
+      | { organization_id: string }
+      | Array<{ organization_id: string }>;
+  }>)
+    .filter((tr) => {
+      const t = Array.isArray(tr.teams) ? tr.teams[0] : tr.teams;
+      return t?.organization_id === orgId;
+    })
+    .map((tr) => tr.team_id);
+
+  const { data: paRows } = await svc
+    .from("learning_path_assignments")
+    .select("path_id, assignee_type, user_id, team_id")
+    .in("path_id", candidatePathIds);
+  const assignedPathIds = new Set(
+    ((paRows ?? []) as Array<{
+      path_id: string;
+      assignee_type: "user" | "team" | "org";
+      user_id: string | null;
+      team_id: string | null;
+    }>)
+      .filter(
+        (a) =>
+          (a.assignee_type === "user" && a.user_id === userId) ||
+          a.assignee_type === "org" ||
+          (a.assignee_type === "team" &&
+            a.team_id &&
+            teamIds.includes(a.team_id))
+      )
+      .map((a) => a.path_id)
+  );
+  if (assignedPathIds.size === 0) return [];
+
+  // For each assigned path, check whether the user has completed
+  // every course in it.
+  const { data: allSteps } = await svc
+    .from("learning_path_courses")
+    .select("path_id, course_id")
+    .in("path_id", Array.from(assignedPathIds));
+  const stepsByPath = new Map<string, string[]>();
+  for (const s of (allSteps ?? []) as Array<{
+    path_id: string;
+    course_id: string;
+  }>) {
+    const arr = stepsByPath.get(s.path_id) ?? [];
+    arr.push(s.course_id);
+    stepsByPath.set(s.path_id, arr);
+  }
+  const allCourseIds = Array.from(
+    new Set(Array.from(stepsByPath.values()).flat())
+  );
+  const { data: vRows } = await svc
+    .from("course_versions")
+    .select("id, course_id")
+    .in("course_id", allCourseIds);
+  const verToCourse = new Map(
+    ((vRows ?? []) as Array<{ id: string; course_id: string }>).map(
+      (v) => [v.id, v.course_id]
+    )
+  );
+  const verIds = Array.from(verToCourse.keys());
+  // ADR 0024 P2-5 item 5b: a Preview never completes a path step, so the
+  // read drops `context_kind = 'preview'` rows (a by-role row the 0107
+  // paste labelled keeps its path tag). On a database without 0107 the
+  // filter's missing-column error reads today's select once
+  // (readWithContextFilter). Phase 3's writer replaces this read.
+  const previews: ContextFilterState = { applies: null };
+  const { data: aRows } = verIds.length
+    ? await readWithContextFilter(previews, (apply) =>
+        withoutPreviews(
+          svc
+            .from("course_attempts")
+            .select(
+              "course_version_id, completion_status, success_status, learning_path_id"
+            )
+            .eq("user_id", userId)
+            .in("course_version_id", verIds),
+          apply
+        )
+      )
+    : { data: [] };
+  // Path completion counts ONLY attempts launched from WITHIN the path
+  // (learning_path_id === that path). A standalone completion of the same
+  // module does not retroactively advance a path. (Product decision L2.)
+  // Done-courses are keyed per path.
+  const doneByPath = new Map<string, Set<string>>();
+  for (const a of (aRows ?? []) as Array<{
+    course_version_id: string;
+    completion_status: string;
+    success_status: string;
+    learning_path_id: string | null;
+  }>) {
+    if (!a.learning_path_id) continue;
+    if (
+      a.completion_status === "completed" ||
+      a.success_status === "passed"
+    ) {
+      const cid = verToCourse.get(a.course_version_id);
+      if (!cid) continue;
+      const set = doneByPath.get(a.learning_path_id) ?? new Set<string>();
+      set.add(cid);
+      doneByPath.set(a.learning_path_id, set);
+    }
+  }
+
+  // Resolve names for any path the user has now finished within-path.
+  const finishedPathIds = Array.from(assignedPathIds).filter((pid) => {
+    const steps = stepsByPath.get(pid) ?? [];
+    const done = doneByPath.get(pid) ?? new Set<string>();
+    return steps.length > 0 && steps.every((cid) => done.has(cid));
+  });
+  if (finishedPathIds.length === 0) return [];
+
+  const { data: pathNameRows } = await svc
+    .from("learning_paths")
+    .select("id, name")
+    .in("id", finishedPathIds);
+  return ((pathNameRows ?? []) as Array<{ id: string; name: string }>).map((p) => ({ id: p.id, name: p.name }));
 }

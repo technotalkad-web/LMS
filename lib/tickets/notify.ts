@@ -107,7 +107,7 @@ export async function notifyAdminsOfTicket(
         body_md: body,
         buttons: link ? [{ label: "Open tickets", url: link }] : [],
       },
-    }));
+    }), { deliver: "queue_only" });
   } catch (e) {
     console.error(JSON.stringify({ event: "ticket_mail_failed", site: "ticket-admins", org_id: args.orgId, error: e instanceof Error ? e.name : "unknown" }));
   }

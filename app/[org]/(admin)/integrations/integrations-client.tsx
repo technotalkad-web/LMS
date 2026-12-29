@@ -17,10 +17,13 @@ export type ApiKeyRow = {
 
 export function IntegrationsClient({
   orgSlug,
+  crmOn,
   initialKeys,
   initialWebhookUrl,
 }: {
   orgSlug: string;
+  /** The CRM switch, read by the page on the server. Off: no form that makes a key or saves an address. */
+  crmOn: boolean;
   initialKeys: ApiKeyRow[];
   initialWebhookUrl: string | null;
 }) {
@@ -104,6 +107,12 @@ export function IntegrationsClient({
 
   return (
     <div className="space-y-6 max-w-3xl">
+      {!crmOn && (
+        <p role="status" className="border border-line rounded-xl bg-paper p-5 text-sm">
+          The CRM integration is switched off in this release.
+        </p>
+      )}
+
       {/* ---- API keys ---- */}
       <section className="border border-line rounded-xl bg-paper p-5">
         <h2 className="font-semibold flex items-center gap-2">
@@ -183,62 +192,66 @@ export function IntegrationsClient({
           </table>
         )}
 
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            placeholder='Key name, e.g. "CRM production"'
-            maxLength={60}
-            className="flex-1 px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
-          />
-          <button
-            type="button"
-            onClick={createKey}
-            disabled={busy || !newName.trim()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-ink text-canvas rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-          >
-            <Plus className="w-4 h-4" /> Create key
-          </button>
-        </div>
+        {crmOn && (
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder='Key name, e.g. "CRM production"'
+              maxLength={60}
+              className="flex-1 px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
+            />
+            <button
+              type="button"
+              onClick={createKey}
+              disabled={busy || !newName.trim()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-ink text-canvas rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              <Plus className="w-4 h-4" /> Create key
+            </button>
+          </div>
+        )}
       </section>
 
       {/* ---- Completion webhook ---- */}
-      <section className="border border-line rounded-xl bg-paper p-5">
-        <h2 className="font-semibold flex items-center gap-2">
-          <Webhook className="w-4 h-4" /> Completion webhook
-        </h2>
-        <p className="text-xs text-muted mt-1 mb-4">
-          When a learner completes a course, the LMS POSTs the result to this
-          URL (signed with the secret via{" "}
-          <code className="bg-canvas px-1 rounded">x-ambak-signature</code>) so
-          the employee&apos;s CRM record updates instantly.
-        </p>
-        <div className="space-y-2">
-          <input
-            type="url"
-            value={webhookUrl}
-            onChange={(e) => setWebhookUrl(e.target.value)}
-            placeholder="https://crm.ambak.com/api/lms-webhook"
-            className="w-full px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
-          />
-          <input
-            type="password"
-            value={webhookSecret}
-            onChange={(e) => setWebhookSecret(e.target.value)}
-            placeholder="Signing secret (leave blank to keep current)"
-            className="w-full px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
-          />
-          <button
-            type="button"
-            onClick={saveWebhook}
-            disabled={busy}
-            className="px-4 py-2 bg-ink text-canvas rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-          >
-            Save webhook
-          </button>
-        </div>
-      </section>
+      {crmOn && (
+        <section className="border border-line rounded-xl bg-paper p-5">
+          <h2 className="font-semibold flex items-center gap-2">
+            <Webhook className="w-4 h-4" /> Completion webhook
+          </h2>
+          <p className="text-xs text-muted mt-1 mb-4">
+            When a learner completes a course, the LMS POSTs the result to this
+            URL (signed with the secret via{" "}
+            <code className="bg-canvas px-1 rounded">x-ambak-signature</code>) so
+            the employee&apos;s CRM record updates instantly.
+          </p>
+          <div className="space-y-2">
+            <input
+              type="url"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="https://crm.ambak.com/api/lms-webhook"
+              className="w-full px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
+            />
+            <input
+              type="password"
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+              placeholder="Signing secret (leave blank to keep current)"
+              className="w-full px-3 py-2 border border-line rounded-lg bg-canvas text-sm outline-none focus:border-ink"
+            />
+            <button
+              type="button"
+              onClick={saveWebhook}
+              disabled={busy}
+              className="px-4 py-2 bg-ink text-canvas rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+            >
+              Save webhook
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* ---- Endpoint cheat-sheet for the CRM team ---- */}
       <section className="border border-line rounded-xl bg-paper p-5 text-sm">

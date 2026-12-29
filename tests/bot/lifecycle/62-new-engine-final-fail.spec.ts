@@ -98,6 +98,20 @@ async function versionOf(versionId: string) {
   return data as { id: string; manifest_type: string; manifest_data: Row };
 }
 
+/**
+ * An organisation's mail of one event still on the tenant mail waiting list
+ * (migration 0118): rows waiting or being sent, which have no log row yet.
+ * A row that has ended has its log row, which the caller counts already. A
+ * database without the list (its table missing, read by the error's code)
+ * holds none.
+ */
+async function waitingMail(orgId: string, event: string): Promise<number> {
+  const { data, error } = await svc().from("mail_outbox").select("id").eq("organization_id", orgId).eq("event_type", event).in("status", ["pending", "sending"]);
+  if (error && (error.code === "PGRST205" || error.code === "42P01")) return 0;
+  expect(error).toBeNull();
+  return (data ?? []).length;
+}
+
 async function learnerIn(w: World, browser: Browser, baseURL: string, tag: string) {
   const user = await createAuthUser({ profile: { first_name: "Guard", last_name: tag, must_change_password: false } });
   await addMember({ organizationId: w.org.id, userId: user.id, role: "member" });
@@ -365,11 +379,12 @@ test.describe.serial("ADR 0017: a final Failed from the new engine never becomes
     await launchPage(learner.ctx, w);
     const [{ id: attemptId }] = await attemptsOf(learner.user.id, w.versionId);
     // The route awaits the notification and its log insert before it answers. A row logged
-    // with no transport or a pause still counts, so no status filter.
+    // with no transport or a pause still counts, so no status filter. Where the waiting list
+    // holds the mail instead, its row there counts while it waits (waitingMail).
     const assetCompletionRows = async () => {
       const { data, error } = await svc().from("notification_log").select("id").eq("organization_id", w.org.id).eq("event_type", "asset_completion");
       expect(error).toBeNull();
-      return (data ?? []).length;
+      return (data ?? []).length + (await waitingMail(w.org.id, "asset_completion"));
     };
     const failing = { "cmi.core.lesson_status": "failed", "cmi.core.score.raw": "50", "cmi.suspend_data": "tab-a-bookmark" };
     await scormCommit(learner.ctx.request, attemptId, failing, true);

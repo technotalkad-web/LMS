@@ -1,10 +1,13 @@
 /**
  * PHASE 4 — transactional notification emails (real Gmail delivery).
  *
- * Covers the emails the app sends synchronously through the ORG SMTP relay:
+ * Covers the emails the app sends through the ORG SMTP relay:
  *   - asset_assignment  ("New course assigned: …")  on admin assign
  *   - asset_completion  ("Nice work! You completed …") when the learner passes
  *   - asset_unassignment ("Removed from …") on admin unassign
+ * An assignment's or unassignment's single mail is sent by the request
+ * itself. With the waiting list on the database the completion mail waits,
+ * and the case sends it with the administrator's drain.
  *
  * Reminders/due-date/expiry are driven by the cron endpoint (/api/cron/reminders)
  * and need CRON_SECRET + course_reminder_settings — tracked separately.
@@ -12,7 +15,7 @@
 import { test, expect } from "@playwright/test";
 import { addMember, createAuthUser, createOrg, rand, svc } from "./data";
 import { authedContext } from "../lib/session";
-import { aliasFor, configureOrgSmtp, waitForEmail } from "./inbox";
+import { aliasFor, configureOrgSmtp, sendWaitingMail, waitForEmail } from "./inbox";
 import { courseHandle, latestAttemptId, launch, scormCommit, uploadCourse } from "./helpers";
 
 const TAG = `nf${rand(4)}`;
@@ -84,6 +87,13 @@ test.describe.serial("Phase 4 — notification emails", () => {
       true
     );
     await ctx.close();
+
+    // With the waiting list on the database the completion mail waits for a
+    // drain, and the administrator's drain sends it. Without the list the
+    // commit has sent it already and the drain answers done.
+    const admin = await authedContext(browser, baseURL!, state.admin!.email, state.admin!.password);
+    await sendWaitingMail(admin.request, state.org!.slug);
+    await admin.close();
 
     const mail = await waitForEmail({
       recipient: state.learnerEmail!,

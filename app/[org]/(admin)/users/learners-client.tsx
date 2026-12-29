@@ -108,6 +108,8 @@ export function LearnersClient({
       /** The welcome's outcome (ADR 0029 step 16). */
       email_outcome?: { status: "sent" } | { status: "not_sent"; class: string };
     }>;
+    /** The answer for the whole file when no row was written (a 4xx or 5xx). */
+    error?: string;
   } | null>(null);
 
   // Member search
@@ -725,6 +727,9 @@ export function LearnersClient({
                 </ul>
               )}
             </div>
+          )}
+          {bulkSummary?.error && !bulkSummary.summary && (
+            <p className="mt-3 text-sm text-red-700">{bulkSummary.error}</p>
           )}
         </section>
       )}

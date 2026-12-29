@@ -2,10 +2,10 @@
  * No fallback anywhere (ADR 0029 section B; checklist D5).
  *   - The scan: no file under app/ or lib/ names the old global sender: its
  *     host, an environment name that begins RESEND_, its module
- *     (lib/email/resend) or its package. The deploy files keep no switch for
- *     it either (wrangler.toml, scripts/cloud-run-deploy.sh). Planted
- *     sources prove each pattern fires, and that a word like "resend" in a
- *     page (a "Resend code" button) is not a sender.
+ *     (lib/email/resend) or its package. The deploy file keeps no switch for
+ *     it either (wrangler.toml). Planted sources prove each pattern fires,
+ *     and that a word like "resend" in a page (a "Resend code" button) is
+ *     not a sender.
  *   - A tenant send that fails is followed by no other outbound request: no
  *     second send, no other host, no platform mail.
  *   - A tenant event with no SMTP settings makes no send at all, tenant or
@@ -57,7 +57,7 @@ async function main() {
     eq(`non-vacuous: files read (${files.length})`, files.length > 300, true);
     eq("no file names the old sender's host, a RESEND_ name, or imports its module or package", found, []);
     eq("the old module is gone", fs.existsSync(path.join(ROOT, "lib/email/resend.ts")), false);
-    for (const f of ["wrangler.toml", "scripts/cloud-run-deploy.sh"]) {
+    for (const f of ["wrangler.toml"]) {
       eq(`${f}: no RESEND_ name and no switch for the old sender`, /RESEND_|resend/i.test(fs.readFileSync(path.join(ROOT, f), "utf8")), false);
     }
     // A page's own word is not a sender.

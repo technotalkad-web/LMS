@@ -179,7 +179,7 @@ rule FP8). Write the numbers into that day's digest comment:
   - *What it means.* On prod (`OPS_EXPECT_CRONS=1`) the job ran recently and its last run failed: a database read or write of the job itself went wrong, an organisation could not be read, or it met the call limit. A run still reads clean when the trouble was not the job's own: mail a tenant's server refused, or a tenant not ready (both show under `tenant_smtp`); a daily limit reached; organisations or programs held over to the next run for lack of room; an organisation that is paused or deleted; a database that lacks 0114. The word `warn` on `crons` is public (the watchdog's summary prints it); the details never are.
   - *Where its three items are read.* `/super/email` → "Reminder jobs": for each job its state, last run, **last successful run**, **pending reminders** and **failure details**, in fixed sentences. With the secret, the same under `email_checks.mail_crons.jobs.<job>` of `GET /api/ops/health`. Without the secret only the status word is answered. The heartbeat's `last_detail` holds counts and fixed words only (`errors` counted by step word, `failed_steps`, `unreadable_orgs`, `stopped_before_send`, `due`, `sent`, `failed`, `left`, `left_complete`, `left_daily_limit`, `left_orgs`, `no_0114`, and `last_ok_at` on a failed run); ids and the database's message are only in the Worker's log line. "Last successful run: not known" means the row predates this code or the run could not read its previous row; the next clean run sets it. Pending reminders read as a number, "at least n" (the run could not count everyone), or "not known: the run failed before it counted"; a number left out is never shown as 0.
   - *How it clears.* By the job's next clean run, and only that: the next day's run for `reminders` (or by hand: Actions → "Scheduled crons (prod)" → Run workflow → `/api/cron/reminders`), the next hour for `journey-nudges`. Nobody clears it in the database. A job with no run at all reads by the staleness rules instead (`reminders` past 26 h reads `degraded`). Staging has no schedule, so there the status never turns yellow and the block says "Not scheduled here: shown, not counted."; a run by hand on staging is `node scripts/staging-cron-post.mjs <reminders | journey-nudges>`.
-  - *By sentence.* "The job could not read who is due within one call, so nothing was sent. Waiting does not clear this." (`call_limit` with a stop before sending): an organisation too large for one call; it fails every day until the code changes, so send it to the architect with the run's counts. "The job met the platform's limit on calls part-way through …": the next run continues; a repeat is a capacity question (§5 item 9). "A record of mail that went could not be written, so that mail can go again." (`state_write`): check the database; one reminder or escalation may go twice. "n organisations could not be read …": a database fault or the call limit; the ids are in the `mail_recipients_unreadable` log lines. "n organisations or programs waited for the next run." on a clean run: room ran out; not yellow, and pending reads "at least n". "This database has no migration 0114 yet …": normal on prod until its sitting for 0114; the run is clean, with no daily limit and no email state recorded.
+  - *By sentence.* "The job could not read who is due within one call, so nothing was sent. Waiting does not clear this." (`call_limit` with a stop before sending): an organisation too large for one call; it fails every day until the code changes, so send it to the architect with the run's counts. "The job met the platform's limit on calls part-way through …": the next run continues; a repeat is a capacity question (§5 item 9). "A record of mail that went could not be written, so that mail can go again." (`state_write`): check the database; one reminder or escalation may go twice. "n organisations could not be read …": a database fault or the call limit; the ids are in the `mail_recipients_unreadable` log lines. "n organisations or programs waited for the next run." on a clean run: room ran out; not yellow, and pending reads "at least n". "This database has no migration 0114 yet …": normal on a database without 0114 (prod had its sitting for 0114 on 2026-12-21); the run is clean, with no daily limit and no email state recorded.
 - **`email_checks.mail_recipients` reads `warn`** → in the last 24 hours a request (an assignment, a ticket, an extra-attempt request and the like) kept its own change but mailed nobody, because the read of its recipients failed. The row `mail-recipients-unreadable` in `ops_heartbeats` names the site in its `last_detail` (one fixed word); the Worker's `mail_recipients_unreadable` log line names the organisation. An administrator at the screen was told at once; a learner's request still shows in the app and the Attention Center. It clears by itself 24 hours after the last skip; a repeat is a database fault. The row is not a job and never shows under `crons`. It needs no migration, so it reads the same before and after the 0114 and 0117 sitting. The two reminder jobs never write it: their skips fail their own run (above).
 - GH Actions outage/jitter → verify at githubstatus.com; cadence thresholds already absorb minutes of jitter. GitHub starts only a share of the frequent schedules (gaps of up to about 10.5 h per job measured in Nov 2026), so a stale frequent job reads `warn`, not `degraded`, while its last run is less than 26 h ago; past that, treat it as a real fault.
 
@@ -390,7 +390,13 @@ Center. The platform owner sees every organisation on `/super/email` →
   hours); and routine mail halting at the daily limit. Requests only flag the alert as due; it is
   the hourly `journey-nudges` call that mails it, one alert per call at most. Staging has no
   schedule: there it goes only with `node scripts/staging-cron-post.mjs
-  journey-nudges`. A deleted organisation is never alerted.
+  journey-nudges --once` (ADR 0037: only with `--once` on the Worker). A deleted organisation is never alerted.
+- **The alert with Journeys off** (ADR 0033, note of 2026-12-02). Where
+  `PRODUCT_JOURNEYS` is not set (production in the pilot), the hourly
+  `journey-nudges` call does this alert step and nothing else. Its answer then
+  carries `alert` (1 when it claimed an alert and started its mails) and every
+  reminder count 0. A 500 from it means the alert step itself failed; the next
+  hourly call is the retry.
 
 **The daily limit.** Counted over the last 24 hours (no midnight) from the
 organisation's `sent` rows in `notification_log`, test sends included.
@@ -425,7 +431,7 @@ organisation's `sent` rows in `notification_log`, test sends included.
   production mailbox.
 
 **Before and after the 0114 and 0117 sitting.** Staging has both files;
-production is to receive them in its own dedicated sitting, ahead of the tag that carries pull
+production has them since its own sitting of 2026-12-21, ahead of the tag that carries pull
 request B's code (`docs/MIGRATIONS.md`). The code also runs on a database
 without them (a deploy ahead of the sitting, or after a reverse):
 - *Without 0114:* no reading is stored and no alert is marked; every
@@ -445,6 +451,215 @@ without them (a deploy ahead of the sitting, or after a reverse):
   are pasted, a fallback taken is a fault: a reminder job's details showing
   `no_0114`, or `tenant_smtp` and `mail_jobs` reading `unknown`, mean a call
   reached the database by a wrong name; send it to the architect.
+
+#### 6.3c The tenant mail waiting list (migration 0118; `lib/notifications/outbox.ts`)
+
+**What it is.** Mail to many people is put on a list, `mail_outbox` (deny-all,
+service role only), and sent a few at a time, only through the organisation's
+own SMTP, by the same run as any tenant mail: the reading, the pauses, the
+daily limit and the alert of §6.3b all hold as written there.
+- **On the list:** the mail of assigning or unassigning a course or a learning
+  path, the course update notice, an administrator's broadcast, completion
+  mail (a course's and a finished path's), and the mail to administrators
+  from a learner's ticket or attempt request.
+- **Not on the list, and read as before:** reminders, journey reminders (the
+  journey nudges and their escalations), a manager's nudge to their team, and
+  decision mail (the answer to a learner's attempt request, alone or in bulk,
+  and the notices of a forced restart). They are sent exactly as before this
+  list: what one request cannot send is reported, a reminder or nudge not
+  sent shows in `mail_crons` and in the reminders job's `left`, and an
+  action's answer counts who was not emailed. Reset codes, sign-in links,
+  welcome mail and setup links are never on the list.
+- **How it is sent.** An action that emails many people queues its mail and
+  sends one claim of up to four itself; the mail to administrators and
+  completion mail are only queued. The administrator's page then sends the
+  rest a few at a time while it is open (`POST /api/notifications/outbox/drain`,
+  the caller's own organisation only; Settings → SMTP has "Send waiting email
+  now"), and the scheduled call `/api/cron/mail-drain` serves every
+  organisation, oldest mail first, once its schedule is added (below). The
+  scheduled call holds an organisation that is not ready for 30 minutes, so
+  the next one is served; the page never holds.
+- **Each mail at most once.** A claim holds its rows for 5 minutes. A claim
+  never finished in that time ends `unconfirmed` (error `queue_unconfirmed`)
+  and is never sent again, because it may have left. A mail still waiting 24
+  hours after it was queued ends `expired` (error `queue_expired`), unsent.
+  Each writes one `failed` row in `notification_log`. When a row ends its
+  address and its text are emptied; its `notification_log` row holds the
+  address, as for any mail.
+- **Mail the list did not take.** When the insert that queues mail does not
+  succeed, the action's answer counts those mails as not emailed. Where no
+  administrator reads the answer (completion mail, and the mail to
+  administrators from a learner's request), each such mail also gets one
+  `failed` row in `notification_log` with the error `queue_unwritable`, so
+  it shows with the organisation's other unsent mail. After the platform's
+  limit on calls no row can be written; the log line below is then its only
+  record.
+- **A row this build cannot read.** A waiting row whose event this build
+  does not know ends `cancelled` with the code `unreadable`, unsent, with one
+  `failed` row whose error is `queue_unreadable`. It means a newer build
+  queued it: send the row's id to the architect.
+
+**Reading it.**
+- `email_checks.mail_queue` (with the secret only, never under `checks`, so
+  the unauthenticated status never moves for it): across organisations
+  `organisations_waiting`, `waiting`, `sending`, `on_hold`,
+  `oldest_waiting_min`, and
+  over 24 hours `failed_24h`, `unconfirmed_24h`, `expired_24h` and
+  `cancelled_24h`. It reads `warn` when the oldest waiting mail, on hold or
+  not, is older than 60 minutes, or when any mail expired or ended
+  `unconfirmed` in 24 hours; `unknown` when the read failed, or with
+  `no_0118: true` when the database has no 0118; never `fail`. The `email`
+  check leaves out `queue_expired` rows (never tried) and counts
+  `queue_unconfirmed` ones.
+- `/super/email` → "Waiting list": each organisation with mail waiting or not
+  sent: waiting, on hold until, oldest waiting, not sent in 24 hours. No
+  address.
+- An organisation's Settings → SMTP → "Waiting email": waiting to be sent, on
+  hold until, and not sent in the last 24 hours (with those not confirmed,
+  which may still arrive). After an action the page shows "Waiting n: they go
+  out a few at a time." and "Emailed n of m" while it sends.
+- **What to do with a `warn`.** Old mail: find the organisation on
+  `/super/email` → "Waiting list"; a `failing` or not configured SMTP is
+  §6.3b's; at its daily limit the mail waits until earlier mail is 24 hours
+  old. Expired mail was never sent: its `notification_log` rows (error
+  `queue_expired`) name who was not emailed, for the organisation's
+  administrator. Unconfirmed mail may have been delivered and is never sent
+  again.
+- **`sending`.** Rows a call has claimed and not yet ended; above 0 only for
+  the seconds a call takes. `oldest_waiting_min` counts waiting rows, so a
+  claim that was cut off does not age there: its rows read `sending` until
+  the next claim on the database, by any organisation's drain, ends them
+  `unconfirmed`, and the check then reads `warn`. With the schedule running
+  that is within minutes. Where no schedule runs, a `sending` still above 0
+  ten minutes later is a cut-off claim: one drain call ends it (Settings →
+  SMTP → "Send waiting email now" in any organisation, or one scheduled call
+  started by hand).
+- **The scheduled call's `left` and `on_hold`.** They are what its last
+  claim read, plus the rows it handed back after that claim without a hold.
+  When a call's last act put an organisation on hold (`held` 1 or more) and
+  it had no room for another claim, that organisation's waiting rows are
+  still counted in `left` and not yet in `on_hold`. So a `left` above 0
+  beside `held` 1 or more can be 0 in truth; the next call's numbers are
+  exact. A `left` of 0 is always exact when `left_complete` is true.
+- **The codes on an ended row** (`mail_outbox.error_code`): `rejected` on
+  `failed`; `timeout` or `unknown` on `unconfirmed` when a send was tried;
+  `queue_unconfirmed` on `unconfirmed` and `queue_expired` on `expired` when
+  a claim ended a row it found past its lock or its life; `paused`,
+  `not_configured`, `not_member` or `unreadable` on `cancelled`; none on
+  `sent`. Words only, never a mail server's message or an address.
+
+**The manual dispatch on production.** Until the schedule line for
+`/api/cron/mail-drain` is in `.github/workflows/cron.yml`, waiting mail on
+production goes only from the administrators' pages and from a manual run:
+Actions → "Scheduled crons (prod)" → Run workflow, endpoint
+`/api/cron/mail-drain`. The run's log prints the answer's top-level numbers
+and booleans only (among them `ok`, `failed_steps`, `due`, `sent`, `failed`,
+`left`, `on_hold`, `held`, `alert`, `progress` and `no_0118`); one call also
+sends at most one due tenant alert. `"no_0118":true` means production has no 0118
+yet: nothing waits and the code sends as before. The schedule line is added
+in its own pull request, once the route is live on production and one such
+call has answered 200 with `"no_0118":false` and `"left_complete":true` in
+the same line. `no_0118` is learnt from a claim: a call in which no claim
+answered (an alert took its room, or its own step failed) prints
+`"left_complete":false`, and its `"no_0118":false` then says nothing about
+the database; run the call again. On staging the call is
+`node scripts/staging-cron-post.mjs mail-drain --once` (only with `--once`).
+
+**The 30-day delete.** Rows finished more than 30 days ago are deleted by the
+owner, by hand, in the SQL editor with the role on postgres; the statement is
+0118's header's, word for word:
+
+```sql
+delete from public.mail_outbox where status in ('sent', 'failed', 'unconfirmed', 'expired', 'cancelled') and finished_at < now() - interval '30 days';
+```
+
+It never touches mail that waits or is being sent. A finished row holds no
+address and no text by then.
+
+**The reverse.** `ops/0118-reverse.sql` drops the three functions and the
+table with every row. First run, on its own, the read-only count in its
+header and save it: mail still waiting is never sent. Run it once the code
+that uses the list has been rolled back, or with the owner told in plain
+words that mail still waiting will not be sent. With that code still
+deployed it does no harm: the code finds no list and sends as before. The
+`notification_log` rows stay.
+
+**Without 0118** (a deploy ahead of the paste, or after the reverse): no mail
+waits and every action sends as it did before the list, except that an
+action that would queue spends one call finding no list (so at the very
+edge of a request's room one mail fewer goes in that request, reported as
+not emailed); `mail_queue` reads
+`unknown` with `no_0118: true`; `/super/email` shows one line naming
+migration 0118; the scheduled drain answers 200 with `no_0118: true` (an
+alert that is due still goes); the page's drain answers done. Once 0118 is on
+an environment, any of these there means a call reached the database by a
+wrong name; send it to the architect.
+
+**Fixed log lines** (the Worker's logs; ids, codes and numbers only, never an
+address or a text):
+- `mail_queue_capped`: one request queued less than it was given, for size.
+  It carries the organisation's id, the batch id, `queued`, `past_limit` and
+  `bytes`. The mails past the limit read "not emailed" in the administrator's
+  answer, with "Left: the request had no room to queue this mail.", and
+  nothing of them is written. Seen again and again, an action reaches more
+  people than one request can queue: send the lines to the architect.
+- `mail_outbox_retry_unwritten`: mail handed back before any send could not
+  be put back to waiting, after two tries of the finishing call. It carries
+  the organisation's id and the count. Those rows stay `sending` until a
+  later claim ends them `unconfirmed` (`queue_unconfirmed`), which
+  `mail_queue` shows; they were never sent. Repeated lines mean the
+  finishing call fails: check the database and send the lines to the
+  architect.
+- `mail_queue_unwritable`: the list did not take mail an action gave it (an
+  insert did not succeed, or did not answer a row it was sent). It carries
+  the organisation's id, the batch id, a code (`call_limit` for the
+  platform's limit on calls, `not_returned`, or the database's error code),
+  `queued` and `unwritable`. Seen once, the action's answer has already said
+  how many were not emailed. Seen again and again, check the database and
+  send the lines to the architect.
+- `completion_mail_not_queued`: a completion mail the list did not take. It
+  carries the attempt's id, a code and a count. The learner's result is
+  stored all the same.
+- `mail_outbox_claim_failed`: a claim did not answer. It carries the
+  organisation's id when the call named one, and the database's error code.
+  The call stops and nothing was claimed.
+- `mail_outbox_finish_failed`: a finishing call did not answer. It carries
+  the organisation's id and the database's error code. The call stops; its
+  rows stay `sending` and end `unconfirmed` at the next claim.
+
+#### 6.3d The mail function's key check (`supabase/functions/send-smtp/index.ts`)
+
+**What it accepts.** The bearer must be a current secret key of the same
+Supabase project: any key in the `SUPABASE_SECRET_KEYS` dictionary the platform
+gives the function, or the value of `SUPABASE_SERVICE_ROLE_KEY`. The LMS sends
+the key it holds as its own `SUPABASE_SERVICE_ROLE_KEY`. No such key set on the
+function: HTTP 500. Any other bearer: HTTP 401.
+
+**Deploy** from the Supabase dashboard (Edge Functions, `send-smtp`), with the
+repository's file, never from the command line. JWT verification is OFF: look
+before and after each deploy, because the function checks the key itself.
+
+**After a new secret key is created**, redeploy the function, send a test mail
+and read the log line (Edge Functions, `send-smtp`, Logs). The new key's name
+must be in `names=[...]` before anything is switched to that key.
+
+```
+[send-smtp] auth ok slot=<slot> dict=<state> names=[...] service_var=<type> in_dict=<true|false>
+[send-smtp] auth refused presented=<type>,len=<n> dict=<state> names=[...] service_var=<type> in_dict=<true|false> held=<n>
+```
+
+- `slot`: what matched. `key:<name>` is a key of the dictionary;
+  `service-var` is the service variable, when its value is not in the
+  dictionary.
+- `dict`: `ok` (at least one usable key), `empty`, `unreadable` or
+  `absent`. `names`: the usable keys. A name that is not a short
+  lower-case label (at most 24 of `a-z 0-9 _ -`, a letter first) is printed as
+  `name#<position>`, because it could be key text; key names are plain labels.
+- `service_var`: the type of the variable's value (`jwt`, `secret`, `other`)
+  or `absent`. `in_dict`: whether that value is in the dictionary too.
+- `held`: refused requests whose line was held back. One running copy of the
+  function writes at most one refused line per 10 seconds.
+- The lines hold names, types and lengths, never a key.
 
 ### 6.4 RLS audit FAILED (P2, security)
 - Usually a **new org-scoped table with RLS on and zero policies** — the audit can't certify isolation (not necessarily a leak: policy-less = deny-all). Fix: migration adding `for select using (is_org_admin(organization_id))`-style policies; apply to staging (audit runs against staging live) then prod. *(Lived: 0044 → fixed by 0045.)*
@@ -468,7 +683,8 @@ without them (a deploy ahead of the sitting, or after a reverse):
 - **Hand-made databases (ADR 0030, note of 2026-11-18).** A database set up by hand before the repository's migrations can carry other policy names. 0115's before-check marks two closed lists: `RENAMES` (the aliases "members_view_their_orgs" on `organizations` and "View own membership" on `organization_members`; the paste gives them the repository's names, and nobody's access changes by that) and `DROPS` (only "admins_view_org_enrollments" on `public.enrollments`, a table outside the repository; the paste removes that one policy and its `B11` row keeps its whole text). Both rows go to the owner before every paste. Anything off the lists still reads `REFUSES` or `UNEXPECTED`: no paste, back to the architect; a list is widened only by a dated note under ADR 0030 with its rehearsal, never at the SQL editor. Row security off on `public.enrollments` is a finding of its own for the owner (the before-check's `B12` row reads `LIST` and prints the table's select, insert, update and delete grants for `anon` and `authenticated` and its other permissive policies by name); it does not hold the paste. The reverse renames nothing back and never restores the removed policy; after it, only the `B11` row of "members_view_their_orgs" is run; that of "View own membership" is printed in parts, not as a statement, and is never written back.
 
 ### 6.8 Bad deploy / rollback (P1 path)
-- Prod deploys are tag-driven: **rollback = re-run deploy-prod on the previous good tag** (Actions → deploy-prod → run on tag `vX.Y.(Z-1)`), or `wrangler rollback` for the worker alone.
+- Prod deploys are tag-driven: **rollback = run the production deploy on the previous good tag** (Actions → **Deploy to production** → **Run workflow**, with the tag `vX.Y.(Z-1)` as the ref; not "Re-run" of an old run).
+- **Never a Cloudflare version rollback** (the dashboard's Rollback or `wrangler rollback`): after any change of a Worker secret, treat an older Worker version as holding the older secret values.
 - DB migrations don't auto-rollback — that's why DDL ships **before** the tag (expand-contract): new code must tolerate old schema for one release.
 - After rollback: watchdog should flip the incident to recovered within 10 min; then diagnose on staging.
 
@@ -485,6 +701,13 @@ The completion sweep is the only retry of the fail-closed completion writer (poi
 - **Red with `completion_sweep: <57014 or another error>`** → a drain call or the refresh's own sweep failed. With the box a 57014 means a single row ran past the statement timeout; read the role's timeout (`select rolname, rolconfig from pg_roles where rolname in ('authenticator', 'service_role', 'postgres');`) and the queue's head as above.
 - **Drain by hand** (SQL editor, role postgres; service role through PostgREST works the same): read `select public.completion_sweep_backlog();` (`{candidates, oldest_at}`), then run `select public.sweep_completion_side_effects_timed(200, 5000);` once per execution — each run is its own statement and commit — until it answers `stopped` `done`; read the backlog again. `busy` → another sweeper is running: wait a few seconds and run it again. Rows in `failed` stay in the queue and are retried by every later call. Keep one call per execution: a statement-timeout cancel rolls back everything its execution did, so a batch of calls in one execution could lose them all.
 - **Staging only**: if the owner scheduled the staging job of the ADR 0024 note of 2026-11-16 (D-S3), `select jobname, schedule, command from cron.job;` shows `completion-sweep` every 15 minutes; `select cron.unschedule('completion-sweep');` removes it (do so before `ops/0112-reverse.sql` or `ops/0107-reverse.sql`, in the same sitting: both drop the function the job calls, and every later run would fail with 42883).
+
+### Adding an existing account to an organisation
+- An organisation's administrators, its invitations and its CRM key add new accounts and existing members of that organisation. Any other existing account is added by the platform owner, from the organisation page in the console, with a reason.
+- Before the add, confirm with the person that they should belong to this organisation; for an account in another organisation, also with an administrator of each organisation; for an account in none, also with the organisation that asks.
+- After a console add of an existing account: (1) add the person as Member first, whatever role was agreed; (2) the person sets a new password with Forgot password on the sign-in page, signs in, and signs out; (3) one hour after that sign-out, raise the role if a higher one was agreed. Until step 2 is done, treat the person as not yet added.
+- No existing account is given a second organisation on production; a request for one goes to the architect.
+- A new organisation's first administrator who already has an account: create the organisation without admin_email, then add the person from the console with a reason.
 
 ---
 

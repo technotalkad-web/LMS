@@ -7,6 +7,7 @@
 > (`scripts/lifecycle-nightly.sh`, `scripts/e2e-in-runner.sh`). Do not run
 > `scripts/cloud-run-deploy.sh`, and do not create or rotate secrets for this
 > service. The rest of this page is kept as history only.
+> ADR 0037 was accepted by the owner on 2026-12-01; what this banner says it proposes now holds.
 
 **Decisions (2026-09-26):** dedicated Google Cloud project, **staging**
 Supabase only, temporary `run.app` URL for now (custom domain later, before

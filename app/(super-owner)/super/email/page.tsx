@@ -5,10 +5,13 @@ import { platformEmailHealthForRender } from "@/lib/email/platform-health";
 import {
   MAIL_CRON_JOBS,
   MAIL_CRON_SCHEDULE,
+  MAIL_QUEUE_NEEDS_0118,
+  MAIL_QUEUE_OLDEST_WARN_MIN,
   MAIL_RECIPIENTS_HEARTBEAT,
   classifyCrons,
   classifyMailCrons,
   classifyMailJobs,
+  classifyMailQueue,
   classifyMailRecipients,
   cronStateSentence,
   mailCronFailureSentences,
@@ -18,6 +21,7 @@ import {
   type TenantReading,
 } from "@/lib/ops/health-status";
 import { DAILY_LIMIT_RESERVE_MIN, TENANT_MAIL_NEEDS_0114, readMailJobCounts, readTenantSmtpOverview, tenantDailyLimit } from "@/lib/notifications/smtp-state";
+import { readOutboxSummary } from "@/lib/notifications/outbox";
 import { readAllStrict } from "@/lib/db/chunked";
 import { SendTestButton } from "./send-test-button";
 import { DailyLimitForm } from "./daily-limit-form";
@@ -48,9 +52,16 @@ export const dynamic = "force-dynamic";
  *     for the two jobs (MAIL_CRON_SCHEDULE, held equal to the route's lists
  *     by tests/unit/cron-cadence.test.ts); where crons are not scheduled it
  *     says "not scheduled here: shown, not counted".
+ *   - "Waiting list": the tenant mail waiting list, from one call of its
+ *     summary for every organisation. For each organisation with mail
+ *     waiting or not sent: its name, the mail waiting (on hold or not), when
+ *     a hold ends, its oldest waiting mail, and the mail not sent in the
+ *     last 24 hours (with what ended unconfirmed beside it). Its mark is the
+ *     health check's mail_queue rule.
  * Without migration 0114 one sentence that names it stands in place of the
  * organisations and the job numbers, and the page still renders. Counts and
- * fixed words only: no address, no database message.
+ * fixed words only: no address, no database message. Without migration 0118
+ * one sentence that names it stands in place of the waiting list.
  */
 
 const REASON_TEXT: Record<PlatformEmailReason, string> = {
@@ -100,7 +111,7 @@ export default async function PlatformEmailPage() {
     { auth: { persistSession: false } }
   );
   const weekAgo = new Date(Date.now() - 7 * 24 * 3_600_000).toISOString();
-  const [health, lastRead, weekRead, overview, jobDays, beatRead, names] = await Promise.all([
+  const [health, lastRead, weekRead, overview, jobDays, beatRead, names, outbox] = await Promise.all([
     // The layout's banner read the same reading in this render: shared, not repeated.
     platformEmailHealthForRender(),
     // The last send: a claim (pending) and an in-flight row (in_flight) are no send, so neither is shown here.
@@ -125,6 +136,8 @@ export default async function PlatformEmailPage() {
     readAllStrict<{ id: string; name: string }>((from, to) =>
       svc.from("organizations").select("id, name").is("deleted_at", null).order("id").range(from, to)
     ),
+    // The waiting list's numbers: one call of its summary, every organisation with rows.
+    readOutboxSummary(svc, null),
   ]);
   const last = (Array.isArray(lastRead.data) ? lastRead.data[0] : null) as
     | { sent_at: string; event_type: string; status: string; error_code: string | null }
@@ -158,6 +171,23 @@ export default async function PlatformEmailPage() {
       ? [...overview.rows].sort((a, b) => (nameOf.get(a.organization_id) ?? "").localeCompare(nameOf.get(b.organization_id) ?? ""))
       : [];
   const defaultLimit = tenantDailyLimit(null).limit;
+  // The same numbers as the organisation's SMTP tab: waiting is pending, on
+  // hold and being sent; not sent is failed, expired and cancelled, with
+  // unconfirmed (it may have been sent) beside it.
+  const queue = classifyMailQueue(outbox, Date.now());
+  const waitingRows = Array.isArray(outbox)
+    ? outbox
+        .map((r) => ({
+          organization_id: r.organization_id,
+          waiting: r.pending + r.on_hold + r.sending,
+          holdEndsAt: r.on_hold > 0 ? r.hold_ends_at : null,
+          oldestAt: r.oldest_pending_at,
+          notSent24h: r.failed + r.expired + r.cancelled,
+          unconfirmed24h: r.unconfirmed,
+        }))
+        .filter((r) => r.waiting > 0 || r.notSent24h > 0 || r.unconfirmed24h > 0)
+        .sort((a, b) => (nameOf.get(a.organization_id) ?? "").localeCompare(nameOf.get(b.organization_id) ?? ""))
+    : [];
 
   return (
     <div>
@@ -310,6 +340,54 @@ export default async function PlatformEmailPage() {
           A skip reads warn for 24 hours and clears by itself. The organisation and the request are
           in the Worker&apos;s log line, never on this page.
         </p>
+      </section>
+
+      <section className="bg-paper border border-line rounded-xl shadow-sm p-6 mb-6">
+        <div className="flex items-center gap-3 mb-2">
+          <h2 className="text-lg font-semibold text-ink">Waiting list</h2>
+          {queue.status !== "unknown" && <Badge status={queue.status} />}
+        </div>
+        <p className="text-sm text-muted mb-4">
+          Mail to many people waits in its organisation&apos;s list and is sent a few at a time
+          through that organisation&apos;s own SMTP. It reads warn when an organisation&apos;s
+          oldest waiting mail is more than {MAIL_QUEUE_OLDEST_WARN_MIN} minutes old, or when mail
+          expired or ended unconfirmed in the last 24 hours.
+        </p>
+        {outbox === "missing" ? (
+          <p className="text-sm text-ink">{MAIL_QUEUE_NEEDS_0118}</p>
+        ) : outbox === "unreadable" ? (
+          <p className="text-sm text-ink">The waiting list could not be read just now. Reload the page to try again.</p>
+        ) : waitingRows.length === 0 ? (
+          <p className="text-sm text-muted">No organisation has mail waiting, or mail not sent in the last 24 hours.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-muted border-b border-line">
+                  <th className="py-2 pr-4 font-medium">Organisation</th>
+                  <th className="py-2 pr-4 font-medium">Waiting</th>
+                  <th className="py-2 pr-4 font-medium">On hold until</th>
+                  <th className="py-2 pr-4 font-medium">Oldest waiting</th>
+                  <th className="py-2 font-medium">Not sent in 24 hours</th>
+                </tr>
+              </thead>
+              <tbody>
+                {waitingRows.map((w) => (
+                  <tr key={w.organization_id} className="border-b border-line align-top">
+                    <td className="py-2 pr-4 text-ink">{nameOf.get(w.organization_id) ?? "(name not read)"}</td>
+                    <td className="py-2 pr-4 text-ink">{w.waiting}</td>
+                    <td className="py-2 pr-4 text-ink">{w.holdEndsAt ? fmt(w.holdEndsAt) : "not on hold"}</td>
+                    <td className="py-2 pr-4 text-ink">{fmt(w.oldestAt)}</td>
+                    <td className="py-2 text-ink">
+                      {w.notSent24h}
+                      {w.unconfirmed24h > 0 ? ` (and ${w.unconfirmed24h} unconfirmed: they may have been sent)` : ""}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       <section className="bg-paper border border-line rounded-xl shadow-sm p-6 mb-6">
