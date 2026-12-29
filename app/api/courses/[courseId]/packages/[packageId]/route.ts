@@ -288,6 +288,13 @@ export async function DELETE(
     return NextResponse.json({ error: "Course not found" }, { status: 404 });
   }
 
+  // Verify package belongs to this course before anything of it is counted.
+  const { data: pkg } = await svc
+    .from("course_packages").select("id, course_id").eq("id", packageId).maybeSingle();
+  if (!pkg || (pkg as { course_id: string }).course_id !== courseId) {
+    return NextResponse.json({ error: "Package not found" }, { status: 404 });
+  }
+
   // Refuse if any course_attempts exist for versions in this package.
   // A count that cannot be read refuses too (503).
   const { data: versions, error: versionsError } = await svc
@@ -310,13 +317,6 @@ export async function DELETE(
       preview: "Only preview data exists on this language. Delete this course's preview data in Preview Reports, then delete the language",
     }[held.by];
     return NextResponse.json({ error: why, attempt_count: held.count }, { status: 409 });
-  }
-
-  // Verify package belongs to this course before deleting.
-  const { data: pkg } = await svc
-    .from("course_packages").select("id, course_id").eq("id", packageId).maybeSingle();
-  if (!pkg || (pkg as { course_id: string }).course_id !== courseId) {
-    return NextResponse.json({ error: "Package not found" }, { status: 404 });
   }
 
   // ADR 0008 step 12, applied to delete: deleting the language that holds

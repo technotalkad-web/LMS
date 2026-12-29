@@ -67,6 +67,8 @@ type World = {
   removal: "row" | "none" | "23503" | "other" | "learner history";
   /** The course's own read, or the language's versions read, fails. */
   readError?: boolean;
+  /** The language belongs to another course than the address names. */
+  otherCourse?: boolean;
   /** The by-role count alone fails. */
   kindError?: boolean;
   requests: number;
@@ -159,7 +161,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (method === "GET") {
       if (world.readError && client === "session") return json({ code: "57014", message: "timeout" }, 500);
       if (q.get("id") === "eq.not-a-uuid") return json({ code: "22P02", message: "invalid input syntax for type uuid" }, 400);
-      return json(mine ? [table === "courses" ? { id: COURSE, organization_id: world.org, default_package_id: null } : { id: LANGUAGE, course_id: COURSE, is_active: true }] : []);
+      return json(mine ? [table === "courses" ? { id: COURSE, organization_id: world.org, default_package_id: null } : { id: LANGUAGE, course_id: world.otherCourse ? OTHER_ORG : COURSE, is_active: true }] : []);
     }
     if (method === "PATCH") return json([]);
     steps.push(client === "session" ? "delete" : `delete (${client})`);
@@ -370,6 +372,7 @@ async function languageDelete() {
   }
   eq("a database without 0107, with attempts: every one counts, today's 409", await answer({ learner: 2, byRole: 1 }, { no0107: true }), [409, LEARNER(3), false]);
   eq("…without: deleted, as today", ((r) => [r.status, r.body, r.steps.filter((s) => /delete/.test(s))])(await send({ no0107: true })), [200, { ok: true }, ["delete"]]);
+  eq("a language of another course: 404, nothing counted or deleted", ((r) => [r.status, r.body, r.steps])(await send({ otherCourse: true, attempts: { learner: 2, byRole: 1, previews: 4 } })), [404, { error: "Package not found" }, []]);
   eq("a learner: 403, no count and no delete", ((r) => [r.status, r.steps])(await send({ who: "learner" })), [403, []]);
 }
 
