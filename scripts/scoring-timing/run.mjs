@@ -7,6 +7,7 @@
 //
 //   node scripts/scoring-timing/run.mjs                          1,000, 20,000 and 60,000 attempts
 //   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5 [--server]
+//   node scripts/scoring-timing/run.mjs --with-0109               0122's bodies only, on the schema with 0109
 //
 // Exit code: 0 the rows are equal, the filter is in the plan and every
 // measured limit holds; 1 one of them does not; 2 the run could not start.
@@ -31,6 +32,9 @@ const opt = (name, dflt) => {
 const SCALES = opt("scales", "1000,20000,60000").split(",").map(Number);
 const ROUNDS = Number(opt("rounds", "5"));
 const SERVER = argv.includes("--server");
+/** 0109 replaces v_path_step_status, which the writer, the launch and the step trigger read: the fixed limits, on 0122's bodies alone. */
+const WITH_0109 = argv.includes("--with-0109");
+const COMPARED = WITH_0109 ? ["new"] : ["old", "new"];
 function setupError(text) {
   console.log(`SETUP ERROR: ${text}`);
   process.exit(2);
@@ -60,11 +64,11 @@ const MEASURES = [
   { key: "writePath", name: "writer call, path row", limit: CALL(100, 3) },
   { key: "writeCompleting", name: "writer call, completing path row", limit: CALL(100, 3) },
   { key: "launch", name: "launch_context with a path", limit: CALL(60) },
-  { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limit: (_s, old) => old * 1.1 },
-  { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limit: (_s, old) => old * 1.1 },
+  { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limit: (_s, old) => (old === undefined ? null : old * 1.1) },
+  { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limit: (_s, old) => (old === undefined ? null : old * 1.1) },
   { key: "stepDelete", name: "delete of one path step (the trigger)", limit: (s) => (s >= 60000 ? 1500 : s >= 20000 ? 500 : 200) },
-  { key: "nightly", name: "refresh_report_views() without 0109", limit: () => null },
-  { key: "quarter", name: "refresh_gamification_views() without 0109", limit: (s) => (s >= 60000 ? 3000 : s >= 20000 ? 1000 : 500) },
+  { key: "nightly", name: `refresh_report_views() ${WITH_0109 ? "with" : "without"} 0109`, limit: () => null },
+  { key: "quarter", name: `refresh_gamification_views() ${WITH_0109 ? "with" : "without"} 0109`, limit: (s) => (s >= 60000 ? 3000 : s >= 20000 ? 1000 : 500) },
 ];
 
 const results = [];
@@ -79,11 +83,12 @@ for (const scale of SCALES) {
     }
   };
   engine = db.version;
-  console.log(`\n== ${scale} attempts, ${ROUNDS} rounds of old and new in turn; ${db.engine}, ${os.cpus()[0]?.model}, Node ${process.version}`);
+  console.log(`\n== ${scale} attempts, ${ROUNDS} rounds of ${WITH_0109 ? "0122's bodies on the schema with 0109" : "old and new in turn"}; ${db.engine}, ${os.cpus()[0]?.model}, Node ${process.version}`);
   for (const f of ["shim.sql", "shim-dashboard.sql"]) await run(f, read(path.join(REHEARSAL, f)));
-  for (const f of [...files.filter((x) => Number(x.slice(0, 4)) <= 107), byNum(112), byNum(108)]) await run(f, read(path.join(MIG, f)));
+  for (const f of [...files.filter((x) => Number(x.slice(0, 4)) <= 107), byNum(112), ...(WITH_0109 ? [byNum(122)] : []), byNum(108), ...(WITH_0109 ? [byNum(109)] : [])]) await run(f, read(path.join(MIG, f)));
   await run("the scale", `select set_config('refresh_timing.scale', '${scale}', false), set_config('refresh_timing.statements', '', false)`);
   await run("seed.sql", read(path.join(ROOT, "scripts", "refresh-timing", "seed.sql")));
+  await run("the statistics", "analyze");
 
   // the subjects: an official Individual row, an official row of an
   // unfinished path, and that learner and path for the completing call
@@ -152,9 +157,9 @@ for (const scale of SCALES) {
   const times = { old: {}, new: {} };
   const hashes = {};
   for (let round = 0; round <= ROUNDS; round += 1) {
-    for (const body of ["old", "new"]) {
-      await db.exec(BODIES[body]);
-      if (round === 0) hashes[body] = await hashRows(db);
+    for (const body of COMPARED) {
+      if (!WITH_0109) await db.exec(BODIES[body]);
+      if (round === 0 && !WITH_0109) hashes[body] = await hashRows(db);
       for (const m of MEASURES) {
         for (let i = 0; i < (m.reps ?? 1); i += 1) {
           const ms = await measure[m.key]();
@@ -163,35 +168,36 @@ for (const scale of SCALES) {
       }
     }
   }
-  const differ = Object.keys(hashes.old).filter((v) => hashes.old[v].h !== hashes.new[v].h || hashes.old[v].n !== hashes.new[v].n || hashes.old[v].n === 0);
-  check(differ.length === 0, `the same rows under both bodies (md5 of every row): ${Object.entries(hashes.new).map(([v, x]) => `${v} ${x.n}`).join(", ")}${differ.length ? `: DIFFER ${differ.join(", ")}` : ""}`);
+  const differ = WITH_0109 ? [] : Object.keys(hashes.old).filter((v) => hashes.old[v].h !== hashes.new[v].h || hashes.old[v].n !== hashes.new[v].n || hashes.old[v].n === 0);
+  if (!WITH_0109) check(differ.length === 0, `the same rows under both bodies (md5 of every row): ${Object.entries(hashes.new).map(([v, x]) => `${v} ${x.n}`).join(", ")}${differ.length ? `: DIFFER ${differ.join(", ")}` : ""}`);
 
   // the new body is in place: the plans
   const has = (scans, ...keys) => scans.length > 0 && scans.every((s) => keys.every((k) => s.includes(k)));
   const context = `select official_attempt_id from public.v_context_attempt_scoring where user_id = '${pat.user_id}' and course_id = '${pat.course_id}' and context_key = '${pat.context_key}'`;
   check(has(scoringScans(await explain(db, context)), pat.user_id, pat.context_key), "explain, one context: the learner and the context on the scan of course_attempts inside the scoring subquery");
-  check(has(scoringScans(await explain(db, `select * from public.v_path_step_status where path_id = '${pat.path_id}' and user_id = '${pat.user_id}'`)), pat.user_id),
-    "explain, v_path_step_status for one path and learner: the learner on that scan");
+  // with 0109 the key is the enrolment's (a lateral read), not the literal
+  const steps = scoringScans(await explain(db, `select * from public.v_path_step_status where path_id = '${pat.path_id}' and user_id = '${pat.user_id}'`));
+  check(has(steps, WITH_0109 ? "user_id = " : pat.user_id), "explain, v_path_step_status for one path and learner: the learner on that scan");
 
   const row = { scale, old: {}, new: {}, all: times };
-  for (const m of MEASURES) for (const body of ["old", "new"]) row[body][m.key] = median(times[body][m.key]);
+  for (const m of MEASURES) for (const body of COMPARED) row[body][m.key] = median(times[body][m.key]);
   results.push(row);
-  if (scale >= 20000) check(row.old.official > 5 * row.new.official, `the control: 0107's body is the slow one (${row.old.official.toFixed(1)} ms a call against ${row.new.official.toFixed(1)} ms)`);
+  if (scale >= 20000 && !WITH_0109) check(row.old.official > 5 * row.new.official, `the control: 0107's body is the slow one (${row.old.official.toFixed(1)} ms a call against ${row.new.official.toFixed(1)} ms)`);
   await db.close();
 }
 
-console.log(`\nmedian ms, old body -> new body (limit), Postgres ${engine}`);
+console.log(`\nmedian ms, ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (limit), Postgres ${engine}`);
 const f = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
 for (const m of MEASURES) {
   const cells = results.map((r) => {
     const limit = m.limit(r.scale, r.old[m.key], results[0].scale < r.scale ? results[0].new[m.key] : undefined);
     const over = limit !== null && r.new[m.key] > limit;
     if (over) failures += 1;
-    return `${r.scale}: ${f(r.old[m.key])} -> ${f(r.new[m.key])} (${limit === null ? "recorded" : `${f(limit)}${over ? " OVER" : ""}`})`;
+    return `${r.scale}: ${WITH_0109 ? "" : `${f(r.old[m.key])} -> `}${f(r.new[m.key])} (${limit === null ? "recorded" : `${f(limit)}${over ? " OVER" : ""}`})`;
   });
   console.log(`  ${m.name.padEnd(44)} ${cells.join(" | ")}`);
 }
-console.log("  not on this schema (they arrive with 0109): v_journey_progress, the function that completes a path after a step is removed, the nightly function with 0109's views");
+if (!WITH_0109) console.log("  not on this schema (they arrive with 0109): v_journey_progress, the function that completes a path after a step is removed, the nightly function with 0109's views");
 if (!engine.startsWith("17")) console.log(`  Postgres ${engine} is not the hosted version (17): these figures and plans are a smoke run and do not prove a limit`);
 console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}`);
 process.exitCode = failures === 0 ? 0 : 1;

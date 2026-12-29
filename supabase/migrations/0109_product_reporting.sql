@@ -249,9 +249,11 @@
 -- .github/workflows/report-timing.yml): the 15-minute run within 3.0 s at
 -- 60,000 attempts, the nightly run within 3.0 s at 20,000 and recorded at
 -- 60,000, and the overdue count of the largest organisation, which the
--- Attention Center reads while a person waits, within 250 ms at 20,000 and
--- 500 ms at 60,000. That job has not run yet: its figures and the time of the paste
--- itself are written here, with the date, before the first paste.
+-- Attention Center reads while a person waits, within 250 ms from 1,000 to
+-- 20,000 and 500 ms at 60,000, without statistics, with fresh ones and with old
+-- ones, under a normal and a generic plan. That job has not run yet: its
+-- figures and the time of the paste itself are written here, with the date,
+-- before the first paste.
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the
@@ -262,10 +264,11 @@
 -- again for each one it met, about a second at 1,000 attempts and ten at
 -- 4,000, with fresh statistics too. It takes the enrolments and their due dates
 -- from one view, not from two joined: with statistics older than an
--- organisation's assignments the join took over a second at 20,000. In attention_overdue_count (section 6) the
--- list of overdue enrolments is materialized, so it is made once and not once
--- per member. v_path_step_status (section 2b) reads the context summary in the
--- same form: the path arm of that count, the nightly run and the function of
+-- organisation's assignments the join took over a second at 20,000. In
+-- attention_overdue_count (section 6) the list of overdue enrolments is
+-- materialized, so it is made once and not once per member.
+-- v_path_step_status (section 2b) reads the context summary in the same form
+-- as the course summary: the path arm of that count, the nightly run and the function of
 -- section 11 read the steps of a whole organisation or path.
 --
 -- learning_path_complete_finished(uuid) completes every enrolled learner of

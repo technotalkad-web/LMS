@@ -16,5 +16,3 @@ select a.organization_id, d.day::date, a.product_kind, a.instance_id,
        d.day at time zone 'UTC'
   from public.mv_product_dashboard_agg a
   cross join generate_series((now() at time zone 'UTC')::date - 365, (now() at time zone 'UTC')::date - 1, interval '1 day') as d(day);
-
-analyze public.product_metrics_daily;

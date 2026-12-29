@@ -29,13 +29,18 @@
 // installs nothing.
 //
 // --gate (with --with-0109): the limits of ADR 0024 step 71 on the schema with
-// 0109, for a scale of 1000, 20000 or 60000. Each function runs three times
+// 0109, and the reads below. Each function runs three times
 // and the middle one counts; so do a full read of v_journey_progress and
 // learning_path_complete_finished() on the path with the most learners, after
 // one of its steps was removed, in a transaction that is rolled back; and
 // attention_overdue_count() of the organisation with the most members, five
 // times, because the Attention Center calls it while a person waits. On an
 // engine other than Postgres 17 the figures are printed and prove nothing.
+//
+// --reads (part of --gate): the reads a person waits for (reads.mjs), without
+// statistics, with fresh and with old ones, under a normal and a generic plan;
+// scales 1000, 2000, 4000, 8000, 20000 and 60000. --noted adds the slow reads no
+// page makes. --wide courses or --wide paths: many enrolments (seed-wide.sql).
 //
 // Exit code: 0 every entry's error is null (and, with --gate, every limit
 // holds), 1 an entry carried an error, a call failed or a limit is exceeded, 2
@@ -45,6 +50,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./local-db.mjs";
+import { CAP_MS, countScans, keepStatistics, makeStale, READ_LIMITS, readMatrix, readsOf, subjects } from "./reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
@@ -61,6 +67,9 @@ const STATEMENTS = opt("statements", "");
 const WITH_0109 = argv.includes("--with-0109");
 const SERVER = argv.includes("--server");
 const GATE = argv.includes("--gate");
+const WITH_READS = GATE || argv.includes("--reads");
+const WIDE = opt("wide", "");
+const CHOSEN = readsOf({ with0109: WITH_0109, noted: argv.includes("--noted") });
 const RUNS = Number(opt("runs", GATE ? "3" : "1"));
 /** The limits in ms (null = recorded only), by scale. */
 const LIMITS = {
@@ -68,8 +77,11 @@ const LIMITS = {
   refresh_gamification_views: { 1000: 500, 20000: 1000, 60000: 3000 },
   v_journey_progress: { 1000: null, 20000: 500, 60000: 1500 },
   learning_path_complete_finished: { 1000: 200, 20000: 500, 60000: 1500 },
-  attention_overdue_count: { 1000: null, 20000: 250, 60000: 500 },
+  attention_overdue_count: { 1000: 250, 20000: 250, 60000: 500 },
 };
+/** The limit at this scale. The seeds with many enrolments: 3 s for the nightly run and 500 ms for the overdue count, at any scale. */
+const WIDE_LIMITS = { refresh_report_views: 3000, attention_overdue_count: 500 };
+const limitOf = (key, byScale) => (WIDE && key in WIDE_LIMITS ? WIDE_LIMITS[key] : byScale[SCALE] ?? null);
 /** How often the overdue count is read; the middle one counts. */
 const OVERDUE_READS = 5;
 const LABEL = opt("label", "SMOKE, not a timing");
@@ -82,7 +94,8 @@ if (!Number.isInteger(SCALE) || SCALE < 100) setupError("--scale must be a whole
 if (STATEMENTS !== "" && !/^\d+$/.test(STATEMENTS)) setupError("--statements must be a whole number");
 if (!Number.isInteger(RUNS) || RUNS < 1) setupError("--runs must be 1 or more");
 if (GATE && !WITH_0109) setupError("--gate needs --with-0109");
-if (GATE && !(SCALE in LIMITS.refresh_report_views)) setupError("--gate takes a scale of 1000, 20000 or 60000");
+if (WITH_READS && !(SCALE in READ_LIMITS.overdue_count)) setupError(`--gate and --reads take a scale of ${Object.keys(READ_LIMITS.overdue_count).filter((k) => k !== "wide").join(", ")}`);
+if (!["", "courses", "paths"].includes(WIDE)) setupError("--wide takes courses or paths");
 
 // --- the database ------------------------------------------------------------
 const files = fs.readdirSync(MIG).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
@@ -120,6 +133,7 @@ console.log(`schema: ${order.length} migration files (0001-0107, 0112, 0122, 010
 
 await exec(db, "the scale", `select set_config('refresh_timing.scale', '${SCALE}', false), set_config('refresh_timing.statements', '${STATEMENTS}', false)`);
 const seedMs = await exec(db, "seed.sql", fs.readFileSync(path.join(HERE, "seed.sql"), "utf8"));
+if (WIDE) await exec(db, "seed-wide.sql", `select set_config('refresh_timing.wide', '${WIDE}', false);\n${fs.readFileSync(path.join(HERE, "seed-wide.sql"), "utf8")}`);
 const seed0109Ms = WITH_0109
   ? await exec(db, "seed-0109.sql", fs.readFileSync(path.join(HERE, "seed-0109.sql"), "utf8"))
   : 0;
@@ -146,6 +160,19 @@ for (const r of mix) {
   console.log(`  ${String(r.context_kind).padEnd(10)} ${String(r.n).padStart(9)} rows: revision ${r.revision}, abandoned ${r.abandoned}, completed ${r.completed}`);
 }
 
+// --- the reads a person waits for, before any statistics are taken --------------
+await keepStatistics(db);
+const cells = [];
+const who = WITH_READS ? await subjects(db) : null;
+if (WITH_READS) {
+  const enrolled = await count("select count(*) as n from public.v_course_enrollments_expanded");
+  const pathEnrolled = await count("select count(*) as n from public.v_path_enrollments_expanded");
+  console.log(`  enrolments: Individual ${enrolled}, learning paths ${pathEnrolled}${WIDE ? ` (the seed with many ${WIDE} enrolments)` : ""}`);
+  cells.push(...await readMatrix(db, { state: "none", who, reads: CHOSEN }));
+}
+await db.exec("analyze");
+if (WITH_READS) cells.push(...await readMatrix(db, { state: "fresh", who, reads: CHOSEN }));
+
 let errors = 0;
 const walls = {};
 const wallOf = async (key, call) => {
@@ -154,7 +181,7 @@ const wallOf = async (key, call) => {
   (walls[key] ??= []).push(performance.now() - t0);
   return rows;
 };
-for (let run = 1; run <= RUNS; run += 1) {
+for (let run = 1; run <= (WITH_READS && !GATE ? 0 : RUNS); run += 1) {
   for (const fn of ["refresh_report_views", "refresh_gamification_views"]) {
     const t0 = performance.now();
     let entries;
@@ -208,7 +235,7 @@ if (GATE) {
     for (const [key, byScale] of Object.entries(LIMITS)) {
       const all = walls[key] ?? [];
       const mid = [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
-      const limit = byScale[SCALE];
+      const limit = limitOf(key, byScale);
       const bad = mid === undefined || (limit !== null && mid > limit);
       if (bad) over += 1;
       console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${bad ? "  OVER" : ""}`);
@@ -220,10 +247,30 @@ if (GATE) {
     console.log(`gate: FAILED ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
   }
 }
+if (WITH_READS) {
+  await makeStale(db, who.org);
+  cells.push(...await readMatrix(db, { state: "stale", who, reads: CHOSEN }));
+  const cell = (key, state, plan) => cells.find((c) => c.key === key && c.state === state && c.plan === plan);
+  const text = (c) => (c.over60 ? `>${CAP_MS / 1000}s` : c.ms.toFixed(c.ms < 10 ? 1 : 0));
+  console.log(`\nreads at ${SCALE} attempts${WIDE ? `, many ${WIDE} enrolments` : ""}, ms: no statistics | fresh | from before the largest organisation; each: normal plan / generic plan`);
+  for (const r of CHOSEN) {
+    const limit = (WIDE && READ_LIMITS[r.key]?.wide) || (READ_LIMITS[r.key]?.[SCALE] ?? null);
+    const mine = cells.filter((c) => c.key === r.key);
+    const bad = mine.filter((c) => c.over60 || (limit !== null && c.ms > limit)).length;
+    over += bad;
+    console.log(`  ${r.name.padEnd(46)} ${["none", "fresh", "stale"].map((s) => `${text(cell(r.key, s, "normal"))} / ${text(cell(r.key, s, "generic"))}`.padStart(15)).join(" |")}  limit ${limit ?? "none, recorded"}, rows ${[...new Set(mine.map((c) => c.n))].join(" or ")}${bad ? `  OVER (${bad} of ${mine.length})` : ""}`);
+  }
+  if (WITH_0109) {
+    const scans = await countScans(db, who.org);
+    const open = scans.filter((s) => !/user_id = /.test(s) && !/\bid = /.test(s));
+    if (!scans.length || open.length) over += 1;
+    console.log(`  the overdue count's body, prepared: ${scans.length} scan(s) of course_attempts, ${open.length} without the learner's key${!scans.length || open.length ? "  OVER" : ""}`);
+  }
+}
 const sizes = (await db.query(`select c.relname, pg_total_relation_size(c.oid) as bytes
   from pg_class c where c.relkind = 'm' and c.relnamespace = 'public'::regnamespace order by 2 desc, 1`)).rows;
 console.log("\nmaterialized views on disk, indexes included (kB): " +
   sizes.map((s) => `${s.relname} ${Math.round(Number(s.bytes) / 1024)}`).join(", "));
 await db.close();
-console.log(`\nRESULT: ${errors === 0 ? "every error null" : `${errors} error(s)`}${GATE ? `, ${over} limit(s) exceeded` : ""} (${LABEL})`);
+console.log(`\nRESULT: ${errors === 0 ? "every error null" : `${errors} error(s)`}${WITH_READS ? `, ${over} limit(s) exceeded` : ""} (${LABEL})`);
 process.exitCode = errors === 0 && over === 0 ? 0 : 1;

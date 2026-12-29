@@ -5,13 +5,16 @@ A local harness that puts 0107's two scoring views and 0122's one-pass bodies si
 ```bash
 node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds
 node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 7
+node scripts/scoring-timing/run.mjs --with-0109                      # 0122's bodies only, on the schema with 0109
 ```
 
 PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehearsal's folder under the system temp directory); nothing is installed here.
 
 ## What it does
 
-For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71); then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
+For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71); then `analyze`, then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
+
+0109 replaces `v_path_step_status`, which the writer call, the launch and the step trigger read. `--with-0109` measures them on the schema with it (0122, 0108 and 0109 after 0112): 0122's bodies only, so the comparison of the two bodies, the control and the limits that are a multiple of 0107's time do not apply; the plans and the fixed limits do.
 
 It fails (exit 1) when:
 
@@ -38,4 +41,4 @@ The limits are judged on three runs on an idle machine; the middle one counts. "
 
 ## What a result means
 
-PGlite is Postgres 18 in WebAssembly, in one process; the hosted databases run Postgres 17. The rows do not depend on the version, but the plan and the times do: a result here is a smoke run. **The limits are met only when they hold on a real Postgres 17**, with the engine, version and hardware recorded beside them: the manual job `.github/workflows/report-timing.yml` runs this script with `--server`.
+PGlite is Postgres 18 in WebAssembly, in one process; the hosted databases run Postgres 17. The rows do not depend on the version, but the plan and the times do: a result here is a smoke run. **The limits are met only when they hold on a real Postgres 17**, with the engine, version and hardware recorded beside them: the manual job `.github/workflows/report-timing.yml` runs this script with `--server`, without and with 0109.
