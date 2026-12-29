@@ -14,10 +14,9 @@
  *         (the first page decides), and its every
  *         caller, grantSnapshotForUsers's paged grant read included, is
  *         listed;
- *   (ii)  a revision visit reaches no side effect: the statements route's
- *         gamification_record_activity call carries the gate (`officialRun`
- *         starts with the row's flag), and the SCORM commit returns before its
- *         one call of the completion writer;
+ *   (ii)  a revision visit reaches no side effect: the SCORM commit returns
+ *         before its one call of the completion writer, and the statements
+ *         route never calls the writer on a revision row;
  *   (iii) no `.delete()` touches course_attempts, xapi_statements, xp_events
  *         or revision_visits under app/, lib/ and components/;
  *   (iv)  every officialStatuses / loadEnrolledCourseStatus caller is listed,
@@ -142,14 +141,12 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "lib/scoring/attempt-kind.ts": {
-    calls: ["computeScoring(attempts)", "computeScoring(attempts)"],
+    calls: ["computeScoring(attempts)"],
     feeds: [
       // officialFailedAttemptId, the attempt page's read of ADR 0017 step 15.
       ["the attempt page's read adds is_revision with the fallback", /readWithOptionalColumn<ScorableAttempt\[\]>\(\s*"is_revision",[\s\S]*?KIND_LIST_COLUMNS\s*\);\s*if \(attemptsErr/],
       ["…and computeScoring gets those rows", /if \(attemptsErr \|\| !attempts\?\.length\) return null;[\s\S]*?computeScoring\(attempts, DEFAULT_POLICY, retakeIds\)/],
       ["KIND_LIST_COLUMNS names status", /const KIND_LIST_COLUMNS = "[^"]*\bstatus\b[^"]*";/],
-      ["the read adds is_revision with the fallback", /listFor\(`\$\{KIND_LIST_COLUMNS\}, is_revision`\);\s*if \(rowsErr && isMissingColumn\(rowsErr, "is_revision"\)\)/],
-      ["computeScoring gets those rows", /const attempts = \(rows \?\? \[\]\) as ScorableAttempt\[\];[\s\S]*?computeScoring\(attempts, policy, retakeIds\)/],
       // The paged grant reader: grantSnapshotForUsers reads
       // reissued_from through the paged fallback, in id order, one decision for
       // every chunk, an empty answer an error; no unpaged chunk read is left.

@@ -4,9 +4,9 @@ import { fetchReferenceCodes } from "@/lib/reference-codes";
 import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/scoring/attempt-kind";
 
 /**
- * Completion webhook to the CRM (0071). Fired fail-isolated from the SCORM
- * commit path when an attempt first transitions to completed/passed, so the
- * employee's record in the CRM updates without polling.
+ * Completion webhook to the CRM (0071). Fired fail-isolated when an official
+ * attempt completes, so the employee's record in the CRM updates without
+ * polling.
  *
  * Delivery contract (document to the CRM team):
  *   POST <webhook_url>
@@ -18,9 +18,10 @@ import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/sco
  * GET /api/integrations/learner-summary. A failure here must NEVER affect
  * the learner's commit.
  *
- * cmi5 / xAPI (ADR 0015 step 4). fireCompletionWebhookForAttempt is called by
- * the statements route and by the sweep of /api/cron/gamification-refresh
- * when lib/integrations/webhook-hold.ts decides to fire, and again with
+ * Every content type (ADR 0015 step 4; SCORM since ADR 0024 step 28).
+ * fireCompletionWebhookForAttempt is called by the statements route, the SCORM
+ * commit route and the sweep of /api/cron/gamification-refresh when
+ * lib/integrations/webhook-hold.ts decides to fire, and again with
  * `refireFrom` for the re-fire: when an attempt becomes passed after a
  * message that said not passed, one second message, `passed: true`, the same
  * `attempt_number`. So at most two messages go out per official attempt, and
@@ -125,8 +126,8 @@ const SETTINGS_COLUMNS = "webhook_url, webhook_secret";
 
 /**
  * Build and fire the completion webhook for an attempt from the database
- * alone (no request session): used by the cmi5 / xAPI completion path.
- * Caller has already decided the attempt is OFFICIAL. With `refireFrom` this
+ * alone (no request session): used by both routes that store a result and by
+ * the sweep. Caller has already decided the attempt is OFFICIAL. With `refireFrom` this
  * is the re-fire of ADR 0015 step 4: the latch moves only if it still holds
  * the value the caller read before its batch. `pathFacts` spares a path message
  * its read of the step's facts; it is ignored on any other row.
@@ -154,7 +155,7 @@ export async function fireCompletionWebhookForAttempt(
     // database that column is absent and the whole query would error, so
     // supabase-js returns {data:null} and the webhook would be silently
     // dropped. Select only long-standing columns; resolve the code fail-soft
-    // with fetchReferenceCodes, exactly as the SCORM commit path does.
+    // with fetchReferenceCodes.
     const readRow = (columns: string): PromiseLike<{ data: unknown; error: PgError }> =>
       svc.from("course_attempts").select(columns).eq("id", attemptId).maybeSingle();
     let { data: row, error: rowErr } = await readRow(`${ROW_COLUMNS}, ${CONTEXT_COLUMNS.join(", ")}`);
@@ -329,7 +330,7 @@ export async function fireCompletionWebhookForAttempt(
       // Column exists and another request already latched (or moved) it → it fires; we stop.
       return false;
     }
-    await fireCompletionWebhook(r.organization_id, payload, cfg);
+    await fireCompletionWebhook(payload, cfg);
     return true;
   } catch (e) {
     console.warn("[integrations] completion webhook (attempt) failed:", e);
@@ -337,35 +338,10 @@ export async function fireCompletionWebhookForAttempt(
   }
 }
 
-/**
- * `cfg`: the organisation's settings when the caller has already read them
- * (ADR 0015 step 4); given means `cfg !== undefined`, and `null` is a given
- * value meaning "no settings row", so a missing row is not read twice. The
- * SCORM commit route passes nothing and the settings are read here.
- */
-export async function fireCompletionWebhook(
-  organizationId: string,
-  payload: CompletionWebhookPayload,
-  cfg?: WebhookSettings | null
-): Promise<void> {
+/** The POST itself. `cfg` is the organisation's settings row as the caller read it; null when it has none. */
+async function fireCompletionWebhook(payload: CompletionWebhookPayload, cfg: WebhookSettings | null): Promise<void> {
   try {
-    let settings: WebhookSettings | null;
-    if (cfg !== undefined) {
-      settings = cfg;
-    } else {
-      const svc = createServiceClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY!,
-        { auth: { persistSession: false } }
-      );
-      const { data } = await svc
-        .from("org_integration_settings")
-        .select("webhook_url, webhook_secret")
-        .eq("organization_id", organizationId)
-        .maybeSingle();
-      settings = data as WebhookSettings | null;
-    }
-    const url = settings?.webhook_url?.trim();
+    const url = cfg?.webhook_url?.trim();
     // https only — except loopback, so integration tests can run a local
     // listener. Never plain http to a real host.
     const allowed =
@@ -375,8 +351,8 @@ export async function fireCompletionWebhook(
     if (!allowed) return;
 
     const body = JSON.stringify(payload);
-    const signature = settings?.webhook_secret
-      ? `sha256=${createHmac("sha256", settings.webhook_secret).update(body).digest("hex")}`
+    const signature = cfg?.webhook_secret
+      ? `sha256=${createHmac("sha256", cfg.webhook_secret).update(body).digest("hex")}`
       : "";
 
     const controller = new AbortController();

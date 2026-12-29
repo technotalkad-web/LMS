@@ -20,8 +20,8 @@
  *     most QUEUE_INSERT_MAX_ROWS rows and QUEUE_INSERT_MAX_BYTES bytes;
  *   - each insert skips a key already on the list and asks back only the id
  *     and the key of what it wrote. A batch key that does not come back was
- *     not written ("queue_unwritable"); an attempt or notice key that does
- *     not come back was already there ("duplicate");
+ *     not written ("queue_unwritable"); a notice key that does not come back
+ *     was already there ("duplicate");
  *   - the first insert that finds no table answers "missing", and the caller
  *     sends as it would without the list. Any other failed insert (the
  *     platform's call limit included, which also stops the run): what
@@ -128,17 +128,12 @@ export function batchKey(batchId: string, userId: string): string {
   return `batch:${batchId}:${userId}`;
 }
 
-/** The key of a completion mail made from an attempt: one for each event and course or path. */
-export function attemptKey(attemptId: string, event: "asset_completion" | "path_completion", courseOrPathId: string): string {
-  return `attempt:${attemptId}:${event}:${courseOrPathId}`;
-}
-
 /** The key of a completion mail made from a completion notice. */
 export function noticeKey(noticeId: string): string {
   return `notice:${noticeId}`;
 }
 
-const KEY_FORMS = /^(batch|attempt|notice):\S+$/;
+const KEY_FORMS = /^(batch|notice):\S+$/;
 
 /* ------------------------------------------------------------- putting mail on */
 
@@ -197,7 +192,7 @@ function checkMail(m: OutboxMail): void {
   if (!m.to || typeof m.to.user_id !== "string" || !m.to.user_id || typeof m.to.email !== "string" || !m.to.email) {
     throw new TypeError("queueMail: a mail names its recipient's user id and address");
   }
-  if (typeof m.key !== "string" || !KEY_FORMS.test(m.key)) throw new TypeError("queueMail: a mail's key is a batch, attempt or notice key");
+  if (typeof m.key !== "string" || !KEY_FORMS.test(m.key)) throw new TypeError("queueMail: a mail's key is a batch or notice key");
   const ctx = (m.context ?? {}) as Record<string, unknown>;
   if (Object.prototype.hasOwnProperty.call(ctx, "password") || Object.prototype.hasOwnProperty.call(ctx, "otp_code")) {
     throw new TypeError("queueMail: a credential never waits on the waiting list");

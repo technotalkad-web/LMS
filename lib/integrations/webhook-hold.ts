@@ -1,6 +1,7 @@
 /**
  * Completion webhook timing (ADR 0015 steps 2, 5 and 6; ADR 0024 step 31):
- * the pure decision the statements route takes after each batch, the sweep
+ * the pure decision the two routes that store a result take after each batch
+ * of statements and each SCORM commit, the sweep
  * that runs as a step of /api/cron/gamification-refresh, and the Attention
  * Center summary of held rows. They live in one file so that the sweep and
  * the provider share one definition of "held".
@@ -18,7 +19,10 @@
  * that meets the rule releases it, or the sweep does once it is
  * WEBHOOK_HOLD_MINUTES old. So a scored module fires within seconds, an
  * unscored cmi5 module at the session's exit, and an unscored plain-xAPI
- * module from the sweep.
+ * module from the sweep. A SCORM commit carries its result, or never will, so
+ * its route always says the completing statement carried one: a SCORM
+ * completion fires at once, and is held only when its writer call or its
+ * message failed.
  *
  * The re-fire (ADR 0015 step 4). When an attempt becomes passed after a
  * message that said `passed: false` (a fail then a pass, or a pass after a
@@ -52,9 +56,10 @@
  * (`webhook_skip_reason`), and the completion writer's stamp
  * (`side_effects_at`). Two exclusions:
  *   - SCORM 1.2 rows completed before SCORM_LATCH_FROM (note F1 of ADR 0024).
- *     Until the SCORM commit route joins the latch it sends `course_completed`
- *     inline and leaves the latch null, so without this bound the sweep would
- *     send each of those completions a second time. The constant is a
+ *     Before the SCORM commit route joined the latch (ADR 0024 step 28) it
+ *     sent `course_completed` inline and left the latch null, so without this
+ *     bound the sweep would send each of those completions a second time. The
+ *     constant is a
  *     PLACEHOLDER far in the future, which sweeps no SCORM row at all. The
  *     real value is written in the last commit before the merge that puts the
  *     latched route on staging: a UTC time after that deploy has finished;
@@ -147,13 +152,13 @@ type AnyClient = any;
 export type HoldSuccess = "passed" | "failed" | null;
 
 export type HoldInput = {
-  /** The route's officialRun. */
+  /** The completion writer calls the attempt official, or the row is not complete yet. */
   official: boolean;
-  /** The bound row before the batch; `webhookAt` is undefined when the column could not be read. */
+  /** The row before the batch or the commit; `webhookAt` is undefined when the column could not be read. */
   before: { complete: boolean; successStatus: HoldSuccess; webhookAt: string | null | undefined };
-  /** The row after the batch. */
+  /** The row after it. */
   after: { complete: boolean; successStatus: HoldSuccess };
-  /** Over the batch's processed elements. */
+  /** Over the batch's processed elements; a SCORM commit passes true and false. */
   batch: { completingStatementCarriedSuccess: boolean; terminated: boolean };
 };
 

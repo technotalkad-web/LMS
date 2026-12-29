@@ -9,8 +9,8 @@
  *   (iii) heldWebhookSummary and heldWebhookItem, the registry defaults of
  *         "held-webhooks", its dispatch line in collect.ts (a source check), and
  *         heldWebhookItems through the exported collectAttention on the fake,
- *         with the real classifyAttemptInContext (step 9 (iii)), that function
- *         itself, and classifyAttempt with its versions read failing;
+ *         with the real classifyAttemptInContext (step 9 (iii)), and that
+ *         function itself;
  *   (iv)  WEBHOOK_HOLD_SWEEP_FROM's format, and that it is not in the future;
  *         SCORM_LATCH_FROM, a placeholder until the merge;
  *   (v)   the caps never exceed ADR 0015's ceilings;
@@ -52,7 +52,7 @@ import {
   type SweepDeps,
 } from "../../lib/integrations/webhook-hold";
 import { collectAttention } from "../../lib/attention/collect";
-import { classifyAttempt, classifyAttemptInContext } from "../../lib/scoring/attempt-kind";
+import { classifyAttemptInContext } from "../../lib/scoring/attempt-kind";
 import { ATTENTION_PROVIDERS, effectiveConfig } from "../../lib/attention/types";
 
 let pass = 0, fail = 0;
@@ -524,7 +524,7 @@ async function main() {
     eq("the registry entry (ADR 0015 step 6)", ATTENTION_PROVIDERS.find((p) => p.type === "held-webhooks"), {
       type: "held-webhooks",
       label: "Completion webhooks held",
-      description: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours.",
+      description: "Completions whose CRM webhook has not fired after 24 hours.",
       defaultEnabled: true,
       defaultPriority: "high",
       configurablePriority: true,
@@ -650,47 +650,6 @@ async function main() {
       const { client } = world();
       eq("dismissed at another count: it re-surfaces", (await heldOf(client, { dismissals: new Map([["held-webhooks:all:1", "2026-11-04T02:00:00.000Z"]]) })).items.length, 1);
     }
-  }
-
-  /* ---------------- classifyAttempt with its versions read failing, on the fake ---------------- */
-  console.log("\n(iii) classifyAttempt with its versions read failing: a failed list read, so official with no number (ADR 0015)");
-  {
-    const TIMEOUT = { code: "57014", message: "canceling statement due to statement timeout" };
-    const COMPLETED_AT = "2026-11-04T01:00:00.000Z";
-    const listRow = (id: string, completed_at: string) => ({ id, score: 0.8, started_at: "2026-10-01T00:00:00.000Z", completed_at, completion_status: "completed", success_status: "unknown", status: "completed", is_revision: false });
-    /** The row n0 on version v1; unless `alone`, the learner's first attempt is on v0, so n0 is beyond the window through it. The list read honours its version filter. */
-    const world = (o: { versionsError?: boolean; versionsTransport?: boolean; listError?: boolean; flagged?: boolean; alone?: boolean } = {}) =>
-      fakeClient((q) => {
-        if (q.table === "course_versions") return o.versionsTransport ? { error: { code: "", message: "TypeError: fetch failed" } } : o.versionsError ? { error: TIMEOUT } : { data: [{ id: "v0" }, { id: "v1" }] };
-        if (q.table === "course_attempts" && String(arg(q, "select")?.[0] ?? "").includes("course_versions!inner(manifest_type)")) {
-          return { data: [{ id: "n0", completed_at: COMPLETED_AT, course_versions: { manifest_type: "xapi" } }] };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "id")) {
-          return { data: { id: "n0", user_id: "u1", organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: o.flagged === true } };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "user_id")) {
-          if (o.listError) return { error: TIMEOUT };
-          const versions = (arg(q, "in", "course_version_id")?.[1] ?? []) as string[];
-          const onVersion: Record<string, ReturnType<typeof listRow>[]> = { v0: o.alone ? [] : [listRow("first", "2026-10-01T00:00:00.000Z")], v1: [listRow("n0", COMPLETED_AT)] };
-          return { data: versions.flatMap((v) => onVersion[v] ?? []) };
-        }
-        return { data: [] };
-      });
-    const healthy = world();
-    const sound = await classifyAttempt(healthy.client, "n0");
-    eq("the versions read healthy: a row beyond the window through another version is not official, number 2", [sound?.official, sound?.attemptNumber], [false, 2]);
-    const failing = world({ versionsError: true });
-    const kind = await classifyAttempt(failing.client, "n0");
-    eq("the versions read failing: official, a null number, never a wrong 1", [kind?.official, kind?.attemptNumber], [true, null]);
-    eq("…scoring ran on no rows", kind?.scoring.attemptNumber.size, 0);
-    eq("…the same subrequests, the list read still made", failing.queries.map((q) => q.table), healthy.queries.map((q) => q.table));
-    const listFailing = await classifyAttempt(world({ listError: true }).client, "n0");
-    eq("…the same answer as a failed list read", [kind?.official, kind?.attemptNumber], [listFailing?.official, listFailing?.attemptNumber]);
-    const transport = await classifyAttempt(world({ versionsTransport: true }).client, "n0");
-    eq("…a rejected fetch, whose error has an empty code, is the same", [transport?.official, transport?.attemptNumber], [true, null]);
-    const flagged = await classifyAttempt(world({ versionsError: true, flagged: true }).client, "n0");
-    eq("…a revision row stays not official", [flagged?.official, flagged?.attemptNumber], [false, null]);
-
   }
 
   /* ---------------- classifyAttemptInContext, on the fake ---------------- */

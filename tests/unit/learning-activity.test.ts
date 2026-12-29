@@ -151,6 +151,29 @@ function againstTheMigration() {
   ].sort());
 }
 
+/**
+ * The rule behind `official` is the scoring view's, read through
+ * official_attempt_in_context: one order for a learner, a course (so every
+ * version of it) and a context, without Previews, revision visits and
+ * abandoned rows. The rehearsal runs it; here its three lines are held.
+ */
+function theOfficialRule() {
+  console.log("\nthe official rule as migration 0107 writes it");
+  const sql = fs.readFileSync(path.resolve(__dirname, "../../supabase/migrations/0107_learning_contexts.sql"), "utf8").replace(/\r\n/g, "\n");
+  const part = (from: string, to: string) => {
+    const i = sql.indexOf(from);
+    return i < 0 ? "" : sql.slice(i, sql.indexOf(to, i));
+  };
+  const fn = part("create or replace function public.official_attempt_in_context(", "\n$$;");
+  eq("official_attempt_in_context answers the scoring view's official attempt of the learner, the course and the context",
+    /select s\.official_attempt_id\s+from public\.v_context_attempt_scoring s\s+where s\.user_id = p_user\s+and s\.course_id = p_course\s+and s\.context_key = p_context_key;/.test(fn), true);
+  const completed = part("create or replace view public.v_context_attempt_scoring ", "\nranked as (");
+  eq("its order runs over the course, not one version", [completed.match(/partition by [^\n]+/g), completed.includes("join public.course_versions cv on cv.id = ca.course_version_id")],
+    [["partition by cv.course_id, ca.user_id, ca.context_key"], true]);
+  eq("…and leaves out a revision visit, a Preview and an abandoned row",
+    ["not ca.is_revision", "ca.context_kind <> 'preview'", "ca.status <> 'abandoned'"].map((x) => completed.includes(x)), [true, true, true]);
+}
+
 async function calling() {
   type Req = { method: string; path: string; body: unknown };
   let requests: Req[] = [];
@@ -209,6 +232,7 @@ async function calling() {
 async function main() {
   parsing();
   againstTheMigration();
+  theOfficialRule();
   await calling();
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail > 0) process.exit(1);

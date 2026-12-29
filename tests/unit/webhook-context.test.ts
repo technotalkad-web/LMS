@@ -20,7 +20,7 @@
  *
  * Run:  npx tsx tests/unit/webhook-context.test.ts   (or npm run test:unit)
  */
-import { fireCompletionWebhook, fireCompletionWebhookForAttempt, webhookScope } from "../../lib/integrations/webhook";
+import { fireCompletionWebhookForAttempt, webhookScope } from "../../lib/integrations/webhook";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -263,10 +263,6 @@ async function main() {
     reset();
     failing = { row: noColumn("course_attempts.score") };
     eq("…nor is a missing column of an earlier migration", [await fireCompletionWebhookForAttempt("a1", 1), names()], [false, ["row"]]);
-    reset();
-    await fireCompletionWebhook("o1", { ...TODAY, event: "course_completed" });
-    eq("fireCompletionWebhook on its own, as the SCORM commit route calls it: the settings as before, the payload as given, no scope",
-      [names(), calls[1]?.body], [["settings, today's select", "POST"], JSON.stringify(TODAY)]);
 
     console.log("\n(vii) the call counts");
     const cost = async (context: Row, contexts: string, extra: Row = {}, before: () => void = () => {}) => {

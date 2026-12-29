@@ -60,6 +60,9 @@ const LAUNCH = fs.readFileSync(path.join(__dirname, "engine-version-fixtures/rea
 const NO_COLUMN = { code: "42703", message: "column course_attempts.ignored_pass does not exist" };
 const OUTAGE = { code: "PGRST002", message: "Could not query the database for the schema cache. Retrying." };
 
+/** The step after the writer that throws, in the cases that hold the steps apart. */
+let stepThrows: "mail" | "webhook" | null = null;
+
 // The route's only cookie-bound import. Everything below it is the real code.
 const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._load;
 (Module as unknown as { _load: (...a: unknown[]) => unknown })._load = function (this: unknown, request: unknown, ...rest: unknown[]) {
@@ -69,7 +72,19 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
       headers: async () => new Headers({ host: "lms.test" }),
     };
   }
-  return load.call(this, request, ...rest);
+  const real = load.call(this, request, ...rest) as Record<string, unknown>;
+  // The mail and the webhook never throw by contract, so a case that needs one
+  // to (stepThrows) stands in for it; otherwise the real one is called.
+  for (const [module, name, step] of [
+    ["@/lib/notifications/completion-notices", "queueCompletionNotices", "mail"],
+    ["@/lib/integrations/webhook", "fireCompletionWebhookForAttempt", "webhook"],
+  ] as const) {
+    if (request === module) {
+      const call = real[name] as (...a: unknown[]) => Promise<unknown>;
+      return { ...real, [name]: async (...a: unknown[]) => { if (stepThrows === step) throw new TypeError("stub: learner@example.test"); return call(...a); } };
+    }
+  }
+  return real;
 };
 
 let requests: Req[] = [];
@@ -574,6 +589,18 @@ async function main() {
           eq("…sent here, so the notice is stamped here", requests.filter((x) => x.path === "/rest/v1/completion_notices" && x.method === "PATCH").length, 1);
         }
       }
+
+      // The two steps stand apart: neither can fail the save or stop the other.
+      outbox = "present"; mailSide = LISTED; learnerEmail = USER.email;
+      for (const step of ["mail", "webhook"] as const) {
+        stepThrows = step; outboxRows = []; claim();
+        const x = await run(PASSING, true, openRow(), {});
+        eq(`the ${step} step throws: the same 200 and stored row, the other step still ran`,
+          [kept(x), outboxRows.length, x.messages.length], [kept(q), step === "mail" ? 0 : 1, step === "mail" ? 1 : 0]);
+        eq("…one line with the attempt's id, the step and the error's name, never its text",
+          [x.lines, logs.some((l) => l.includes("learner@example.test"))], [[{ event: "completion_step_failed", attempt_id: "a1", step, error: "TypeError" }], false]);
+      }
+      stepThrows = null;
       outbox = "missing"; outboxRows = []; learnerEmail = USER.email; mailSide = {}; writer = {};
     }
 

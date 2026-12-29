@@ -45,7 +45,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { fireCompletionWebhook, fireCompletionWebhookForAttempt } from "../../lib/integrations/webhook";
+import { fireCompletionWebhookForAttempt } from "../../lib/integrations/webhook";
 import {
   HELD_MAX_SCANNED,
   HELD_PAGE_SIZE,
@@ -628,14 +628,9 @@ async function main() {
     await post(COMPLETED_FAILED);
     eq("the residual: a PATCH that applied and whose response was lost gives no message and a set latch", [latches().length, crm().length, typeof attempts.get(BOUND)?.completion_webhook_at], [1, 0, "string"]);
 
-    console.log("\n  a missing payload row, and fireCompletionWebhook itself");
+    console.log("\n  a missing payload row, and the signature");
     reset(attemptRow());
     eq("a missing payload row: answers false, no latch, no POST", [await fireCompletionWebhookForAttempt("no-such-attempt", 1), latches().length, crm().length], [false, 0, 0]);
-    reset();
-    settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
-    await fireCompletionWebhook("o1", { event: "course_completed", organization: "qa-org", employee_id: null, email: null, user_id: "u1", course_id: "c1", course_code: null, course_title: "t", score: null, passed: false, completed_at: T0, attempt_number: null, official: true });
-    eq("two arguments, as the SCORM commit route calls it: the settings read here, with today's columns, one POST", [requests.filter((r) => r.select === SETTINGS_BASE).length, crm().length], [1, 1]);
-    eq("…signed with the secret", crm()[0]?.headers.get("x-ambak-signature"), `sha256=${createHmac("sha256", "stub-secret").update(crm()[0]?.body ?? "").digest("hex")}`);
     reset(attemptRow());
     settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
     await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
