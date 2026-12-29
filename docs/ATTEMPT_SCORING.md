@@ -183,15 +183,27 @@ service-role functions behind the launch page (ADR 0014 step 2).
 
 Extra-attempt endpoints (all org-scoped, service-role writes after auth):
 - `POST /api/attempt-requests` — learner files a request (`orgSlug`,
-  `courseId`, `reason`).
+  `courseId`, `reason`, optional `context`, below).
 - `PATCH /api/attempt-requests/{id}` — admin approve/reject (`action`, `note`,
   `expires_in_days`, `override_passed`). When the learner's result stands,
   approval requires `override_passed: true` and a `note` of 3–2000
   characters (ADR 0014 step 11).
 - `POST /api/attempt-requests/bulk` — admin grants to every learner of a
-  module whose official result did not pass (`courseId`, `expires_in_days`).
-  It skips a learner with a live granted retake, counted in
-  `skipped_live_retake` (ADR 0014 step 11).
+  module whose official result did not pass (`courseId`, `expires_in_days`,
+  optional `context`, below). It skips a learner with a live granted retake,
+  counted in `skipped_live_retake` (ADR 0014 step 11).
+
+A request and a grant belong to one product (ADR 0024 steps 37-39).
+`context` is absent or `{"kind":"individual"}` for the Library course, or
+`{"kind":"path","path_id":"<uuid>"}` for the course as a step of a learning
+path; a journey day and a preview are refused with 400. The path id is only a
+claim: the server checks the learner's entitlement (bulk: that the course is a
+step of an active path of the organisation). Whether the result stands is
+read in that product only. An approval and a forced restart's re-issued grant
+use the context stored on the row, never one from the request body; a support
+ticket's grant is always for the Library course. On a database without 0107 a
+path request answers 503 and writes nothing; the Library course works as
+before.
 
 ## Canonical status definitions (Phase 0a, decision 1 — 2026-10-06)
 

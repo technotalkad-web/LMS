@@ -8,9 +8,10 @@
  * the session check, the strict reads, computeScoring, requestDecision,
  * approvalDecision, bulkEligibility, the inserts and the updates.
  *
- * The attempts read of each route drops `context_kind = 'preview'` rows
- * through readWithContextFilter and withoutPreviews, as the course page and
- * the queue page do:
+ * The request and the approval read one product context's rows by its key
+ * (ADR 0024 step 37, readRecordsInContext), so a Preview is another
+ * context's row; the bulk grant pages one context's rows (individualContextOnly
+ * for the Individual course, the key for a path):
  *   (a) the request: a member whose only completed row is a Preview has no
  *       official result (409, nothing inserted); a real official attempt
  *       beside a completed Preview is the one scored;
@@ -27,7 +28,16 @@
  *       today (503), after one attempts read, with nothing written;
  *   (f) ADR 0030 rule 10: the bulk grant mails only the granted learners
  *       whose membership counts, from one read of the org's members that
- *       count; when that read fails the grants stand and nothing is sent.
+ *       count; when that read fails the grants stand and nothing is sent;
+ *   (g) step 37, the request on a learning path's step: what it inserts, the
+ *       forged path ids, the contexts refused before any read, one product's
+ *       result never deciding another's request, a database without 0107;
+ *   (h) step 37, the approval in the stored row's context: the step's rule,
+ *       a context in the body ignored, a path or step gone, the roles,
+ *       another organisation's row, two approvals of one request;
+ *   (i) step 37, the bulk grant in one context: who is granted, the open
+ *       rows, the forged path ids, a database without 0107.
+ *       The calls of a path request and a path approval are pinned.
  *
  * No database, no network.
  *
@@ -50,7 +60,14 @@ const COURSE = "c1";
 const VERSION = "v1";
 const ME = { id: "u-me", aud: "authenticated", role: "authenticated", email: "caller@example.test" };
 const SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r", token_type: "bearer", expires_in: 3600, expires_at: 4102444800, user: ME });
-const NO_CONTEXT = { code: "42703", message: "column course_attempts.context_kind does not exist" };
+const missingColumn = (column: string) => ({ code: "42703", message: `column ${column} does not exist` });
+const NO_CONTEXT = missingColumn("course_attempts.context_kind");
+const PATH = "20000000-0000-4000-8000-00000000000a";
+const OTHER_PATH = "20000000-0000-4000-8000-00000000000b";
+const ENROL = "40000000-0000-4000-8000-000000000001";
+const DAY = "50000000-0000-4000-8000-000000000001";
+/** The middleware's one call on every request, which the stub does not run. */
+const MIDDLEWARE = 1;
 const TIMEOUT = { code: "57014", message: "canceling statement due to statement timeout" };
 
 // The routes' only cookie-bound import. Everything below it is the real code.
@@ -72,6 +89,16 @@ let callerRole = "user";
 let no0107 = false;
 let filteredError: { code: string; message: string } | null = null;
 let pendingRequest: Row | null = null;
+/** The approval's read of its own row fails with this. */
+let rowError: { code: string; message: string } | null = null;
+/** (g), (h): the course as a step of PATH. `org`: whose path it is; `step`: the course is on it; `rule`: the step's own pass rule. */
+type PathWorld = { org: string; active: boolean; step: boolean; enrolled: boolean; rule: boolean | null; /** The step's own read, after launch_context's answer. */ late?: "gone" | "unreadable" };
+let pathWorld: PathWorld | null = null;
+/** The approved grants of the learner, and an insert refused by the one-open index. */
+let grants: Row[] = [];
+let openTaken = false;
+/** (i): the learners' open requests and unused grants, any context. */
+let openRequests: Row[] = [];
 /**
  * (f) only: the learners' member rows (ADR 0030 rule 10) and their emails.
  * Null elsewhere: no member row but the caller's, and no email, as before.
@@ -82,6 +109,7 @@ const unmatched: string[] = [];
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const RESERVED = new Set(["select", "order", "limit", "offset", "on_conflict", "columns"]);
 /** PostgREST's eq / neq / in, enough for the routes' attempts reads. */
+const NO_0107_COLUMNS = /\b(context_kind|context_key|learning_path_id|journey_enrollment_id|journey_day)\b/;
 const matches = (r: Row, q: URLSearchParams) =>
   [...q.entries()].every(([k, v]) => {
     if (RESERVED.has(k)) return true;
@@ -119,21 +147,56 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (p === "/rest/v1/courses") return json([{ id: COURSE, title: "Home loans", pass_required: false }]);
   if (p === "/rest/v1/course_versions") return json([{ id: VERSION }]);
   if (p === "/rest/v1/course_attempts" && method === "GET") {
-    if (url.searchParams.has("context_kind")) {
+    if (url.searchParams.has("context_kind") || url.searchParams.has("context_key")) {
       if (no0107) return json(NO_CONTEXT, 400);
       if (filteredError) return json(filteredError, 500);
     }
     return json(attempts.filter((r) => matches(r, url.searchParams)));
   }
+  if (p === "/rest/v1/learning_paths") {
+    return json((pathWorld ? [{ id: PATH, organization_id: pathWorld.org, is_active: pathWorld.active }] : []).filter((r) => matches(r, url.searchParams)));
+  }
+  if (p === "/rest/v1/learning_path_courses") {
+    if (no0107 && select.includes("pass_required")) return json(missingColumn("learning_path_courses.pass_required"), 400);
+    if (pathWorld?.late) return pathWorld.late === "gone" ? json([]) : json(TIMEOUT, 500);
+    return json((pathWorld?.step ? [{ path_id: PATH, course_id: COURSE, pass_required: pathWorld.rule }] : []).filter((r) => matches(r, url.searchParams)));
+  }
+  if (p === "/rest/v1/rpc/launch_context") {
+    if (no0107) return json({ code: "PGRST202", message: "Could not find the function public.launch_context in the schema cache" }, 404);
+    // The facts for the user, organisation, course and path the route names; only the caller holds the path.
+    const a = body as Row;
+    const w = pathWorld && a.p_path === PATH && a.p_org === pathWorld.org ? pathWorld : null;
+    return json({
+      v: 1, member: { active: true },
+      course: { found: a.p_course === COURSE, is_active: true, visibility: "private", individual: { enrolled: true, upcoming_at: null } },
+      path: w
+        ? { found: true, is_active: w.active, visibility: "private", sequence_mode: null, enrolled: w.enrolled && a.p_user === ME.id, self_row: false,
+            course_step: w.step ? 1 : null, steps: w.step ? [{ course_id: COURSE, step_number: 1, release_at: null, done: false }] : [] }
+        : { found: false },
+      journey: null, holders: { paths: [], journey_days: [] }, run: null,
+    });
+  }
   if (p === "/rest/v1/attempt_requests") {
+    if (no0107 && (NO_0107_COLUMNS.test(select) || NO_0107_COLUMNS.test(JSON.stringify(body ?? null)))) return json(missingColumn("attempt_requests.context_kind"), 400);
     if (method === "POST") {
+      if (openTaken) return json({ code: "23505", message: "duplicate key value violates unique constraint" }, 409);
       const rows = Array.isArray(body) ? (body as Row[]) : [body as Row];
       return accept.includes("vnd.pgrst.object") ? json({ id: "req-new" }) : json(rows.map((r) => ({ user_id: r.user_id, id: "req-new" })), 201);
     }
-    if (method === "PATCH") return one({ id: String(url.searchParams.get("id") ?? "").replace(/^eq\./, "") });
-    // The approval's own row; every grant and open-request read answers none.
-    if (select === "id,organization_id,course_id,user_id,status") return json(pendingRequest ? [pendingRequest] : []);
-    return json([]);
+    if (method === "PATCH") {
+      // A decision names the status it decides from: the row is decided once.
+      if (url.searchParams.get("status") === "eq.pending") {
+        if (!pendingRequest || !matches(pendingRequest, url.searchParams)) return one(null);
+        Object.assign(pendingRequest, body as Row);
+      }
+      return one({ id: String(url.searchParams.get("id") ?? "").replace(/^eq\./, "") });
+    }
+    if (no0107 && [...url.searchParams.keys()].some((k) => NO_0107_COLUMNS.test(k))) return json(missingColumn("attempt_requests.context_kind"), 400);
+    // The approval's own row by its id; the approved grants; the open rows, by the read's filters.
+    if (select.startsWith("id,organization_id,course_id,user_id,status") && rowError) return json(rowError, rowError.code === "22P02" ? 400 : 500);
+    if (select.startsWith("id,organization_id,course_id,user_id,status")) return json(pendingRequest ? [{ ...pendingRequest }] : []);
+    if (select.includes("used_attempt_id")) return json(grants);
+    return json(openRequests.filter((r) => matches(r, url.searchParams)));
   }
   if (p === "/rest/v1/profiles" && mailWorld) {
     const ids = (url.searchParams.get("id") ?? "").replace(/^in\.\(|\)$/g, "").split(",").filter(Boolean);
@@ -149,22 +212,25 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
 
 /* ---------------- rows ---------------- */
 const at = (d: number, h = 9) => `2026-11-${String(d).padStart(2, "0")}T${String(h).padStart(2, "0")}:00:00Z`;
+/** The context columns of a row: a kind, or a path's key; undefined on a database without 0107. */
+const contextOf = (kind?: string): Row =>
+  kind === undefined ? {} : { context_kind: kind.split(":")[0], context_key: kind, learning_path_id: kind.startsWith("path:") ? kind.slice(5) : null };
 /** A completed attempt of `user` on the course, its outcome, its day, its context (undefined: a database without 0107). */
 const done = (id: string, user: string, ss: "passed" | "failed", d: number, kind?: string): Row => ({
   id, user_id: user, organization_id: ORG, course_version_id: VERSION, score: ss === "passed" ? 0.9 : 0.4,
   started_at: at(d), completed_at: at(d, 10), completion_status: "completed", success_status: ss, status: ss, is_revision: false,
-  ...(kind === undefined ? {} : { context_kind: kind }),
+  ...contextOf(kind),
 });
 const open = (id: string, user: string, d: number, kind?: string): Row => ({
   id, user_id: user, organization_id: ORG, course_version_id: VERSION, score: null,
   started_at: at(d), completed_at: null, completion_status: "in_progress", success_status: "unknown", status: "in_progress", is_revision: false,
-  ...(kind === undefined ? {} : { context_kind: kind }),
+  ...contextOf(kind),
 });
 /** Drops the key, as a row read from a database without 0107. */
-const bare = (rows: Row[]) => rows.map(({ context_kind: _k, ...r }) => (void _k, r));
+const bare = (rows: Row[]) => rows.map(({ context_kind: _k, context_key: _c, learning_path_id: _p, ...r }) => (void _k, void _c, void _p, r));
 
 const attemptReads = () => requests.filter((r) => r.path === "/rest/v1/course_attempts" && r.method === "GET");
-const contextFilters = () => attemptReads().map((r) => r.query.get("context_kind"));
+const contextFilters = () => attemptReads().map((r) => r.query.get("context_key") ?? r.query.get("context_kind"));
 const requestWrites = () => requests.filter((r) => r.path === "/rest/v1/attempt_requests" && (r.method === "POST" || r.method === "PATCH"));
 
 async function main() {
@@ -186,37 +252,51 @@ async function main() {
     const world = (o: {
       rows: Row[]; role?: string; no0107?: boolean; filteredError?: { code: string; message: string } | null;
       mail?: { statuses: Record<string, string>; countingFails?: boolean };
+      path?: Partial<PathWorld> | null; grants?: Row[]; openTaken?: boolean; openRequests?: Row[];
+      rowError?: { code: string; message: string };
     }) => {
       requests = [];
       attempts = o.rows.map((r) => ({ ...r }));
       callerRole = o.role ?? "user";
       no0107 = o.no0107 ?? false;
       filteredError = o.filteredError ?? null;
+      pathWorld = o.path === undefined || o.path === null ? null : { org: ORG, active: true, step: true, enrolled: true, rule: null, ...o.path };
+      grants = o.grants ?? [];
+      openTaken = o.openTaken ?? false;
+      openRequests = o.openRequests ?? [];
+      rowError = o.rowError ?? null;
       mailWorld = o.mail ? { statuses: o.mail.statuses, countingFails: o.mail.countingFails ?? false } : null;
     };
-    const ask = async (o: Parameters<typeof world>[0]) => {
+    const ask = async (o: Parameters<typeof world>[0] & { body?: Row }) => {
       world(o);
       const res = await requestRoute.POST(
-        new Request("http://lms.test/api/attempt-requests", { method: "POST", body: JSON.stringify({ orgSlug: "org", courseId: COURSE, reason: "Please, one more" }) })
+        new Request("http://lms.test/api/attempt-requests", { method: "POST", body: JSON.stringify({ orgSlug: "org", courseId: COURSE, reason: "Please, one more", ...o.body }) })
       );
       return { status: res.status, body: (await res.json()) as Row };
     };
-    const approve = async (o: Parameters<typeof world>[0] & { override?: boolean }) => {
-      world({ ...o, role: "admin" });
-      pendingRequest = { id: "req-1", organization_id: ORG, course_id: COURSE, user_id: ME.id, status: "pending" };
+    /** The approval of the row the world holds: `row` its context columns (none: Individual) and any other column. */
+    const decide = async (o: { override?: boolean; body?: Row }) => {
       const res = await approveRoute.PATCH(
         new Request("http://lms.test/api/attempt-requests/req-1?orgSlug=org", {
           method: "PATCH",
-          body: JSON.stringify({ action: "approve", note: o.override ? "A reason given" : "", ...(o.override ? { override_passed: true } : {}) }),
+          body: JSON.stringify({ action: "approve", note: o.override ? "A reason given" : "", ...(o.override ? { override_passed: true } : {}), ...o.body }),
         }),
         { params: Promise.resolve({ id: "req-1" }) }
       );
       return { status: res.status, body: (await res.json()) as Row };
     };
-    const bulk = async (o: Parameters<typeof world>[0]) => {
-      world({ ...o, role: "admin" });
+    const approve = async (o: Parameters<typeof world>[0] & { override?: boolean; row?: Row; body?: Row }) => {
+      world({ ...o, role: o.role ?? "admin" });
+      pendingRequest = {
+        id: "req-1", organization_id: ORG, course_id: COURSE, user_id: ME.id, status: "pending",
+        ...(o.no0107 ? {} : { context_kind: "individual", learning_path_id: null, journey_enrollment_id: null, journey_day: null, journey_day_id: null }), ...o.row,
+      };
+      return decide(o);
+    };
+    const bulk = async (o: Parameters<typeof world>[0] & { body?: Row }) => {
+      world({ ...o, role: o.role ?? "admin" });
       const res = await bulkRoute.POST(
-        new Request("http://lms.test/api/attempt-requests/bulk?orgSlug=org", { method: "POST", body: JSON.stringify({ courseId: COURSE, expires_in_days: 30 }) })
+        new Request("http://lms.test/api/attempt-requests/bulk?orgSlug=org", { method: "POST", body: JSON.stringify({ courseId: COURSE, expires_in_days: 30, ...o.body }) })
       );
       return { status: res.status, body: (await res.json()) as Row };
     };
@@ -229,7 +309,7 @@ async function main() {
       const r = await ask({ rows: [done("pv", ME.id, "failed", 1, "preview")] });
       eq("a member whose only completed row is a failed Preview: 409, no official result", [r.status, r.body.error], [409, REQUEST_MESSAGES.no_official_result]);
       eq("…nothing inserted", inserted().length, 0);
-      eq("…one attempts read, with context_kind=neq.preview", contextFilters(), ["neq.preview"]);
+      eq("…one attempts read, the Individual course's rows by their key", contextFilters(), ["eq.individual"]);
       const r2 = await ask({ rows: [done("pv", ME.id, "passed", 1, "preview"), open("real", ME.id, 2, "individual")] });
       eq("a completed Preview beside a real attempt still in progress: 409, no official result yet (the Preview is not it)",
         [r2.status, r2.body.error, inserted().length], [409, REQUEST_MESSAGES.no_official_result, 0]);
@@ -241,10 +321,11 @@ async function main() {
     console.log("\n(a') the request on a database without 0107");
     {
       const r = await ask({ rows: bare([done("pv", ME.id, "failed", 1, "preview")]), no0107: true });
-      eq("the filter's 42703, then today's read once without it", contextFilters(), ["neq.preview", null]);
+      eq("the filter's 42703, then today's read once without it", contextFilters(), ["eq.individual", null]);
+      eq("…the insert names no context column", Object.keys(inserted()[0] ?? {}).filter((k) => NO_0107_COLUMNS.test(k)), []);
       eq("…today's outcome: the row (no context column) counts, the request is made", [r.status, inserted().length], [200, 1]);
       const r2 = await ask({ rows: bare([done("pv", ME.id, "passed", 1, "preview"), open("real", ME.id, 2, "individual")]), no0107: true });
-      eq("…the in-progress case reads as today too (the earlier completed row is the official result)", [r2.status, contextFilters()], [200, ["neq.preview", null]]);
+      eq("…the in-progress case reads as today too (the earlier completed row is the official result)", [r2.status, contextFilters()], [200, ["eq.individual", null]]);
     }
     console.log("\n(a'') the request fails closed on any other error of the filtered read");
     {
@@ -259,7 +340,7 @@ async function main() {
       const r = await approve({ rows: [done("pv", ME.id, "passed", 1, "preview"), done("real", ME.id, "failed", 2, "individual")] });
       eq("an earlier passed Preview, a later failed real attempt: a plain approve (200), no override marker",
         [r.status, approvals().length, approvals().map((a) => "override_confirmed" in a)], [200, 1, [false]]);
-      eq("…one attempts read, with context_kind=neq.preview", contextFilters(), ["neq.preview"]);
+      eq("…one attempts read, the Individual course's rows by their key", contextFilters(), ["eq.individual"]);
       const r2 = await approve({ rows: [done("pv", ME.id, "failed", 1, "preview"), done("real", ME.id, "passed", 2, "individual")] });
       eq("an earlier failed Preview, a later passed real attempt: the result stands, 409 needs the override",
         [r2.status, r2.body.error, approvals().length], [409, REQUEST_MESSAGES.needs_override_passed, 0]);
@@ -271,7 +352,7 @@ async function main() {
     console.log("\n(b') the approval on a database without 0107");
     {
       const r = await approve({ rows: bare([done("pv", ME.id, "passed", 1, "preview"), done("real", ME.id, "failed", 2, "individual")]), no0107: true });
-      eq("the filter's 42703, then today's read once without it", contextFilters(), ["neq.preview", null]);
+      eq("the filter's 42703, then today's read once without it", contextFilters(), ["eq.individual", null]);
       eq("…today's outcome: the earlier passed row is the official result, so the override is asked for",
         [r.status, r.body.error, approvals().length], [409, REQUEST_MESSAGES.needs_override_passed, 0]);
     }
@@ -280,6 +361,175 @@ async function main() {
       const r = await approve({ rows: [done("real", ME.id, "failed", 1, "individual")], filteredError: TIMEOUT });
       eq("a timeout on the filtered read: 503 records_unreadable, one attempts read, nothing approved",
         [r.status, r.body.error, attemptReads().length, approvals().length], [503, "records_unreadable", 1, 0]);
+    }
+
+    /* ---------------- (g) the request on a path's step ---------------- */
+    const { CONTEXT_MESSAGES } = await import("../../lib/attempts/request-context");
+    const KEY = `path:${PATH}`;
+    const onPath = { context: { kind: "path", path_id: PATH } };
+    const pathRow = { context_kind: "path", learning_path_id: PATH };
+    console.log("\n(g) POST /api/attempt-requests on a learning path's step");
+    {
+      const FAILED_IN_PATH = [done("p1", ME.id, "failed", 1, KEY)];
+      const r = await ask({ rows: FAILED_IN_PATH, path: {}, body: onPath });
+      eq("a step failed in the path: the request is made with the path's tags, for the session's learner",
+        [r.status, inserted().map((x) => [x.user_id, x.organization_id, x.course_id, x.status, x.context_kind, x.learning_path_id])], [200, [[ME.id, ORG, COURSE, "pending", "path", PATH]]]);
+      eq("…the generated key is never written", inserted().some((x) => "context_key" in x), false);
+      eq("…one launch_context call, for the session's learner, the organisation, the course and the path",
+        requests.filter((q) => q.path === "/rest/v1/rpc/launch_context").map((q) => q.body), [{ p_user: ME.id, p_org: ORG, p_course: COURSE, p_path: PATH, p_enrollment: null, p_day_id: null, p_day: null }]);
+      eq("…the path's rows by their key, and attempts_used from them (1)",
+        [contextFilters(), requestWrites().filter((q) => q.method === "PATCH").map((q) => (q.body as Row).attempts_used)], [[`eq.${KEY}`], [1]]);
+      eq("the calls of a path request before the administrators' mail finds nobody: 17 with the middleware's, within 40", requests.length + MIDDLEWARE, 17);
+      const own = await ask({ rows: [done("i1", ME.id, "failed", 1, "individual")] });
+      eq("the Individual insert names no context column (0107 labels the row)", [own.status, Object.keys(inserted()[0] ?? {}).filter((k) => NO_0107_COLUMNS.test(k))], [200, []]);
+      eq("…the calls of an Individual request, the same way: 13", requests.length + MIDDLEWARE, 13);
+      const named = await ask({ rows: FAILED_IN_PATH, path: {}, body: { ...onPath, userId: "u-other", user_id: "u-other", organization_id: "o2" } });
+      eq("a learner or an organisation named in the body is not read", [named.status, inserted().map((x) => [x.user_id, x.organization_id])], [200, [[ME.id, ORG]]]);
+
+      for (const [what, path, id] of [
+        ["another organisation's path", { org: "o2" }, PATH],
+        ["a path that does not exist", {}, OTHER_PATH],
+        ["a path the learner is not enrolled on", { enrolled: false }, PATH],
+        ["a path the course is not a step of", { step: false }, PATH],
+        ["an inactive path", { active: false }, PATH],
+      ] as Array<[string, Partial<PathWorld>, string]>) {
+        const f = await ask({ rows: FAILED_IN_PATH, path, body: { context: { kind: "path", path_id: id } } });
+        eq(`${what}: 400, nothing inserted, no attempt read`, [f.status, f.body.error, requestWrites().length, attemptReads().length], [400, CONTEXT_MESSAGES.not_enrolled, 0, 0]);
+      }
+      for (const [late, status, error] of [["gone", 400, CONTEXT_MESSAGES.not_enrolled], ["unreadable", 503, "records_unreadable"]] as const) {
+        const f = await ask({ rows: FAILED_IN_PATH, path: { late }, body: onPath });
+        eq(`the step's own read ${late} after the entitlement held: ${status}, nothing inserted`, [f.status, f.body.error, requestWrites().length], [status, error, 0]);
+      }
+      for (const [what, context, error] of [
+        ["a journey day", { kind: "journey", journey_enrollment_id: ENROL, day_id: DAY }, CONTEXT_MESSAGES.journey],
+        ["a Preview", { kind: "preview" }, CONTEXT_MESSAGES.preview],
+        ["a path id that is not an id", { kind: "path", path_id: "p1" }, CONTEXT_MESSAGES.malformed],
+      ] as Array<[string, Row, string]>) {
+        const f = await ask({ rows: FAILED_IN_PATH, path: {}, body: { context } });
+        eq(`${what}: 400 before any call`, [f.status, f.body.error, requests.length], [400, error, 0]);
+      }
+
+      const a = await ask({ rows: FAILED_IN_PATH });
+      eq("a step failed in the path never opens an Individual request: 409, no official result there", [a.status, a.body.error, inserted().length], [409, REQUEST_MESSAGES.no_official_result, 0]);
+      const b = await ask({ rows: [done("i1", ME.id, "failed", 1, "individual")], path: {}, body: onPath });
+      eq("…and a failed Library course never opens a request on the path", [b.status, b.body.error, inserted().length], [409, REQUEST_MESSAGES.no_official_result, 0]);
+      const c = await ask({ rows: [...FAILED_IN_PATH, open("p2", ME.id, 2, KEY)], path: {}, body: onPath, grants: [{ id: "g1", context_key: "individual", used_attempt_id: "p2", used_at: at(2), expires_at: null, created_at: at(1) }] });
+      eq("a granted retake in progress in the path, whatever its grant's own context: 409", [c.status, c.body.error, inserted().length], [409, REQUEST_MESSAGES.retake_live, 0]);
+      const d = await ask({ rows: [...FAILED_IN_PATH, open("i2", ME.id, 2, "individual")], path: {}, body: onPath, grants: [{ id: "g1", context_key: "individual", used_attempt_id: "i2", used_at: at(2), expires_at: null, created_at: at(1) }] });
+      eq("…one in progress in the Library does not hold the path's request", [d.status, inserted().length], [200, 1]);
+      const e = await ask({ rows: FAILED_IN_PATH, path: {}, body: onPath, openTaken: true });
+      eq("an open request in the same path: 409 with the path's words", [e.status, e.body.error], [409, CONTEXT_MESSAGES.open_request_in_path]);
+      const e2 = await ask({ rows: [done("i1", ME.id, "failed", 1, "individual")], openTaken: true });
+      eq("…an open Individual request keeps today's words", [e2.status, e2.body.error], [409, "You already have an open attempt request for this course."]);
+      const n = await ask({ rows: bare(FAILED_IN_PATH), path: {}, body: onPath, no0107: true });
+      eq("without 0107: 503, nothing read past launch_context, nothing written", [n.status, n.body.error, attemptReads().length, requestWrites().length], [503, CONTEXT_MESSAGES.not_available_yet, 0, 0]);
+      const t = await ask({ rows: FAILED_IN_PATH, path: {}, body: onPath, filteredError: TIMEOUT });
+      eq("the path's rows unreadable: 503, nothing written", [t.status, t.body.error, requestWrites().length], [503, "records_unreadable", 0]);
+    }
+
+    /* ---------------- (h) the approval in the row's context ---------------- */
+    console.log("\n(h) PATCH /api/attempt-requests/{id}: the stored row's context decides");
+    {
+      const LIB_PASS_PATH_FAIL = [done("i1", ME.id, "passed", 1, "individual"), done("p1", ME.id, "failed", 2, KEY)];
+      const r = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, row: pathRow });
+      eq("a path request, the step failed there and the Library passed: a plain approve", [r.status, approvals().length, approvals().map((a) => "override_confirmed" in a), contextFilters()], [200, 1, [false], [`eq.${KEY}`]]);
+      eq("…the update names the row and its pending status, and rewrites no context",
+        requestWrites().map((q) => [q.query.get("id"), q.query.get("status"), Object.keys(q.body as Row).filter((k) => NO_0107_COLUMNS.test(k))]), [["eq.req-1", "eq.pending", []]]);
+      eq("…the calls of the approval, the learner's mail not set up here: 14 with the middleware's, within 40", requests.length + MIDDLEWARE, 14);
+      const i = await approve({ rows: LIB_PASS_PATH_FAIL, path: {} });
+      eq("the Individual request of the same learner: the Library's pass stands, 409", [i.status, i.body.error, approvals().length], [409, REQUEST_MESSAGES.needs_override_passed, 0]);
+      const f = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, body: { context: { kind: "path", path_id: PATH }, context_kind: "path", learning_path_id: PATH } });
+      eq("…a path named in the approval's body changes nothing", [f.status, f.body.error, approvals().length, contextFilters()], [409, REQUEST_MESSAGES.needs_override_passed, 0, ["eq.individual"]]);
+
+      const DONE_NOT_PASSED = [{ ...done("p1", ME.id, "failed", 1, KEY), success_status: "unknown", status: "completed" }];
+      const lax = await approve({ rows: DONE_NOT_PASSED, path: { rule: false }, row: pathRow });
+      eq("completed without a pass, a step that needs none: the result stands, the override is asked for", [lax.status, lax.body.error], [409, REQUEST_MESSAGES.needs_override_completed]);
+      const strict = await approve({ rows: DONE_NOT_PASSED, path: { rule: true }, row: pathRow });
+      eq("…a step that needs a pass, on a course that does not: it does not stand, a plain approve", [strict.status, approvals().length], [200, 1]);
+
+      for (const [what, path] of [["an inactive path", { active: false }], ["a course that left the path", { step: false }], ["another organisation's path", { org: "o2" }]] as Array<[string, Partial<PathWorld>]>) {
+        const g = await approve({ rows: LIB_PASS_PATH_FAIL, path, row: pathRow });
+        eq(`${what}: 409, nothing approved`, [g.status, g.body.error, requestWrites().length], [409, CONTEXT_MESSAGES.path_closed, 0]);
+        const j = await approve({ rows: LIB_PASS_PATH_FAIL, path, row: pathRow, body: { action: "reject" } });
+        eq("…it can still be rejected", [j.status, requestWrites().map((q) => (q.body as Row).status)], [200, ["rejected"]]);
+      }
+      const jr = await approve({ rows: LIB_PASS_PATH_FAIL, row: { context_kind: "journey", journey_enrollment_id: ENROL, journey_day: 2, journey_day_id: DAY } });
+      eq("a journey day's row is not approved", [jr.status, jr.body.error, requestWrites().length], [409, CONTEXT_MESSAGES.journey, 0]);
+      const broken = await approve({ rows: LIB_PASS_PATH_FAIL, row: { context_kind: "path", learning_path_id: null } });
+      eq("a row whose context cannot be read: 503, nothing approved", [broken.status, broken.body.error, requestWrites().length], [503, "records_unreadable", 0]);
+
+      for (const role of ["data_analyst", "user"]) {
+        const x = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, row: pathRow, role });
+        eq(`${role}: 403, the request is not read`, [x.status, requests.some((q) => q.path === "/rest/v1/attempt_requests")], [403, false]);
+      }
+      const o = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, row: { ...pathRow, organization_id: "o2" } });
+      eq("another organisation's row: 404, nothing written", [o.status, requestWrites().length], [404, 0]);
+
+      for (const action of ["approve", "reject"]) {
+        const u = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, row: pathRow, body: { action }, rowError: TIMEOUT });
+        eq(`${action}: the request's row cannot be read: 503, nothing written`, [u.status, requestWrites().length], [503, 0]);
+      }
+      const z = await approve({ rows: LIB_PASS_PATH_FAIL, path: {}, row: pathRow, rowError: { code: "22P02", message: "invalid input syntax for type uuid" } });
+      eq("an id that is no uuid: 404 as before", [z.status, requestWrites().length], [404, 0]);
+
+      // Two administrators approve the same row at the same time: both read it pending, one update finds it so.
+      world({ rows: LIB_PASS_PATH_FAIL, path: {}, role: "admin" });
+      pendingRequest = { id: "req-1", organization_id: ORG, course_id: COURSE, user_id: ME.id, status: "pending", ...pathRow };
+      const both = await Promise.all([decide({}), decide({})]);
+      eq("two approvals of one request: one is saved, the other answers 409", both.map((b) => b.status).sort(), [200, 409]);
+
+      const n = await approve({ rows: bare([done("i1", ME.id, "failed", 1, "individual")]), no0107: true });
+      const rowReads = requests.filter((q) => q.path === "/rest/v1/attempt_requests" && q.select.startsWith("id,organization_id"));
+      eq("without 0107: the row is read once with its context, once without, and approved as Individual",
+        [n.status, rowReads.map((q) => NO_0107_COLUMNS.test(q.select)), approvals().length], [200, [true, false], 1]);
+    }
+
+    /* ---------------- (i) the bulk grant in one context ---------------- */
+    console.log("\n(i) POST /api/attempt-requests/bulk: one product context");
+    {
+      const ROWS = [
+        done("a-p", "u-path-only", "failed", 1, KEY),
+        done("b-i", "u-both", "failed", 1, "individual"),
+        done("b-p", "u-both", "failed", 2, KEY),
+        done("c-i", "u-lib-fail", "failed", 1, "individual"),
+        done("c-p", "u-lib-fail", "passed", 2, KEY),
+        done("d-p", "u-other-path", "failed", 1, `path:${OTHER_PATH}`),
+      ];
+      const tagged = () => inserted().map((x) => [x.user_id, x.context_kind ?? null, x.learning_path_id ?? null]);
+      const openReads = () => requests.filter((q) => q.path === "/rest/v1/attempt_requests" && q.select === "user_id,status,used_at");
+      const lib = await bulk({ rows: ROWS, path: {} });
+      eq("the Library: a learner whose only fail is in a path is not granted, and no insert names a context column",
+        [lib.status, tagged().sort()], [200, [["u-both", null, null], ["u-lib-fail", null, null]]]);
+      eq("…its open rows are the Individual ones", openReads().map((q) => q.query.get("context_kind")), ["eq.individual"]);
+      const onP = await bulk({ rows: ROWS, path: {}, body: onPath });
+      eq("a path: only the learners who failed the step in that path, with the path's tags",
+        [onP.status, onP.body.granted, tagged().sort()], [200, 2, [["u-both", "path", PATH], ["u-path-only", "path", PATH]]]);
+      eq("…the attempts and the open rows by the path's key; the generated key is never written",
+        [contextFilters(), openReads().map((q) => q.query.get("context_key")), inserted().some((x) => "context_key" in x)], [[`eq.${KEY}`], [`eq.${KEY}`], false]);
+      eq("…no launch_context call per learner", requests.filter((q) => q.path === "/rest/v1/rpc/launch_context").length, 0);
+      const OPEN = (kind: string): Row => ({ user_id: "u-both", course_id: COURSE, status: "pending", used_at: null, ...contextOf(kind) });
+      const held = await bulk({ rows: ROWS, path: {}, openRequests: [OPEN(KEY)] });
+      eq("an open request in the path does not hold back the Library's grant", [held.body.granted, held.body.skipped], [2, 0]);
+      const held2 = await bulk({ rows: ROWS, path: {}, body: onPath, openRequests: [OPEN("individual")] });
+      eq("…nor one in the Library the path's", [held2.body.granted, held2.body.skipped], [2, 0]);
+      const held3 = await bulk({ rows: ROWS, path: {}, body: onPath, openRequests: [OPEN(KEY)] });
+      eq("…one in the same path does", [held3.body.granted, held3.body.skipped, tagged()], [1, 1, [["u-path-only", "path", PATH]]]);
+      const DONE = [{ ...done("x", "u-x", "failed", 1, KEY), success_status: "unknown", status: "completed" }];
+      const must = await bulk({ rows: DONE, path: { rule: true }, body: onPath });
+      const need = await bulk({ rows: DONE, path: { rule: false }, body: onPath });
+      eq("the step's rule decides who did not pass, not the course's", [must.body.granted, need.body.granted], [1, 0]);
+      for (const [what, path] of [["another organisation's path", { org: "o2" }], ["an inactive path", { active: false }], ["a path the course is not a step of", { step: false }]] as Array<[string, Partial<PathWorld>]>) {
+        const f = await bulk({ rows: ROWS, path, body: onPath });
+        eq(`${what}: 404, no attempt read, nothing inserted`, [f.status, f.body.error, attemptReads().length, inserted().length], [404, CONTEXT_MESSAGES.not_a_step, 0, 0]);
+      }
+      for (const context of [{ kind: "journey", journey_enrollment_id: ENROL, day_id: DAY }, { kind: "preview" }, { kind: "path" }]) {
+        const f = await bulk({ rows: ROWS, path: {}, body: { context } });
+        eq(`${context.kind}${"journey_enrollment_id" in context || context.kind === "preview" ? "" : " with no id"}: 400 before any call`, [f.status, requests.length], [400, 0]);
+      }
+      const n = await bulk({ rows: bare(ROWS), path: { rule: null }, body: onPath, no0107: true });
+      eq("a path without 0107: 503, no attempt read, nothing inserted", [n.status, n.body.error, attemptReads().length, inserted().length], [503, CONTEXT_MESSAGES.not_available_yet, 0, 0]);
+      const an = await bulk({ rows: ROWS, path: {}, body: onPath, role: "data_analyst" });
+      eq("a data analyst: 403, nothing inserted", [an.status, inserted().length], [403, 0]);
     }
 
     /* ---------------- (c) the bulk grant ---------------- */
@@ -295,12 +545,14 @@ async function main() {
       const r = await bulk({ rows: BULK_ROWS });
       eq("only the learner who failed for real is granted", [r.status, r.body.granted, r.body.failed_total, inserted().map((x) => x.user_id)], [200, 1, 1, ["u-failed-real"]]);
       eq("…attempts_used from the real attempt (1)", inserted().map((x) => x.attempts_used), [1]);
-      eq("…the paged read names context_kind=neq.preview", contextFilters(), ["neq.preview"]);
+      eq("…the paged read names the Individual course's rows", contextFilters(), ["eq.individual"]);
     }
     console.log("\n(c') the bulk grant on a database without 0107");
     {
       const r = await bulk({ rows: bare(BULK_ROWS), no0107: true });
-      eq("the filter's 42703, then today's read once without it (one decision for the pages)", contextFilters(), ["neq.preview", null]);
+      eq("the filter's 42703, then today's read once without it (one decision for the pages)", contextFilters(), ["eq.individual", null]);
+      eq("…the open requests are then read once, without it, and the insert names no context column",
+        [requests.filter((q) => q.path === "/rest/v1/attempt_requests" && q.select === "user_id,status,used_at").map((q) => q.query.get("context_kind")), inserted().some((x) => Object.keys(x).some((k) => NO_0107_COLUMNS.test(k)))], [[null], false]);
       eq("…today's outcome: the earliest completed row of each learner is the official result",
         [r.status, inserted().map((x) => x.user_id).sort()], [200, ["u-only-preview", "u-passed-real"]]);
     }
