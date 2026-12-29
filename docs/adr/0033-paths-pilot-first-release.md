@@ -458,6 +458,41 @@ What a tag of this build does. It ends the state "Between the two builds" of the
 
 What this note does not change. The six answers of 2026-11-25. No migration, table, policy or grant. No role or permission. No production action is approved by it: the build reaches production with a tag, which stays owner-run and explained beforehand.
 
+**Note 2026-12-29 (step 3 as built, except the webhook row: the CRM's entry points closed by the switch, what the switch does not close, and how section 6's counts hold the rest).**
+
+The architect's note for the build that closes the CRM's entry points. No earlier text of this record is edited. Where it restates a row of step 3, or a sentence of the note above on step 2 ("nothing reads it yet", "Step 3, every row; the scan's CRM half"), this note is the current text. It states limits and reports them to the owner; it accepts and closes none of them, and it is no owner approval.
+
+Where the build stands on this date. It is on a branch that is not merged. As reported to the architect, the whole local gate set passed on it, and one independent access review approved it with one correction before the merge: this note. Two changes that follow from the review are listed under "After the review" below. The architect read the code, the headers of both tests and the cases named below, and ran nothing. Nothing of it has run on staging or on production. No migration, table, policy or grant.
+
+What is built. Five files read `crmEnabled()`, each as step 3's table says:
+
+| Entry point | File | When off, as built |
+|---|---|---|
+| Every feed, the employee sync and the sign-in link | `lib/integrations/auth.ts`, `authenticateApiKey` | The first line answers as for a missing key: no read of the key, no usage stamp |
+| Embedded-mode entry | `app/api/integrations/enter/route.ts` | 404 `crm_off`; no cookie, no redirect |
+| Create a key | `app/api/org/api-keys/route.ts`, POST | 409 `crm_off`, after the role check. List and revoke work |
+| Save a webhook address | `app/api/org/integration-settings/route.ts`, POST | 409 `crm_off` for any address, a malformed one included: the switch is read before the format check. Clearing works |
+| Admin page | `app/[org]/(admin)/integrations/` | The line "The CRM integration is switched off in this release." The two forms are not drawn, and the saved address is not read. The key list and revoke stay. The help text "Endpoints for the CRM team" stays visible |
+
+Tests: `tests/unit/crm-switch.test.ts` (each row off and on, on the real code over a stubbed network) and the CRM half of `tests/unit/release-switch-sites.test.ts` (the source scan).
+
+After the review: two changes, built on this date in a second commit. They are the architect's decisions, reported to the owner. With them six files read the switch. The exit route is on the scan's closed list and in the reader list of `tests/unit/release-switches.test.ts`, and each change has its cases in `crm-switch.test.ts`.
+
+- **Embedded-mode exit, `app/api/integrations/exit/route.ts`.** Step 3's row ("Unchanged. It only clears cookies") and step 5's exception for this route are replaced. Its current text, when off: it clears both cookies and returns to the LMS's own address, whatever return address the call names. With the switch on it is as before.
+- **A clearing call, `app/api/org/integration-settings/route.ts`, POST.** When off, the address is cleared and a signing secret sent with the call is ignored.
+
+Not built: the webhook row. `lib/integrations/webhook.ts` reads no switch. Until that row is built, a completion is still sent to an address that is saved, with the switch off, and the page shows no saved address and no control to clear one, so only the count of addresses sees it. The webhook row closes this, and it must be in before the pilot's tag. The scan lists the file as "waiting", and fails once the file reads the switch, so that it moves to the closed list. The row waits for the merge of ADR 0024 phase 3, as the note above says. Step 5's unit test of the send with the CRM off, and step 10's spec, are not built either.
+
+What the switch does not close.
+
+- **A row written straight to the database.** Migration 0071's two policies give a Super Owner every command on `org_api_keys` and `org_integration_settings` of their own organisation. So a Super Owner's own session can write a key row or an address without the routes, and no switch is read on that path. A key written so is refused while the CRM is off, and it works from the moment the CRM is on. An address written so is sent to until the webhook row is built; after that nothing is sent while off. This build changes no policy (section 4).
+- **Clearing, and the signing secret.** With the switch off the page draws no webhook form, so an address cannot be cleared through the page. It is cleared by a call of the route with an empty address, or directly as above. That call is not closed. As first built it also stored a signing secret sent with it; the change above makes it ignore one while off. A secret with no address sends nothing.
+- **A sign-in link issued before the switch went off.** The link is the auth service's, and `app/auth/callback` reads no switch. It still signs the learner in while it lives (the route's answer names one hour). A link made with a return address then goes to the embedded entry, so an embedded player shows the 404 `crm_off` answer, with the learner signed in. Production held no active key when it was read on 2026-12-21, and a link lives about an hour, so no such link is expected there.
+
+How the counts hold this. Section 6's counts of active keys and of webhook addresses watch both tables, at the gate and at each weekly check; each must read 0. A row made past the routes can stand until the next weekly check. This agrees with the reading for outside destinations of learning data (a note of 2026-12-29 on the owner's answers, point 3, the sixth reading; it is pending on another branch and is not in this file until that branch is merged): a saved webhook address is such a destination, the approved list is empty for the pilot, and so any address is flagged and goes to the owner before anything is changed. Only a later owner decision to turn the CRM's completion sync on puts an address on the approved list. Risk 1's protection reads for the CRM as for Journeys: the scan and the hand run cover the app's entry points; the counts cover the database.
+
+What this note does not change. The six answers of 2026-11-25. No role or permission. No production action is approved by it. The pilot's tag needs the webhook row as well; until then "the CRM is off" rests, for the webhook, on the count of addresses. Owed before the CRM is switched on, as release 2 work with a design of its own: the return address of the embedded mode must be one the LMS can trust. Nothing of that design is built now.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

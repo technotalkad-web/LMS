@@ -1,23 +1,26 @@
 /**
  * Where the release switches are read (ADR 0033 steps 2, 3 and 5): a source
- * scan of app/, lib/ and components/. This file holds the Journeys half. The
- * CRM half adds one entry to HALVES (its closed and inert lists) with the
- * build of ADR 0033 step 3; rules 4 and 5 cover both switches already.
+ * scan of app/, lib/ and components/, in two halves: Journeys and the CRM.
  *
  *   1. In every route file under the half's folder, each HTTP method calls the
- *      switch (or another call the half accepts), or the file is a named
- *      exception.
- *   2. A file whose code names one of the half's marks (a journey table or
- *      function, a journey route, page or mail event, a journey reader, the
- *      manager's reminder) is on exactly one list: closed, inert (with the
- *      reason nothing happens there while the switch is off) or core. A
- *      listed file that names nothing fails too. An inert or core file
- *      inserts only into a table it names on the spot, never a journey one.
+ *      switch (or another call the half accepts). A method that calls the
+ *      CRM's key check starts with it and ends there when it answers nothing.
+ *   2. A file whose code names one of the half's marks (for Journeys a table
+ *      or function, a route, page or mail event, a reader, the manager's
+ *      reminder; for the CRM a table, a route or page, a cookie, the making
+ *      or checking of a key) is on exactly one list: closed, keyed (a route
+ *      the key check closes), inert (with the reason nothing happens there
+ *      while the switch is off), waiting (a row of step 3 that is not built:
+ *      it still works with the switch off) or core. A listed file that names
+ *      nothing fails too. An inert, waiting or core file inserts only into a
+ *      table it names on the spot, never one of the half's.
  *   3. In a closed file the switch is read after the file's own access calls
  *      and before anything else is awaited or written ("answer"), or every
  *      mark in the function stands inside an arm the switch opens ("hide").
  *      No other function of the file is exported or names a mark, except a
- *      helper listed with its reason.
+ *      helper, or a function that stays open, listed with its reason. A
+ *      function that stays open makes the listed write and no other. Where
+ *      there is no access check, the switch is the first statement.
  *   4. No "use client" file imports a switch module, and neither name
  *      appears with NEXT_PUBLIC_.
  *   5. The core never imports either switch.
@@ -28,26 +31,29 @@
  *
  * "Inert" holds only while there are 0 journey programs. Where a program
  * exists (staging), an inert file still reads and shows it with the switch
- * off. The release's count of programs watches for that, not this test.
+ * off. The release's count of programs watches for that, not this test. The
+ * waiting webhook likewise sends to any address that is saved: only the count
+ * of addresses holds it.
  *
  * What it does not see, so a new entry point can still pass:
- *   - a file that reaches journeys without a mark in its own code: through a
+ *   - a file that reaches journeys or the CRM without a mark in its own code: through a
  *     helper of another module, a view, a database function or trigger, or a
  *     name put together or held in a variable;
  *   - what an inert or core file does with a mark, beyond the insert rule:
  *     the reason beside each inert file is a person's reading, not a check;
  *   - a comment or an import path that names a mark;
  *   - what a route of the folder does with the switch when the route is not
- *     on the closed list (rule 1 looks for the call only), and the order
+ *     on a list (rule 1 looks for the call only), and the order
  *     inside the file held by another test (`heldBy`);
  *   - anything outside app/, lib/ and components/, and a write made straight
  *     to the database.
  *
  * It reads the source with TypeScript's parser: no type checker, no network.
  * It is a tripwire for the common mistakes. The off answers themselves are
- * held by journeys-switch.test.ts, manager-remind-calls.test.ts and
- * journey-nudges-switch.test.ts. The planted sources at the end are the
- * forms it is known to catch.
+ * held by journeys-switch.test.ts, manager-remind-calls.test.ts,
+ * journey-nudges-switch.test.ts and crm-switch.test.ts (which also draws the
+ * integrations page: its forms are in a client file, which cannot read a
+ * switch). The planted sources at the end are the forms it is known to catch.
  *
  * Run:  node scripts/run-unit-tests.mjs release-switch-sites   (or npm run test:unit)
  */
@@ -74,6 +80,10 @@ type Site = {
   only?: string;
   /** Other functions of the file that may name a mark, each with its reason. An "answer" function uses them after the switch. */
   helpers?: Record<string, string>;
+  /** Functions that work with the switch off, each with its reason and every write call it makes. */
+  stays?: Record<string, { why: string; writes: string[] }>;
+  /** Marks a "hide" function may name outside the arm, each with its reason. */
+  open?: Record<string, string>;
 };
 type Half = {
   /** The function that reads the switch, and its module. */
@@ -82,7 +92,10 @@ type Half = {
   folder: string;
   /** The calls that close a route file under the folder. */
   closedBy: string[];
-  exceptions: string[];
+  /** The one of them that reads the switch for a route: it is the first thing each method does. */
+  key?: string;
+  /** The route files closed by the key check. */
+  keyed: string[];
   marks: RegExp;
   /** The tables: an inert or core file never inserts into one. */
   tables: RegExp;
@@ -91,6 +104,8 @@ type Half = {
   /** `heldBy`: the test that holds a file whose switch does not come first, with the reason. */
   closed: Record<string, Site | { heldBy: string; why: string }>;
   inert: Record<string, string>;
+  /** Not closed yet: what still happens there with the switch off. It leaves this list when it reads the switch. */
+  waiting: Record<string, string>;
 };
 
 const LEARNER = "app/[org]/(learner)/", ADMIN = "app/[org]/(admin)/";
@@ -105,7 +120,7 @@ const JOURNEYS: Half = {
   module: "lib/journey/flag",
   folder: "app/api/journey/",
   closedBy: ["journeysEnabled"],
-  exceptions: [],
+  keyed: [],
   marks: /\bjourney_(?:programs|days|enrollments|versions|day_progress|save_days|repin_enrollments|reminder_counts|record_completion|credit_state|nudge|escalation)\b|\/api\/journey\/|\bjourney-admin\b|\/journey(?=[/?#]|$)|\b(?:sendReminders|readJourneyCredits|readDraftDays)\b/,
   tables: /^journey_/,
   property: ["target", "journey"],
@@ -154,8 +169,53 @@ const JOURNEYS: Half = {
     "lib/reference-codes.ts": `reads a program's code: ${NEEDS_PROGRAM}`,
     "lib/tickets/context.ts": `reads a program's name: ${NEEDS_PROGRAM}`,
   },
+  waiting: {},
 };
-const HALVES: Half[] = [JOURNEYS];
+const CRM: Half = {
+  switch: "crmEnabled",
+  module: "lib/integrations/flag",
+  folder: "app/api/integrations/",
+  closedBy: ["authenticateApiKey", "crmEnabled"],
+  key: "authenticateApiKey",
+  keyed: ["catalog", "employees", "learner-summary", "progress", "sso-link"].map((r) => `app/api/integrations/${r}/route.ts`),
+  marks: /\borg_(?:api_keys|integration_settings)\b|\/api\/org\/(?:api-keys|integration-settings)\b|\/integrations(?=[/?#]|$)|\bcrm_(?:embed|return)\b|\b(?:authenticateApiKey|generateApiKey|hashApiKey)\b/,
+  tables: /^org_(?:api_keys|integration_settings)$/,
+  closed: {
+    "lib/integrations/auth.ts": {
+      fns: ["authenticateApiKey"], after: [], how: "answer",
+      stays: {
+        generateApiKey: { why: "makes the text of a key and stores nothing; the closed create method is its one caller", writes: [] },
+        hashApiKey: { why: "hashes a text; no read", writes: ["update(key)"] },
+        resolveMember: { why: "called by the feeds, after the key check", writes: [] },
+      },
+    },
+    "app/api/integrations/enter/route.ts": { fns: "methods", after: [], how: "answer" },
+    "app/api/integrations/exit/route.ts": { fns: "methods", after: [], how: "answer", helpers: { leaveTo: "clears the two cookies, off and on" } },
+    "app/api/org/api-keys/route.ts": {
+      fns: ["POST"], after: ["ctx"], how: "answer",
+      stays: {
+        GET: { why: "the list: names and prefixes", writes: [] },
+        DELETE: { why: "revoke", writes: ["update({ is_active: false })"] },
+      },
+    },
+    "app/api/org/integration-settings/route.ts": {
+      fns: ["POST"], after: ["ctx"], how: "answer", only: "url",
+      stays: { GET: { why: "shows the Super Owner the saved address, never the secret", writes: [] } },
+    },
+    [`${ADMIN}integrations/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess", "redirect"], how: "hide", open: { org_api_keys: "the key list and revoke stay" } },
+  },
+  inert: {
+    [`${ADMIN}integrations/integrations-client.tsx`]: "draws the forms only when the page says the switch is on; the routes they call are closed",
+    [`${ADMIN}layout.tsx`]: "the menu item stays: its page says the integration is off",
+    [`${LEARNER}layout.tsx`]: "hides the menu on a cookie that only the closed entry sets; its link leaves through the exit",
+    "app/auth/callback/route.ts": "reads the organisation's name out of a sign-in link's address, for its error page",
+    "lib/supabase/middleware.ts": "lets the folder's routes answer without a session, as before: each refuses for itself",
+  },
+  waiting: {
+    "lib/integrations/webhook.ts": "sends a completion to the saved address; closing it is step 3's webhook row",
+  },
+};
+const HALVES: Half[] = [JOURNEYS, CRM];
 
 /** Step 5: scoring, attempts, paths, the two completion routes, the launch and the course access never read a switch. */
 const CORE = [
@@ -225,7 +285,14 @@ function functionsOf(sf: ts.SourceFile): Fn[] {
 const exportsUnread = (sf: ts.SourceFile) => sf.statements.some((s) =>
   (ts.isExportDeclaration(s) && !s.isTypeOnly) || ts.isExportAssignment(s)
   || (ts.isVariableStatement(s) && has(s, ts.SyntaxKind.ExportKeyword) && s.declarationList.declarations.some((d) => !ts.isIdentifier(d.name))));
-const methodsOf = (sf: ts.SourceFile) => functionsOf(sf).filter((f) => f.exported && METHODS.includes(f.name));
+/** The HTTP methods of a route file; `export const GET = handle` is read as the file's own function `handle`. */
+function methodsOf(sf: ts.SourceFile): Fn[] {
+  const all = functionsOf(sf);
+  return all.filter((f) => f.exported && METHODS.includes(f.name)).map((f) => {
+    const own = ts.isIdentifier(f.body) ? all.find((g) => g.name === (f.body as ts.Identifier).text) : undefined;
+    return own ? { ...f, body: own.body } : f;
+  });
+}
 
 /** The nodes of a source that name one of the half's marks. */
 function marksIn(root: ts.Node, half: Half): ts.Node[] {
@@ -287,6 +354,13 @@ function isInput(a: ts.AwaitExpression, access: string[]): boolean {
   if (!ts.isCallExpression(a.expression)) return false;
   return access.includes(calleeName(a.expression)) || /^request\.json\(\)(\.catch\(\(\) => \(\{\}\)\))?$/.test(flat(a.expression));
 }
+/** Whether a function starts with `const x = await <key>(request); if (!x) return …`. */
+function startsWithKey(fn: Fn, key: string): boolean {
+  if (!ts.isBlock(fn.body)) return false;
+  const [first, second] = fn.body.statements;
+  const read = first && /^const (\w+) = await (\w+)\(request\);$/.exec(flat(first));
+  return !!read && read[2] === key && !!second && ts.isIfStatement(second) && flat(second.expression) === `!${read[1]}` && leaves(second.thenStatement);
+}
 /** What is wrong with the switch in one function; [] when nothing is. */
 function siteProblems(fn: Fn, site: Site, half: Half): string[] {
   const reads = callsOf(fn.body, [half.switch]);
@@ -296,7 +370,8 @@ function siteProblems(fn: Fn, site: Site, half: Half): string[] {
   const accessEnd = site.after.length === 0 ? fn.body.getStart() : Math.max(...site.after.map((a) => callsOf(fn.body, [a])[0].getEnd()));
   if (reads[0].getStart() < accessEnd) return ["reads the switch before the access check"];
   if (site.how === "hide") {
-    return marksIn(fn.body, half).some((m) => !insideOnArm(m, fn.body, half.switch)) ? ["names a mark outside the switch's arm"] : [];
+    const open = (m: ts.Node) => ts.isStringLiteralLike(m) && m.text in (site.open ?? {});
+    return marksIn(fn.body, half).some((m) => !open(m) && !insideOnArm(m, fn.body, half.switch)) ? ["names a mark outside the switch's arm"] : [];
   }
   const out: string[] = [];
   const at = reads[0].getStart();
@@ -307,6 +382,7 @@ function siteProblems(fn: Fn, site: Site, half: Half): string[] {
   const want = site.only ? `${site.only} && !${half.switch}()` : `!${half.switch}()`;
   const ends = ts.isBlock(fn.body) && fn.body.statements.some((s) => ts.isIfStatement(s) && flat(s.expression) === want && s.getStart() <= at && at < s.getEnd() && leaves(s.thenStatement));
   if (!ends) out.push(`does not end on if (${want})`);
+  else if (site.after.length === 0 && (fn.body as ts.Block).statements[0].getEnd() < at) out.push("does something before the switch");
   return out;
 }
 
@@ -314,12 +390,18 @@ function siteProblems(fn: Fn, site: Site, half: Half): string[] {
 function restProblems(sf: ts.SourceFile, checked: Fn[], site: Site, half: Half): string[] {
   const out: string[] = [];
   const literal = (n: ts.Node) => ts.isLiteralExpression(n) || n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword;
-  const all = functionsOf(sf);
-  for (const f of all) if (f.exported && !checked.some((c) => c.body === f.body) && !literal(f.body)) out.push(`exports ${f.name}, which is not checked`);
+  const all = functionsOf(sf), stays = site.stays ?? {};
+  for (const f of all) if (f.exported && !(f.name in stays) && !checked.some((c) => c.body === f.body) && !literal(f.body)) out.push(`exports ${f.name}, which is not checked`);
+  for (const [name, s] of Object.entries(stays)) {
+    const f = all.find((x) => x.name === name);
+    if (!f) out.push(`${name}, which stays open, is not there`);
+    else if (JSON.stringify(callsOf(f.body, WRITES).map((c) => `${calleeName(c)}(${c.arguments.map(flat).join(", ")})`)) !== JSON.stringify(s.writes)) out.push(`${name}, which stays open, writes something else than listed`);
+  }
   const helpers = all.filter((f) => f.name in (site.helpers ?? {}));
   for (const h of Object.keys(site.helpers ?? {})) if (!helpers.some((f) => f.name === h && marksIn(f.body, half).length > 0)) out.push(`the helper ${h} names nothing`);
-  const seen = new Set([...checked, ...helpers].flatMap((f) => under(f.body)));
-  const outside = sf.statements.filter((s) => !ts.isImportDeclaration(s)).flatMap((s) => marksIn(s, half)).filter((m) => !seen.has(m));
+  const seen = new Set([...checked, ...helpers, ...all.filter((f) => f.name in stays)].flatMap((f) => under(f.body)));
+  // A function's own name is not a use of it.
+  const outside = sf.statements.filter((s) => !ts.isImportDeclaration(s)).flatMap((s) => marksIn(s, half)).filter((m) => !seen.has(m) && !(ts.isFunctionDeclaration(m.parent) && m.parent.name === m));
   if (outside.length > 0) out.push("names a mark outside its checked functions");
   return out;
 }
@@ -353,22 +435,26 @@ function problems(tree: Tree): string[] {
   for (const half of HALVES) {
     // 1. the folder
     for (const { rel, sf } of sources) {
-      if (!rel.startsWith(half.folder) || !rel.endsWith("/route.ts") || half.exceptions.includes(rel)) continue;
+      if (!rel.startsWith(half.folder) || !rel.endsWith("/route.ts")) continue;
       if (exportsUnread(sf)) out.push(`1 ${rel}: exports in a form the scan does not read`);
       const methods = methodsOf(sf);
-      for (const m of methods) if (callsOf(m.body, half.closedBy).length === 0) out.push(`1 ${rel} ${m.name}: calls none of ${half.closedBy.join(", ")}`);
+      for (const m of methods) {
+        if (callsOf(m.body, half.closedBy).length === 0) out.push(`1 ${rel} ${m.name}: calls none of ${half.closedBy.join(", ")}`);
+        else if (half.key && (half.keyed.includes(rel) || callsOf(m.body, [half.key]).length > 0) && !startsWithKey(m, half.key)) out.push(`1 ${rel} ${m.name}: does not start with the key check`);
+      }
     }
     // 2. one list each
     for (const { rel, sf } of sources) {
-      const lists = [rel in half.closed && "closed", rel in half.inert && "inert", inCore(rel) && "core"].filter(Boolean);
+      const lists = [rel in half.closed && "closed", half.keyed.includes(rel) && "keyed", rel in half.inert && "inert", rel in half.waiting && "waiting", inCore(rel) && "core"].filter(Boolean);
+      const quiet = rel in half.inert || rel in half.waiting;
       const names = factsOf(rel, sf).names.get(half)!;
       if (names && lists.length === 0) out.push(`2 ${rel}: on no list`);
       if (lists.length > 1) out.push(`2 ${rel}: on ${lists.join(" and ")}`);
-      if (!names && (rel in half.closed || rel in half.inert)) out.push(`2 ${rel}: listed, names nothing`);
-      if (rel in half.inert && moduleOf.get(rel)!.includes(half.module)) out.push(`2 ${rel}: inert, imports the switch`);
-      if ((rel in half.inert || inCore(rel)) && insertsUnnamed(sf, half)) out.push(`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`);
+      if (!names && lists.length > 0 && !inCore(rel)) out.push(`2 ${rel}: listed, names nothing`);
+      if (quiet && moduleOf.get(rel)!.includes(half.module)) out.push(`2 ${rel}: ${lists[0]}, imports the switch`);
+      if ((quiet || inCore(rel)) && insertsUnnamed(sf, half)) out.push(`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`);
     }
-    for (const rel of [...Object.keys(half.closed), ...Object.keys(half.inert)]) if (!tree.has(rel)) out.push(`2 ${rel}: listed, no such file`);
+    for (const rel of [...Object.keys(half.closed), ...half.keyed, ...Object.keys(half.inert), ...Object.keys(half.waiting)]) if (!tree.has(rel)) out.push(`2 ${rel}: listed, no such file`);
     // 3. the closed files
     for (const [rel, site] of Object.entries(half.closed)) {
       if (!tree.has(rel)) continue;
@@ -394,7 +480,8 @@ function problems(tree: Tree): string[] {
       if (reads && inCore(rel)) out.push(`5 ${rel}: the core imports ${s.module}`);
     }
   }
-  return out;
+  // The core is on both halves' lists: one line for one fault.
+  return [...new Set(out)];
 }
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -511,6 +598,68 @@ function main() {
     eq("3: a listed helper that names nothing", plant(`${LEARNER}dashboard/page.tsx`, (s) => s.replace("href={`/${orgSlug}/journey`}", 'href="/"')), [`3 ${LEARNER}dashboard/page.tsx: the helper JourneyBanner names nothing`]);
   }
   eq("3: the dashboard's read outside the switch", plant(`${LEARNER}dashboard/page.tsx`, (s) => s.replace("  if (journeysEnabled()) {\n", "  journeysEnabled();\n  {\n")), [`3 ${LEARNER}dashboard/page.tsx default: names a mark outside the switch's arm`]);
+
+  {
+    const ENTER = "app/api/integrations/enter/route.ts", AUTH = "lib/integrations/auth.ts", APIKEYS = "app/api/org/api-keys/route.ts", HOOK = "app/api/org/integration-settings/route.ts", PAGE = `${ADMIN}integrations/page.tsx`;
+    const NEW = "app/api/integrations/new/route.ts", FEED = "app/api/integrations/catalog/route.ts", SSO = "app/api/integrations/sso-link/route.ts";
+    const CRMFLAG = 'import { crmEnabled } from "@/lib/integrations/flag";\n';
+    const OFF404 = '  if (!crmEnabled()) return NextResponse.json({ error: "crm_off" }, { status: 404 });\n', OFF409 = OFF404.replace("404", "409");
+    const URLGATE = OFF409.replace("!crmEnabled()", "url && !crmEnabled()"), AUTHGATE = "  if (!crmEnabled()) return null;\n";
+    const NOTFIRST = "does not start with the key check", NOEND = "does not end on if (!crmEnabled())";
+    const swap = (rel: string, a: string, b: string) => plant(rel, (s) => s.replace(a, () => b));
+
+    eq("CRM 1 and 2: a new route that reads neither the key nor the switch", plant(NEW, 'export async function GET() { return db.from("org_api_keys").select("id"); }'),
+      [`1 ${NEW} GET: calls none of authenticateApiKey, crmEnabled`, `2 ${NEW}: on no list`]);
+    eq("CRM 2: a new route behind the key check, on no list", plant(NEW, 'import { authenticateApiKey } from "@/lib/integrations/auth";\nexport async function GET(request: Request) {\n  const auth = await authenticateApiKey(request);\n  if (!auth) return null;\n  return auth;\n}'), [`2 ${NEW}: on no list`]);
+    eq("CRM 1: a feed's method re-exported", plant(FEED, (s) => `${s}\nexport { PUT } from "@/lib/x";\n`), [`1 ${FEED}: exports in a form the scan does not read`]);
+    eq("CRM 1: a feed's new method with no key check", plant(FEED, (s) => `${s}\nexport async function PUT() { return null; }\n`), [`1 ${FEED} PUT: calls none of authenticateApiKey, crmEnabled`]);
+    eq("CRM 1: …one that is another module's function", plant(FEED, (s) => s.replace("export const POST = handle;", "export const POST = imported;")), [`1 ${FEED} POST: calls none of authenticateApiKey, crmEnabled`]);
+    const CHECK = '  if (!auth) return NextResponse.json({ error: "Invalid or revoked API key" }, { status: 401 });\n';
+    eq("CRM 1: a feed that does not act on the key check, both its methods", swap(FEED, CHECK, ""), [`1 ${FEED} GET: ${NOTFIRST}`, `1 ${FEED} POST: ${NOTFIRST}`]);
+    eq("CRM 1: a feed that acts on it the wrong way round", swap(FEED, CHECK, CHECK.replace("!auth", "auth")), [`1 ${FEED} GET: ${NOTFIRST}`, `1 ${FEED} POST: ${NOTFIRST}`]);
+    eq("CRM 1: a read before the key check", swap(SSO, "  const auth = await authenticateApiKey(request);\n", '  await db.from("profiles").select("id");\n  const auth = await authenticateApiKey(request);\n'), [`1 ${SSO} POST: ${NOTFIRST}`]);
+    eq("CRM 1: a keyed route that reads the switch in place of the key", swap(SSO, "await authenticateApiKey(request)", "crmEnabled()"), [`1 ${SSO} POST: ${NOTFIRST}`]);
+
+    for (const [name, src] of [
+      ["a new reader of the keys", 'export const a = () => db.from("org_api_keys").select("key_hash");'],
+      ["a new sender to the webhook address", 'export const a = () => db.from("org_integration_settings").select("webhook_url");'],
+      ["a new maker of keys", 'import { generateApiKey } from "@/lib/integrations/auth";\nexport const a = () => generateApiKey();'],
+      ["a new check of keys", 'import { hashApiKey } from "@/lib/integrations/auth";\nexport const a = (k: string) => hashApiKey(k);'],
+      ["a new place that sets the embed cookie", 'export const a = (r: any) => r.cookies.set("crm_embed", "1");'],
+      ["a new caller of the create route", 'export const a = () => fetch("/api/org/api-keys", { method: "POST" });'],
+      ["a new caller of the settings route", 'export const a = () => fetch("/api/org/integration-settings", { method: "POST" });'],
+      ["a new link into the embedded entry", "export const a = (t: string) => `/api/integrations/enter?to=${t}`;"],
+    ]) eq(`CRM 2: ${name}`, plant("lib/new.ts", src), ["2 lib/new.ts: on no list"]);
+    for (const table of ["org_api_keys", "org_integration_settings"]) {
+      for (const rel of ["app/auth/callback/route.ts", "lib/integrations/webhook.ts", "lib/scoring/policy.ts"]) {
+        eq(`CRM 2: an insert into ${table}, in ${rel}`, plant(rel, (s) => `${s}\nexport async function planted(db: any) { await db.from("${table}").insert({}); }\n`),
+          [`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`]);
+      }
+    }
+    eq("CRM 2: an inert file that reads the switch", plant("app/auth/callback/route.ts", (s) => CRMFLAG + s), ["2 app/auth/callback/route.ts: inert, imports the switch"]);
+    eq("CRM 2: the waiting webhook once it reads the switch: it moves to the closed list", plant("lib/integrations/webhook.ts", (s) => CRMFLAG + s), ["2 lib/integrations/webhook.ts: waiting, imports the switch"]);
+
+    eq("CRM 3: the key check without the switch", swap(AUTH, AUTHGATE, ""), [`3 ${AUTH} authenticateApiKey: does not read the switch`]);
+    eq("CRM 3: …the switch after the key is looked at", plant(AUTH, (s) => s.replace(AUTHGATE, "").replace("  const key = raw?.trim();\n", `  const key = raw?.trim();\n${AUTHGATE}`)), [`3 ${AUTH} authenticateApiKey: does something before the switch`]);
+    eq("CRM 3: …the switch after the read", plant(AUTH, (s) => s.replace(AUTHGATE, "").replace("  if (!row || row.is_active !== true)", `${AUTHGATE}  if (!row || row.is_active !== true)`)), [`3 ${AUTH} authenticateApiKey: awaits something else before the switch`, `3 ${AUTH} authenticateApiKey: does something before the switch`]);
+    eq("CRM 3: …a second key check beside it", plant(AUTH, (s) => `${s}\nexport async function authenticateOld(h: string) { return db.from("org_api_keys").select("id").eq("key_hash", h); }\n`), [`3 ${AUTH}: exports authenticateOld, which is not checked`, `3 ${AUTH}: names a mark outside its checked functions`]);
+    eq("CRM 3: the embedded entry the wrong way round", swap(ENTER, OFF404, OFF404.replace("!crm", "crm")), [`3 ${ENTER} GET: ${NOEND}`]);
+    eq("CRM 1 and 3: the embedded entry without it", swap(ENTER, OFF404, ""), [`1 ${ENTER} GET: calls none of authenticateApiKey, crmEnabled`, `3 ${ENTER} GET: does not read the switch`]);
+    const EXIT = "app/api/integrations/exit/route.ts", OFFEXIT = "  if (!crmEnabled()) return leaveTo(await ownOrigin(request));\n";
+    eq("CRM 1 and 3: the exit without it", swap(EXIT, OFFEXIT, ""), [`1 ${EXIT} GET: calls none of authenticateApiKey, crmEnabled`, `3 ${EXIT} GET: does not read the switch`]);
+    eq("CRM 3: the exit that reads the address first", plant(EXIT, (s) => s.replace(OFFEXIT, "").replace("  const safe =", `${OFFEXIT}  const safe =`)), [`3 ${EXIT} GET: does something before the switch`]);
+    eq("CRM 3: a key made before the switch is read", plant(APIKEYS, (s) => s.replace(OFF409, "").replace("  // The ONLY time", `${OFF409}  // The ONLY time`)), [`3 ${APIKEYS} POST: writes before the switch`, `3 ${APIKEYS} POST: awaits something else before the switch`]);
+    eq("CRM 3: the switch before the Super Owner check", plant(APIKEYS, (s) => s.replace(OFF409, "").replace("  const c = await ctx(body.orgSlug);\n", `${OFF409}  const c = await ctx(body.orgSlug);\n`)), [`3 ${APIKEYS} POST: reads the switch before the access check`]);
+    eq("CRM 3: revoke that can also turn a key on", swap(APIKEYS, ".update({ is_active: false })", ".update({ is_active: body.on })"), [`3 ${APIKEYS}: DELETE, which stays open, writes something else than listed`]);
+    eq("CRM 3: the list that also makes a key", swap(APIKEYS, "  return NextResponse.json({ keys: data ?? [] });", '  await c.supabase.from("org_api_keys").insert({});\n  return NextResponse.json({ keys: data ?? [] });'), [`3 ${APIKEYS}: GET, which stays open, writes something else than listed`]);
+    eq("CRM 3: a new method of the keys route", plant(APIKEYS, (s) => `${s}\nexport async function PATCH() { return null; }\n`), [`3 ${APIKEYS}: exports PATCH, which is not checked`]);
+    eq("CRM 3: a method that stays open is gone", swap(APIKEYS, "export async function DELETE", "async function REMOVE"), [`3 ${APIKEYS}: DELETE, which stays open, is not there`, `3 ${APIKEYS}: names a mark outside its checked functions`]);
+    eq("CRM 3: clearing the address closed too", swap(HOOK, URLGATE, OFF409), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
+    eq("CRM 3: an address saved before the switch is read", plant(HOOK, (s) => { const t = s.replace(URLGATE, ""), i = t.lastIndexOf("  return NextResponse.json({ ok: true });"); return t.slice(0, i) + URLGATE + t.slice(i); }), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
+    const ARM = `3 ${PAGE} default: names a mark outside the switch's arm`;
+    eq("CRM 3: the page's address read outside the switch", swap(PAGE, "      crmEnabled()\n        ? supabase", "      crmEnabled() || true\n        ? supabase"), [ARM]);
+    eq("CRM 3: the page's switch before the role check", swap(PAGE, "  if (![", "  crmEnabled();\n  if (!["), [`3 ${PAGE} default: reads the switch before the access check`]);
+  }
 
   for (const s of SWITCHES) {
     eq(`4: a client file imports ${s.module}`, plant("components/new.tsx", `"use client";\nimport { x } from "@/${s.module}";\nexport const a = x;`), [`4 components/new.tsx: a client file imports ${s.module}`]);
