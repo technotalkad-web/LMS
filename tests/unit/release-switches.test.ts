@@ -45,6 +45,7 @@ const SWITCHES = [
     readers: [
       "app/[org]/(admin)/journey-admin/page.tsx",
       "app/[org]/(admin)/layout.tsx",
+      "app/[org]/(learner)/courses/[courseId]/page.tsx",
       "app/[org]/(learner)/dashboard/page.tsx",
       "app/[org]/(learner)/journey/certificate/page.tsx",
       "app/[org]/(learner)/journey/page.tsx",

@@ -26,6 +26,7 @@ import { LocalDateTime } from "@/components/ui/local-datetime";
 import { courseEntryOf, type CourseEntry, type CourseHolder, type LaunchContextFacts } from "@/lib/attempts/launch-context";
 import { requestDecision, resultStands } from "@/lib/attempts/request-decision";
 import { fetchMyRevisits } from "@/lib/attempts/revision-visits";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { courseProgress } from "@/lib/courses/progress-view";
 import {
   ChangeLanguageMenu,
@@ -450,6 +451,14 @@ export default async function CourseDetailPage({
     const label = holderLabel(h, h.kind === "path" ? pathById.get(h.pathId) : undefined);
     return label === null ? [] : [{ holder: h, label }];
   });
+  // Each line links to its product's page. While Journeys is switched off that
+  // page answers "not found" (ADR 0033 step 2), so its line is left out. The
+  // chooser's button stays: the launch never reads the switch (step 5).
+  const productLines = holderLines.flatMap(({ holder, label }) => {
+    const line = { key: holderKey(holder), label };
+    if (holder.kind === "path") return [{ ...line, href: `/${orgSlug}/paths/${holder.pathId}`, link: "Open path" }];
+    return journeysEnabled() ? [{ ...line, href: `/${orgSlug}/journey`, link: "Open journey" }] : [];
+  });
 
   // 0083: this learner's extra-attempt request/grant state for the course. A
   // live (approved, unexpired, unused) grant unblocks the launch — the launch
@@ -802,11 +811,11 @@ export default async function CourseDetailPage({
           {/* Where else the learner holds the course (ADR 0024 step 42). Each
               line names the product and links to it, with no result: the
               path rule has one home, the path's page. */}
-          {start === "start" && holderLines.length > 0 && (
+          {start === "start" && productLines.length > 0 && (
             <ul className="space-y-2" data-testid="course-holders">
-              {holderLines.map(({ holder, label }) => (
+              {productLines.map(({ key, label, href, link }) => (
                 <li
-                  key={holderKey(holder)}
+                  key={key}
                   className="border border-line rounded-xl px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-3 text-sm"
                 >
                   <span className="min-w-0 break-words py-1.5">
@@ -814,10 +823,10 @@ export default async function CourseDetailPage({
                     {label}
                   </span>
                   <Link
-                    href={holder.kind === "path" ? `/${orgSlug}/paths/${holder.pathId}` : `/${orgSlug}/journey`}
+                    href={href}
                     className="inline-flex items-center min-h-11 font-medium text-indigo-700 hover:text-indigo-900"
                   >
-                    {holder.kind === "path" ? "Open path" : "Open journey"}
+                    {link}
                   </Link>
                 </li>
               ))}

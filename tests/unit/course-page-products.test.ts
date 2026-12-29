@@ -274,6 +274,16 @@ async function main() {
         [choose.chooser, choose.starts, choose.lines], [
           ["Open this course in:", "Learning Path: Onboarding · Step 2", "Learning Path: Safety · Step 1", "Your journey: Day 3"],
           [[`${START}?lp=${P1}`, "Learning Path: Onboarding · Step 2"], [`${START}?lp=${P2}`, "Learning Path: Safety · Step 1"], [`${START}?journey=${ENR}&day=${DAY}`, "Your journey: Day 3"]], null]);
+      const inJourney = { ...onP1, days: [{ enrollment_id: ENR, day_id: DAY, day_number: 3, credited: false }] };
+      const switchOn = process.env.PRODUCT_JOURNEYS;
+      process.env.PRODUCT_JOURNEYS = "on";
+      const on = await open(inJourney);
+      process.env.PRODUCT_JOURNEYS = "off";
+      const off = await open(inJourney);
+      const offChooser = await open({ ...inJourney, direct: null });
+      if (switchOn === undefined) delete process.env.PRODUCT_JOURNEYS; else process.env.PRODUCT_JOURNEYS = switchOn;
+      eq("Journeys switched off: no line to a page that is not found; the path's line and the chooser's buttons stay",
+        [on.lineLinks, off.lineLinks, offChooser.starts.length], [[`/acme/paths/${P1}`, "/acme/journey"], [`/acme/paths/${P1}`], 2]);
       const button = /<a class="([^"]*)" href="[^"]*lp=/.exec(choose.html) ?? /<a [^>]*class="([^"]*)"[^>]*href="[^"]*lp=/.exec(choose.html) ?? /<a [^>]*href="[^"]*lp=[^>]*class="([^"]*)"/.exec(choose.html);
       eq("…on a phone each is full width and at least 44 px high", ["w-full", "sm:w-auto", "min-h-11", "min-w-0"].map((k) => (button?.[1] ?? "").split(" ").includes(k)), [true, true, true, true]);
       const MENU = 'aria-haspopup="menu"';

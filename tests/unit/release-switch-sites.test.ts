@@ -116,6 +116,7 @@ const JOURNEYS: Half = {
     [`${LEARNER}journey/certificate/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "answer" },
     [`${ADMIN}journey-admin/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess", "canManage"], how: "answer" },
     [`${LEARNER}dashboard/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide", helpers: { JourneyBanner: "drawn from the banner's data, which only the switch's arm sets" } },
+    [`${LEARNER}courses/[courseId]/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide" },
     "app/api/journey/program/route.ts": { fns: "methods", after: ["ctx"], how: "answer", helpers: { readDraft: "the draft the publish and its dry run read" } },
     "app/api/journey/enrollments/route.ts": { fns: "methods", after: ["ctx"], how: "answer" },
     "app/api/manager/remind/route.ts": { fns: "methods", after: ["authorizeManager"], how: "answer", only: 'body.target === "journey"' },
