@@ -73,10 +73,11 @@ type World = {
   kindError?: boolean;
   requests: number;
   completions: number;
+  stepCompletions: number;
   recordsError?: boolean;
   org: string;
 };
-const base: World = { who: "admin", attempts: { learner: 0, byRole: 0 }, dry: "clean", real: "clean", removal: "row", requests: 0, completions: 0, org: ORG };
+const base: World = { who: "admin", attempts: { learner: 0, byRole: 0 }, dry: "clean", real: "clean", removal: "row", requests: 0, completions: 0, stepCompletions: 0, org: ORG };
 let world: World = base;
 /** The steps a request took, in order, and what its purge calls carried. */
 let steps: string[] = [];
@@ -175,10 +176,10 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (world.readError) return json({ code: "57014", message: "timeout" }, 500);
     return json([{ id: VERSION, package_id: LANGUAGE, course_id: COURSE }]);
   }
-  if (table === "attempt_requests" || table === "learning_path_completions") {
+  if (table === "attempt_requests" || table === "learning_path_completions" || table === "learning_path_step_completions") {
     steps.push(`read ${table}`);
     if (world.recordsError) return json({ code: "57014", message: "timeout" }, 500);
-    return json(ids(table === "attempt_requests" ? world.requests : world.completions));
+    return json(ids(table === "attempt_requests" ? world.requests : table === "learning_path_completions" ? world.completions : world.stepCompletions));
   }
   throw new Error(`unexpected request: ${method} ${url.pathname}`);
 };
@@ -299,7 +300,9 @@ async function pathDelete() {
   eq("…an earlier staff attempt: the \"kept\" 409", await again({ later: { learner: 0, byRole: 1 } }), [409, KEPT, UP_TO]);
   eq("…a learner's request", await again({ requests: 1 }), [409, "This item has learner records (requests or completions). Archive it instead", [...UP_TO, "read attempt_requests"]]);
   eq("…a completion", await again({ completions: 1 }), [409, "This item has learner records (requests or completions). Archive it instead", [...UP_TO, "read attempt_requests", "read learning_path_completions"]]);
-  eq("…neither: preview data was added", await again({}), [409, "Preview data was added while deleting. Try again", [...UP_TO, "read attempt_requests", "read learning_path_completions"]]);
+  const ALL_READ = [...UP_TO, "read attempt_requests", "read learning_path_completions", "read learning_path_step_completions"];
+  eq("…a completed step alone", await again({ stepCompletions: 1 }), [409, "This item has learner records (requests or completions). Archive it instead", ALL_READ]);
+  eq("…none of them: preview data was added", await again({}), [409, "Preview data was added while deleting. Try again", ALL_READ]);
   eq("…the reason cannot be read: 503, no second delete", ((r) => [r[0], (r[2] as string[]).filter((s) => s === "delete").length])(await again({ recordsError: true })), [503, 1]);
 }
 
@@ -325,7 +328,10 @@ async function courseDelete() {
     eq(`a learner's attempts, ${body === undefined ? "no body" : body ? "confirmed" : "a null body"}: today's 409 and its count`, [r.status, r.body], [409, { error: "Cannot delete: 3 learner attempts exist on this course. Deactivate instead (PATCH { is_active: false }) to preserve history.", attempt_count: 3 }]);
   }
   eq("no body and no attempt: the summary, nothing deleted", ((r) => [r.status, r.body.deleted, r.steps])(await send({}, undefined)), [200, false, ["count", "dry run"]]);
-  eq("earlier staff attempts that cannot be counted: 503, no purge call", ((r) => [r.status, r.steps])(await send({ kindError: true }, CONFIRMED)), [503, ["count"]]);
+  for (const w of [{ countError: true }, { kindError: true }]) {
+    const r = await send(w, CONFIRMED);
+    eq(`attempts that cannot be counted (${Object.keys(w)[0]}): 503 in fixed words, no purge call`, [r.status, r.body, r.steps], [503, { error: "Could not check learner history. Nothing was deleted. Try again" }, ["count"]]);
+  }
 
   console.log("\nthe course delete: who may ask");
   for (const who of ["anonymous", "learner", "data_analyst"] as const) {

@@ -227,10 +227,8 @@ export async function DELETE(
           learnerAttempts = await countLearnerAttemptsOnCourse(svc, courseId);
           if (learnerAttempts === 0) kept = await countKeptOnCourse(svc, courseId);
         } catch (e) {
-          return NextResponse.json(
-            { error: e instanceof Error ? e.message : "Could not check learner history" },
-            { status: 503 }
-          );
+          console.warn("[courses] delete: attempts not counted:", e instanceof Error ? e.message : "unknown");
+          return NextResponse.json({ error: "Could not check learner history. Nothing was deleted. Try again" }, { status: 503 });
         }
         if (learnerAttempts > 0) return refuse(learnerAttempts);
         if (kept > 0) {

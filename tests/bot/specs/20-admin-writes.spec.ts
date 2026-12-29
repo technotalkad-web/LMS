@@ -53,7 +53,7 @@ test.afterAll(async () => {
   for (const id of created.versions) await s.from("course_versions").delete().eq("id", id);
   for (const id of created.courses) await s.from("courses").delete().eq("id", id);
   // An attempt with the path's tag refuses its delete (0107): this test's own go first. A path that a
-  // completion names stays until the organisation's own delete (completions are append-only).
+  // completion (of the path or of a step), a request or a test run names stays until the organisation's own delete.
   for (const id of created.paths) {
     await s.from("course_attempts").delete().eq("learning_path_id", id);
     const { error } = await s.from("learning_paths").delete().eq("id", id);

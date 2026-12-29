@@ -119,13 +119,17 @@ function heldByAttempts(held: PathAttempts): string | null {
 
 /**
  * Why the database refused the path's delete (23503), read once (ADR 0024
- * step 85): an attempt, a learner's request or completion, or a test run
- * started in the meantime.
+ * step 85): an attempt, a learner's request, a completion of the path or of
+ * one of its steps, or a test run started in the meantime.
  */
 async function refusalOf(svc: SupabaseClient, pathId: string): Promise<string> {
   const held = heldByAttempts(await countPathAttempts(svc, pathId));
   if (held) return held;
-  for (const [table, column] of [["attempt_requests", "learning_path_id"], ["learning_path_completions", "path_id"]] as const) {
+  for (const [table, column] of [
+    ["attempt_requests", "learning_path_id"],
+    ["learning_path_completions", "path_id"],
+    ["learning_path_step_completions", "path_id"],
+  ] as const) {
     const { data, error } = await svc.from(table).select("id").eq(column, pathId).limit(1);
     if (error) throw new Error(`${table} read failed: ${error.message}`);
     if ((data ?? []).length > 0) return PATH_HAS_RECORDS;
