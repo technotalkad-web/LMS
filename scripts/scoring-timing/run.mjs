@@ -2,24 +2,25 @@
 // scripts/scoring-timing/run.mjs — 0107's scoring views against 0122's one
 // pass: the same rows, the plan, and the time of every read that meets them
 // (ADR 0024 step 9). See README.md in this folder. It builds its own
-// throwaway databases in memory and never connects to a server.
+// throwaway databases, in memory or, with --server, on an empty Postgres of
+// this machine (scripts/refresh-timing/local-db.mjs says what it refuses).
 //
 //   node scripts/scoring-timing/run.mjs                          1,000, 20,000 and 60,000 attempts
-//   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5
+//   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5 [--server]
 //
 // Exit code: 0 the rows are equal, the filter is in the plan and every
 // measured limit holds; 1 one of them does not; 2 the run could not start.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { openDatabase } from "../refresh-timing/local-db.mjs";
 import { explain, hashRows, SCORING_VIEWS, scoringScans, viewStatement } from "../migration-rehearsal/one-pass-oracle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
 const MIG = path.join(ROOT, "supabase", "migrations");
 const REHEARSAL = path.join(ROOT, "scripts", "migration-rehearsal");
-const PGLITE_VERSION = JSON.parse(fs.readFileSync(path.join(REHEARSAL, "expectations.json"), "utf8")).pglite;
 const read = (f) => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
 
 const argv = process.argv.slice(2);
@@ -29,6 +30,7 @@ const opt = (name, dflt) => {
 };
 const SCALES = opt("scales", "1000,20000,60000").split(",").map(Number);
 const ROUNDS = Number(opt("rounds", "5"));
+const SERVER = argv.includes("--server");
 function setupError(text) {
   console.log(`SETUP ERROR: ${text}`);
   process.exit(2);
@@ -41,19 +43,6 @@ const check = (ok, text) => {
   if (!ok) failures += 1;
   console.log(`${ok ? "ok  " : "FAIL"} ${text}`);
 };
-
-// PGlite: the migration rehearsal's install; nothing is installed here
-const dir = process.env.PGLITE_DIR ? path.resolve(process.env.PGLITE_DIR) : path.join(os.tmpdir(), `lms-migration-rehearsal-pglite-${PGLITE_VERSION}`);
-const pkgDir = [dir, path.join(dir, "node_modules", "@electric-sql", "pglite")].find((d) => {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")).version === PGLITE_VERSION;
-  } catch {
-    return false;
-  }
-});
-if (!pkgDir) setupError(`@electric-sql/pglite ${PGLITE_VERSION} not found under ${dir}: run the migration rehearsal once, or set PGLITE_DIR`);
-const dot = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")).exports["."];
-const { PGlite } = await import(pathToFileURL(path.join(pkgDir, typeof dot === "string" ? dot : dot.import?.default ?? dot.import)).href);
 
 const files = fs.readdirSync(MIG).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
 const byNum = (n) => files.find((f) => Number(f.slice(0, 4)) === n) ?? setupError(`migration ${n} is missing`);
@@ -81,7 +70,7 @@ const MEASURES = [
 const results = [];
 let engine = "";
 for (const scale of SCALES) {
-  const db = await PGlite.create();
+  const db = await openDatabase({ server: SERVER }).catch((e) => setupError(String(e?.message ?? e).split("\n")[0]));
   const run = async (label, sql) => {
     try {
       await db.exec(sql);
@@ -89,8 +78,8 @@ for (const scale of SCALES) {
       setupError(`${label}: ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
     }
   };
-  engine = (await db.query("show server_version")).rows[0].server_version;
-  console.log(`\n== ${scale} attempts, ${ROUNDS} rounds of old and new in turn; PGlite ${PGLITE_VERSION} (Postgres ${engine}), ${os.cpus()[0]?.model}, Node ${process.version}`);
+  engine = db.version;
+  console.log(`\n== ${scale} attempts, ${ROUNDS} rounds of old and new in turn; ${db.engine}, ${os.cpus()[0]?.model}, Node ${process.version}`);
   for (const f of ["shim.sql", "shim-dashboard.sql"]) await run(f, read(path.join(REHEARSAL, f)));
   for (const f of [...files.filter((x) => Number(x.slice(0, 4)) <= 107), byNum(112), byNum(108)]) await run(f, read(path.join(MIG, f)));
   await run("the scale", `select set_config('refresh_timing.scale', '${scale}', false), set_config('refresh_timing.statements', '', false)`);

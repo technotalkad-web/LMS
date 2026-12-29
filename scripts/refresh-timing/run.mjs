@@ -7,11 +7,11 @@
 //   node scripts/refresh-timing/run.mjs --scale 20000 --statements 100000
 //   node scripts/refresh-timing/run.mjs --runs 2              time each function twice
 //   node scripts/refresh-timing/run.mjs --with-0109           0109 too, and a year of daily counts
+//   node scripts/refresh-timing/run.mjs --with-0109 --gate --scale 60000 [--server]
 //
 // What it does: builds a database at 0107 + 0112 + 0122 + 0108 on an
-// embedded
-// Postgres (PGlite; the version the migration rehearsal pins), with the
-// rehearsal's Supabase shim: shim.sql and shim-dashboard.sql, every
+// embedded Postgres (PGlite; the version the migration rehearsal pins), with
+// the rehearsal's Supabase shim: shim.sql and shim-dashboard.sql, every
 // migration from 0001 through 0107 in order, then 0112, 0122 and 0108 (the
 // production order of the sitting, without 0109 unless --with-0109 is
 // given); runs seed.sql at the scale asked for (and, with --with-0109,
@@ -23,23 +23,31 @@
 // each materialized view, its index included. It writes nothing inside
 // the repository; the database lives in memory and goes with the process.
 //
-// PGlite: PGLITE_DIR names a folder where @electric-sql/pglite is installed
-// (as for the rehearsal). Without it, the folder the rehearsal's runner
-// installs into under the system temp directory is used if it is there;
-// this script installs nothing.
+// The database: PGlite, the migration rehearsal's install (PGLITE_DIR, or its
+// folder under the system temp directory); or, with --server, an empty
+// Postgres on this machine. local-db.mjs says what it refuses. This script
+// installs nothing.
 //
-// Exit code: 0 every entry's error is null, 1 an entry carried an error or a
-// call failed, 2 the run could not start.
+// --gate (with --with-0109): the limits of ADR 0024 step 71 on the schema with
+// 0109, for a scale of 1000, 20000 or 60000. Each function runs three times
+// and the middle one counts; so do a full read of v_journey_progress and
+// learning_path_complete_finished() on the path with the most learners, after
+// one of its steps was removed, in a transaction that is rolled back. On an
+// engine other than Postgres 17 the figures are printed and prove nothing.
+//
+// Exit code: 0 every entry's error is null (and, with --gate, every limit
+// holds), 1 an entry carried an error, a call failed or a limit is exceeded, 2
+// the run could not start.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { openDatabase } from "./local-db.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
 const MIG = path.join(ROOT, "supabase", "migrations");
 const REHEARSAL = path.join(ROOT, "scripts", "migration-rehearsal");
-const PGLITE_VERSION = JSON.parse(fs.readFileSync(path.join(REHEARSAL, "expectations.json"), "utf8")).pglite;
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => {
@@ -48,8 +56,17 @@ const opt = (name, dflt) => {
 };
 const SCALE = Number(opt("scale", "20000"));
 const STATEMENTS = opt("statements", "");
-const RUNS = Number(opt("runs", "1"));
 const WITH_0109 = argv.includes("--with-0109");
+const SERVER = argv.includes("--server");
+const GATE = argv.includes("--gate");
+const RUNS = Number(opt("runs", GATE ? "3" : "1"));
+/** The limits in ms (null = recorded only), by scale. */
+const LIMITS = {
+  refresh_report_views: { 1000: 500, 20000: 3000, 60000: null },
+  refresh_gamification_views: { 1000: 500, 20000: 1000, 60000: 3000 },
+  v_journey_progress: { 1000: null, 20000: 500, 60000: 1500 },
+  learning_path_complete_finished: { 1000: 200, 20000: 500, 60000: 1500 },
+};
 const LABEL = opt("label", "SMOKE, not a timing");
 
 function setupError(text) {
@@ -59,34 +76,8 @@ function setupError(text) {
 if (!Number.isInteger(SCALE) || SCALE < 100) setupError("--scale must be a whole number of at least 100");
 if (STATEMENTS !== "" && !/^\d+$/.test(STATEMENTS)) setupError("--statements must be a whole number");
 if (!Number.isInteger(RUNS) || RUNS < 1) setupError("--runs must be 1 or more");
-
-// --- PGlite (the rehearsal's install; nothing is installed here) -----------
-function packageDir(dir) {
-  const own = path.join(dir, "package.json");
-  if (fs.existsSync(own)) {
-    try {
-      if (JSON.parse(fs.readFileSync(own, "utf8")).name === "@electric-sql/pglite") return dir;
-    } catch {
-      // not a package folder; fall through to the npm prefix layout
-    }
-  }
-  return path.join(dir, "node_modules", "@electric-sql", "pglite");
-}
-async function loadPglite() {
-  const dir = process.env.PGLITE_DIR
-    ? path.resolve(process.env.PGLITE_DIR)
-    : path.join(os.tmpdir(), `lms-migration-rehearsal-pglite-${PGLITE_VERSION}`);
-  const pkgFile = path.join(packageDir(dir), "package.json");
-  if (!fs.existsSync(pkgFile)) {
-    setupError(`@electric-sql/pglite not found under ${dir}: run the migration rehearsal once, or set PGLITE_DIR`);
-  }
-  const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
-  if (pkg.version !== PGLITE_VERSION) setupError(`@electric-sql/pglite ${pkg.version} found; the rehearsal pins ${PGLITE_VERSION}`);
-  const dot = pkg.exports?.["."];
-  const entry = (typeof dot === "string" ? dot : dot?.import?.default ?? dot?.import) ?? pkg.module ?? pkg.main;
-  const mod = await import(pathToFileURL(path.join(packageDir(dir), entry)).href);
-  return { PGlite: mod.PGlite, version: pkg.version };
-}
+if (GATE && !WITH_0109) setupError("--gate needs --with-0109");
+if (GATE && !(SCALE in LIMITS.refresh_report_views)) setupError("--gate takes a scale of 1000, 20000 or 60000");
 
 // --- the database ------------------------------------------------------------
 const files = fs.readdirSync(MIG).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
@@ -111,16 +102,13 @@ async function exec(db, label, sql) {
   return performance.now() - t0;
 }
 
-const { PGlite, version } = await loadPglite();
-const db = await PGlite.create();
-const engine = (await db.query("show server_version")).rows[0].server_version;
+const db = await openDatabase({ server: SERVER }).catch((e) => setupError(String(e?.message ?? e).split("\n")[0]));
 console.log(`refresh timing: ${LABEL}`);
-console.log(`engine: PGlite ${version} (Postgres ${engine}), in memory, on ${os.cpus()[0]?.model ?? "an unknown CPU"} (${os.cpus().length} threads), Node ${process.version}`);
+console.log(`engine: ${db.engine}, on ${os.cpus()[0]?.model ?? "an unknown CPU"} (${os.cpus().length} threads), Node ${process.version}`);
 
 let ms = await exec(db, "shim.sql", fs.readFileSync(path.join(REHEARSAL, "shim.sql"), "utf8"));
 ms += await exec(db, "shim-dashboard.sql", fs.readFileSync(path.join(REHEARSAL, "shim-dashboard.sql"), "utf8"));
 for (const f of order) {
-  if (num(f) === 109) await exec(db, "the 0109 draft lock", "set adr0024.rehearsal_0109 = 'on'");
   ms += await exec(db, f, fs.readFileSync(path.join(MIG, f), "utf8"));
 }
 console.log(`schema: ${order.length} migration files (0001-0107, 0112, 0122, 0108${WITH_0109 ? ", 0109" : ""}) in ${(ms / 1000).toFixed(1)} s`);
@@ -137,6 +125,7 @@ const counts = {
   courses: await count("select count(*) as n from public.courses"),
   paths: await count("select count(*) as n from public.learning_paths"),
   journeys: await count("select count(*) as n from public.journey_programs"),
+  journey_enrolments: await count("select count(*) as n from public.journey_enrollments"),
   attempts: await count("select count(*) as n from public.course_attempts"),
   statements: await count("select count(*) as n from public.xapi_statements"),
   xp_events: await count("select count(*) as n from public.xp_events"),
@@ -153,6 +142,13 @@ for (const r of mix) {
 }
 
 let errors = 0;
+const walls = {};
+const wallOf = async (key, call) => {
+  const t0 = performance.now();
+  const rows = (await call()).rows;
+  (walls[key] ??= []).push(performance.now() - t0);
+  return rows;
+};
 for (let run = 1; run <= RUNS; run += 1) {
   for (const fn of ["refresh_report_views", "refresh_gamification_views"]) {
     const t0 = performance.now();
@@ -165,6 +161,7 @@ for (let run = 1; run <= RUNS; run += 1) {
       continue;
     }
     const wall = performance.now() - t0;
+    (walls[fn] ??= []).push(wall);
     console.log(`\n${fn}() run ${run}: ${wall.toFixed(0)} ms wall`);
     console.log(`  ${"entry".padEnd(34)} ${"ms".padStart(10)} ${"rows".padStart(10)}  error`);
     for (const e of entries) {
@@ -174,10 +171,46 @@ for (let run = 1; run <= RUNS; run += 1) {
     }
   }
 }
+let over = 0;
+if (GATE) {
+  try {
+    // the path with the most learners, and its last step
+    const [p] = (await db.query(`select t.path_id,
+        (select l.course_id from public.learning_path_courses l where l.path_id = t.path_id order by l.step_number desc limit 1) as course_id
+      from (select path_id, count(*) as n from public.v_path_progress group by 1 order by 2 desc, 1 limit 1) t`)).rows;
+    let completed = 0;
+    for (let run = 1; run <= RUNS; run += 1) {
+      await wallOf("v_journey_progress", () => db.query("select count(*), max(pct), max(journey_score) from public.v_journey_progress"));
+      await db.exec("begin");
+      try {
+        await db.query("delete from public.learning_path_courses where path_id = $1 and course_id = $2", [p.path_id, p.course_id]);
+        const [r] = await wallOf("learning_path_complete_finished", () =>
+          db.query("select count(*) as n from public.learning_path_complete_finished($1)", [p.path_id]));
+        completed = Number(r.n);
+      } finally {
+        await db.exec("rollback");
+      }
+    }
+    console.log(`\ngate at ${SCALE} attempts, ${counts.journey_enrolments} journey enrolments; the middle one of ${RUNS} runs, ms`);
+    for (const [key, byScale] of Object.entries(LIMITS)) {
+      const all = walls[key] ?? [];
+      const mid = [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
+      const limit = byScale[SCALE];
+      const bad = mid === undefined || (limit !== null && mid > limit);
+      if (bad) over += 1;
+      console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${bad ? "  OVER" : ""}`);
+    }
+    console.log(`  the completion call completed ${completed} learner(s)`);
+    if (!db.version.startsWith("17")) console.log(`  Postgres ${db.version} is not the hosted version (17): a smoke run, which proves no limit`);
+  } catch (e) {
+    errors += 1;
+    console.log(`gate: FAILED ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
+  }
+}
 const sizes = (await db.query(`select c.relname, pg_total_relation_size(c.oid) as bytes
   from pg_class c where c.relkind = 'm' and c.relnamespace = 'public'::regnamespace order by 2 desc, 1`)).rows;
 console.log("\nmaterialized views on disk, indexes included (kB): " +
   sizes.map((s) => `${s.relname} ${Math.round(Number(s.bytes) / 1024)}`).join(", "));
 await db.close();
-console.log(`\nRESULT: ${errors === 0 ? "every error null" : `${errors} error(s)`} (${LABEL})`);
-process.exitCode = errors === 0 ? 0 : 1;
+console.log(`\nRESULT: ${errors === 0 ? "every error null" : `${errors} error(s)`}${GATE ? `, ${over} limit(s) exceeded` : ""} (${LABEL})`);
+process.exitCode = errors === 0 && over === 0 ? 0 : 1;

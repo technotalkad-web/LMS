@@ -1,6 +1,6 @@
 # The scoring views' times (ADR 0024 step 9)
 
-A local harness that puts 0107's two scoring views and 0122's one-pass bodies side by side in one database: the same rows, the plan, and the time of every read that meets them. **It never runs on staging or production.** It builds its own throwaway databases in memory, connects to no server, reads no `.env` file and needs no credential.
+A local harness that puts 0107's two scoring views and 0122's one-pass bodies side by side in one database: the same rows, the plan, and the time of every read that meets them. **It never runs on staging or production.** It builds its own throwaway databases, in memory or (with `--server`) on an empty Postgres on this machine (`scripts/refresh-timing/local-db.mjs`: always 127.0.0.1, any other server refused). It reads no `.env` file and needs no credential.
 
 ```bash
 node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds
@@ -11,7 +11,7 @@ PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehear
 
 ## What it does
 
-For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71; its own runner and README come with 0109); then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
+For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71); then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
 
 It fails (exit 1) when:
 
@@ -38,4 +38,4 @@ The limits are judged on three runs on an idle machine; the middle one counts. "
 
 ## What a result means
 
-PGlite is Postgres 18 in WebAssembly, in one process; the hosted databases run Postgres 17. The rows do not depend on the version, but the plan and the times do: a result here is a smoke run. **The limits are met only when they hold on a real Postgres 17**, with the engine, version and hardware recorded beside them.
+PGlite is Postgres 18 in WebAssembly, in one process; the hosted databases run Postgres 17. The rows do not depend on the version, but the plan and the times do: a result here is a smoke run. **The limits are met only when they hold on a real Postgres 17**, with the engine, version and hardware recorded beside them: the manual job `.github/workflows/report-timing.yml` runs this script with `--server`.
