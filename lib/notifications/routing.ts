@@ -140,7 +140,7 @@ export const ROUTING_TABLE: readonly RoutingRow[] = [
     system: "tenant",
     events: ["asset_completion", "path_completion"],
     queued: true,
-    files: ["app/api/scorm/[attemptId]/commit/route.ts"],
+    files: ["app/api/scorm/[attemptId]/commit/route.ts", "lib/notifications/completion-notices.ts"],
   },
   {
     system: "tenant",
