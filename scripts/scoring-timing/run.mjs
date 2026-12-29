@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// scripts/scoring-timing/run.mjs — 0107's scoring views against 0122's one
+// pass: the same rows, the plan, and the time of every read that meets them
+// (ADR 0024 step 9). See README.md in this folder. It builds its own
+// throwaway databases in memory and never connects to a server.
+//
+//   node scripts/scoring-timing/run.mjs                          1,000, 20,000 and 60,000 attempts
+//   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5
+//
+// Exit code: 0 the rows are equal, the filter is in the plan and every
+// measured limit holds; 1 one of them does not; 2 the run could not start.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { explain, hashRows, SCORING_VIEWS, scoringScans, viewStatement } from "../migration-rehearsal/one-pass-oracle.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..", "..");
+const MIG = path.join(ROOT, "supabase", "migrations");
+const REHEARSAL = path.join(ROOT, "scripts", "migration-rehearsal");
+const PGLITE_VERSION = JSON.parse(fs.readFileSync(path.join(REHEARSAL, "expectations.json"), "utf8")).pglite;
+const read = (f) => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
+
+const argv = process.argv.slice(2);
+const opt = (name, dflt) => {
+  const i = argv.indexOf(`--${name}`);
+  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : dflt;
+};
+const SCALES = opt("scales", "1000,20000,60000").split(",").map(Number);
+const ROUNDS = Number(opt("rounds", "5"));
+function setupError(text) {
+  console.log(`SETUP ERROR: ${text}`);
+  process.exit(2);
+}
+if (SCALES.some((s) => !Number.isInteger(s) || s < 1000)) setupError("--scales takes whole numbers of at least 1000");
+if (!Number.isInteger(ROUNDS) || ROUNDS < 1) setupError("--rounds must be 1 or more");
+
+let failures = 0;
+const check = (ok, text) => {
+  if (!ok) failures += 1;
+  console.log(`${ok ? "ok  " : "FAIL"} ${text}`);
+};
+
+// PGlite: the migration rehearsal's install; nothing is installed here
+const dir = process.env.PGLITE_DIR ? path.resolve(process.env.PGLITE_DIR) : path.join(os.tmpdir(), `lms-migration-rehearsal-pglite-${PGLITE_VERSION}`);
+const pkgDir = [dir, path.join(dir, "node_modules", "@electric-sql", "pglite")].find((d) => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")).version === PGLITE_VERSION;
+  } catch {
+    return false;
+  }
+});
+if (!pkgDir) setupError(`@electric-sql/pglite ${PGLITE_VERSION} not found under ${dir}: run the migration rehearsal once, or set PGLITE_DIR`);
+const dot = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")).exports["."];
+const { PGlite } = await import(pathToFileURL(path.join(pkgDir, typeof dot === "string" ? dot : dot.import?.default ?? dot.import)).href);
+
+const files = fs.readdirSync(MIG).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
+const byNum = (n) => files.find((f) => Number(f.slice(0, 4)) === n) ?? setupError(`migration ${n} is missing`);
+const BODIES = {
+  old: SCORING_VIEWS.map((v) => viewStatement(read(path.join(MIG, byNum(107))), v)).join("\n"),
+  new: SCORING_VIEWS.map((v) => viewStatement(read(path.join(MIG, byNum(122))), v)).join("\n"),
+};
+const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
+
+/** The measures. `limit(scale, old, first)`: the limit in ms (old = the old body's figure at that scale, first = the new body's figure at the first scale). */
+const CALL = (cap) => (scale, _old, first) => Math.min(cap, scale >= 60000 && first !== undefined ? Math.max(2 * first, 1) : cap);
+const MEASURES = [
+  { key: "official", reps: 3, name: "one official_attempt_in_context call", limit: CALL(10) },
+  { key: "writeIndividual", name: "writer call, Individual row", limit: CALL(60) },
+  { key: "writePath", name: "writer call, path row", limit: CALL(60) },
+  { key: "writeCompleting", name: "writer call, completing path row", limit: CALL(60) },
+  { key: "launch", name: "launch_context with a path", limit: CALL(60) },
+  { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limit: (_s, old) => old * 1.1 },
+  { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limit: (_s, old) => old * 1.1 },
+  { key: "stepDelete", name: "delete of one path step (the trigger)", limit: (s) => (s >= 60000 ? 1500 : s >= 20000 ? 500 : 200) },
+  { key: "nightly", name: "refresh_report_views() without 0109", limit: () => null },
+  { key: "quarter", name: "refresh_gamification_views() without 0109", limit: (s) => (s >= 60000 ? 3000 : s >= 20000 ? 1000 : 500) },
+];
+
+const results = [];
+let engine = "";
+for (const scale of SCALES) {
+  const db = await PGlite.create();
+  const run = async (label, sql) => {
+    try {
+      await db.exec(sql);
+    } catch (e) {
+      setupError(`${label}: ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
+    }
+  };
+  engine = (await db.query("show server_version")).rows[0].server_version;
+  console.log(`\n== ${scale} attempts, ${ROUNDS} rounds of old and new in turn; PGlite ${PGLITE_VERSION} (Postgres ${engine}), ${os.cpus()[0]?.model}, Node ${process.version}`);
+  for (const f of ["shim.sql", "shim-dashboard.sql"]) await run(f, read(path.join(REHEARSAL, f)));
+  for (const f of [...files.filter((x) => Number(x.slice(0, 4)) <= 107), byNum(112), byNum(108)]) await run(f, read(path.join(MIG, f)));
+  await run("the scale", `select set_config('refresh_timing.scale', '${scale}', false), set_config('refresh_timing.statements', '', false)`);
+  await run("seed.sql", read(path.join(ROOT, "scripts", "refresh-timing", "seed.sql")));
+
+  // the subjects: an official Individual row, an official row of an
+  // unfinished path, and that learner and path for the completing call
+  const one = async (sql, params) => (await db.query(sql, params)).rows[0] ?? setupError(`no subject for: ${sql.slice(0, 80)}`);
+  const ind = await one(`select s.official_attempt_id as id from public.v_context_attempt_scoring s where s.context_key = 'individual' and s.official_status = 'passed' order by 1 limit 1`);
+  const pat = await one(`select s.official_attempt_id as id, s.user_id, s.course_id, s.context_key, st.path_id, lp.organization_id as org
+    from public.v_path_step_status st join public.v_context_attempt_scoring s
+      on s.user_id = st.user_id and s.course_id = st.course_id and s.context_key = 'path:' || st.path_id::text
+    join public.learning_paths lp on lp.id = st.path_id
+    join public.v_path_progress p on p.path_id = st.path_id and p.user_id = st.user_id
+   where s.official_status = 'passed' and p.steps_done < p.steps_total order by 1 limit 1`);
+
+  const own = (await db.query("select count(*)::int as n from public.course_attempts where user_id = $1", [pat.user_id])).rows[0].n;
+  console.log(`     the path subject's learner holds ${own} attempts`);
+
+  const timed = async (sql, params) => {
+    const t0 = performance.now();
+    const rows = (await db.query(sql, params)).rows;
+    return { ms: performance.now() - t0, row: rows[0] };
+  };
+  // a write in a transaction that is rolled back; `before` is not timed
+  const inRollback = async (before, sql, params, expect) => {
+    await db.exec("begin");
+    try {
+      const p = (await before()) ?? params;
+      const t = await timed(sql, p);
+      const wrong = expect(t.row);
+      if (wrong) throw new Error(`the measured call did not do its work: ${wrong}`);
+      return t.ms;
+    } finally {
+      await db.exec("rollback");
+    }
+  };
+  // the seed marks every completed row settled: unsettle it, or the writer has nothing to do
+  const unsettle = (id) => db.query("update public.course_attempts set side_effects_sig = null, side_effects_at = null where id = $1", [id]);
+  const WRITE = "select public.record_learning_activity($1::uuid) as r";
+  const wrote = (path_completed) => ({ r }) =>
+    r.official === true && r.done !== null && r.path_completed === path_completed ? "" : JSON.stringify(r).slice(0, 200);
+  const measure = {
+    official: async () => (await timed("select public.official_attempt_in_context($1, $2, $3) as r", [pat.user_id, pat.course_id, pat.context_key])).ms,
+    writeIndividual: () => inRollback(() => unsettle(ind.id).then(() => null), WRITE, [ind.id], wrote(false)),
+    writePath: () => inRollback(() => unsettle(pat.id).then(() => null), WRITE, [pat.id], wrote(false)),
+    writeCompleting: () => inRollback(async () => {
+      const added = await db.query(`insert into public.course_attempts (course_version_id, user_id, organization_id, status, completion_status, success_status, score,
+          started_at, completed_at, last_activity_at, context_kind, learning_path_id)
+        select c.current_version_id, st.user_id, st.organization_id, 'passed', 'completed', 'passed', 1, '2020-01-01', '2020-01-01', now(), 'path', st.path_id
+          from public.v_path_step_status st join public.courses c on c.id = st.course_id
+         where st.path_id = $1 and st.user_id = $2 and not st.done returning id`, [pat.path_id, pat.user_id]);
+      return [added.rows[0].id];
+    }, WRITE, null, wrote(true)),
+    launch: async () => (await timed("select public.launch_context($1, $2, $3, $4, null, null, null) as r", [pat.user_id, pat.org, pat.course_id, pat.path_id])).ms,
+    contextSummary: async () => (await timed("select count(*), max(official_score), max(official_attempt_id::text) from public.v_context_attempt_summary")).ms,
+    courseSummary: async () => (await timed("select count(*), max(official_score), max(official_attempt_id::text) from public.v_course_attempt_summary")).ms,
+    stepDelete: () => inRollback(() => null, "with d as (delete from public.learning_path_courses where path_id = $1 and course_id = $2 returning 1) select count(*)::int as n from d",
+      [pat.path_id, pat.course_id], ({ n }) => (n === 1 ? "" : `${n} rows deleted`)),
+    nightly: async () => refresh("refresh_report_views"),
+    quarter: async () => refresh("refresh_gamification_views"),
+  };
+  const refresh = async (fn) => {
+    const t = await timed(`select public.${fn}() as r`);
+    const bad = t.row.r.filter((e) => e.error != null);
+    if (bad.length) throw new Error(`${fn}: ${bad[0].view}: ${bad[0].error}`);
+    return t.ms;
+  };
+
+  const times = { old: {}, new: {} };
+  const hashes = {};
+  for (let round = 0; round <= ROUNDS; round += 1) {
+    for (const body of ["old", "new"]) {
+      await db.exec(BODIES[body]);
+      if (round === 0) hashes[body] = await hashRows(db);
+      for (const m of MEASURES) {
+        for (let i = 0; i < (m.reps ?? 1); i += 1) {
+          const ms = await measure[m.key]();
+          if (round > 0) (times[body][m.key] ??= []).push(ms); // round 0 warms up
+        }
+      }
+    }
+  }
+  const differ = Object.keys(hashes.old).filter((v) => hashes.old[v].h !== hashes.new[v].h || hashes.old[v].n !== hashes.new[v].n || hashes.old[v].n === 0);
+  check(differ.length === 0, `the same rows under both bodies (md5 of every row): ${Object.entries(hashes.new).map(([v, x]) => `${v} ${x.n}`).join(", ")}${differ.length ? `: DIFFER ${differ.join(", ")}` : ""}`);
+
+  // the new body is in place: the plans
+  const has = (scans, ...keys) => scans.length > 0 && scans.every((s) => keys.every((k) => s.includes(k)));
+  const context = `select official_attempt_id from public.v_context_attempt_scoring where user_id = '${pat.user_id}' and course_id = '${pat.course_id}' and context_key = '${pat.context_key}'`;
+  check(has(scoringScans(await explain(db, context)), pat.user_id, pat.context_key), "explain, one context: the learner and the context on the scan of course_attempts inside the scoring subquery");
+  check(has(scoringScans(await explain(db, `select * from public.v_path_step_status where path_id = '${pat.path_id}' and user_id = '${pat.user_id}'`)), pat.user_id),
+    "explain, v_path_step_status for one path and learner: the learner on that scan");
+
+  const row = { scale, old: {}, new: {}, all: times };
+  for (const m of MEASURES) for (const body of ["old", "new"]) row[body][m.key] = median(times[body][m.key]);
+  results.push(row);
+  if (scale >= 20000) check(row.old.official > 5 * row.new.official, `the control: 0107's body is the slow one (${row.old.official.toFixed(1)} ms a call against ${row.new.official.toFixed(1)} ms)`);
+  await db.close();
+}
+
+console.log(`\nmedian ms, old body -> new body (limit), Postgres ${engine}`);
+const f = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
+for (const m of MEASURES) {
+  const cells = results.map((r) => {
+    const limit = m.limit(r.scale, r.old[m.key], results[0].scale < r.scale ? results[0].new[m.key] : undefined);
+    const over = limit !== null && r.new[m.key] > limit;
+    if (over) failures += 1;
+    return `${r.scale}: ${f(r.old[m.key])} -> ${f(r.new[m.key])} (${limit === null ? "recorded" : `${f(limit)}${over ? " OVER" : ""}`})`;
+  });
+  console.log(`  ${m.name.padEnd(44)} ${cells.join(" | ")}`);
+}
+console.log("  not on this schema (they arrive with 0109): v_journey_progress, the function that completes a path after a step is removed, the nightly function with 0109's views");
+if (!engine.startsWith("17")) console.log(`  Postgres ${engine} is not the hosted version (17): these figures and plans are a smoke run and do not prove a limit`);
+console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}`);
+process.exitCode = failures === 0 ? 0 : 1;

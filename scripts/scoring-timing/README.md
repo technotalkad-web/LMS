@@ -1,0 +1,40 @@
+# The scoring views' times (ADR 0024 step 9)
+
+A local harness that puts 0107's two scoring views and 0122's one-pass bodies side by side in one database: the same rows, the plan, and the time of every read that meets them. **It never runs on staging or production.** It builds its own throwaway databases in memory, connects to no server, reads no `.env` file and needs no credential.
+
+```bash
+node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds
+node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 7
+```
+
+PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehearsal's folder under the system temp directory); nothing is installed here.
+
+## What it does
+
+For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71; its own runner and README come with 0109); then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
+
+It fails (exit 1) when:
+
+- the md5 of every row of the two scoring views, the two summaries, `v_path_step_status` or `v_path_progress` differs between the bodies;
+- the plan of a read of one context does not hold the learner and the context on the scan of `course_attempts` inside the scoring subquery, or that of one path and learner of `v_path_step_status` does not hold the learner there;
+- 0107's body is not the slow one at 20,000 attempts and above (the control: the measure would be empty);
+- a measured time is over its limit in the table.
+
+The writer calls work on a row whose settled mark is taken off first, in a transaction that is rolled back, and each answer is checked (official, and the path completed or not), so a call that returns early is an error and not a good time.
+
+## The limits (0122)
+
+| Measure | 1,000 | 20,000 | 60,000 |
+|---|---|---|---|
+| One `official_attempt_in_context` call | 10 ms | 10 ms | 10 ms, and at most twice the 1,000 figure |
+| One writer call (Individual row; path row; the row that completes a path); one `launch_context` with a path | 60 ms | 60 ms | 60 ms, and at most twice the 1,000 figure |
+| Full read of each summary | at most 1.1 times 0107's body | the same | the same |
+| Delete of one path step (the trigger) | 0.2 s | 0.5 s | 1.5 s |
+| `refresh_gamification_views()` | 0.5 s | 1.0 s | 3.0 s |
+| `refresh_report_views()` | recorded | recorded | recorded |
+
+"Twice the 1,000 figure" has a floor of 1 ms, below which the clock decides. Read it with the learner's own rows in mind (printed for each scale): the seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above, and a path read works through the learner's rows, so its figure grows with them and not with the table. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+
+## What a result means
+
+PGlite is Postgres 18 in WebAssembly, in one process; the hosted databases run Postgres 17. The rows do not depend on the version, but the plan and the times do: a result here is a smoke run. **The limits are met only when they hold on a real Postgres 17**, with the engine, version and hardware recorded beside them.
