@@ -6,6 +6,7 @@ import { DEFAULT_MILESTONES, freezeVersionDays, type DraftDayRow } from "@/lib/j
 import { MAX_DAY_NUMBER, type SaveEntry } from "@/lib/journey/editor-ops";
 import { isSchemaMissing } from "@/lib/scoring/attempt-kind";
 import { readDraftDays } from "@/lib/journey/draft-read";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { resolveManyGroups } from "@/lib/org/groups";
 
 /**
@@ -31,6 +32,10 @@ import { resolveManyGroups } from "@/lib/org/groups";
  * On a database without 0107 (decision A19) the curriculum save, every
  * publish (its version insert names day_ids) and the dry run fail with a 503
  * and write nothing; none falls back to the old upsert or to zeros.
+ *
+ * With Journeys switched off (ADR 0033 step 2) every method answers an admin
+ * 404 { error: "journeys_off" } straight after ctx(), and reads and writes
+ * nothing more; anybody else is refused as before.
  */
 
 async function ctx(orgSlug: string | undefined) {
@@ -118,6 +123,7 @@ export async function POST(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   if (body.action !== undefined && body.action !== null && !POST_ACTIONS.includes(body.action)) {
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   }
@@ -468,6 +474,7 @@ export async function DELETE(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   if (!body.program_id) {
     return NextResponse.json({ error: "program_id required" }, { status: 400 });
   }
@@ -535,6 +542,7 @@ export async function PATCH(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   if (!body.program_id) {
     return NextResponse.json({ error: "program_id required" }, { status: 400 });
   }
@@ -834,6 +842,7 @@ export async function PUT(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   const programId = body.program_id;
   if (typeof programId !== "string" || !UUID_RE.test(programId) || !Array.isArray(body.days)) {
     return NextResponse.json({ error: "program_id and days[] required" }, { status: 400 });
