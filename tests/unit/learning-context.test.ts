@@ -216,6 +216,11 @@ console.log("\n(b) contextResult: the official rule per context");
 
   // What must not take a real attempt's place: a Preview and an abandoned row
   // that completed BEFORE it (after it, it would be first whatever the rule).
+  // Owed with the next change of the shared parity fixtures (note of
+  // 2026-12-29): the earlier Preview and the second version as cases of
+  // parity-official.cases.json, which SQL runs too, with both pinned counts
+  // (BOTH_SIDED and assert-0107-parity.sql). Until then the SQL side is the
+  // text pins of learning-activity.test.ts.
   const ranked = (rows: ContextAttempt[], id: string) => {
     const s = ctx(I, rows).scoring;
     return [s.officialAttempt?.id ?? null, s.attemptNumber.get(id) ?? null, s.limitReached];

@@ -650,6 +650,11 @@ address or a text):
   stopped on an error of our own. It carries the attempt's id, the step and
   the error's name. The result is stored and the other step still ran. Send
   the line to the architect.
+- `after_batch_step_failed`: the same after an xAPI batch, for the `mail`, the
+  `webhook` or the `mirror` step (the copy for the tenant's external LRS). It
+  carries the attempt's id and the step, and no error name. The statements and
+  the result are stored and the other steps still ran. Send the line to the
+  architect.
 - `mail_outbox_claim_failed`: a claim did not answer. It carries the
   organisation's id when the call named one, and the database's error code.
   The call stops and nothing was claimed.

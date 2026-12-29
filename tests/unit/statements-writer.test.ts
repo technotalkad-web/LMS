@@ -37,8 +37,10 @@ import { COMPLETION_NOT_QUEUED_EVENT } from "../../lib/notifications/completion-
 import { ORG, SUPABASE, captureLogs, eq, finish, freshWorld, installStub, removeStub, stub as worldStub, world, type Row, type World } from "./mail-world";
 import { isComplete, writerAnswer } from "./writer-answer";
 
-// The route's only request-bound import below the mail step. Everything else is the real code.
+// The route's only request-bound import below the mail step. Everything else is the real code, but for a step that stepThrows names.
 let headersThrow = false;
+/** The step after the batch that throws. By contract none does, so the stub stands in for it. */
+let stepThrows: "mail" | "webhook" | "mirror" | null = null;
 const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._load;
 (Module as unknown as { _load: (...a: unknown[]) => unknown })._load = function (this: unknown, request: unknown, ...rest: unknown[]) {
   if (request === "next/headers") {
@@ -49,7 +51,18 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
       },
     };
   }
-  return load.call(this, request, ...rest);
+  const real = load.call(this, request, ...rest) as Record<string, unknown>;
+  for (const [module, name, step] of [
+    ["@/lib/notifications/completion-notices", "queueCompletionNotices", "mail"],
+    ["@/lib/integrations/webhook", "fireCompletionWebhookForAttempt", "webhook"],
+    ["@/lib/lrs/enqueue", "mirrorToExternalLrs", "mirror"],
+  ] as const) {
+    if (request === module) {
+      const call = real[name] as (...a: unknown[]) => Promise<unknown>;
+      return { ...real, [name]: async (...a: unknown[]) => { if (stepThrows === step) throw new TypeError(`stub: ${EMAIL}`); return call(...a); } };
+    }
+  }
+  return real;
 };
 
 /* ---------------- the world behind the stub ---------------- */
@@ -213,6 +226,7 @@ const reset = (r: Row, over: Partial<World> = {}) => {
   payloadFails = false;
   hookFails = false;
   headersThrow = false;
+  stepThrows = null;
 };
 
 let nextId = 1;
@@ -444,6 +458,17 @@ async function steps() {
   afterFails = true;
   r = await post(batch());
   eq("the row cannot be read back: the claimed mail goes, with no score; no webhook, no note", [r.status, afterStore(r), mails(), ((world.outboxRows[0].payload as Row).context as Row).score], [200, ["writer", "mail"], [COURSE_MAIL], " "]);
+
+  const rest = { mail: ["writer", "latch", "webhook", "mirror", "note"], webhook: ["writer", "mail", "mirror", "note"], mirror: ["writer", "mail", "latch", "webhook", "note"] };
+  for (const step of ["mail", "webhook", "mirror"] as const) {
+    reset(attempt());
+    lrs = true;
+    stepThrows = step;
+    const sent = batch();
+    r = await post(sent);
+    eq(`the ${step} step throws: 200 with every id, the result saved, every other step made`, [r.status, r.ids, row.success_status, afterStore(r)], [200, idsOf(sent), "passed", rest[step]]);
+    eq("…one line with the attempt's id and the step, never the error's text", [event(r, "after_batch_step_failed"), r.lines.some((l) => l.includes(EMAIL))], [[{ event: "after_batch_step_failed", attempt_id: BOUND, step }], false]);
+  }
 }
 
 async function resultNote() {
