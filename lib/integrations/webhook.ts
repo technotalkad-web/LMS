@@ -315,11 +315,15 @@ export async function fireCompletionWebhookForAttempt(
     // and run. A re-fire never falls through. The residual: a PATCH that
     // applied and whose response was lost gives no message and a set latch, the
     // same class as a cut between the compare-and-set and the POST, and
-    // learner-summary stays authoritative.
+    // learner-summary stays authoritative. A first fire also asks for a null
+    // marker (ADR 0024 step 31): the sweep or the completion writer may have
+    // marked the row since it was read above, and a marker is terminal. The
+    // re-fire keeps to its compare-and-set: nothing would send it later.
     let latchQuery = svc.from("course_attempts").update({ completion_webhook_at: new Date().toISOString() }).eq("id", attemptId);
     latchQuery = opts?.refireFrom
       ? latchQuery.eq("completion_webhook_at", opts.refireFrom)
       : latchQuery.is("completion_webhook_at", null);
+    if (hasContext && !opts?.refireFrom) latchQuery = latchQuery.is("webhook_skip_reason", null);
     const latch = await latchQuery.select("id");
     if (latch.error) {
       if (opts?.refireFrom || !isMissingColumn(latch.error, "completion_webhook_at")) {
@@ -327,7 +331,7 @@ export async function fireCompletionWebhookForAttempt(
         return false;
       }
     } else if ((latch.data?.length ?? 0) === 0) {
-      // Column exists and another request already latched (or moved) it → it fires; we stop.
+      // Column exists and another request already latched (or moved) it → it fires; or the row was marked since the read; we stop.
       return false;
     }
     await fireCompletionWebhook(payload, cfg);

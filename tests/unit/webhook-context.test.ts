@@ -45,6 +45,8 @@ let calls: Array<{ name: string; url: URL; body: string }> = [];
 let logs: string[] = [];
 /** An error a call answers, by the call's name. */
 let failing: Record<string, Failure> = {};
+/** Something another request does while the named call is answered. */
+let during: { name: string; run: () => void } | null = null;
 const unmatched: string[] = [];
 
 const INDIVIDUAL = { context_kind: "individual", learning_path_id: null, journey_enrollment_id: null, journey_day_id: null, journey_day: null };
@@ -61,6 +63,7 @@ function reset(context: Row = INDIVIDUAL, contexts: string | null = "individual"
   calls = [];
   logs = [];
   failing = {};
+  during = null;
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -72,6 +75,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const select = url.searchParams.get("select") ?? "";
   const answer = (name: string, data: () => unknown) => {
     calls.push({ name, url, body });
+    if (during?.name === name) during.run();
     return failing[name] ? json(failing[name], failing[name].code === "57014" ? 500 : 400) : json(data());
   };
   if (url.hostname === "127.0.0.1") { calls.push({ name: "POST", url, body }); return new Response("ok"); }
@@ -193,6 +197,20 @@ async function main() {
     calls = [];
     eq("marked under `individual`, the scope then opened to `all`: still nothing", [await fireCompletionWebhookForAttempt("a1", 1), names()], [false, ["row"]]);
 
+    for (const [what, moment] of [["the settings are read", "settings"], ["the last read before the latch", "profile"]] as const) {
+      reset(INDIVIDUAL, "all");
+      during = { name: moment, run: () => { row.webhook_skip_reason = "not_official"; } };
+      eq(`marked while ${what}, after the row was read: the latch is asked for and not taken, no message`,
+        [await fireCompletionWebhookForAttempt("a1", 1), count("latch"), row.completion_webhook_at, count("POST"), row.webhook_skip_reason], [false, 1, null, 0, "not_official"]);
+    }
+    reset(INDIVIDUAL, "all");
+    await fireCompletionWebhookForAttempt("a1", 1);
+    const latchFilters = () => Object.fromEntries([...(calls.find((c) => c.name === "latch")?.url.searchParams ?? [])].filter(([k]) => k !== "select"));
+    eq("the first fire's latch asks for a null latch and a null marker", latchFilters(), { id: "eq.a1", completion_webhook_at: "is.null", webhook_skip_reason: "is.null" });
+    reset(INDIVIDUAL, "all", { completion_webhook_at: T1 });
+    await fireCompletionWebhookForAttempt("a1", 1, { refireFrom: T1 });
+    eq("…a re-fire's asks for the caller's value alone", latchFilters(), { id: "eq.a1", completion_webhook_at: `eq.${T1}` });
+
     console.log("\n(iv) the scope `all`");
     reset(INDIVIDUAL, "all");
     await fireCompletionWebhookForAttempt("a1", 2);
@@ -252,7 +270,7 @@ async function main() {
       failing = { row: noColumn(`course_attempts.${column}`) };
       eq(`the row select naming ${column} as missing: read once more as today, and it fires`, [await fireCompletionWebhookForAttempt("a1", 2), names().slice(0, 3)], [true, ["row", "row, today's select", "settings, today's select"]]);
       eq("…today's payload, byte for byte", calls.find((c) => c.name === "POST")?.body, JSON.stringify(TODAY));
-      eq("…no marker is ever written there", [count("marker"), row.webhook_skip_reason], [0, null]);
+      eq("…no marker is ever written there, and the latch does not name its column", [count("marker"), row.webhook_skip_reason, calls.find((c) => c.name === "latch")?.url.searchParams.has("webhook_skip_reason")], [0, null, false]);
     }
     reset(PATH, "all");
     failing = { settings: noColumn("org_integration_settings.webhook_contexts") };

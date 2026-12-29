@@ -486,6 +486,8 @@ console.log("\ncourse_attempts: the moved writes carry their explicit filters (A
   eq("webhook.ts: the out_of_scope marker, by id, marker null, latch null; then the latch",
     (attemptWrites.get("lib/integrations/webhook.ts") ?? []).map((w) => [isMarker("out_of_scope")(w), /^\s*\.update\(\{ completion_webhook_at:/.test(w.stmt)]),
     [[true, false], [false, true]]);
+  eq("webhook.ts: the first fire's latch is taken on a null latch and a null marker",
+    /: latchQuery\.is\("completion_webhook_at", null\);\s*if \(hasContext && !opts\?\.refireFrom\) latchQuery = latchQuery\.is\("webhook_skip_reason", null\);\s*const latch = await latchQuery/.test(sources.get("lib/integrations/webhook.ts") ?? ""), true);
   eq("webhook-hold.ts: the not_official marker, by id, marker null, latch null",
     (attemptWrites.get("lib/integrations/webhook-hold.ts") ?? []).map(isMarker("not_official")), [true]);
   // ADR 0011: the forced restart's update is id-bound and keeps today's conditions.
