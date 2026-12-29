@@ -5,11 +5,14 @@
  *   - The feeds, the employee sync and the sign-in link: off, a live key is
  *     answered exactly as a missing one, and no request is made at all: no
  *     read, no usage stamp. On, the same key is read and stamped.
- *   - The embedded entry: off, 404 crm_off, no cookie, no redirect.
+ *   - The embedded entry: off, 404 crm_off, no cookie, no redirect. The exit:
+ *     off, the cookies are cleared and the browser goes to the LMS's own
+ *     address, whatever `to` holds; on, as before.
  *   - The two settings routes: off, a caller they refuse gets the same answer
  *     over the same requests; the Super Owner gets 409 crm_off for a new key
  *     and for a webhook address, and nothing is written. List, revoke and
- *     clearing the address work as before.
+ *     clearing the address or the secret work as before; a new secret sent
+ *     with a clearing call is not saved.
  *   - The admin page: off, one line says so, the forms are not drawn and the
  *     webhook address is not read; the key list and revoke stay.
  *
@@ -33,7 +36,7 @@ const eq = (n: string, got: unknown, want: unknown) => {
 type Row = Record<string, unknown>;
 type Who = "anonymous" | "learner" | "admin" | "super_owner";
 const SWITCH = "CRM_INTEGRATION";
-/** What production has (nothing), and a misspelt value. */
+/** No value, and a misspelt one. */
 const OFF: Array<[string, string | undefined]> = [["absent", undefined], ["misspelt", "onn"]];
 const SUPABASE = "http://stub.supabase.test";
 const USER = { id: "11111111-1111-4111-8111-111111111111", aud: "authenticated", role: "authenticated", email: "person@example.test" };
@@ -149,8 +152,25 @@ async function enter() {
     const off = await call("anonymous", value, run(entry, IN));
     eq(`${word}: 404 crm_off, no cookie, no redirect`, [off.answer, off.made], [[404, null, [], '{"error":"crm_off"}'], []]);
   }
-  const OUT = "/api/integrations/exit?to=https%3A%2F%2Fcrm.example.test%2Fx";
-  eq("exit is the same off and on: it clears the cookies", (await call("anonymous", undefined, run(exit, OUT))).answer, (await call("anonymous", "on", run(exit, OUT))).answer);
+  // The own address comes from the Host header (https://lms.test), not from the request's address.
+  const OWN = "https://lms.test/";
+  const TO: Array<[string, string | null, string]> = [
+    ["an https address", "https://crm.example.test/x", "https://crm.example.test/x"],
+    ["an http localhost address", "http://localhost:3000/x", "http://localhost:3000/x"],
+    ["//host", "//crm.example.test/x", OWN],
+    ["a control character", "\thttps://crm.example.test/x", OWN],
+    ["an empty value", "", OWN],
+    ["no value", null, OWN],
+  ];
+  const leave = (to: string | null) => async () => {
+    const res = await exit.GET(new Request(`http://internal.test/api/integrations/exit${to === null ? "" : `?to=${encodeURIComponent(to)}`}`));
+    return [res.status, new URL(res.headers.get("location") ?? "").href, res.headers.getSetCookie().map((c) => `${c.split(";")[0]} ${/Path=\/(;|$)/.test(c) && /Max-Age=0/.test(c)}`)];
+  };
+  const CLEARED = ["crm_embed= true", "crm_return= true"];
+  for (const [name, to, wantOn] of TO) {
+    eq(`exit, ${name}, on: as before`, (await call("anonymous", "on", leave(to))).answer, [307, wantOn, CLEARED]);
+    for (const [word, value] of OFF) eq(`exit, ${name}, ${word}: the own address, both cookies cleared`, (await call("anonymous", value, leave(to))).answer, [307, OWN, CLEARED]);
+  }
 }
 
 async function settings() {
@@ -191,6 +211,15 @@ async function settings() {
         eq(`${word}, the Super Owner: 409 crm_off; only the access check's reads are made`, [a.answer, a.made.filter(isCrm), a.made], [[409, '{"error":"crm_off"}'], [], b.made.filter((r) => !isCrm(r))]);
       }
     }
+  }
+  console.log("\nPOST clear the address, with a secret");
+  const clear = (webhook_secret: string | null) => async () => (await hook.POST(new Request("http://lms.test/api/x", { method: "POST", body: JSON.stringify({ orgSlug: "acme", webhook_url: "", webhook_secret }) }))).status;
+  const stored = (r: { answer: number; sent: string[] }) => [r.answer, r.sent.map((s) => JSON.parse(s) as Row).filter((b) => "webhook_url" in b).map((b) => [b.webhook_url, "webhook_secret" in b ? b.webhook_secret : "not sent"])];
+  eq("on: the address is cleared and the new secret saved", stored(await call("super_owner", "on", clear("s2"))), [200, [[null, "s2"]]]);
+  eq("on: a blank secret is cleared too", stored(await call("super_owner", "on", clear(""))), [200, [[null, null]]]);
+  for (const [word, value] of OFF) {
+    eq(`${word}: the address is cleared; the new secret is not saved`, stored(await call("super_owner", value, clear("s2"))), [200, [[null, "not sent"]]]);
+    for (const blank of ["", "  ", null]) eq(`${word}: a blank secret (${JSON.stringify(blank)}) is cleared too`, stored(await call("super_owner", value, clear(blank))), [200, [[null, null]]]);
   }
   const made = await call("super_owner", "on", async () => (await keys.POST(new Request("http://lms.test/api/x", { method: "POST", body: JSON.stringify({ orgSlug: "acme", name: "New key" }) }))).json() as Promise<Row>);
   eq("on: a key is made, and only its hash is stored", [String(made.answer.key).startsWith("ambk_"), made.sent.some((s) => s.includes(hashApiKey(String(made.answer.key)))), made.sent.some((s) => s.includes(String(made.answer.key)))], [true, true, false]);

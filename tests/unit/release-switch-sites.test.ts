@@ -3,9 +3,8 @@
  * scan of app/, lib/ and components/, in two halves: Journeys and the CRM.
  *
  *   1. In every route file under the half's folder, each HTTP method calls the
- *      switch (or another call the half accepts), or the file is a named
- *      exception. A method that calls the CRM's key check starts with it and
- *      ends there when it answers nothing.
+ *      switch (or another call the half accepts). A method that calls the
+ *      CRM's key check starts with it and ends there when it answers nothing.
  *   2. A file whose code names one of the half's marks (for Journeys a table
  *      or function, a route, page or mail event, a reader, the manager's
  *      reminder; for the CRM a table, a route or page, a cookie, the making
@@ -97,7 +96,6 @@ type Half = {
   key?: string;
   /** The route files closed by the key check. */
   keyed: string[];
-  exceptions: string[];
   marks: RegExp;
   /** The tables: an inert or core file never inserts into one. */
   tables: RegExp;
@@ -123,7 +121,6 @@ const JOURNEYS: Half = {
   folder: "app/api/journey/",
   closedBy: ["journeysEnabled"],
   keyed: [],
-  exceptions: [],
   marks: /\bjourney_(?:programs|days|enrollments|versions|day_progress|save_days|repin_enrollments|reminder_counts|record_completion|credit_state|nudge|escalation)\b|\/api\/journey\/|\bjourney-admin\b|\/journey(?=[/?#]|$)|\b(?:sendReminders|readJourneyCredits|readDraftDays)\b/,
   tables: /^journey_/,
   property: ["target", "journey"],
@@ -179,7 +176,6 @@ const CRM: Half = {
   closedBy: ["authenticateApiKey", "crmEnabled"],
   key: "authenticateApiKey",
   keyed: ["catalog", "employees", "learner-summary", "progress", "sso-link"].map((r) => `app/api/integrations/${r}/route.ts`),
-  exceptions: ["app/api/integrations/exit/route.ts"],
   marks: /\borg_(?:api_keys|integration_settings)\b|\/api\/org\/(?:api-keys|integration-settings)\b|\/integrations(?=[/?#]|$)|\bcrm_(?:embed|return)\b|\b(?:authenticateApiKey|generateApiKey|hashApiKey)\b/,
   tables: /^org_(?:api_keys|integration_settings)$/,
   closed: {
@@ -192,6 +188,7 @@ const CRM: Half = {
       },
     },
     "app/api/integrations/enter/route.ts": { fns: "methods", after: [], how: "answer" },
+    "app/api/integrations/exit/route.ts": { fns: "methods", after: [], how: "answer", helpers: { leaveTo: "clears the two cookies, off and on" } },
     "app/api/org/api-keys/route.ts": {
       fns: ["POST"], after: ["ctx"], how: "answer",
       stays: {
@@ -209,7 +206,6 @@ const CRM: Half = {
     [`${ADMIN}integrations/integrations-client.tsx`]: "draws the forms only when the page says the switch is on; the routes they call are closed",
     [`${ADMIN}layout.tsx`]: "the menu item stays: its page says the integration is off",
     [`${LEARNER}layout.tsx`]: "hides the menu on a cookie that only the closed entry sets; its link leaves through the exit",
-    "app/api/integrations/exit/route.ts": "only clears the two cookies",
     "app/auth/callback/route.ts": "reads the organisation's name out of a sign-in link's address, for its error page",
     "lib/supabase/middleware.ts": "lets the folder's routes answer without a session, as before: each refuses for itself",
   },
@@ -437,7 +433,7 @@ function problems(tree: Tree): string[] {
   for (const half of HALVES) {
     // 1. the folder
     for (const { rel, sf } of sources) {
-      if (!rel.startsWith(half.folder) || !rel.endsWith("/route.ts") || half.exceptions.includes(rel)) continue;
+      if (!rel.startsWith(half.folder) || !rel.endsWith("/route.ts")) continue;
       if (exportsUnread(sf)) out.push(`1 ${rel}: exports in a form the scan does not read`);
       const methods = methodsOf(sf);
       for (const m of methods) {
@@ -647,6 +643,9 @@ function main() {
     eq("CRM 3: …a second key check beside it", plant(AUTH, (s) => `${s}\nexport async function authenticateOld(h: string) { return db.from("org_api_keys").select("id").eq("key_hash", h); }\n`), [`3 ${AUTH}: exports authenticateOld, which is not checked`, `3 ${AUTH}: names a mark outside its checked functions`]);
     eq("CRM 3: the embedded entry the wrong way round", swap(ENTER, OFF404, OFF404.replace("!crm", "crm")), [`3 ${ENTER} GET: ${NOEND}`]);
     eq("CRM 1 and 3: the embedded entry without it", swap(ENTER, OFF404, ""), [`1 ${ENTER} GET: calls none of authenticateApiKey, crmEnabled`, `3 ${ENTER} GET: does not read the switch`]);
+    const EXIT = "app/api/integrations/exit/route.ts", OFFEXIT = "  if (!crmEnabled()) return leaveTo(await ownOrigin(request));\n";
+    eq("CRM 1 and 3: the exit without it", swap(EXIT, OFFEXIT, ""), [`1 ${EXIT} GET: calls none of authenticateApiKey, crmEnabled`, `3 ${EXIT} GET: does not read the switch`]);
+    eq("CRM 3: the exit that reads the address first", plant(EXIT, (s) => s.replace(OFFEXIT, "").replace("  const safe =", `${OFFEXIT}  const safe =`)), [`3 ${EXIT} GET: does something before the switch`]);
     eq("CRM 3: a key made before the switch is read", plant(APIKEYS, (s) => s.replace(OFF409, "").replace("  // The ONLY time", `${OFF409}  // The ONLY time`)), [`3 ${APIKEYS} POST: writes before the switch`, `3 ${APIKEYS} POST: awaits something else before the switch`]);
     eq("CRM 3: the switch before the Super Owner check", plant(APIKEYS, (s) => s.replace(OFF409, "").replace("  const c = await ctx(body.orgSlug);\n", `${OFF409}  const c = await ctx(body.orgSlug);\n`)), [`3 ${APIKEYS} POST: reads the switch before the access check`]);
     eq("CRM 3: revoke that can also turn a key on", swap(APIKEYS, ".update({ is_active: false })", ".update({ is_active: body.on })"), [`3 ${APIKEYS}: DELETE, which stays open, writes something else than listed`]);
@@ -654,7 +653,7 @@ function main() {
     eq("CRM 3: a new method of the keys route", plant(APIKEYS, (s) => `${s}\nexport async function PATCH() { return null; }\n`), [`3 ${APIKEYS}: exports PATCH, which is not checked`]);
     eq("CRM 3: a method that stays open is gone", swap(APIKEYS, "export async function DELETE", "async function REMOVE"), [`3 ${APIKEYS}: DELETE, which stays open, is not there`, `3 ${APIKEYS}: names a mark outside its checked functions`]);
     eq("CRM 3: clearing the address closed too", swap(HOOK, URLGATE, OFF409), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
-    eq("CRM 3: an address saved before the switch is read", plant(HOOK, (s) => { const t = s.replace(URLGATE, ""), i = t.lastIndexOf("  return NextResponse.json({ ok: true });"); return t.slice(0, i) + URLGATE + t.slice(i); }), [`3 ${HOOK} POST: writes before the switch`, `3 ${HOOK} POST: awaits something else before the switch`]);
+    eq("CRM 3: an address saved before the switch is read", plant(HOOK, (s) => { const t = s.replace(URLGATE, ""), i = t.lastIndexOf("  return NextResponse.json({ ok: true });"); return t.slice(0, i) + URLGATE + t.slice(i); }), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
     const ARM = `3 ${PAGE} default: names a mark outside the switch's arm`;
     eq("CRM 3: the page's address read outside the switch", swap(PAGE, "      crmEnabled()\n        ? supabase", "      crmEnabled() || true\n        ? supabase"), [ARM]);
     eq("CRM 3: the page's switch before the role check", swap(PAGE, "  if (![", "  crmEnabled();\n  if (!["), [`3 ${PAGE} default: reads the switch before the access check`]);

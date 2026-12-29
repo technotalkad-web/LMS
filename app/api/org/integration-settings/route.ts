@@ -14,7 +14,8 @@ import { crmEnabled } from "@/lib/integrations/flag";
  * the webhook. The secret signs payloads (x-ambak-signature).
  *
  * With the CRM switched off (ADR 0033 step 3) no address is saved: POST answers
- * 409 crm_off for any address, a malformed one included. Clearing keeps working.
+ * 409 crm_off for any address, a malformed one included. Clearing the address
+ * or the secret keeps working; a new secret sent with it is not saved.
  */
 
 async function ctx(orgSlug: string | undefined) {
@@ -80,7 +81,8 @@ export async function POST(request: Request) {
     updated_at: new Date().toISOString(),
   };
   if (body.webhook_secret !== undefined) {
-    row.webhook_secret = body.webhook_secret?.trim() || null;
+    const secret = body.webhook_secret?.trim() || null;
+    if (!secret || crmEnabled()) row.webhook_secret = secret;
   }
   const { error } = await c.supabase
     .from("org_integration_settings")
