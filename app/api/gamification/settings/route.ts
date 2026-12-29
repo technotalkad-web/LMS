@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { BOARD_KEYS, COPY_LIMITS } from "@/lib/gamification/board-copy";
 import { validatePodiumStyle } from "@/lib/gamification/podium-style";
+import { isTimezoneName } from "@/lib/journey/journey";
 
 /**
  *   POST /api/gamification/settings
@@ -14,6 +15,7 @@ import { validatePodiumStyle } from "@/lib/gamification/podium-style";
  *   levels:      { levels: [{ level, name, xp }, ...] }  (ascending, level 1 = 0)
  *   leaderboard: { enabled?, leaderboard_enabled?, allow_opt_out?,
  *                  allow_avatar_uploads?, board_*?, timezone? }
+ *                (timezone: a full zone name such as "Asia/Kolkata", or "UTC"; 400 for any other)
  *
  * Authorization is RLS: the upsert runs under the caller's session, and the
  * gamification_settings admin policy rejects non-admins.
@@ -43,6 +45,15 @@ const BOOL_FIELDS = [
   "board_team",
   "leaderboard_team_leader_view",
 ] as const;
+
+const INVALID_TIMEZONE = "Invalid timezone";
+
+/**
+ * A timezone an administrator can save: a full name ("Asia/Kolkata") or UTC.
+ * Intl also takes old short names, and the database reads some of them
+ * otherwise: "IST" is India to Intl and Israel (+02:00) to Postgres.
+ */
+const canSaveTimezone = (tz: string | null): tz is string => isTimezoneName(tz) && (tz.includes("/") || tz.toUpperCase() === "UTC");
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as {
@@ -145,10 +156,11 @@ export async function POST(request: Request) {
       update[f] = v;
     }
     if (body.timezone !== undefined) {
-      if (typeof body.timezone !== "string" || !body.timezone.trim()) {
-        return NextResponse.json({ error: "Invalid timezone" }, { status: 400 });
+      const timezone = typeof body.timezone === "string" ? body.timezone.trim() : null;
+      if (!canSaveTimezone(timezone)) {
+        return NextResponse.json({ error: INVALID_TIMEZONE }, { status: 400 });
       }
-      update.timezone = body.timezone.trim();
+      update.timezone = timezone;
     }
   } else if (body.section === "copy") {
     // Org-editable engagement copy (migration 0057). Empty string = reset
@@ -252,7 +264,8 @@ export async function POST(request: Request) {
       { onConflict: "organization_id" }
     );
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 400 });
+    // 22023: the database's own rule for the timezone's name refused it.
+    return NextResponse.json({ error: error.code === "22023" ? INVALID_TIMEZONE : error.message }, { status: 400 });
   }
   return NextResponse.json({ ok: true });
 }

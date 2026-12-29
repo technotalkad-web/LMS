@@ -10,6 +10,7 @@ import {
   computeJourneyState,
   courseDaysOf,
   dateOfDay,
+  isTimezoneName,
   parseVersionDays,
   reminderCountsFrom,
   reminderCreditedDays,
@@ -93,8 +94,9 @@ import { journeysEnabled } from "@/lib/journey/flag";
  *     line managers, a page of enrolments, the progress counts, the
  *     profiles, a course title, a claim or its giving back, the escalation
  *     marks, the alert step. A failed read is never a default: a program
- *     whose time zone could not be read is left for the next call, and a
- *     learner whose profile could not be read takes no claim and is left.
+ *     whose time zone could not be read, or is not a zone name
+ *     (isTimezoneName), is left for the next call and the others go on, and
+ *     a learner whose profile could not be read takes no claim and is left.
  *   - The answer and the heartbeat are built by buildMailCronDetail: counts
  *     and fixed words only. No organisation's slug or id, and no database
  *     message, is answered or stored; the numbers for one organisation go to
@@ -333,6 +335,14 @@ async function run(): Promise<ReturnType<typeof buildMailCronDetail> & { skipped
       continue;
     }
     const tz = (gsRow as { timezone?: string } | null)?.timezone || DEFAULT_JOURNEY_TZ;
+    if (!isTimezoneName(tz)) {
+      // Nor is an unknown name (todayStr throws on it, which would end the
+      // run for every program after this one): the program is left.
+      fail("config_read");
+      leftComplete = false;
+      console.warn(JSON.stringify({ event: "journey_unknown_timezone", org_id: p.organization_id, program_id: p.id }));
+      continue;
+    }
     const today = todayStr(tz);
     const reminderHour = Math.min(23, Math.max(0, p.reminder_hour ?? 11));
     // Hourly cron: act only once the org-local hour has reached the configured
