@@ -5,8 +5,8 @@
  *   - step 8 (k): the column missing, the route still answers 200 with the id and
  *     the hold stands;
  *   - step 8, downstream: a held pass moves nothing keyed on a pass: no second
- *     message, no result-note write, the statement stored and mirrored, and both
- *     RPCs still run (activity credit is unchanged);
+ *     message, no result-note write, the statement stored and mirrored, and the
+ *     completion writer still called once (activity credit is unchanged);
  *   - step 19: the five cases of LMS.OfficialResult, its shape, its place after the
  *     mirror, and its failure being soft;
  *   - step 1: a statement carrying the failing statement's id never moves the score,
@@ -18,6 +18,8 @@
  *
  * Run:  npx tsx tests/unit/ignored-pass-route.test.ts   (or npm run test:unit)
  */
+import { writerAnswer } from "./writer-answer";
+
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
   const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -46,7 +48,8 @@ let manifest: Row = FINAL_MD;
 let stored: Array<{ statement_id: string; raw: unknown }> = [];
 let columnMissing: "none" | "42703" | "PGRST204" = "none";
 let stateFails: "none" | "error" | "throw" = "none";
-let earlierAttempts: Row[] = [];
+/** The writer's word on the attempt: false when another attempt holds the context's result. */
+let official = true;
 let insertFails = false;
 let storedCopyUnreadable = false;
 let afterReadFails = false;
@@ -91,10 +94,6 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (select.startsWith("organization_id,user_id,score,success_status,completed_at")) {
       return json([{ organization_id: "o1", user_id: "u1", score: row.score, success_status: row.success_status, completed_at: row.completed_at, course_versions: { course_id: "c1", courses: { title: "Stub course" } } }]);
     }
-    if (select.startsWith("id,user_id,organization_id,course_version_id")) {
-      return json([{ id: BOUND, user_id: "u1", organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: row.is_revision ?? false }]);
-    }
-    if (select.startsWith("id,score,started_at,completed_at")) return json([...earlierAttempts, { ...row }]);
     unmatched.push(`${method} ${p} select=${select}`);
     return json([]);
   }
@@ -129,12 +128,10 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
   if (p === "/rest/v1/lrs_forward_outbox") return json([], 201);
   if (url.host === "lrs.test") return json([]);
-  if (p === "/rest/v1/attempt_requests") return json([]);
   // The first message's soft reads.
   if (["/rest/v1/courses", "/rest/v1/organizations", "/rest/v1/organization_members", "/rest/v1/profiles"].includes(p)) return json([]);
-  if (p === "/rest/v1/rpc/effective_attempt_policies") return json([]);
+  if (p === "/rest/v1/rpc/record_learning_activity") return json(writerAnswer(row, { official }));
   if (p === "/rest/v1/org_integration_settings") return json([]);
-  if (p.startsWith("/rest/v1/rpc/")) return json(null);
   unmatched.push(`${method} ${p} select=${select}`);
   return json([]);
 };
@@ -159,7 +156,7 @@ const reset = (r: Row, md: Row = FINAL_MD) => {
   stored = [];
   columnMissing = "none";
   stateFails = "none";
-  earlierAttempts = [];
+  official = true;
   insertFails = false;
   storedCopyUnreadable = false;
   afterReadFails = false;
@@ -168,7 +165,7 @@ const reset = (r: Row, md: Row = FINAL_MD) => {
 const patches = () => requests.filter((r) => r.path === "/rest/v1/course_attempts" && r.method === "PATCH").map((r) => JSON.parse(r.body) as Row);
 const stateWrites = () => requests.filter((r) => r.path === "/rest/v1/xapi_state" && r.method === "POST").map((r) => JSON.parse(r.body) as Row);
 const latches = () => patches().filter((p) => "completion_webhook_at" in p);
-const rpcs = () => requests.filter((r) => r.path.startsWith("/rest/v1/rpc/")).map((r) => r.path.slice("/rest/v1/rpc/".length)).filter((n) => n !== "effective_attempt_policies");
+const rpcs = () => requests.filter((r) => r.path.startsWith("/rest/v1/rpc/")).map((r) => r.path.slice("/rest/v1/rpc/".length));
 const events = (name: string) => logs.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Row).filter((l) => l.event === name);
 const gradeKeys = (u: Row) => ["success_status", "score", "status", "completion_status", "completed_at", "progress_pct"].filter((k) => k in u);
 
@@ -200,7 +197,7 @@ async function main() {
       eq("one PATCH of the row: no grade key, the record", patches().map((p) => [gradeKeys(p), (p.ignored_pass as { count: number } | undefined)?.count]), [[[], 1]]);
       eq("the row is as the fail left it", [row.success_status, row.score, row.status], ["failed", 0.5, "failed"]);
       eq("no second message: no latch", latches().length, 0);
-      eq("both RPCs still run", rpcs(), ["gamification_record_activity", "journey_record_completion"]);
+      eq("the completion writer is still called, once", rpcs(), ["record_learning_activity"]);
       eq("the mirror still gets the statement", requests.filter((r) => r.path === "/rest/v1/lrs_forward_outbox" && r.method === "POST" && r.body.includes(s.id)).length >= 1, true);
       eq("nothing moved, so no result note", stateWrites().length, 0);
       eq("one pass_ignored line", events("pass_ignored").length, 1);
@@ -235,7 +232,7 @@ async function main() {
       eq("…no grade key and no record in the PATCH", patches().map((p) => [gradeKeys(p), "ignored_pass" in p]), [[[], false]]);
       eq("…the row is as the fail left it", [row.success_status, row.score, row.status], ["failed", 0.5, "failed"]);
       eq("…nothing moved, so no result note", stateWrites().length, 0);
-      eq("…no entry, and both RPCs still run", [events("pass_ignored").length, rpcs()], [0, ["gamification_record_activity", "journey_record_completion"]]);
+      eq("…no entry, and the completion writer is still called, once", [events("pass_ignored").length, rpcs()], [0, ["record_learning_activity"]]);
       eq("…one line of ids, because the score is above the row's", events("result_ignored"), [{ event: "result_ignored", attempt_id: BOUND, statement_id: FAILING_ID, runtime: "cmi5", engine_version: "2026.10.28", failing_id: true }]);
     }
     {
@@ -396,7 +393,7 @@ async function main() {
     {
       // A later attempt, not official: an earlier completed attempt holds the result.
       reset(failedRow({ id: BOUND, status: "in_progress", completion_status: "in_progress", success_status: "unknown", started_at: "2026-11-05T11:00:00.000Z", completed_at: null, score: null, completion_webhook_at: null, progress_pct: null }));
-      earlierAttempts = [failedRow({ id: "a0", started_at: "2026-11-01T09:00:00.000Z", completed_at: "2026-11-01T10:00:00.000Z" })];
+      official = false;
       await post([stmt("passed", "b0000000-0000-4000-8000-000000000006", { result: { success: true, score: { scaled: 1 } } })]);
       eq("an attempt that is not official: no write, though its result moved", [row.success_status, stateWrites().length], ["passed", 0]);
     }

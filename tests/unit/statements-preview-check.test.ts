@@ -1,22 +1,24 @@
 /**
- * Unit test for ADR 0024 step 60's check in the xAPI statements route (phase 2,
- * P2-5 item 5): a row whose `context_kind` is `preview` is never official. Its
- * statements are stored and derived as any learner's are, and the request ends
- * after the batch: no classification, no RPC (gamification_record_activity moves
- * points and the streak, journey_record_completion credits a day), no webhook
- * decision or fire, no tenant LRS mirror and no LMS.OfficialResult. The same batch
- * on an Individual row, and on a row without the key (a database without 0107,
- * whose select("*") row has no context_kind), runs today's path in full, so the
- * Preview case is not vacuous.
+ * Unit test for ADR 0024 step 60 in the xAPI statements route: a Preview is never
+ * official. Its statements are stored and derived as any learner's are; the
+ * completion writer answers `skipped: preview` (phase 3; the stub plays it), and
+ * the request ends there: no after read, no webhook decision or fire, no tenant
+ * LRS mirror and no LMS.OfficialResult. The same batch on an Individual row runs
+ * in full, so the Preview case is not vacuous; on a database without 0107 the
+ * writer is not there, and nothing is credited or sent (step 72).
+ *
+ * The rest of what the route does with the writer's answer is in
+ * statements-writer.test.ts.
  *
  * The real POST under a stubbed PostgREST fetch, in revision-gate.test.ts's form:
- * the real bindXapi, processStatement, classifyAttempt, decideCompletionWebhook and
- * fireCompletionWebhookForAttempt. No database, no network.
+ * the real bindXapi, processStatement, recordLearningActivityInRequest,
+ * decideCompletionWebhook and fireCompletionWebhookForAttempt. No database, no network.
  *
  * Run:  npx tsx tests/unit/statements-preview-check.test.ts   (or npm run test:unit)
  */
 import fs from "node:fs";
 import path from "node:path";
+import { writerAnswer } from "./writer-answer";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -33,7 +35,6 @@ const BOUND = "a1";
 // engineVersion null: a third-party AU (ADR 0017 step 3), so no engine verdict is read.
 const VERSION_EMBED = { id: "v1", manifest_data: { raw: { auId: AU }, unitCount: 4, engineVersion: null }, package_id: null };
 const AFTER_SELECT = "completion_status,success_status,score,completed_at,course_version_id";
-const KIND_PREFIX = "id,user_id,organization_id,course_version_id";
 
 let requests: Req[] = [];
 let row: Row = {};
@@ -62,10 +63,6 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (select === AFTER_SELECT) {
       return json([{ completion_status: row.completion_status, success_status: row.success_status, score: row.score, completed_at: row.completed_at, course_version_id: row.course_version_id }]);
     }
-    if (select.startsWith(KIND_PREFIX)) {
-      return json([{ id: BOUND, user_id: "u1", organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: false }]);
-    }
-    if (select.startsWith("id,score,started_at")) return json([{ ...row }]);
     if (select === "organization_id") return json([{ organization_id: "o1" }]);
     return json([]);
   }
@@ -74,7 +71,9 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return json((Array.isArray(parsed) ? parsed : [parsed]).map((r) => ({ statement_id: r.statement_id })), 201);
   }
   if (p === "/rest/v1/course_versions") return json([{ id: "v1" }]);
-  if (p.startsWith("/rest/v1/rpc/")) return json(null);
+  if (p === "/rest/v1/rpc/record_learning_activity") {
+    return "context_kind" in row ? json(writerAnswer(row)) : json({ code: "PGRST202", message: "Could not find the function in the schema cache" }, 404);
+  }
   if (p.startsWith("/rest/v1/")) return json([]);
   unmatched.push(`${method} ${p}`);
   return json([]);
@@ -118,17 +117,15 @@ async function main() {
         ids: (await res.json()) as unknown,
         stored: requests.filter((q) => q.path === "/rest/v1/xapi_statements" && q.method === "POST").map((q) => (JSON.parse(q.body) as { verb: string }).verb.split("/").pop()),
         derived: requests.filter((q) => q.path === "/rest/v1/course_attempts" && q.method === "GET" && q.select.startsWith("*,course_versions(")).length,
-        // The write RPCs; resolvePolicy's read-only effective_attempt_policies (inside classifyAttempt) is not one.
-        rpcs: requests.filter((q) => q.path.startsWith("/rest/v1/rpc/") && !q.path.endsWith("/effective_attempt_policies")).map((q) => q.path.slice("/rest/v1/rpc/".length)),
+        rpcs: requests.filter((q) => q.path.startsWith("/rest/v1/rpc/")).map((q) => q.path.slice("/rest/v1/rpc/".length)),
         after: requests.some((q) => q.select === AFTER_SELECT),
-        classified: requests.some((q) => q.path === "/rest/v1/course_attempts" && q.select.startsWith(KIND_PREFIX)),
         // fireCompletionWebhookForAttempt's first read: the payload select.
         webhook: requests.some((q) => q.path === "/rest/v1/course_attempts" && q.select.startsWith("organization_id,user_id,score")),
         mirror: requests.some((q) => q.path === "/rest/v1/course_attempts" && q.select === "organization_id"),
         officialResult: requests.some((q) => q.path === "/rest/v1/xapi_state" && q.method === "POST"),
       };
     };
-    const BOTH = ["gamification_record_activity", "journey_record_completion"];
+    const WRITER = ["record_learning_activity"];
     const batch = [
       stmt("initialized", AU, { id: "50000000-0000-4000-8000-000000000001" }),
       stmt("completed", AU, { id: "50000000-0000-4000-8000-000000000002" }),
@@ -142,38 +139,35 @@ async function main() {
     eq("200 with every id, in order", [pv.status, pv.ids], [200, ids]);
     eq("…every statement stored and derived, as any learner's", [pv.stored, pv.derived], [["initialized", "completed", "passed", "terminated"], 4]);
     eq("…the row records its own result (completed, passed)", [row.completion_status, row.success_status], ["completed", "passed"]);
-    eq("…no RPC: no points, no streak, no journey credit", pv.rpcs, []);
-    eq("…no after read, no classification, no webhook, no tenant LRS mirror, no LMS.OfficialResult",
-      [pv.after, pv.classified, pv.webhook, pv.mirror, pv.officialResult], [false, false, false, false, false]);
+    eq("…one call of the writer, which skips it: no points, no streak, no journey credit", pv.rpcs, WRITER);
+    eq("…no after read, no webhook, no tenant LRS mirror, no LMS.OfficialResult",
+      [pv.after, pv.webhook, pv.mirror, pv.officialResult], [false, false, false, false]);
 
     const pvMid = await run(attemptRow({ context_kind: "preview" }), [stmt("answered", `${AU}/q1`, { id: "50000000-0000-4000-8000-000000000005" })]);
-    eq("a Preview's mid-course statement: stored, no RPC", [pvMid.status, pvMid.stored, pvMid.rpcs], [200, ["answered"], []]);
+    eq("a Preview's mid-course statement: stored, and the request ends", [pvMid.status, pvMid.stored, pvMid.rpcs, pvMid.after], [200, ["answered"], WRITER, false]);
 
-    console.log("\nthe same batch on an Individual row: today's path in full");
+    console.log("\nthe same batch on an Individual row: in full");
     const ind = await run(attemptRow({ context_kind: "individual" }), batch);
     eq("200 with every id; every statement stored and derived", [ind.status, ind.ids, ind.stored.length, ind.derived], [200, ids, 4, 4]);
-    eq("…both RPCs", ind.rpcs, BOTH);
-    eq("…the after read, the classification, the webhook decision's fire, the mirror and LMS.OfficialResult",
-      [ind.after, ind.classified, ind.webhook, ind.mirror, ind.officialResult], [true, true, true, true, true]);
+    eq("…one call of the writer", ind.rpcs, WRITER);
+    eq("…the after read, the webhook decision's fire, the mirror and LMS.OfficialResult",
+      [ind.after, ind.webhook, ind.mirror, ind.officialResult], [true, true, true, true]);
     const indMid = await run(attemptRow({ context_kind: "individual" }), [stmt("answered", `${AU}/q1`, { id: "50000000-0000-4000-8000-000000000006" })]);
-    eq("…a mid-course statement on it calls both RPCs (the Preview's does not)", indMid.rpcs, BOTH);
+    eq("…a mid-course statement on it goes on past the writer (the Preview's does not)", [indMid.rpcs, indMid.after, indMid.mirror], [WRITER, true, true]);
 
-    console.log("\na database without 0107: the select(\"*\") row has no context_kind key");
+    console.log("\na database without 0107: no context_kind key on the row, and no writer");
     const old = await run(attemptRow(), batch);
-    eq("today's path: both RPCs, classified, the fire, the mirror, LMS.OfficialResult",
-      [old.rpcs, old.classified, old.webhook, old.mirror, old.officialResult], [BOTH, true, true, true, true]);
-    const nullKind = await run(attemptRow({ context_kind: null }), batch);
-    eq("…a null context_kind is not a Preview either", nullKind.rpcs, BOTH);
+    eq("200 with every id and the row's own result; the mirror; nothing credited, sent or noted (step 72 allows no fallback)",
+      [old.status, old.ids, row.completion_status, old.rpcs, old.mirror, old.webhook, old.officialResult], [200, ids, "completed", [...WRITER, ...WRITER], true, false, false]);
 
-    console.log("\nthe check's place in the route (source)");
+    console.log("\nthe Preview's end in the route (source)");
     const src = fs.readFileSync(path.join(__dirname, "../../app/api/xapi/statements/route.ts"), "utf8");
-    const at = src.indexOf('if (row.context_kind === "preview") return NextResponse.json(ids, { status: 200 });');
-    eq("one check, after the statements loop and before the after read, classifyAttempt, the RPCs, the webhook, the mirror and LMS.OfficialResult", [
-      at > 0,
-      at > src.indexOf("for (const received of statements)"),
-      ["const after = await afterStatus()", "classifyAttempt(svc", '"gamification_record_activity"', "decideCompletionWebhook(", "mirrorToExternalLrs(session", "LMS_OFFICIAL_RESULT_STATE_ID,"].every((s) => src.indexOf(s) > at),
-    ], [true, true, true]);
-    eq("…the officialRun line is unchanged (revision-listing.test.ts pins it)", /const officialRun = !isRevision && \(!nowComplete \|\| !kind \|\| kind\.official\);/.test(src), true);
+    const at = src.indexOf('if (answer?.kind === "skipped" && answer.reason === "preview") return NextResponse.json(ids, { status: 200 });');
+    eq("the writer's own word, after its call and before the after read, the mail, the webhook, the mirror and LMS.OfficialResult", [
+      at > src.indexOf("await recordLearningActivityInRequest(svc, session.attemptId)"),
+      ["const after = await afterStatus()", "queueCompletionNotices(svc", "decideCompletionWebhook(", "mirrorToExternalLrs(session", "LMS_OFFICIAL_RESULT_STATE_ID,"].every((s) => src.indexOf(s) > at),
+      src.includes("context_kind"),
+    ], [true, true, false]);
 
     eq("the stub answered every request the route made", unmatched, []);
   } finally {

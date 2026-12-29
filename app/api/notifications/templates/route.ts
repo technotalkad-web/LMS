@@ -12,6 +12,7 @@ const VALID = [
   "path_assignment",
   "path_unassignment",
   "path_completion",
+  "journey_completion",
 ] as const;
 
 export async function PUT(request: Request) {

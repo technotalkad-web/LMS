@@ -141,11 +141,11 @@ export const ATTENTION_PROVIDERS: AttentionProviderMeta[] = [
     configurablePriority: true,
   },
   {
-    // ADR 0015 step 6: official cmi5/xAPI completions whose CRM webhook is
-    // still held after 24 hours (the sweep starved or broken).
+    // ADR 0015 step 6: official completions, of every content type (ADR 0024
+    // step 31), whose CRM webhook is still held after 24 hours (the sweep starved or broken).
     type: "held-webhooks",
     label: "Completion webhooks held",
-    description: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours.",
+    description: "Completions whose CRM webhook has not fired after 24 hours.",
     defaultEnabled: true,
     defaultPriority: "high",
     configurablePriority: true,

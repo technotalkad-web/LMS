@@ -25,6 +25,7 @@ const EVENTS: NotificationEvent[] = [
   "path_assignment",
   "path_unassignment",
   "path_completion",
+  "journey_completion",
   "custom_broadcast",
 ];
 

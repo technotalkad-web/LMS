@@ -11,7 +11,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_POLICY, hasLiveGrantedRetake, latestResetRetake, normalizePolicy } from "../../lib/scoring/policy";
 import {
-  classifyAttempt,
   fetchUnusedGrantsForUsers,
   GrantReadError,
   grantSnapshotFor,
@@ -577,7 +576,7 @@ console.log("\nstep 10 on the dashboard and course cards: one mapping, and the r
   eq("a granted retake running reads in progress, not the standing pass", [courseStatus(s, [off, live]), hasLiveGrantedRetake([off, live], s.retakeIds)], ["in_progress", true]);
 }
 
-/* ---------------- classifyAttempt against a recording fake ---------------- */
+/* ---------------- the recording fake of the read helpers ---------------- */
 
 type Op = { op: string; args: unknown[] };
 type Query = { table: string; ops: Op[] };
@@ -608,92 +607,6 @@ function recordingClient(respond: (q: Query) => { data?: unknown; error?: unknow
 }
 const selectOf = (q: Query) => String(q.ops.find((o) => o.op === "select")?.args[0] ?? "");
 const MISSING = { code: "42703", message: "column course_attempts.is_revision does not exist" };
-
-async function classifyCases() {
-  console.log("\nclassifyAttempt (ADR 0014 step 6)");
-  const attemptRow = (isRevision?: boolean) => ({
-    id: "x", user_id: "u1", organization_id: "o1", course_version_id: "v1",
-    course_versions: { course_id: "c1" },
-    ...(isRevision === undefined ? {} : { is_revision: isRevision }),
-  });
-  const run = async (target: string, rows: unknown[], opts: { flagged?: boolean; rejectColumn?: boolean } = {}) => {
-    const { client, queries } = recordingClient((q) => {
-      const sel = selectOf(q);
-      if (opts.rejectColumn && sel.includes("is_revision")) return { data: null, error: MISSING };
-      if (q.table === "course_attempts" && q.ops.some((o) => o.op === "maybeSingle" || (o.op === "eq" && o.args[0] === "id"))) {
-        return { data: { ...attemptRow(opts.rejectColumn ? undefined : opts.flagged ?? false), id: target } };
-      }
-      if (q.table === "course_versions") return { data: [{ id: "v1" }] };
-      if (q.table === "course_attempts") {
-        return { data: opts.rejectColumn ? (rows as Array<Record<string, unknown>>).map(({ is_revision: _drop, ...r }) => (void _drop, r)) : rows };
-      }
-      if (q.table === "attempt_requests") return { data: [] };
-      return { data: [] };
-    });
-    const kind = await classifyAttempt(client, target);
-    return { kind, queries };
-  };
-  const done = (id: string, started: string, completed: string, ss: string, extra: Record<string, unknown> = {}) => ({
-    id, score: 0.8, started_at: started, completed_at: completed, completion_status: "completed", success_status: ss, status: ss, ...extra,
-  });
-
-  {
-    const { kind, queries } = await run("a1", [done("a1", "2026-10-01T09:00Z", "2026-10-01T09:30Z", "passed", { is_revision: false })]);
-    const lists = queries.filter((q) => q.table === "course_attempts" && q.ops.some((o) => o.op === "in"));
-    const one = queries.find((q) => q.table === "course_attempts" && q.ops.some((o) => o.op === "eq" && o.args[0] === "id"));
-    eq("the attempts-list select names status and is_revision", lists.map((q) => /\bstatus\b/.test(selectOf(q)) && /\bis_revision\b/.test(selectOf(q))), [true]);
-    eq("the attempt select names is_revision", /\bis_revision\b/.test(one ? selectOf(one) : ""), true);
-    eq("the first completed attempt → official #1", [kind?.official, kind?.attemptNumber], [true, 1]);
-  }
-  {
-    const rows = [
-      done("a1", "2026-10-01T09:00Z", "2026-10-01T09:30Z", "passed", { is_revision: false }),
-      { id: "r1", score: null, started_at: "2026-10-02T09:00Z", completed_at: null, completion_status: "in_progress", success_status: "unknown", status: "in_progress", is_revision: true },
-    ];
-    const { kind } = await run("r1", rows, { flagged: true });
-    eq("a flagged row answers official: false", kind?.official, false);
-    const { kind: legacyDone } = await run("r2", [...rows, done("r2", "2026-10-03T09:00Z", "2026-10-03T09:30Z", "passed", { is_revision: true })], { flagged: true });
-    eq("…a completed flagged row too", legacyDone?.official, false);
-  }
-  {
-    // The `!isRevision` gate on its own (the review's low finding, the lead,
-    // 2026-10-29): with no other completed, non-abandoned attempt the window
-    // has a free slot (limitReached false, no ordinal), so only the gate
-    // keeps a flagged in-progress row from answering official: true.
-    const flagged = { id: "r1", score: null, started_at: "2026-10-02T09:00Z", completed_at: null, completion_status: "in_progress", success_status: "unknown", status: "in_progress", is_revision: true };
-    const { kind: alone } = await run("r1", [flagged], { flagged: true });
-    eq("the gate alone: a flagged in-progress row with no other attempt → official: false",
-      [alone?.official, alone?.attemptNumber, alone?.scoring.limitReached], [false, null, false]);
-    const { kind: f6 } = await run("r1", [done("a0", "2026-09-30T09:00Z", "2026-09-30T09:30Z", "passed", { status: "abandoned", is_revision: false }), flagged], { flagged: true });
-    eq("the gate alone: …whose only completed attempt is abandoned (the f6 shape) → official: false",
-      [f6?.official, f6?.attemptNumber, f6?.scoring.limitReached], [false, null, false]);
-  }
-  {
-    // An abandoned-but-completed row (0099 count #3 expects none) no longer
-    // takes ordinal 1: the real official attempt is #1 again.
-    const rows = [
-      done("a0", "2026-09-30T09:00Z", "2026-09-30T09:30Z", "failed", { status: "abandoned", is_revision: false }),
-      done("a1", "2026-10-01T09:00Z", "2026-10-01T09:30Z", "passed", { is_revision: false }),
-    ];
-    const { kind } = await run("a1", rows);
-    eq("an abandoned-but-completed row leaves the ordinal", [kind?.attemptNumber, kind?.official], [1, true]);
-  }
-  {
-    const rows = [done("a1", "2026-10-01T09:00Z", "2026-10-01T09:30Z", "passed", { is_revision: false })];
-    const { kind, queries } = await run("a1", rows, { rejectColumn: true });
-    const selects = queries.filter((q) => q.table === "course_attempts").map(selectOf);
-    eq("a client rejecting is_revision → each select retried once without it", selects.map((s) => s.includes("is_revision")), [true, false, true, false]);
-    eq("…the narrower list select still names status", /\bstatus\b/.test(selects[3] ?? ""), true);
-    eq("…today's answer", [kind?.official, kind?.attemptNumber], [true, 1]);
-  }
-  {
-    const { client, queries } = recordingClient((q) =>
-      q.table === "course_attempts" ? { data: null, error: { code: "57014", message: "canceling statement due to statement timeout" } } : { data: [] }
-    );
-    const kind = await classifyAttempt(client, "a1");
-    eq("another error is never retried without the column (no row → null, as today)", [kind, queries.filter((q) => q.table === "course_attempts").length], [null, 1]);
-  }
-}
 
 async function snapshotCases() {
   console.log("\ngrantSnapshotFor: one strict read of the approved grants (ADR 0014 step 3)");
@@ -1200,14 +1113,13 @@ async function statusCases() {
   }
 }
 
-classifyCases()
-  .then(snapshotCases)
+snapshotCases()
   .then(bulkSnapshotCases)
   .then(pagedFallbackCases)
   .then(statusCases)
   .catch((e) => {
     fail++;
-    console.log("  ✗ classifyAttempt / grantSnapshotFor / PR 1b cases threw:", e);
+    console.log("  ✗ grantSnapshotFor / PR 1b cases threw:", e);
   })
   .finally(() => {
     console.log(`\n==== status: ${pass} passed, ${fail} failed ====`);

@@ -19,8 +19,8 @@
  *      same_session null.
  *   7. SCORM: the KIVO SCORM kit; a failing commit; tab B's bookmark; a passing commit
  *      and two repeats. cmi_data byte for byte the failing commit's, one entry,
- *      repeats 3, no asset_completion email beyond the failing commit's own, no latch,
- *      and a revisit serves the failing commit's suspend_data.
+ *      repeats 3, no asset_completion email beyond the failing commit's own, the latch
+ *      as the failing commit left it, and a revisit serves its suspend_data.
  *   8. Controls: the 2026.10.20 kit upgrades with no record, the fail setting the latch
  *      and the pass moving it (ADR 0015's second message); a version whose key was
  *      cleared reads the stamp lazily and holds; a key cleared on a file stamped
@@ -408,9 +408,10 @@ test.describe.serial("ADR 0017: a final Failed from the new engine never becomes
     expect(JSON.stringify(row.cmi_data), "cmi_data is the failing commit's, byte for byte").toBe(dictionary);
     const rec = row.ignored_pass!;
     expect([rec.runtime, rec.count, rec.entries.length, rec.entries[0].repeats, rec.entries[0].same_session]).toEqual(["scorm12", 1, 1, 3, null]);
-    // Step 23 lists this. It cannot fail on SCORM, because the route never writes the latch.
-    // The email count is the check that matters: the webhook and the email share one gate.
-    expect(row.completion_webhook_at ?? null, "no webhook latch").toBe(failedRow.completion_webhook_at ?? null);
+    // Step 23 lists this. The SCORM route sends its message through the same latch as the
+    // cmi5 route (ADR 0024 step 28): the failing commit's message set it, and the held
+    // pass sends none, so it has not moved. The mail is claimed once, by the failing commit.
+    expect(row.completion_webhook_at ?? null, "the latch is the failing commit's own").toBe(failedRow.completion_webhook_at ?? null);
     expect(await assetCompletionRows(), "none for the held pass").toBe(1);
 
     // A revisit serves the failing commit's suspend_data.

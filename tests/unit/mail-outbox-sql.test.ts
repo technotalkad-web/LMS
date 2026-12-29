@@ -7,9 +7,8 @@
  *
  *   - the event check of public.mail_outbox lists no credential event
  *     (password_reset, magic_link, account_creation, account_invite) and is
- *     exactly the twelve events of the waiting list, in the file's order;
- *     the eleven that are not journey_completion are tenant events of the
- *     app today;
+ *     exactly the twelve events of the waiting list, in the file's order,
+ *     each a tenant event of the app;
  *   - every privilege on the table and on each function the file creates is
  *     revoked, then granted literally: the file's grant and revoke
  *     statements are exactly those, in that order;
@@ -52,11 +51,10 @@ const BEFORE_CHECK = "ops/0118-before-checks.sql";
 const RUNBOOK = "ops/RUNBOOK.md";
 
 /**
- * The events the waiting list admits: the code's QUEUE_EVENTS and
- * journey_completion, in the file's order (journey_completion after
- * path_completion).
+ * The events the waiting list admits: the code's QUEUE_EVENTS, in the file's
+ * order.
  */
-const WAITING_LIST_EVENTS: string[] = QUEUE_EVENTS.flatMap((e) => (e === "path_completion" ? [e, "journey_completion"] : [e]));
+const WAITING_LIST_EVENTS: string[] = [...QUEUE_EVENTS];
 const CREDENTIAL_EVENTS = ["password_reset", "magic_link", "account_creation", "account_invite"];
 
 /** The SQL as code: comments dropped and string literals kept, in one left-to-right pass. */
@@ -284,9 +282,8 @@ const runbook = read(RUNBOOK);
 
 console.log(`${MIGRATION}: the event check`);
 eq("no credential event, and exactly the twelve events of the waiting list", eventFindings(mig), []);
-eq("…the code's QUEUE_EVENTS are eleven, and twelve with journey_completion", [QUEUE_EVENTS.length, WAITING_LIST_EVENTS.length, WAITING_LIST_EVENTS.includes("journey_completion")], [11, 12, true]);
-eq("the eleven that are not journey_completion are tenant events of the app today",
-  WAITING_LIST_EVENTS.filter((e) => e !== "journey_completion" && !(TENANT_EVENTS as readonly string[]).includes(e)), []);
+eq("…the code's QUEUE_EVENTS are twelve, journey_completion among them", [WAITING_LIST_EVENTS.length, WAITING_LIST_EVENTS.includes("journey_completion")], [12, true]);
+eq("…each a tenant event of the app", WAITING_LIST_EVENTS.filter((e) => !(TENANT_EVENTS as readonly string[]).includes(e)), []);
 eq("…and no credential event is outside the app's tenant events (the four are real events)",
   CREDENTIAL_EVENTS.filter((e) => !(TENANT_EVENTS as readonly string[]).includes(e)), []);
 

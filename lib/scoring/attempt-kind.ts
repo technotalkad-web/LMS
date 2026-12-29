@@ -1,20 +1,14 @@
-import { computeScoring, DEFAULT_POLICY, type ScorableAttempt, type ScoringResult } from "@/lib/scoring/policy";
-import { resolvePolicy } from "@/lib/scoring/resolve";
-// A cycle by design: context-read.ts builds its fallback on readWithOptionalFilter
-// below, and classifyAttempt's list reads through context-read's preview filter.
-// Neither file uses the other at module level, only inside functions.
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import { computeScoring, DEFAULT_POLICY, type ScorableAttempt } from "@/lib/scoring/policy";
 
 /**
  * Server-side helpers for the revision rule (Phase 1; ADR 0014):
  *
- *   classifyAttempt()   — is THIS attempt official (inside the scoring window)
- *                         or a revision/practice run? Used by the commit
- *                         paths to decide what a completion may change:
- *                         journey days, XP and the CRM webhook follow
- *                         official attempts only. A revision visit's row
- *                         (is_revision, 0103) is never official. The list
- *                         it scores drops Previews (ADR 0024 P2-5 item 5b).
+ *   classifyAttemptInContext() — the read-only form of the official rule of
+ *                         ADR 0024 step 9: is THIS attempt the official one
+ *                         of its own context? For a caller that must never
+ *                         write (the Attention Center). It has no number. The
+ *                         routes and the sweep ask the completion writer
+ *                         (lib/attempts/learning-activity.ts).
  *   grantSnapshotFor()  — the learner's approved grants on a course, read
  *                         once and STRICTLY (ADR 0014 step 3): the launch
  *                         page and the forced restart decide from it, so a
@@ -231,107 +225,51 @@ export async function readPagedWithOptionalColumn<T>(
   return { data: out, error: null };
 }
 
-export type AttemptKind = {
-  attemptId: string;
-  userId: string;
-  courseId: string;
-  organizationId: string;
-  /** 1-based completion order among the learner's completed attempts on this course; null while in progress. */
-  attemptNumber: number | null;
-  /** Inside the scoring window (official) — or beyond it (revision/practice). */
-  official: boolean;
-  scoring: ScoringResult;
-};
-
-const KIND_ATTEMPT_COLUMNS = "id, user_id, organization_id, course_version_id, course_versions!inner(course_id)";
 /** `status` is a 0002 column; only `is_revision` (0103) can be missing. */
 const KIND_LIST_COLUMNS = "id, score, started_at, completed_at, completion_status, success_status, status";
 
 /**
- * `previews` is the decision of the preview filter on the list read (ADR 0024
- * P2-5 item 5b): the list drops `context_kind = 'preview'` rows, so a Preview
- * beside the learner's real attempts never takes a place in the ordinal that
- * decides `official`; on a database without 0107 the filter's missing-column
- * error reads today's list once (readWithContextFilter). A sweep passes one
- * decision for its whole run (lib/integrations/webhook-hold.ts); a route's
- * single call takes a fresh one. Phase 3's writer replaces this read.
+ * Is this attempt the official one of its own context (ADR 0024 steps 9 and
+ * 28)? Two reads and no write: the attempt, then official_attempt_in_context
+ * (0107). It answers as record_learning_activity does without running it: a
+ * preview, a revision visit, an abandoned or an incomplete row is not
+ * official; any other is when the context's official attempt is this one.
+ * Null on any error, a missing row, and a database without 0107, so a caller
+ * never takes a failed read for an answer. It carries no attempt number: only
+ * the writer holds it (note N13). Never throws.
  */
-export async function classifyAttempt(
-  svc: AnyClient,
-  attemptId: string,
-  previews: ContextFilterState = { applies: null }
-): Promise<AttemptKind | null> {
-  // ADR 0014 step 6: the attempt's own flag, with the narrower-select
-  // fallback on a database without 0103 (the flag then reads as false).
-  const readAttempt = (columns: string) =>
-    svc.from("course_attempts").select(columns).eq("id", attemptId).maybeSingle();
-  let { data: att, error: attErr } = await readAttempt(`${KIND_ATTEMPT_COLUMNS}, is_revision`);
-  if (attErr && isMissingColumn(attErr, "is_revision")) {
-    ({ data: att, error: attErr } = await readAttempt(KIND_ATTEMPT_COLUMNS));
+export async function classifyAttemptInContext(svc: AnyClient, attemptId: string): Promise<{ official: boolean } | null> {
+  try {
+    const { data, error } = await svc
+      .from("course_attempts")
+      .select("user_id, is_revision, status, context_kind, context_key, completion_status, success_status, course_versions!inner(course_id)")
+      .eq("id", attemptId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const a = data as {
+      user_id: string;
+      is_revision: boolean;
+      status: string;
+      context_kind: string;
+      context_key: string;
+      completion_status: string;
+      success_status: string;
+      course_versions: { course_id: string } | Array<{ course_id: string }>;
+    };
+    const courseId = (Array.isArray(a.course_versions) ? a.course_versions[0] : a.course_versions)?.course_id;
+    if (!courseId) return null;
+    const complete = a.completion_status === "completed" || a.success_status === "passed";
+    if (a.context_kind === "preview" || a.is_revision || a.status === "abandoned" || !complete) return { official: false };
+    const { data: officialId, error: rpcError } = await svc.rpc("official_attempt_in_context", {
+      p_user: a.user_id,
+      p_course: courseId,
+      p_context_key: a.context_key,
+    });
+    if (rpcError) return null;
+    return { official: officialId === attemptId };
+  } catch {
+    return null;
   }
-  const a = att as {
-    id: string;
-    user_id: string;
-    organization_id: string;
-    course_version_id: string;
-    is_revision?: boolean | null;
-    course_versions: { course_id: string } | Array<{ course_id: string }>;
-  } | null;
-  if (!a) return null;
-  const cv = Array.isArray(a.course_versions) ? a.course_versions[0] : a.course_versions;
-  const courseId = cv?.course_id;
-  if (!courseId) return null;
-  const isRevision = a.is_revision === true;
-
-  const { data: verRows, error: verErr } = await svc.from("course_versions").select("id").eq("course_id", courseId);
-  const verIds = ((verRows ?? []) as Array<{ id: string }>).map((v) => v.id);
-  // `status` and `is_revision` (ADR 0014 step 6): computeScoring
-  // drops abandoned and revision rows, so an abandoned-but-completed row no
-  // longer takes a place in the ordinal that decides `official` (0099's
-  // after-apply count #3 expects zero such rows on both environments).
-  const listFor = (columns: string): Promise<{ data: unknown; error: PgError }> =>
-    readWithContextFilter(previews, (apply) =>
-      withoutPreviews(
-        svc
-          .from("course_attempts")
-          .select(columns)
-          .eq("user_id", a.user_id)
-          .in("course_version_id", verIds.length ? verIds : [a.course_version_id]),
-        apply
-      )
-    );
-  let { data: rows, error: rowsErr } = await listFor(`${KIND_LIST_COLUMNS}, is_revision`);
-  if (rowsErr && isMissingColumn(rowsErr, "is_revision")) {
-    ({ data: rows, error: rowsErr } = await listFor(KIND_LIST_COLUMNS));
-  }
-  // A failed versions read is a failed list read (ADR 0015): the list above
-  // would have narrowed to this row's own version, and a row beyond the window
-  // through another version would read as number 1. So scoring runs on no rows:
-  // a non-revision row answers official with a null number.
-  if (verErr) rows = [];
-  const attempts = (rows ?? []) as ScorableAttempt[];
-  const policy = (await resolvePolicy(svc, courseId).catch(() => DEFAULT_POLICY)) ?? DEFAULT_POLICY;
-  const retakeIds = await grantRetakeIdsFor(svc, a.user_id, courseId);
-  const scoring = computeScoring(attempts, policy, retakeIds);
-  const n = scoring.attemptNumber.get(attemptId) ?? null;
-  return {
-    attemptId,
-    userId: a.user_id,
-    courseId,
-    organizationId: a.organization_id,
-    attemptNumber: n,
-    // Official when it is a grant retake, or it landed inside the scored window,
-    // or it is still in progress with a free official slot. Revision runs and
-    // attempts beyond the window are not official — they never credit journey
-    // days, XP or the completion webhook. A revision visit's row is never
-    // official (ADR 0014 step 6), whatever else is true of it.
-    official:
-      !isRevision &&
-      (retakeIds.has(attemptId) ||
-        scoring.scoredWindowIds.has(attemptId) ||
-        (n === null && !scoring.limitReached)),
-    scoring,
-  };
 }
 
 /** One approved grant of the snapshot (0083 columns; `reissued_from` from 0103). */
@@ -462,7 +400,7 @@ export async function officialFailedAttemptId(client: AnyClient, userId: string,
  * The snapshot of a list of approved grant rows (pure): the retake ids are
  * the rows with `used_attempt_id` set, and the unused grant is the oldest
  * row (by `created_at`) with `used_at` null and `expires_at` null or in the
- * future (the rules of grantRetakeIdsFor and unusedGrantFor, from one read).
+ * future.
  */
 export function grantSnapshotOf(rows: GrantRow[], nowIso: string = new Date().toISOString()): GrantSnapshot {
   const retakeIds = new Set<string>();
@@ -551,38 +489,13 @@ export async function grantSnapshotForUsers(
 }
 
 /**
- * The grant-designated official RETAKE attempt ids a learner has consumed for a
- * course (Phase 2): approved grants whose retake has been started (used_at set,
- * used_attempt_id recorded). Passing these to computeScoring widens the scored
- * window and makes the newest completed retake the official result. Returns the
- * set of attempt ids; empty on a pre-0083 database. Fail-soft, for display
- * callers only: the launch page and the forced restart read grantSnapshotFor().
- */
-export async function grantRetakeIdsFor(svc: AnyClient, userId: string, courseId: string): Promise<Set<string>> {
-  const out = new Set<string>();
-  if (!userId || !courseId) return out;
-  try {
-    const { data, error } = await svc
-      .from("attempt_requests")
-      .select("used_attempt_id")
-      .eq("user_id", userId)
-      .eq("course_id", courseId)
-      .eq("status", "approved")
-      .not("used_attempt_id", "is", null);
-    if (error) return out;
-    for (const r of (data ?? []) as Array<{ used_attempt_id: string | null }>) {
-      if (r.used_attempt_id) out.add(r.used_attempt_id);
-    }
-  } catch {
-    /* pre-0083 */
-  }
-  return out;
-}
-
-/**
- * Grant-retake attempt ids per course for ONE learner (batch form of
- * grantRetakeIdsFor), for the learner surfaces that score many courses at once.
- * Returns course_id → set of retake attempt ids; empty on pre-0083.
+ * Grant-retake attempt ids per course for ONE learner, for the learner
+ * surfaces that score many courses at once: approved grants whose retake has
+ * been started (used_attempt_id recorded). Passing a course's set to
+ * computeScoring widens the scored window and makes the newest completed
+ * retake the official result. Returns course_id → set of retake attempt ids;
+ * empty on pre-0083. Fail-soft, for display callers only: the launch page and
+ * the forced restart read grantSnapshotFor().
  */
 export async function fetchGrantRetakeIds(svc: AnyClient, userId: string, courseIds: string[]): Promise<Map<string, Set<string>>> {
   const out = new Map<string, Set<string>>();

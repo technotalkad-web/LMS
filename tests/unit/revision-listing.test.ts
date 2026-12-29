@@ -14,8 +14,9 @@
  *         (the first page decides), and its every
  *         caller, grantSnapshotForUsers's paged grant read included, is
  *         listed;
- *   (ii)  both gamification_record_activity call sites carry the revision
- *         gate (`officialRun` starts with the row's flag);
+ *   (ii)  a revision visit reaches no side effect: the SCORM commit returns
+ *         before its one call of the completion writer, and the statements
+ *         route never calls the writer on a revision row;
  *   (iii) no `.delete()` touches course_attempts, xapi_statements, xp_events
  *         or revision_visits under app/, lib/ and components/;
  *   (iv)  every officialStatuses / loadEnrolledCourseStatus caller is listed,
@@ -140,14 +141,12 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "lib/scoring/attempt-kind.ts": {
-    calls: ["computeScoring(attempts)", "computeScoring(attempts)"],
+    calls: ["computeScoring(attempts)"],
     feeds: [
       // officialFailedAttemptId, the attempt page's read of ADR 0017 step 15.
       ["the attempt page's read adds is_revision with the fallback", /readWithOptionalColumn<ScorableAttempt\[\]>\(\s*"is_revision",[\s\S]*?KIND_LIST_COLUMNS\s*\);\s*if \(attemptsErr/],
       ["…and computeScoring gets those rows", /if \(attemptsErr \|\| !attempts\?\.length\) return null;[\s\S]*?computeScoring\(attempts, DEFAULT_POLICY, retakeIds\)/],
       ["KIND_LIST_COLUMNS names status", /const KIND_LIST_COLUMNS = "[^"]*\bstatus\b[^"]*";/],
-      ["the read adds is_revision with the fallback", /listFor\(`\$\{KIND_LIST_COLUMNS\}, is_revision`\);\s*if \(rowsErr && isMissingColumn\(rowsErr, "is_revision"\)\)/],
-      ["computeScoring gets those rows", /const attempts = \(rows \?\? \[\]\) as ScorableAttempt\[\];[\s\S]*?computeScoring\(attempts, policy, retakeIds\)/],
       // The paged grant reader: grantSnapshotForUsers reads
       // reissued_from through the paged fallback, in id order, one decision for
       // every chunk, an empty answer an error; no unpaged chunk read is left.
@@ -398,21 +397,18 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
     }), Object.keys(PAGED_OTHER).map(() => true));
 }
 
-console.log("\n(ii) both gamification_record_activity call sites carry the revision gate");
+console.log("\n(ii) a revision visit reaches no side effect: the commit route's early return, the statements route's gate");
 {
+  // ADR 0024 step 28: the completion writer alone records the activity.
   const sites = [...sources.entries()].filter(([, s]) => /\.rpc\(\s*"gamification_record_activity"/.test(s)).map(([f]) => f).sort();
-  eq("exactly two call sites: the SCORM commit and the xAPI statements route", sites, ["app/api/scorm/[attemptId]/commit/route.ts", "app/api/xapi/statements/route.ts"].sort());
-  const GATES: Record<string, RegExp> = {
-    "app/api/xapi/statements/route.ts": /const officialRun = !isRevision && \(!nowComplete \|\| !kind \|\| kind\.official\);/,
-    "app/api/scorm/[attemptId]/commit/route.ts": /const officialRun = a\.is_revision !== true && \(!nowComplete \|\| !kind \|\| kind\.official\);/,
-  };
-  for (const f of sites) {
-    const src = sources.get(f) ?? "";
-    eq(`${f}: officialRun starts with the row's revision flag`, GATES[f]?.test(src) ?? false, true);
-    const at = src.search(/\.rpc\(\s*"gamification_record_activity"/);
-    const gate = src.lastIndexOf("if (officialRun) {", at);
-    eq(`${f}: the RPC sits under if (officialRun)`, gate > 0 && gate > src.indexOf("const officialRun ="), true);
-  }
+  eq("no gamification_record_activity call site is left: both routes call the completion writer", sites, []);
+  const commit = sources.get("app/api/scorm/[attemptId]/commit/route.ts") ?? "";
+  const revisionReturn = commit.indexOf("if (decision.revisionOnly) {");
+  eq("the SCORM commit calls the completion writer once, after the revision visit's return",
+    [(commit.match(/recordLearningActivityInRequest\(svc, attemptId\)/g) ?? []).length, revisionReturn > 0 && revisionReturn < commit.indexOf("recordLearningActivityInRequest(svc, attemptId)")], [1, true]);
+  eq("the statements route never calls the writer on a revision row, and only its answer makes a run official",
+    [/const answer = isRevision \? null : await recordLearningActivityInRequest\(svc, session\.attemptId\);/, /const officialRun = written !== null && \(written\.official \|\| !after\.complete\);/]
+      .map((re) => re.test(sources.get("app/api/xapi/statements/route.ts") ?? "")), [true, true]);
   eq("the statements route reads isRevision from the bound row, never from the token",
     /const isRevision = row\.is_revision === true;/.test(sources.get("app/api/xapi/statements/route.ts") ?? ""), true);
 }

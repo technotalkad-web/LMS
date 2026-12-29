@@ -209,25 +209,71 @@
  *         mission link the launch's own picker in that context
  *         (?switch=choose), which renders and writes nothing.
  *
+ * Phase 3, the completion writer in the request (steps 28, 31 and 32): three
+ * blocks. Each organisation has a CRM address on a listener of this machine
+ * and SMTP settings that reach no server, so its completion mail waits on the
+ * list (migration 0118), is read there, and is cancelled in afterAll. No case
+ * calls the writer.
+ *
+ *   Block "a cmi5 completion" (the statements route):
+ *   (ef1) an Individual completion gives points, one claim, one mail under
+ *         the claim's notice: key and one latched message (number 1), in the
+ *         request; a revision visit adds nothing;
+ *   (ef2) a granted retake: a message with number 2 and no second mail;
+ *   (ef3) a path's last step: the completion row, the end banner, one path
+ *         mail and the out_of_scope marker on each step; no message;
+ *   (ef4) a second completed row and a revision visit after it: nothing;
+ *   (ef5) the scope 'all': each step's message names the path, with the
+ *         three path fields and attempt_number null;
+ *   (ef6) the two last steps of a random-order path at the same moment: one
+ *         completion, one claim, one mail.
+ *
+ *   Block "the scheduled sweep" (cmi5 rows; the SCORM ones join when
+ *   SCORM_LATCH_FROM has its real value). It POSTs
+ *   /api/cron/gamification-refresh itself. Both sweeps work on the whole
+ *   database's queues, so it calls until its own rows are done, at most eight
+ *   times, and a case that needs more fails with the count left:
+ *   (sw1) the state a failed writer call leaves (fixture rows): nothing is
+ *         there; the sweep writes the points, both claims and the path's
+ *         completion, but no mail; the held message then goes with number 2,
+ *         and the path's step is marked;
+ *   (sw2) a held first attempt overtaken by a completed retake: one message,
+ *         the retake's, number 2; the first is marked not_official, unsent.
+ *
+ *   Block "the SCORM commit route":
+ *   (sc1) an Individual completion, as (ef1); the same commit again adds
+ *         nothing;
+ *   (sc2) a fail, then a pass on one attempt of a package without the final
+ *         fail: two messages, one mail;
+ *   (sc3) a path's only step: the path's mail and no course mail, the marker;
+ *         a granted retake adds nothing;
+ *   (sc4) an admin's Preview: its result is saved and nothing else happens.
+ *
  * Needs 0107 on the target database: every seed FAILS without it. By hand on
  * staging after the code is deployed, never while another lifecycle run is in
  * progress. It joined PRODUCT_SPECS in scripts/lifecycle-nightly.sh (step 73)
  * with P2-6, after its green hand run of 2026-11-15 (36 of 36); (f2) and the
  * block "journey review links" came after that run, from the slice's review,
- * and were type-checked only when they joined. Data stays in the lifecycle-*
+ * and were type-checked only when they joined, as were phase 3's blocks.
+ * Those need the app on this machine (scripts/lifecycle-nightly.sh, or a
+ * local build) and LIFECYCLE_CRON_SECRET, which that script sets: a missing
+ * secret or a remote app fails them, never a skip. Data stays in the lifecycle-*
  * namespace; the two platform-owner marks are removed in afterAll. Logs carry
  * ids and counts only.
  */
-import { test, expect, type APIRequestContext, type BrowserContext, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { addMember, createAuthUser, createOrg, markPlatformOwner, rand, svc } from "./data";
-import { assignCourse, authedContext, courseHandle, grantDecidedAfter, GUARDIAN_ROUTE_TIMEOUT_MS } from "./helpers";
+import { assignCourse, authedContext, courseHandle, grantDecidedAfter, GUARDIAN_ROUTE_TIMEOUT_MS, scormCommit } from "./helpers";
 import {
   authTokenFor,
   cmi5Zip,
   fixtureAttemptContext,
   has0107,
+  scormZip,
   sessionClient,
   uploadNew,
   VERB,
@@ -1320,8 +1366,20 @@ async function pathAttempt(o: {
   return (data as { id: string }).id;
 }
 
-/** An approved, unused grant of one retake in a path's context (context_key path:<id>, generated). */
-async function pathGrant(o: { orgId: string; courseId: string; userId: string; pathId: string; decidedBy: string; decidedAt: string }): Promise<string> {
+/**
+ * An approved, unused grant of one retake in a path's context (context_key
+ * path:<id>, generated). `confirmed` is the admin's confirmation over a result
+ * that stands, without which consume_grant expires the grant.
+ */
+async function pathGrant(o: {
+  orgId: string;
+  courseId: string;
+  userId: string;
+  pathId: string;
+  decidedBy: string;
+  decidedAt: string;
+  confirmed?: boolean;
+}): Promise<string> {
   const { data, error } = await svc()
     .from("attempt_requests")
     .insert({
@@ -1334,6 +1392,7 @@ async function pathGrant(o: { orgId: string; courseId: string; userId: string; p
       decided_at: o.decidedAt,
       context_kind: "path",
       learning_path_id: o.pathId,
+      override_confirmed: o.confirmed ?? false,
     })
     .select("id")
     .single();
@@ -2917,5 +2976,621 @@ test.describe.serial("ADR 0024 P2-9 — the language switch in one product (crit
       expect(r.body, `${link}: no module served`).not.toMatch(/<iframe[^>]+\/content\/v\//);
     }
     expect(await statusById(), "opening the picker writes nothing").toEqual(before);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Phase 3: the completion writer in the request, its mail and its message.
+// ════════════════════════════════════════════════════════════════════════════
+
+/** The secret of the app this machine started (scripts/lifecycle-nightly.sh sets it, a fresh one a run). It never reaches a log. */
+const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || "";
+/** A reserved top-level name (spec 79): it never resolves, so no mail can leave. */
+const NO_MAIL_HOST = "smtp.lifecycle-68.invalid";
+const COMPLETION_EVENTS = ["asset_completion", "path_completion", "journey_completion"];
+/** The hold sweep takes rows complete for 15 minutes (WEBHOOK_HOLD_MINUTES), newest first, a few a call: a minute more keeps a fixture near the front. */
+const HELD_LONG_ENOUGH_MS = 16 * 60_000;
+/** The most sweep calls one wait makes. Both queues are the whole database's, so one call may be spent on other rows. */
+const SWEEP_CALLS = 8;
+
+type Hooks = { url: string; bodies: string[]; close: () => Promise<void> };
+/** What these cases read of a CRM message. A body holds an address, so none is ever printed whole. */
+type Message = {
+  user_id: string;
+  course_id: string;
+  passed: boolean;
+  score: number | null;
+  attempt_number: number | null;
+  context_attempt_number?: number | null;
+  context?: { kind: string; learning_path_id: string | null };
+  passed_ever?: boolean | null;
+  passed_by_rule?: boolean | null;
+  done_recorded_at?: string | null;
+};
+type Claim = { id: string; product_kind: string; instance_id: string; event_type: string; attempt_id: string | null; origin: string };
+
+/** The CRM of these cases: a listener on this machine (spec 51's), the only plain-http receiver the app sends to. */
+async function hookListener(): Promise<Hooks> {
+  const bodies: string[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      bodies.push(body);
+      res.writeHead(200).end("ok");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`,
+    bodies,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
+}
+
+/** The app must run on this machine: it posts to the listener, and it holds this run's cron secret. */
+function expectLocalApp(baseURL: string) {
+  expect(["localhost", "127.0.0.1"], "phase 3's cases run on an in-runner or local build (ADR 0037): the app posts to a listener on this machine")
+    .toContain(new URL(baseURL).hostname);
+}
+
+/**
+ * The organisation's CRM address, and SMTP settings that are complete and
+ * reach no server, so completion mail waits on the list and none leaves. An
+ * alert "sent just now" keeps any drain from marking one (spec 79). Called
+ * after the assignments, whose own mail then never waits.
+ */
+async function connect(orgId: string, hookUrl: string) {
+  const now = new Date().toISOString();
+  const writes = [
+    await svc().from("org_integration_settings").upsert({ organization_id: orgId, webhook_url: hookUrl }, { onConflict: "organization_id" }),
+    await svc().from("tenant_smtp_state").upsert({ organization_id: orgId, last_alert_at: now, updated_at: now }, { onConflict: "organization_id" }),
+    await svc().from("notification_settings").upsert(
+      {
+        organization_id: orgId,
+        smtp_host: NO_MAIL_HOST,
+        smtp_port: 465,
+        smtp_secure: true,
+        smtp_user: "mailer@lifecycle.test",
+        smtp_password: `S68-${rand(12)}`,
+        from_email: "mailer@lifecycle.test",
+        from_name: "Lifecycle 68",
+        email_paused: false,
+      },
+      { onConflict: "organization_id" }
+    ),
+  ];
+  expect(writes.map((w) => w.error?.code ?? null), "the CRM address, the SMTP state and settings").toEqual([null, null, null]);
+}
+
+/** After a block: nothing of its organisation is left waiting to be sent, by any app on this database. */
+async function disconnect(orgId: string | undefined, hooks: Hooks | undefined) {
+  await hooks?.close();
+  if (!orgId) return;
+  const writes = [
+    await svc().from("org_integration_settings").update({ webhook_url: null }).eq("organization_id", orgId),
+    await svc()
+      .from("mail_outbox")
+      .update({ status: "cancelled", to_address: null, payload: null, error_code: "spec_68_cleanup", finished_at: new Date().toISOString() })
+      .eq("organization_id", orgId)
+      .eq("status", "pending"),
+  ];
+  expect(writes.map((w) => w.error?.code ?? null), "the clean-up's two writes").toEqual([null, null]);
+}
+
+/** One learner's messages so far, in the order they came, without what identifies the person. */
+function messagesOf(hooks: Hooks, userId: string) {
+  return hooks.bodies
+    .map((b) => JSON.parse(b) as Message)
+    .filter((m) => m.user_id === userId)
+    .map((m) => ({
+      course: m.course_id,
+      kind: m.context?.kind,
+      path: m.context?.learning_path_id ?? null,
+      passed: m.passed,
+      score: m.score,
+      number: m.attempt_number,
+      inContext: m.context_attempt_number,
+      ...("passed_ever" in m ? { facts: [m.passed_ever, m.passed_by_rule, typeof m.done_recorded_at] } : {}),
+    }));
+}
+
+async function claimsFor(userId: string): Promise<Claim[]> {
+  const { data, error } = await svc()
+    .from("completion_notices")
+    .select("id, product_kind, instance_id, event_type, attempt_id, origin")
+    .eq("user_id", userId)
+    .order("claimed_at");
+  expect(error, `claims read: ${error?.message}`).toBeNull();
+  return (data ?? []) as Claim[];
+}
+
+/** One learner's completion mail on the waiting list: the event and the key, whatever became of the row. */
+async function completionMails(userId: string): Promise<Array<[string, string | null]>> {
+  const { data, error } = await svc().from("mail_outbox").select("event_type, dedupe_key").eq("to_user_id", userId).in("event_type", COMPLETION_EVENTS).order("created_at");
+  expect(error, `waiting list read: ${error?.message}`).toBeNull();
+  return ((data ?? []) as Array<{ event_type: string; dedupe_key: string | null }>).map((r) => [r.event_type, r.dedupe_key]);
+}
+
+/** The learner's one claim and its one mail, under the claim's own key: nothing else was ever claimed or queued for them. */
+async function expectOneMail(userId: string, want: { product: "individual" | "path"; instance: string; attempt: string }, what: string) {
+  const claims = await claimsFor(userId);
+  const event = want.product === "path" ? "path_completion" : "asset_completion";
+  expect(claims.map((c) => [c.product_kind, c.instance_id, c.event_type, c.attempt_id, c.origin]), `${what}: one claim`)
+    .toEqual([[want.product, want.instance, event, want.attempt, "learner"]]);
+  expect(await completionMails(userId), `${what}: one mail, under the claim's key`).toEqual([[event, `notice:${claims[0].id}`]]);
+}
+
+async function pathCompletions(pathId: string, userId: string): Promise<string[]> {
+  const { data, error } = await svc().from("learning_path_completions").select("id").eq("path_id", pathId).eq("user_id", userId);
+  expect(error, `path completions read: ${error?.message}`).toBeNull();
+  return ((data ?? []) as Array<{ id: string }>).map((r) => r.id);
+}
+
+/** What phase 3 leaves on an attempt: the writer's stamp, the message's latch and the marker. */
+async function effectsOn(attemptId: string) {
+  const r = await fullRow(attemptId);
+  return {
+    stamped: r.side_effects_at !== null && r.side_effects_sig === r.settle_sig,
+    latch: (r.completion_webhook_at ?? null) as string | null,
+    marker: (r.webhook_skip_reason ?? null) as string | null,
+  };
+}
+
+/** An approved, unused grant of one retake in the Individual context, decided after that attempt; `confirmed` as in pathGrant. */
+async function individualGrant(o: { orgId: string; courseId: string; userId: string; decidedBy: string; after: string; confirmed?: boolean }): Promise<void> {
+  const { error } = await svc().from("attempt_requests").insert({
+    organization_id: o.orgId,
+    course_id: o.courseId,
+    user_id: o.userId,
+    status: "approved",
+    source: "bulk",
+    decided_by: o.decidedBy,
+    decided_at: await grantDecidedAfter(o.after),
+    context_kind: "individual",
+    override_confirmed: o.confirmed ?? false,
+  });
+  expect(error, `grant: ${error?.message}`).toBeNull();
+}
+
+/** Launches and returns the one attempt the launch opened (a revision visit's row, or an official one). */
+async function openedBy(req: APIRequestContext, u: User, url: string, revision = false): Promise<string> {
+  const before = new Set((await ctxRows(u.id)).map((r) => r.id));
+  await served(req, url);
+  const fresh = (await ctxRows(u.id)).filter((r) => !before.has(r.id));
+  expect(fresh.map((r) => [r.is_revision === true, r.status]), `${url}: one new row`).toEqual([[revision, "in_progress"]]);
+  return fresh[0].id;
+}
+
+/** The shared start of a block: the organisation, its admin and the listener. */
+async function phase3Org(browser: Browser, baseURL: string, name: string) {
+  expectLocalApp(baseURL);
+  expect(await has0107(), "0107 is not applied on this database: phase 3 needs the completion writer").toBe(true);
+  const org = await createOrg({ name });
+  const admin = (await createAuthUser({ profile: { first_name: "Effects", last_name: "Admin", must_change_password: false } })) as User;
+  await addMember({ organizationId: org.id, userId: admin.id, role: "admin" });
+  return { org, admin, adminCtx: await authedContext(browser, baseURL, admin.email, admin.password), hooks: await hookListener() };
+}
+type Phase3World = Awaited<ReturnType<typeof phase3Org>>;
+
+test.describe.serial("ADR 0024 phase 3 — a cmi5 completion: its points, mail and message in the request", () => {
+  const s: {
+    w?: Phase3World;
+    a?: Course;
+    b?: Course;
+    /** P: A then B, strict. Q: A and B in any order. Neither is another's. */
+    p?: string;
+    q?: string;
+    users: Partial<Record<"one" | "retake" | "path" | "all" | "both", User>>;
+    ctx: Partial<Record<"one" | "retake" | "path" | "all" | "both", BrowserContext>>;
+    lastStep?: string;
+  } = { users: {}, ctx: {} };
+  const url = (c: Course, q = "") => `/${s.w!.org.slug}/courses/${c.id}/launch${q}`;
+
+  test.afterAll(async () => {
+    for (const c of Object.values(s.ctx)) await c?.close().catch(() => {});
+    await s.w?.adminCtx.close().catch(() => {});
+    await disconnect(s.w?.org.id, s.w?.hooks);
+  });
+
+  test("seed: cmi5 courses A and B; a strict path P and a random-order path Q on both; five learners; a CRM listener and SMTP settings that reach no server", async ({ browser, baseURL }) => {
+    test.setTimeout(600_000);
+    const w = await phase3Org(browser, baseURL!, "Lifecycle Effects In Request");
+    s.w = w;
+    const areq = w.adminCtx.request;
+    const tag = rand(6);
+    s.a = await cmi5Course(areq, w.org.slug, tag, "a", "QA Effects A");
+    s.b = await cmi5Course(areq, w.org.slug, tag, "b", "QA Effects B");
+    s.p = await newPath(w.org.id, "Effects Path", { visibility: "private", sequence: "strict" }, [s.a.id, s.b.id]);
+    s.q = await newPath(w.org.id, "Effects Any Order", { visibility: "private", sequence: "random" }, [s.a.id, s.b.id]);
+    for (const key of ["one", "retake", "path", "all", "both"] as const) {
+      const u = await newLearner(w.org.id, key);
+      s.users[key] = u;
+      if (key === "one" || key === "retake") await assignCourse(areq, w.org.slug, s.a.id, u.id);
+      else await assignPath(w.org.id, key === "both" ? s.q : s.p, u.id);
+      s.ctx[key] = await authedContext(browser, baseURL!, u.email, u.password);
+    }
+    await connect(w.org.id, w.hooks.url);
+  });
+
+  test("(ef1) an Individual completion: points, one mail under the claim's key, one latched message; a revision visit adds nothing", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.one!;
+    const req = s.ctx.one!.request;
+    const att = await openedBy(req, u, url(s.a!));
+    await finish(req, u, att, "passed", 0.9);
+    const effects = await effectsOn(att);
+    expect([effects.stamped, typeof effects.latch, effects.marker], "stamped, sent, no marker").toEqual([true, "string", null]);
+    const xp = await xpCount(att);
+    expect(xp, "points in the same request").toBeGreaterThan(0);
+    await expectOneMail(u.id, { product: "individual", instance: s.a!.id, attempt: att }, "the completion");
+    const message = [{ course: s.a!.id, kind: "individual", path: null, passed: true, score: 90, number: 1, inContext: 1 }];
+    expect(messagesOf(s.w!.hooks, u.id), "one message, with no path field").toEqual(message);
+
+    const visit = await openedBy(req, u, url(s.a!), true);
+    await finish(req, u, visit, "passed", 1);
+    expect(await effectsOn(visit), "the visit's row: no stamp, no message, no marker").toEqual({ stamped: false, latch: null, marker: null });
+    expect(await effectsOn(att), "the official row as it was").toEqual(effects);
+    expect([await xpCount(att), await xpCount(visit)], "no more points").toEqual([xp, 0]);
+    await expectOneMail(u.id, { product: "individual", instance: s.a!.id, attempt: att }, "after the visit");
+    expect(messagesOf(s.w!.hooks, u.id), "still one message").toEqual(message);
+  });
+
+  test("(ef2) a granted retake: a message with number 2, and no second mail", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.retake!;
+    const req = s.ctx.retake!.request;
+    const first = await openedBy(req, u, url(s.a!));
+    await finish(req, u, first, "failed", 0.3);
+    const sent = await effectsOn(first);
+    await individualGrant({ orgId: s.w!.org.id, courseId: s.a!.id, userId: u.id, decidedBy: s.w!.admin.id, after: first });
+    const retake = await openedBy(req, u, url(s.a!));
+    await finish(req, u, retake, "passed", 0.8);
+    expect(messagesOf(s.w!.hooks, u.id).map((m) => [m.passed, m.score, m.number, m.inContext]), "one message each, the retake's with number 2")
+      .toEqual([[false, 30, 1, 1], [true, 80, 2, 2]]);
+    expect(await effectsOn(first), "the first attempt's row as it was").toEqual(sent);
+    expect((await effectsOn(retake)).latch, "the retake's own latch").not.toBeNull();
+    // A course that requires no pass is completed by its first attempt: the claim, and so the mail, is that one's.
+    await expectOneMail(u.id, { product: "individual", instance: s.a!.id, attempt: first }, "after the retake");
+  });
+
+  test("(ef3) a path's last step: the completion, the end banner, one path mail and the out_of_scope marker, in the request", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.path!;
+    const req = s.ctx.path!.request;
+    const lp = `?lp=${s.p}`;
+    const one = await openedBy(req, u, url(s.a!, lp));
+    await finish(req, u, one, "passed", 0.9);
+    expect(await effectsOn(one), "step 1: stamped, not sent, marked").toEqual({ stamped: true, latch: null, marker: "out_of_scope" });
+    expect([(await pathCompletions(s.p!, u.id)).length, (await claimsFor(u.id)).length, (await completionMails(u.id)).length], "step 1 completes nothing and mails nothing").toEqual([0, 0, 0]);
+
+    const two = await openedBy(req, u, url(s.b!, lp));
+    s.lastStep = two;
+    await finish(req, u, two, "passed", 0.9);
+    expect((await pathCompletions(s.p!, u.id)).length, "the path's completion row").toBe(1);
+    expect(await effectsOn(two), "the last step: stamped, not sent, marked").toEqual({ stamped: true, latch: null, marker: "out_of_scope" });
+    await expectOneMail(u.id, { product: "path", instance: s.p!, attempt: two }, "the path");
+    expect(messagesOf(s.w!.hooks, u.id), "an organisation that takes Individual messages only gets none").toEqual([]);
+    const page = await noFollow(req, `/${s.w!.org.slug}/paths/${s.p}?end=1`);
+    expect(page.status, describe(page)).toBe(200);
+    expect(page.body, "the end banner").toContain('data-testid="continue-end-banner"');
+  });
+
+  test("(ef4) after the path's completion, a second completed row and a revision visit add nothing", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.path!;
+    const req = s.ctx.path!.request;
+    const lp = `?lp=${s.p}`;
+    const done = await pathCompletions(s.p!, u.id);
+    await pathGrant({ orgId: s.w!.org.id, courseId: s.b!.id, userId: u.id, pathId: s.p!, decidedBy: s.w!.admin.id, decidedAt: await grantDecidedAfter(s.lastStep!), confirmed: true });
+    const retake = await openedBy(req, u, url(s.b!, lp));
+    await finish(req, u, retake, "passed", 1);
+    expect(await effectsOn(retake), "the retake: stamped and marked").toEqual({ stamped: true, latch: null, marker: "out_of_scope" });
+    const visit = await openedBy(req, u, url(s.a!, lp), true);
+    await finish(req, u, visit, "passed", 1);
+    expect(await effectsOn(visit), "the visit: nothing").toEqual({ stamped: false, latch: null, marker: null });
+    expect(await pathCompletions(s.p!, u.id), "the one completion row").toEqual(done);
+    await expectOneMail(u.id, { product: "path", instance: s.p!, attempt: s.lastStep! }, "still");
+    expect(messagesOf(s.w!.hooks, u.id), "no message").toEqual([]);
+  });
+
+  test("(ef5) under the scope 'all' each path step sends its message, with the three path fields and attempt_number null", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.all!;
+    const req = s.ctx.all!.request;
+    // No route or page writes the scope yet, so the case sets it as the service role.
+    const scope = async (webhook_contexts: "individual" | "all") => {
+      const { error } = await svc().from("org_integration_settings").update({ webhook_contexts }).eq("organization_id", s.w!.org.id);
+      expect(error, `scope ${webhook_contexts}: ${error?.message}`).toBeNull();
+    };
+    await scope("all");
+    try {
+      const steps: string[] = [];
+      for (const c of [s.a!, s.b!]) {
+        const att = await openedBy(req, u, url(c, `?lp=${s.p}`));
+        await finish(req, u, att, "passed", 0.9);
+        const e = await effectsOn(att);
+        expect([e.stamped, typeof e.latch, e.marker], "stamped, sent, no marker").toEqual([true, "string", null]);
+        steps.push(att);
+      }
+      expect(messagesOf(s.w!.hooks, u.id), "one message a step").toEqual(
+        [s.a!, s.b!].map((c) => ({ course: c.id, kind: "path", path: s.p, passed: true, score: 90, number: null, inContext: 1, facts: [true, true, "string"] }))
+      );
+      await expectOneMail(u.id, { product: "path", instance: s.p!, attempt: steps[1] }, "the scope changes no mail");
+    } finally {
+      await scope("individual");
+    }
+  });
+
+  test("(ef6) the two last steps of a random-order path completed at the same moment: one completion, one claim, one mail", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.both!;
+    const req = s.ctx.both!.request;
+    const lp = `?lp=${s.q}`;
+    const atts = [await openedBy(req, u, url(s.a!, lp)), await openedBy(req, u, url(s.b!, lp))];
+    await Promise.all(atts.map((att) => finish(req, u, att, "passed", 0.9)));
+    expect((await pathCompletions(s.q!, u.id)).length, "one completion").toBe(1);
+    const [claim] = await claimsFor(u.id);
+    expect(atts, "the claim is one of the two attempts'").toContain(claim?.attempt_id);
+    await expectOneMail(u.id, { product: "path", instance: s.q!, attempt: claim.attempt_id! }, "the path");
+    for (const att of atts) expect(await effectsOn(att), "each step: stamped and marked").toEqual({ stamped: true, latch: null, marker: "out_of_scope" });
+    expect(messagesOf(s.w!.hooks, u.id), "no message").toEqual([]);
+  });
+});
+
+test.describe.serial("ADR 0024 phase 3 — what the scheduled sweep repairs, sends and marks", () => {
+  const s: { w?: Phase3World; baseURL?: string; a?: Course; x?: Course; y?: Course; py?: string; u?: User; o?: User; oCtx?: BrowserContext } = {};
+
+  test.afterAll(async () => {
+    await s.oCtx?.close().catch(() => {});
+    await s.w?.adminCtx.close().catch(() => {});
+    await disconnect(s.w?.org.id, s.w?.hooks);
+  });
+
+  /**
+   * POSTs the gamification refresh, which drains the completion sweep and
+   * then runs the hold sweep, until `done` answers true, at most SWEEP_CALLS
+   * times. Plain fetch, as spec 78's: a Playwright request that fails in
+   * transport prints its headers, the secret with them.
+   */
+  async function sweepUntil(done: () => Promise<boolean>, what: string): Promise<void> {
+    const statuses: number[] = [];
+    for (let i = 0; i < SWEEP_CALLS; i++) {
+      const res = await fetch(new URL("/api/cron/gamification-refresh", s.baseURL), {
+        method: "POST",
+        headers: { "x-cron-secret": CRON_SECRET },
+        signal: AbortSignal.timeout(180_000),
+      });
+      const body = (await res.json().catch(() => null)) as { completion_sweep_drain?: { stopped?: string } } | null;
+      expect(res.status, "the app takes this run's cron secret").not.toBe(401);
+      statuses.push(res.status);
+      if (await done()) {
+        console.log(`[spec 68] ${what}: ${statuses.length} sweep call(s)`);
+        return;
+      }
+      // The staging database's own job may hold the sweep's key (spec 78's 'busy').
+      if (body?.completion_sweep_drain?.stopped === "busy") await new Promise((r) => setTimeout(r, 6_000));
+    }
+    const { data } = await svc().rpc("completion_sweep_backlog");
+    const left = (data as { candidates?: unknown } | null)?.candidates;
+    expect(false, `${what}: not after ${SWEEP_CALLS} calls (statuses ${statuses.join(", ")}; ${String(left)} rows still wait for the completion sweep)`).toBe(true);
+  }
+
+  /** A completed cmi5 row that no writer call has seen: what a request leaves whose call failed (step 64's fixture form). */
+  async function unwritten(o: { course: Course; userId: string; outcome: "passed" | "failed"; completedAt: string; pathId?: string; sentAt?: string }): Promise<string> {
+    const { data, error } = await svc()
+      .from("course_attempts")
+      .insert({
+        course_version_id: o.course.v,
+        user_id: o.userId,
+        organization_id: s.w!.org.id,
+        status: o.outcome,
+        completion_status: "completed",
+        success_status: o.outcome,
+        score: o.outcome === "passed" ? 0.9 : 0.3,
+        started_at: new Date(Date.parse(o.completedAt) - 600_000).toISOString(),
+        completed_at: o.completedAt,
+        completion_webhook_at: o.sentAt ?? null,
+        cmi_data: {},
+        ...fixtureAttemptContext(o.pathId ? { learning_path_id: o.pathId } : {}),
+      })
+      .select("id")
+      .single();
+    expect(error, `fixture attempt: ${error?.message}`).toBeNull();
+    return (data as { id: string }).id;
+  }
+
+  test("seed: this run's cron secret, 0112's backlog function, a cmi5 course A, fixture courses X and Y, a one-step path on Y, two learners", async ({ browser, baseURL }) => {
+    test.setTimeout(600_000);
+    expect(CRON_SECRET, "set LIFECYCLE_CRON_SECRET (scripts/lifecycle-nightly.sh sets it for the app it starts)").not.toBe("");
+    const { error } = await svc().rpc("completion_sweep_backlog");
+    expect(error, `completion_sweep_backlog: ${error?.code} (is 0112 applied?)`).toBeNull();
+    s.baseURL = baseURL!;
+    const w = await phase3Org(browser, baseURL!, "Lifecycle Effects By Sweep");
+    s.w = w;
+    s.a = await cmi5Course(w.adminCtx.request, w.org.slug, rand(6), "sw", "QA Effects Sweep");
+    s.x = await bareCourse(w.org.id, "QA Effects Unwritten");
+    s.y = await bareCourse(w.org.id, "QA Effects Unwritten Step");
+    s.py = await newPath(w.org.id, "Effects Unwritten Path", { visibility: "private", sequence: "strict" }, [s.y.id]);
+    s.u = await newLearner(w.org.id, "unwritten");
+    s.o = await newLearner(w.org.id, "overtaken");
+    await assignCourse(w.adminCtx.request, w.org.slug, s.x.id, s.u.id);
+    await assignPath(w.org.id, s.py, s.u.id);
+    await assignCourse(w.adminCtx.request, w.org.slug, s.a.id, s.o.id);
+    s.oCtx = await authedContext(browser, baseURL!, s.o.email, s.o.password);
+    await connect(w.org.id, w.hooks.url);
+  });
+
+  test("(sw1) a completion whose writer call failed: no points, claim, completion, mail or message; the sweep repairs all but the mail, and the message goes with its right number", async () => {
+    test.setTimeout(1_200_000);
+    // A writer call cannot be made to fail from outside, so the case starts
+    // from the state such a call leaves (the unit files prove that a failed
+    // call sends nothing). It is a granted retake, after an attempt whose
+    // message was sent, so the number to expect is 2; without its grant the
+    // first attempt would stay the official one.
+    const u = s.u!;
+    const held = new Date(Date.now() - HELD_LONG_ENOUGH_MS).toISOString();
+    const earlier = await unwritten({ course: s.x!, userId: u.id, outcome: "failed", completedAt: hoursAgo(2), sentAt: hoursAgo(2) });
+    const att = await unwritten({ course: s.x!, userId: u.id, outcome: "passed", completedAt: held });
+    const { error: ge } = await svc().from("attempt_requests").insert({
+      organization_id: s.w!.org.id,
+      course_id: s.x!.id,
+      user_id: u.id,
+      status: "approved",
+      source: "bulk",
+      decided_by: s.w!.admin.id,
+      decided_at: hoursAgo(1),
+      context_kind: "individual",
+      used_at: hoursAgo(1),
+      used_attempt_id: att,
+    });
+    expect(ge, `the retake's used grant: ${ge?.message}`).toBeNull();
+    const step = await unwritten({ course: s.y!, userId: u.id, outcome: "passed", completedAt: held, pathId: s.py });
+    const nothing = { stamped: false, latch: null, marker: null };
+    expect([await effectsOn(att), await effectsOn(step)], "neither row was written or sent").toEqual([nothing, nothing]);
+    expect([await xpCount(att), (await claimsFor(u.id)).length, (await pathCompletions(s.py!, u.id)).length, (await completionMails(u.id)).length], "no points, claim, completion or mail").toEqual([0, 0, 0, 0]);
+    expect(messagesOf(s.w!.hooks, u.id), "no message").toEqual([]);
+
+    await sweepUntil(async () => (await effectsOn(att)).stamped && (await effectsOn(step)).stamped, "the two rows written");
+    expect(await xpCount(att), "the points").toBeGreaterThan(0);
+    expect((await pathCompletions(s.py!, u.id)).length, "the path's completion").toBe(1);
+    expect((await claimsFor(u.id)).map((c) => [c.product_kind, c.instance_id, c.attempt_id]).sort(), "both claims")
+      .toEqual([["individual", s.x!.id, att], ["path", s.py!, step]]);
+
+    await sweepUntil(async () => (await effectsOn(att)).latch !== null && (await effectsOn(step)).marker !== null, "the held message sent, the step marked");
+    expect(messagesOf(s.w!.hooks, u.id).map((m) => [m.course, m.kind, m.passed, m.number, m.inContext]), "one message, number 2").toEqual([[s.x!.id, "individual", true, 2, 2]]);
+    expect((await effectsOn(step)).marker, "the path's step: out of scope").toBe("out_of_scope");
+    expect((await effectsOn(earlier)).marker, "the earlier attempt is not the official one").toBe("not_official");
+    expect(await completionMails(u.id), "the mail is not repaired (disclosed: no later run repeats it)").toEqual([]);
+  });
+
+  test("(sw2) a held first attempt overtaken by a completed retake: the retake's message carries number 2, and nothing is ever sent for the first", async () => {
+    test.setTimeout(1_200_000);
+    const u = s.o!;
+    const req = s.oCtx!.request;
+    const url = `/${s.w!.org.slug}/courses/${s.a!.id}/launch`;
+    const first = await openedBy(req, u, url);
+    // A completion with no result, as an unscored module sends it: held for its result or for the session's end.
+    const res = await req.post("/api/xapi/statements", {
+      headers: { ...XAPI_HEADERS, Authorization: await authTokenFor(req, first) },
+      data: [statement(u, "initialized", first), statement(u, "completed", first, { result: { completion: true } })],
+    });
+    expect(res.status(), await res.text()).toBe(200);
+    expect(await effectsOn(first), "written, held").toEqual({ stamped: true, latch: null, marker: null });
+    // Moved back in time, so the sweep may take it: the 15 minutes are not waited for.
+    const { error } = await svc()
+      .from("course_attempts")
+      .update({ started_at: new Date(Date.now() - HELD_LONG_ENOUGH_MS - 600_000).toISOString(), completed_at: new Date(Date.now() - HELD_LONG_ENOUGH_MS).toISOString() })
+      .eq("id", first);
+    expect(error, `the first attempt moved back: ${error?.message}`).toBeNull();
+
+    // A completion with no result stands, so its retake needs the admin's confirmation.
+    await individualGrant({ orgId: s.w!.org.id, courseId: s.a!.id, userId: u.id, decidedBy: s.w!.admin.id, after: first, confirmed: true });
+    const retake = await openedBy(req, u, url);
+    await finish(req, u, retake, "passed", 0.8);
+    const only = [{ course: s.a!.id, kind: "individual", path: null, passed: true, score: 80, number: 2, inContext: 2 }];
+    expect(messagesOf(s.w!.hooks, u.id), "the retake's message, number 2").toEqual(only);
+
+    await sweepUntil(async () => (await effectsOn(first)).marker !== null, "the overtaken attempt marked");
+    expect(await effectsOn(first), "marked for good, never sent").toEqual({ stamped: true, latch: null, marker: "not_official" });
+    expect(messagesOf(s.w!.hooks, u.id), "still the retake's message only").toEqual(only);
+    await expectOneMail(u.id, { product: "individual", instance: s.a!.id, attempt: first }, "one mail for the course");
+  });
+});
+
+test.describe.serial("ADR 0024 phase 3 — the same effects from the SCORM commit route", () => {
+  type Who = "once" | "upgrade" | "step";
+  const s: { w?: Phase3World; c?: Course; p?: string; users: Partial<Record<Who, User>>; ctx: Partial<Record<Who, BrowserContext>> } = { users: {}, ctx: {} };
+  const url = (q = "") => `/${s.w!.org.slug}/courses/${s.c!.id}/launch${q}`;
+  const result = (status: "passed" | "failed", raw: number) => ({ "cmi.core.lesson_status": status, "cmi.core.score.raw": String(raw) });
+
+  test.afterAll(async () => {
+    for (const c of Object.values(s.ctx)) await c?.close().catch(() => {});
+    await s.w?.adminCtx.close().catch(() => {});
+    await disconnect(s.w?.org.id, s.w?.hooks);
+  });
+
+  test("seed: a SCORM 1.2 course S with no engine stamp, a one-step path on it, three learners", async ({ browser, baseURL }) => {
+    test.setTimeout(600_000);
+    const w = await phase3Org(browser, baseURL!, "Lifecycle Effects SCORM");
+    s.w = w;
+    const areq = w.adminCtx.request;
+    const up = await uploadNew(areq, w.org.slug, "effects.zip", await scormZip({ title: `QA Effects SCORM ${rand(4)}` }));
+    expect(up.ok(), `upload → ${up.status()}: ${await up.text()}`).toBeTruthy();
+    const id = (await up.json()).courseId as string;
+    s.c = { id, v: (await courseHandle(id)).versionId };
+    s.p = await newPath(w.org.id, "Effects SCORM Path", { visibility: "private", sequence: "strict" }, [id]);
+    for (const key of ["once", "upgrade", "step"] as const) {
+      const u = await newLearner(w.org.id, key);
+      s.users[key] = u;
+      if (key === "step") await assignPath(w.org.id, s.p, u.id);
+      else await assignCourse(areq, w.org.slug, id, u.id);
+      s.ctx[key] = await authedContext(browser, baseURL!, u.email, u.password);
+    }
+    await connect(w.org.id, w.hooks.url);
+  });
+
+  test("(sc1) an Individual completion: points, one mail, one latched message; the same commit again adds nothing", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.once!;
+    const req = s.ctx.once!.request;
+    const att = await openedBy(req, u, url());
+    await scormCommit(req, att, result("passed", 90), true);
+    const effects = await effectsOn(att);
+    expect([effects.stamped, typeof effects.latch, effects.marker], "stamped, sent, no marker").toEqual([true, "string", null]);
+    const xp = await xpCount(att);
+    expect(xp, "points in the same request").toBeGreaterThan(0);
+    await scormCommit(req, att, result("passed", 90), true);
+    expect([await effectsOn(att), await xpCount(att)], "a second commit moves nothing").toEqual([effects, xp]);
+    await expectOneMail(u.id, { product: "individual", instance: s.c!.id, attempt: att }, "both commits");
+    expect(messagesOf(s.w!.hooks, u.id), "one message").toEqual([{ course: s.c!.id, kind: "individual", path: null, passed: true, score: 90, number: 1, inContext: 1 }]);
+  });
+
+  test("(sc2) a fail, then a pass on the same attempt (a package below the final-fail engines): two messages, one mail", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.upgrade!;
+    const req = s.ctx.upgrade!.request;
+    const att = await openedBy(req, u, url());
+    await scormCommit(req, att, result("failed", 40), true);
+    const failed = await effectsOn(att);
+    await scormCommit(req, att, result("passed", 90), true);
+    const passed = await effectsOn(att);
+    expect(Date.parse(passed.latch ?? ""), "the second message moved the latch").toBeGreaterThan(Date.parse(failed.latch ?? ""));
+    await scormCommit(req, att, result("passed", 90), true);
+    expect(await effectsOn(att), "a repeat of the pass moves nothing").toEqual(passed);
+    expect(messagesOf(s.w!.hooks, u.id).map((m) => [m.passed, m.score, m.number]), "two messages of one attempt").toEqual([[false, 40, 1], [true, 90, 1]]);
+    await expectOneMail(u.id, { product: "individual", instance: s.c!.id, attempt: att }, "the first result's mail only");
+  });
+
+  test("(sc3) a path's only step: the path's completion and mail, no course mail, the marker; a granted retake adds nothing", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.step!;
+    const req = s.ctx.step!.request;
+    const lp = `?lp=${s.p}`;
+    const att = await openedBy(req, u, url(lp));
+    await scormCommit(req, att, result("passed", 90), true);
+    const marked = { stamped: true, latch: null, marker: "out_of_scope" };
+    expect(await effectsOn(att), "stamped, not sent, marked").toEqual(marked);
+    const done = await pathCompletions(s.p!, u.id);
+    expect(done.length, "the path's completion row").toBe(1);
+    await pathGrant({ orgId: s.w!.org.id, courseId: s.c!.id, userId: u.id, pathId: s.p!, decidedBy: s.w!.admin.id, decidedAt: await grantDecidedAfter(att), confirmed: true });
+    const retake = await openedBy(req, u, url(lp));
+    await scormCommit(req, retake, result("passed", 100), true);
+    expect(await effectsOn(retake), "the retake: the same").toEqual(marked);
+    expect(await pathCompletions(s.p!, u.id), "the one completion row").toEqual(done);
+    await expectOneMail(u.id, { product: "path", instance: s.p!, attempt: att }, "the path's mail, no course mail");
+    expect(messagesOf(s.w!.hooks, u.id), "no message").toEqual([]);
+  });
+
+  test("(sc4) an admin's Preview: the row takes its result, and nothing else happens", async () => {
+    test.setTimeout(300_000);
+    const u = s.w!.admin;
+    const req = s.w!.adminCtx.request;
+    const att = await openedBy(req, u, url("?mode=preview"));
+    await scormCommit(req, att, result("passed", 90), true);
+    const row = await fullRow(att);
+    expect([row.context_kind, row.completion_status, row.success_status], "a completed preview").toEqual(["preview", "completed", "passed"]);
+    expect(await effectsOn(att), "no stamp, no message, no marker").toEqual({ stamped: false, latch: null, marker: null });
+    expect([await xpCount(att), (await claimsFor(u.id)).length, (await completionMails(u.id)).length, messagesOf(s.w!.hooks, u.id).length], "no points, claim, mail or message").toEqual([0, 0, 0, 0]);
   });
 });

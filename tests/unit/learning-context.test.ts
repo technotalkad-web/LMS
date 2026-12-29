@@ -64,6 +64,7 @@ const DAY1 = uid("d", 1);
 const DAY2 = uid("d", 2);
 const RUN = uid("f", 1);
 const V1 = uid("ab", 1);
+const V2 = uid("ab", 2);
 const NOW = "2026-06-01T00:00:00Z";
 
 const P = `path:${PATH_P}`;
@@ -212,6 +213,26 @@ console.log("\n(b) contextResult: the official rule per context");
   // Case 7: a legacy_role preview tagged with the path.
   const noise = [row(1, "preview", "passed", 1, { learning_path_id: PATH_P }), row(2, P, "failed", 2)];
   eq("a by-role preview tagged with the path is never counted in path:P", [ctx(P, noise).rows.map((r) => r.id), ctx(P, noise).scoring.officialAttempt?.id], [[A(2)], A(2)]);
+
+  // What must not take a real attempt's place: a Preview and an abandoned row
+  // that completed BEFORE it (after it, it would be first whatever the rule).
+  // Owed with the next change of the shared parity fixtures (note of
+  // 2026-12-29): the earlier Preview and the second version as cases of
+  // parity-official.cases.json, which SQL runs too, with both pinned counts
+  // (BOTH_SIDED and assert-0107-parity.sql). Until then the SQL side is the
+  // text pins of learning-activity.test.ts.
+  const ranked = (rows: ContextAttempt[], id: string) => {
+    const s = ctx(I, rows).scoring;
+    return [s.officialAttempt?.id ?? null, s.attemptNumber.get(id) ?? null, s.limitReached];
+  };
+  const early = row(1, "preview", "passed", 1);
+  eq("a completed Preview before the real attempt: the real one is official, number 1, as it is alone",
+    [ranked([early, row(2, I, "passed", 2)], A(2)), ranked([row(2, I, "passed", 2)], A(2))], [[A(2), 1, true], [A(2), 1, true]]);
+  eq("…and beside an open attempt it takes no slot", ranked([early, row(2, I, "open", 2)], A(2)), [null, null, false]);
+  eq("an abandoned row that completed before it leaves the order: the real one is number 1",
+    ranked([row(1, I, "failed", 1, { status: "abandoned" }), row(2, I, "passed", 2)], A(2)), [A(2), 1, true]);
+  eq("one course, two versions: the attempt on the later version is number 2, not official",
+    ranked([row(1, I, "failed", 1), row(2, I, "passed", 2, { course_version_id: V2 })], A(2)), [A(1), 2, true]);
 
   // Case 8: a context holding only an open row.
   const open = ctx(P, [row(1, P, "open", 1)]);

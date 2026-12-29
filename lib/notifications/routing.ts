@@ -34,6 +34,7 @@ export const TENANT_EVENTS = [
   "path_assignment",
   "path_unassignment",
   "path_completion",
+  "journey_completion",
   "custom_broadcast",
   "journey_nudge",
   "journey_escalation",
@@ -52,8 +53,7 @@ void everyNotificationEventIsListed;
  * mail_outbox of migration 0118): what is sent to many people at once, or
  * after a learner's own action. Never a credential: a reset code, a sign-in
  * link, an account's creation or an invitation is always sent at once. The
- * table's own check admits one more event, journey_completion, which joins
- * this list when it becomes a NotificationEvent.
+ * table's own check admits exactly these events, in this order.
  */
 export const QUEUE_EVENTS = [
   "asset_assignment",
@@ -63,6 +63,7 @@ export const QUEUE_EVENTS = [
   "path_unassignment",
   "asset_completion",
   "path_completion",
+  "journey_completion",
   "asset_reminder",
   "journey_nudge",
   "journey_escalation",
@@ -138,9 +139,9 @@ export const ROUTING_TABLE: readonly RoutingRow[] = [
   },
   {
     system: "tenant",
-    events: ["asset_completion", "path_completion"],
+    events: ["asset_completion", "path_completion", "journey_completion"],
     queued: true,
-    files: ["app/api/scorm/[attemptId]/commit/route.ts"],
+    files: ["lib/notifications/completion-notices.ts"],
   },
   {
     system: "tenant",
