@@ -8,10 +8,11 @@
 //   node scripts/refresh-timing/run.mjs --runs 2              time each function twice
 //   node scripts/refresh-timing/run.mjs --with-0109           0109 too, and a year of daily counts
 //
-// What it does: builds a database at 0107 + 0112 + 0108 on an embedded
+// What it does: builds a database at 0107 + 0112 + 0122 + 0108 on an
+// embedded
 // Postgres (PGlite; the version the migration rehearsal pins), with the
 // rehearsal's Supabase shim: shim.sql and shim-dashboard.sql, every
-// migration from 0001 through 0107 in order, then 0112, then 0108 (the
+// migration from 0001 through 0107 in order, then 0112, 0122 and 0108 (the
 // production order of the sitting, without 0109 unless --with-0109 is
 // given); runs seed.sql at the scale asked for (and, with --with-0109,
 // seed-0109.sql: a year of daily counts); then calls
@@ -94,10 +95,11 @@ const byNum = new Map(files.map((f) => [num(f), f]));
 const order = [
   ...files.filter((f) => num(f) <= 107),
   byNum.get(112),
+  byNum.get(122),
   byNum.get(108),
   ...(WITH_0109 ? [byNum.get(109)] : []),
 ];
-if (order.some((f) => !f)) setupError("a migration of the order 0001-0107, 0112, 0108 is missing");
+if (order.some((f) => !f)) setupError("a migration of the order 0001-0107, 0112, 0122, 0108 is missing");
 
 async function exec(db, label, sql) {
   const t0 = performance.now();
@@ -121,7 +123,7 @@ for (const f of order) {
   if (num(f) === 109) await exec(db, "the 0109 draft lock", "set adr0024.rehearsal_0109 = 'on'");
   ms += await exec(db, f, fs.readFileSync(path.join(MIG, f), "utf8"));
 }
-console.log(`schema: ${order.length} migration files (0001-0107, 0112, 0108${WITH_0109 ? ", 0109" : ""}) in ${(ms / 1000).toFixed(1)} s`);
+console.log(`schema: ${order.length} migration files (0001-0107, 0112, 0122, 0108${WITH_0109 ? ", 0109" : ""}) in ${(ms / 1000).toFixed(1)} s`);
 
 await exec(db, "the scale", `select set_config('refresh_timing.scale', '${SCALE}', false), set_config('refresh_timing.statements', '${STATEMENTS}', false)`);
 const seedMs = await exec(db, "seed.sql", fs.readFileSync(path.join(HERE, "seed.sql"), "utf8"));

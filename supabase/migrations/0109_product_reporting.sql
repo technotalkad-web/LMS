@@ -11,9 +11,10 @@
 -- never the Supabase CLI (the CLI is linked to production).
 --
 -- WHAT THE FILE HOLDS SO FAR (slices 1, 3 to 10; one transaction):
---   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
---      and 0106's feedback objects. One block collects every reason and
---      raises once, so a refused paste changes nothing.
+--   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0122's one-pass
+--      scoring views, 0108's end state and 0106's feedback objects. One
+--      block collects every reason and raises once, so a refused paste
+--      changes nothing.
 --   1. public.report_refresh_log, new: one row per refreshed view per run
 --      (name, time, duration, row count, error text), no learner data: the
 --      refresh functions (section 10) write only the error's main
@@ -237,7 +238,7 @@
 -- every product under the course with no label.
 --
 -- ORDER (ADR 0024 steps 73 and 74; ADR 0033 step 8):
---   Staging: after 0107, 0112 and 0108, and after the phase 7 reader code is
+--   Staging: after 0107, 0112, 0122 and 0108, and after the phase 7 reader code is
 --   on the Workers staging (the only deployed test environment, ADR 0037)
 --   and in every open pull-request branch: each branch's e2e job runs its
 --   own code against the staging database. Code first, then this file. The
@@ -245,11 +246,15 @@
 --   phase 7 lists each question once per product kind and once more for the
 --   roll-up. The feedback view is the second reason the order is strict.
 --   Production (recommended; the owner's answer pending): in the owner's
---   sitting of step 74: 0105, 0106, 0107, 0112, the release tag, 0108, THIS
---   FILE.
+--   sitting of step 74, where 0106 is pasted already: 0105, 0107, 0112, 0122,
+--   the release tag, 0108, THIS FILE.
 --
--- REQUIRES 0107 whole, 0112, and 0108's end state (and 0106's feedback view
--- and function). The DO block of section 0 refuses without any of them.
+-- REQUIRES 0107 whole, 0112, 0122, and 0108's end state (and 0106's feedback
+-- view and function). The DO block of section 0 refuses without any of them.
+-- 0122 changes no row: it is required for the time. Without it every read of
+-- one learner's result in one context scores every attempt of the database,
+-- and the journey SQL of this file makes two such reads per enrolment. So
+-- ops/0122-reverse.sql is never pasted while this file is applied.
 --
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `drop trigger if
@@ -554,7 +559,8 @@ begin;
 set local lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
--- 0. Prerequisites: the draft lock, 0107 whole, 0112, 0108's end state, 0106
+-- 0. Prerequisites: the draft lock, 0107 whole, 0112, 0122, 0108's end state,
+-- 0106
 -- ---------------------------------------------------------------------------
 -- Every test reads the catalog only, by to_regclass, to_regprocedure and
 -- pg_attribute, pg_trigger and pg_proc rows, and is null-safe: a missing
@@ -609,7 +615,19 @@ begin
     v_refused := v_refused || format('0112 is not applied (missing: %s)', array_to_string(v_missing, ', '));
   end if;
 
-  -- (d) 0108's end state: the paste window is closed
+  -- (d) 0122: both scoring views read the scored rows once (their official
+  -- flag names it); a missing view reads as not applied
+  v_missing := '{}';
+  foreach v_name in array array['v_context_attempt_scoring', 'v_course_attempt_scoring'] loop
+    if coalesce(position('is_official' in pg_get_viewdef(to_regclass('public.' || v_name))), 0) = 0 then
+      v_missing := v_missing || v_name;
+    end if;
+  end loop;
+  if cardinality(v_missing) > 0 then
+    v_refused := v_refused || format('0122 is not applied (not in one pass: %s)', array_to_string(v_missing, ', '));
+  end if;
+
+  -- (e) 0108's end state: the paste window is closed
   v_missing := '{}';
   if to_regclass('public.context_derive_log') is not null then
     v_missing := v_missing || 'context_derive_log is still present'::text;
@@ -628,7 +646,7 @@ begin
     v_refused := v_refused || format('0108 is not applied (%s)', array_to_string(v_missing, '; '));
   end if;
 
-  -- (e) 0106: the feedback view and its summary function
+  -- (f) 0106: the feedback view and its summary function
   v_missing := '{}';
   if to_regclass('public.v_course_feedback_responses') is null then
     v_missing := v_missing || 'v_course_feedback_responses'::text;
@@ -642,7 +660,7 @@ begin
 
   if cardinality(v_refused) > 0 then
     raise exception '0109 refused: %. Nothing changed.', array_to_string(v_refused, '; ')
-      using hint = 'ADR 0024 step 21: 0109 goes after 0107, 0112 and 0108, and only once its last slice has '
+      using hint = 'ADR 0024 step 21: 0109 goes after 0107, 0112, 0122 and 0108, and only once its last slice has '
                 || 'removed the draft lock.';
   end if;
 end

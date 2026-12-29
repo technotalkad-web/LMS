@@ -16,7 +16,11 @@
 --   (download each result as CSV before the paste)
 --
 -- WHAT IT DOES, one transaction (grows with each slice of 0109):
---   (1) Refusals: none yet (nothing a drop or a restore could fail on); the
+--   (1) Refuses, and changes nothing, while 0122's one-pass scoring views are
+--       not in place: this script ends at the state from before 0109, which
+--       holds 0122, and the six matviews it fills read those views. Paste
+--       0122 again first. Nothing else is refused (nothing else a drop or a
+--       restore could fail on). Then the
 --       block prints what of 0109 is present and which definition each path
 --       matview holds (0109's when it reads v_path_progress or
 --       v_path_step_status, else the earlier one), which definition each
@@ -139,7 +143,7 @@ begin;
 set local lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
--- 1. Refusals (none yet): what of 0109 is present
+-- 1. Refusal: 0122's one-pass views; then what of 0109 is present
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -147,6 +151,16 @@ declare
   v_defs  text;
   v_rows  bigint;
 begin
+  -- 0122, read as 0109's own section 0 reads it: null-safe, a missing view
+  -- reads as not in place
+  select string_agg(v, ', ' order by v) into v_names
+    from unnest(array['v_context_attempt_scoring', 'v_course_attempt_scoring']) v
+   where coalesce(position('is_official' in pg_get_viewdef(to_regclass('public.' || v))), 0) = 0;
+  if v_names is not null then
+    raise exception '0109 reverse refused: 0122 is not applied (not in one pass: %). Nothing changed.', v_names
+      using hint = 'ADR 0024 step 9: paste 0122_scoring_one_pass.sql first (it changes no row), then this script again.';
+  end if;
+
   select string_agg(r, ', ' order by r) into v_names
     from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
                       'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)',
