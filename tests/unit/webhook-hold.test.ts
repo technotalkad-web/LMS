@@ -698,6 +698,13 @@ async function main() {
   {
     // THE REAL VALUE IS SET BEFORE THE MERGE, in the last commit: a UTC time after the deploy of the latched SCORM route has finished.
     eq("PLACEHOLDER: the far-future literal; its real value, and this line, are set before the merge", SCORM_LATCH_FROM, "9999-12-31T00:00:00.000Z");
+    // The step that is easy to forget: PR checks run this file with GitHub's own variables, so while the placeholder stands a
+    // pull request into main is red, and so is main. A push to any other branch, and a run on a PC, are not.
+    const mustBeSet = (env: Record<string, string | undefined>) => env.GITHUB_REF === "refs/heads/main" || env.GITHUB_BASE_REF === "main";
+    eq("on main, and on a pull request into main, the placeholder is gone: set SCORM_LATCH_FROM first", mustBeSet(process.env) && SCORM_LATCH_FROM.startsWith("9999"), false);
+    eq("…that rule: main, a pull request into it, a branch's push, a pull request into another branch, a PC",
+      [{ GITHUB_REF: "refs/heads/main" }, { GITHUB_REF: "refs/pull/7/merge", GITHUB_BASE_REF: "main" }, { GITHUB_REF: "refs/heads/feat/x", GITHUB_BASE_REF: "" }, { GITHUB_REF: "refs/pull/7/merge", GITHUB_BASE_REF: "feat/x" }, {}].map(mustBeSet),
+      [true, true, false, false, false]);
     eq("parses to the same instant", new Date(SCORM_LATCH_FROM).toISOString(), SCORM_LATCH_FROM);
     eq("is not before WEBHOOK_HOLD_SWEEP_FROM", Date.parse(SCORM_LATCH_FROM) >= Date.parse(WEBHOOK_HOLD_SWEEP_FROM), true);
   }
