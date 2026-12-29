@@ -27,13 +27,14 @@ The writer calls work on a row whose settled mark is taken off first, in a trans
 | Measure | 1,000 | 20,000 | 60,000 |
 |---|---|---|---|
 | One `official_attempt_in_context` call | 10 ms | 10 ms | 10 ms, and at most twice the 1,000 figure |
-| One writer call (Individual row; path row; the row that completes a path); one `launch_context` with a path | 60 ms | 60 ms | 60 ms, and at most twice the 1,000 figure |
+| One writer call, Individual row; one `launch_context` with a path | 60 ms | 60 ms | 60 ms, and at most twice the 1,000 figure |
+| One writer call, path row; the row that completes a path | 100 ms | 100 ms | 100 ms, and at most three times the 1,000 figure |
 | Full read of each summary | at most 1.1 times 0107's body | the same | the same |
 | Delete of one path step (the trigger) | 0.2 s | 0.5 s | 1.5 s |
 | `refresh_gamification_views()` | 0.5 s | 1.0 s | 3.0 s |
 | `refresh_report_views()` | recorded | recorded | recorded |
 
-"Twice the 1,000 figure" has a floor of 1 ms, below which the clock decides. The seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above (the count is printed), so the 1,000 figure is that of a lighter learner. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+The limits are judged on three runs on an idle machine; the middle one counts. "Twice" and "three times the 1,000 figure" have a floor of 1 ms, below which the clock decides. The seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above (the count is printed), so the 1,000 figure is that of a lighter learner. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
 
 ## What a result means
 

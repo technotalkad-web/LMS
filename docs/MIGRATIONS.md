@@ -108,9 +108,12 @@ Each file's header is the full rule; this is the cross-file summary.
   `0121-then-0105-0107-0112-0122-0108`; the times, `scripts/scoring-timing`).
   **Not pasted on staging or production.** The file compares both views' rows
   before and after itself and changes nothing if one differs; an attempt
-  written meanwhile can cause that, so paste it again once. Before the first
-  paste the plans and the times are owed on Postgres 17 (the rehearsal runs
-  18); record the paste dates here. Reverse: `ops/0122-reverse.sql`
+  written meanwhile can cause that, so paste it again once. Staging
+  first, after 0112 and before 0109. Before the production paste, on staging
+  (Postgres 17): the file's own guard passed, the plans of the two keyed
+  reads show the key on the scan of `course_attempts`, the times of the
+  official call and of the path view's read recorded, and one nightly run
+  green. Record the paste dates here. Reverse: `ops/0122-reverse.sql`
   (0107's two bodies); `ops/0107-reverse.sql` needs no change.
 - **0108** (the end of 0107's paste window: the derive trigger, its function
   and `context_derive_log` are dropped, and so is the paste-window trigger

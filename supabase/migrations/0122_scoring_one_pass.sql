@@ -59,7 +59,7 @@
 -- running reader of them (a report refresh) and holds new readers back; no
 -- lock on a table beyond a reader's. lock_timeout 5 s, and if a lock is not
 -- granted the whole file rolls back and can simply be pasted again. The file
--- reads both views twice in full.
+-- reads both views three times in full (once before, twice after).
 --
 -- Grants: no new relation. 0107's own revoke and grant lines are restated, so
 -- scripts/check-migration-grants.mjs, which counts create statements file by

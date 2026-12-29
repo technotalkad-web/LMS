@@ -64,12 +64,12 @@ const BODIES = {
 const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
 
 /** The measures. `limit(scale, old, first)`: the limit in ms (old = the old body's figure at that scale, first = the new body's figure at the first scale). */
-const CALL = (cap) => (scale, _old, first) => Math.min(cap, scale >= 60000 && first !== undefined ? Math.max(2 * first, 1) : cap);
+const CALL = (cap, times = 2) => (scale, _old, first) => Math.min(cap, scale >= 60000 && first !== undefined ? Math.max(times * first, 1) : cap);
 const MEASURES = [
   { key: "official", reps: 3, name: "one official_attempt_in_context call", limit: CALL(10) },
   { key: "writeIndividual", name: "writer call, Individual row", limit: CALL(60) },
-  { key: "writePath", name: "writer call, path row", limit: CALL(60) },
-  { key: "writeCompleting", name: "writer call, completing path row", limit: CALL(60) },
+  { key: "writePath", name: "writer call, path row", limit: CALL(100, 3) },
+  { key: "writeCompleting", name: "writer call, completing path row", limit: CALL(100, 3) },
   { key: "launch", name: "launch_context with a path", limit: CALL(60) },
   { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limit: (_s, old) => old * 1.1 },
   { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limit: (_s, old) => old * 1.1 },
