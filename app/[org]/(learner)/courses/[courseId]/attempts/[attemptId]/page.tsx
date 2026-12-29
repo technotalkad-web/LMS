@@ -32,6 +32,8 @@ type Attempt = {
   cmi_data: CmiData;
   /** 0104 (ADR 0017); undefined on a database without it. */
   ignored_pass?: unknown;
+  /** The path the attempt was made in; null for an Individual or a journey attempt. */
+  learning_path_id?: string | null;
 };
 
 type Version = {
@@ -45,6 +47,7 @@ type Course = {
   id: string;
   title: string;
   organization_id: string;
+  is_active?: boolean;
 };
 
 export default async function AttemptDetailPage({
@@ -83,15 +86,40 @@ export default async function AttemptDetailPage({
     .eq("id", a.course_version_id)
     .maybeSingle();
   const v = (versionRow ?? null) as Version | null;
+  if (!v) redirect(`/${orgSlug}/courses/${courseId}`);
 
+  // The attempt's own course, never the address's: the rules below (0072's
+  // hidden history, the inactive course) would otherwise be read from any
+  // other course named in the address.
   // select("*") for 0072 deploy safety (show_attempts_history).
   const { data: courseRow } = await supabase
     .from("courses")
     .select("*")
-    .eq("id", courseId)
+    .eq("id", v.course_id)
+    .eq("organization_id", org.id)
     .maybeSingle();
   const c = (courseRow ?? null) as Course | null;
-  if (!v || !c) redirect(`/${orgSlug}/courses/${courseId}`);
+  if (!c) redirect(`/${orgSlug}/courses/${courseId}`);
+
+  // ADR 0024 O5-d (the owner's O5 answer): an inactive course, or an attempt
+  // of an inactive path, is closed to the learner, completed or in progress,
+  // until an admin makes it active again. Nothing is deleted, and an admin
+  // still opens the record from the reports. An attempt with a path costs one
+  // read more; a path that could not be read is not taken for active.
+  if (!isAdmin) {
+    if (c.is_active === false) redirect(`/${orgSlug}/dashboard`);
+    if (a.learning_path_id) {
+      const { data: pathRow, error: pathErr } = await supabase
+        .from("learning_paths")
+        .select("is_active")
+        .eq("id", a.learning_path_id)
+        .eq("organization_id", org.id)
+        .maybeSingle();
+      if (pathErr || !pathRow || (pathRow as { is_active?: boolean | null }).is_active === false) {
+        redirect(`/${orgSlug}/dashboard`);
+      }
+    }
+  }
 
   // 0072: when the admin hid the attempts history for this course, the
   // per-attempt breakdown is off-limits to learners too (no deep links).

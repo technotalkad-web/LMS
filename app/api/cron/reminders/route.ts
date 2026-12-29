@@ -17,6 +17,12 @@ import { chunk, readAllStrict, readByIdsStrict } from "@/lib/db/chunked";
  *
  * Daily scheduled task (.github/workflows/cron.yml). For each course with
  * reminders enabled:
+ *   - ADR 0024 O5-f (2): an inactive course reminds nobody, completed or in
+ *     progress. It is left out before any other read and its reminder state
+ *     is not written, so its reminders go on from there once it is active
+ *     again (cap_days still counts from the first assignment). No path is
+ *     read here: only a course's own assignments remind, so a path, active or
+ *     not, adds nobody and stops nobody's.
  *   - Resolve every learner currently assigned (user/team/org/group). A
  *     self-enrolment row (source 'self') is no assignment (decision A22).
  *   - ADR 0030 rule 10: only members that count are reminded (active, in
@@ -91,6 +97,7 @@ type ReminderRow = {
     id: string;
     title: string;
     organization_id: string;
+    is_active: boolean;
     organizations?: { name?: string; slug?: string; deleted_at?: string | null } | null;
   } | null;
 };
@@ -206,7 +213,7 @@ export async function POST(request: Request) {
       svc
         .from("course_reminder_settings")
         .select(
-          "course_id, enabled, cadence_days, cap_days, courses(id, title, organization_id, organizations(name, slug, deleted_at))"
+          "course_id, enabled, cadence_days, cap_days, courses(id, title, organization_id, is_active, organizations(name, slug, deleted_at))"
         )
         .eq("enabled", true)
         .order("course_id")
@@ -228,13 +235,14 @@ export async function POST(request: Request) {
       cap_days: row.cap_days,
       title: c?.title ?? "the course",
       organization_id: c?.organization_id ?? "",
+      is_active: c?.is_active !== false,
       org_name: orgSub?.name ?? "your org",
       org_slug: orgSub?.slug ?? "",
       // Rule 10: a deleted organisation is skipped by the run. A course whose
       // organisation was not read is not taken for live either.
       org_live: !!orgSub && orgSub.deleted_at === null,
     };
-  });
+  }).filter((c) => c.is_active);
 
   // ADR 0030 rule 10: the members that count, read once per organisation for
   // this run. A deleted organisation's courses are dropped before any read;
