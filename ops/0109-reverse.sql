@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 10 of 12).
+-- STATUS: complete; it reverses the whole of 0109.
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -15,7 +15,7 @@
 --   select * from public.product_metrics_daily order by organization_id, snapshot_date, product_kind, instance_id;
 --   (download each result as CSV before the paste)
 --
--- WHAT IT DOES, one transaction (grows with each slice of 0109):
+-- WHAT IT DOES, one transaction:
 --   (1) Refuses, and changes nothing, while 0122's one-pass scoring views are
 --       not in place: this script ends at the state from before 0109, which
 --       holds 0122, and the six matviews it fills read those views. Paste

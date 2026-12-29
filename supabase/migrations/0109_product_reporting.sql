@@ -1,17 +1,16 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 10 of 12, NOT PASTEABLE.
+-- STATUS: complete, not pasted anywhere yet. It waits for the timed run (TIME,
+-- below), staging first.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
--- step 8 keep it one file, its journey SQL included and written last). It is
--- built in slices on one branch; until its last slice the draft lock of
--- section 0 refuses every paste outside the local rehearsal, and this header
--- is completed by that last slice. Hand-apply in the SQL editor with the
--- role selector on postgres, staging first; never `supabase db push` and
--- never the Supabase CLI (the CLI is linked to production).
+-- step 8 keep it one file, its journey SQL included). Hand-apply in the SQL
+-- editor with the role selector on postgres, staging first; never `supabase
+-- db push` and never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3 to 10; one transaction):
---   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0122's one-pass
+-- WHAT THE FILE HOLDS (one transaction; the numbers are this list's, not the
+-- sections'):
+--   0. Prerequisites: 0107 whole, 0112, 0122's one-pass
 --      scoring views, 0108's end state and 0106's feedback objects. One
 --      block collects every reason and raises once, so a refused paste
 --      changes nothing.
@@ -202,7 +201,8 @@
 --      mv_journey_enrollment_status, product_metrics_daily,
 --      v_product_enrollments, mv_product_dashboard and
 --      mv_product_dashboard_agg. They also check that journey_day_funnel(uuid)
---      is still present. They raise on any failure, which rolls the whole
+--      is still present. The last one
+--      reads the privileges of all twenty-seven in one matrix. They raise on any failure, which rolls the whole
 --      file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
@@ -220,13 +220,18 @@
 -- nightly run only. Until the first run after the paste their rows are those
 -- of the paste, and product_metrics_daily holds no row.
 --
--- The nightly run is one statement: a caller whose statement timeout ends it
--- gets no refresh, no log row and no daily row. The timed run of step 71
--- says at which size that happens. That run is open, and it decides whether
--- this file may be pasted: journey_enrollment_state reads one context of
--- v_context_attempt_summary, whose scoring view scores every attempt before
--- it is filtered, so the two matviews that read v_journey_progress cost one
--- whole scoring (or two) per journey enrolment.
+-- TIME. The nightly run is one statement: a caller whose statement timeout
+-- ends it gets no refresh, no log row and no daily row; the 15-minute run
+-- likewise. So this file is pasted only when the timed run of step 71 has
+-- passed on Postgres 17 (scripts/refresh-timing, --gate; the manual job
+-- .github/workflows/report-timing.yml): the 15-minute run within 3.0 s at
+-- 60,000 attempts, the nightly run within 3.0 s at 20,000 and recorded at
+-- 60,000. That job has not run yet: its figures and the time of the paste
+-- itself are written here, with the date, before the first paste.
+-- journey_enrollment_state reads the official result of the open day through
+-- a lateral subquery that ends in offset 0. Joined in the usual way, the
+-- planner filled the whole context summary once for every enrolment, and the
+-- two matviews that read v_journey_progress took minutes at 20,000 attempts.
 --
 -- learning_path_complete_finished(uuid) completes every enrolled learner of
 -- the path whose steps all read done, not only those the removed step held
@@ -282,6 +287,12 @@
 -- and the journey SQL of this file makes two such reads per enrolment. So
 -- ops/0122-reverse.sql is never pasted while this file is applied.
 --
+-- THE SQL EDITOR may warn before it runs the file that a new table is created
+-- without row level security. It reads the text only: report_refresh_log and
+-- product_metrics_daily are created here with row level security on, in the
+-- same transaction, and the after-checks refuse the paste otherwise. Run the
+-- file as it is; do not let the editor add a statement.
+--
 -- RE-PASTE. Idempotent: `create table if not exists`, `create index if not
 -- exists`, `drop policy if exists` before `create policy`, `drop trigger if
 -- exists` before `create trigger`, `create or replace view`, `create or
@@ -302,21 +313,20 @@
 -- product_metrics_daily); the ten matviews are filled at the paste (derived
 -- rows).
 --
--- Locks (grows with each slice): slice 1 creates one table, its index and
--- one view; creating the view takes ACCESS SHARE on the relations it reads
+-- Locks: sections 1 and 2 create one table, its index and one view; creating the view takes ACCESS SHARE on the relations it reads
 -- until commit, which conflicts only with an ACCESS EXCLUSIVE lock. A second
 -- paste also takes ACCESS EXCLUSIVE briefly on report_refresh_log (row level
 -- security, the policy's drop and create) and on the view (create or replace
--- view), both covered by the 5 s lock_timeout. Slice 3 drops and creates two
+-- view), both covered by the 5 s lock_timeout. Section 3 drops and creates two
 -- materialized views: ACCESS EXCLUSIVE on each until commit. Only the
 -- refresh function reads them; a refresh that holds one makes the paste
 -- wait up to 5 s and roll back. Creating them runs their queries once, with
 -- ACCESS SHARE on the tables the path views read; on staging about the time
--- of the nightly refresh of these two views. Slice 4 takes ACCESS EXCLUSIVE
+-- of the nightly refresh of these two views. Section 4 takes ACCESS EXCLUSIVE
 -- on the two question matviews until commit, and creating them scans
 -- public.xapi_statements twice inside the paste. Unlike the path matviews
 -- these two have page readers (the course Reports page and the course lens
--- of Learner Analytics): a page read waits until the commit. Slice 5 takes
+-- of Learner Analytics): a page read waits until the commit. Section 5 takes
 -- ACCESS EXCLUSIVE on mv_leaderboard and mv_learner_metrics until commit.
 -- Both have readers on learner pages: the leaderboard page, the Verticals
 -- board and the dashboard strip (get_my_gamification reads mv_leaderboard
@@ -324,16 +334,16 @@
 -- refresh holds a lock on each while it runs: the paste then waits up to
 -- 5 s and rolls back. Paste between two refresh runs. Creating the three
 -- matviews reads v_context_attempt_summary three times inside the paste.
--- Slice 6 replaces one function in place and locks no table. A call that
--- began before the commit ends on the earlier body. Slice 7 replaces one
+-- Section 6 replaces one function in place and locks no table. A call that
+-- began before the commit ends on the earlier body. Section 7 replaces one
 -- view and one function in place and creates one function. It takes ACCESS
 -- EXCLUSIVE on v_course_feedback_responses for the replace and reads no
 -- row; a read of the Learner feedback section waits until the commit.
--- Slice 8 creates two functions, one view and one materialized view.
+-- Section 8 creates two functions, one view and one materialized view.
 -- Creating the matview runs journey_enrollment_state once per enrolment that
 -- is not reset; a database with no journey enrolment runs none. No page
 -- reads these objects.
--- Slice 9 creates one table with its trigger, one view, two materialized
+-- Section 9 creates one table with its trigger, one view, two materialized
 -- views and three functions. The table's foreign key takes SHARE ROW
 -- EXCLUSIVE on public.organizations until the commit, under the 5 s
 -- lock_timeout: a read of an organisation does not wait, a write to one
@@ -341,16 +351,15 @@
 -- so the journey state runs once more per enrolment that is not reset; the
 -- aggregate reads the dashboard and public.organizations. No page reads
 -- these objects.
--- Slice 10 replaces the two refresh functions in place and locks no table. A
+-- Section 10 replaces the two refresh functions in place and locks no table. A
 -- run that began before the commit ends on the earlier body. From then on
 -- the nightly run refreshes four matviews more and writes two tables.
--- Slice 11 creates one function and locks no table.
+-- Section 11 creates one function and locks no table.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
 --
--- Grants (grows with each slice; literal, none relies on default
--- privileges; scripts/check-migration-grants.mjs): report_refresh_log:
+-- Grants (literal, none relies on default privileges; scripts/check-migration-grants.mjs): report_refresh_log:
 -- every privilege revoked from public, anon, authenticated and service_role,
 -- then select granted to service_role. v_individual_enrollment_status:
 -- every privilege revoked from public, anon, authenticated and service_role,
@@ -399,8 +408,7 @@
 -- postgres (monthly is enough):
 --   delete from public.report_refresh_log where refreshed_at < now() - interval '90 days';
 --
--- BEFORE the apply (grows with each slice; read-only; record the answers
--- with the paste):
+-- BEFORE the apply (read-only; record the answers with the paste):
 --   select to_regclass('public.report_refresh_log') as has_log,
 --          to_regclass('public.v_individual_enrollment_status') as has_view,
 --          to_regclass('public.context_derive_log') as derive_log_still_there,
@@ -440,8 +448,7 @@
 --   (expected: 0 on each of the three rows; a duplicate makes the paste fail
 --   at the dashboard's unique index and changes nothing)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 12 run
--- inside this file. To read the result by hand:
+-- AFTER the apply: the after-checks of section 12 run inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
 --          has_table_privilege(r.rol, 'public.mv_path_enrollment_status', p.priv) as on_path_status,
@@ -563,7 +570,24 @@
 --   those whose last open step it takes away (no row is written):
 --   select p.path_id, count(*) as learners from public.v_path_progress p where not p.completed and p.steps_total > 0 and p.steps_done = p.steps_total group by 1 order by 1;
 --
--- REVERSE (grows with each slice): ops/0109-reverse.sql, staging only. It
+--   the counts per product against the counts by context, right after a
+--   refresh (a read and not a check of the paste, which a write in between
+--   would refuse):
+--   select what, kind, report, by_context from (
+--     select 'answers' as what, context_kind as kind, sum(total_responses) as report from public.mv_course_interaction_breakdown where context_kind <> 'all' group by 2
+--     union all
+--     select 'results', context_kind, sum(completions) from public.mv_product_leaderboard where instance_id <> '00000000-0000-0000-0000-000000000000' group by 2) r
+--     full join (
+--     select 'answers' as what, ca.context_kind as kind, count(*) as by_context from public.xapi_statements s join public.course_attempts ca on ca.id = s.attempt_id
+--      where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered') and s.raw->'object'->>'id' is not null and not ca.is_revision and ca.context_kind <> 'preview' and ca.status <> 'abandoned' group by 2
+--     union all
+--     select 'results', s.context_kind, count(*) from public.v_context_attempt_summary s join public.courses c on c.id = s.course_id
+--       join public.organization_members om on om.organization_id = c.organization_id and om.user_id = s.user_id
+--      where s.context_kind in ('individual', 'path') and s.official_attempt_id is not null group by 2) b using (what, kind)
+--    where report is distinct from by_context;
+--   (expected: no row)
+--
+-- REVERSE: ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
 -- mv_course_interaction_breakdown (0031), mv_course_interaction_top_wrong
 -- (0035), mv_leaderboard and mv_learner_metrics (0073) statement for
@@ -595,8 +619,7 @@ begin;
 set local lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
--- 0. Prerequisites: the draft lock, 0107 whole, 0112, 0122, 0108's end state,
--- 0106
+-- 0. Prerequisites: 0107 whole, 0112, 0122, 0108's end state, 0106
 -- ---------------------------------------------------------------------------
 -- Every test reads the catalog only, by to_regclass, to_regprocedure and
 -- pg_attribute, pg_trigger and pg_proc rows, and is null-safe: a missing
@@ -607,13 +630,7 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 10 of 12): only the local rehearsal sets it
-  if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 10 of 12 of this file is not pasteable (the draft lock '
-                               || 'adr0024.rehearsal_0109 is not on)')::text;
-  end if;
-
-  -- (b) 0107 whole
+  -- (a) 0107 whole
   v_missing := '{}';
   if not exists (select 1 from pg_attribute a
                   where a.attrelid = to_regclass('public.course_attempts') and a.attname = 'context_kind'
@@ -636,7 +653,7 @@ begin
     v_refused := v_refused || format('0107 is not applied whole (missing: %s)', array_to_string(v_missing, ', '));
   end if;
 
-  -- (c) 0112: the timed sweep, and both refresh bodies call it with its box
+  -- (b) 0112: the timed sweep, and both refresh bodies call it with its box
   v_missing := '{}';
   if to_regprocedure('public.sweep_completion_side_effects_timed(integer,integer)') is null then
     v_missing := v_missing || 'sweep_completion_side_effects_timed(integer, integer)'::text;
@@ -651,7 +668,7 @@ begin
     v_refused := v_refused || format('0112 is not applied (missing: %s)', array_to_string(v_missing, ', '));
   end if;
 
-  -- (d) 0122: both scoring views read the scored rows once (their official
+  -- (c) 0122: both scoring views read the scored rows once (their official
   -- flag names it); a missing view reads as not applied
   v_missing := '{}';
   foreach v_name in array array['v_context_attempt_scoring', 'v_course_attempt_scoring'] loop
@@ -663,7 +680,7 @@ begin
     v_refused := v_refused || format('0122 is not applied (not in one pass: %s)', array_to_string(v_missing, ', '));
   end if;
 
-  -- (e) 0108's end state: the paste window is closed
+  -- (d) 0108's end state: the paste window is closed
   v_missing := '{}';
   if to_regclass('public.context_derive_log') is not null then
     v_missing := v_missing || 'context_derive_log is still present'::text;
@@ -682,7 +699,7 @@ begin
     v_refused := v_refused || format('0108 is not applied (%s)', array_to_string(v_missing, '; '));
   end if;
 
-  -- (f) 0106: the feedback view and its summary function
+  -- (e) 0106: the feedback view and its summary function
   v_missing := '{}';
   if to_regclass('public.v_course_feedback_responses') is null then
     v_missing := v_missing || 'v_course_feedback_responses'::text;
@@ -696,8 +713,7 @@ begin
 
   if cardinality(v_refused) > 0 then
     raise exception '0109 refused: %. Nothing changed.', array_to_string(v_refused, '; ')
-      using hint = 'ADR 0024 step 21: 0109 goes after 0107, 0112, 0122 and 0108, and only once its last slice has '
-                || 'removed the draft lock.';
+      using hint = 'ADR 0024 step 21: 0109 goes after 0107, 0112, 0122 and 0108.';
   end if;
 end
 $$;
@@ -3572,6 +3588,51 @@ begin
       bad := bad || 'public.learning_path_complete_finished(uuid): PUBLIC holds a privilege'::text;
     end if;
   end if;
+
+  -- the whole of the file in one matrix, from the ACL alone (every privilege
+  -- of the server's version, maintain included): each of the sixteen
+  -- relations gives SELECT to service_role, v_individual_enrollment_status to
+  -- authenticated as well, each of the eleven functions EXECUTE to
+  -- service_role, and PUBLIC and anon hold nothing. The two refresh functions,
+  -- the overdue count and the one-argument feedback summary are judged as 0112,
+  -- 0087 and 0106 left them. A missing object is a fault of its own
+  for m in
+    with o(obj, kind) as (
+      select 'public.' || x, 'r' from unnest(array[
+        'report_refresh_log', 'v_individual_enrollment_status', 'mv_path_enrollment_status', 'mv_path_performance',
+        'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong', 'mv_leaderboard', 'mv_learner_metrics',
+        'mv_product_leaderboard', 'v_course_feedback_responses', 'v_journey_progress', 'mv_journey_enrollment_status',
+        'product_metrics_daily', 'v_product_enrollments', 'mv_product_dashboard', 'mv_product_dashboard_agg']) x
+      union all
+      select 'public.' || x, 'f' from unnest(array[
+        'attention_overdue_count(uuid)', 'course_feedback_summary(uuid,text,uuid)', 'course_feedback_summary(uuid)',
+        'journey_enrollment_state(uuid)', 'journey_day_funnel_svc(uuid,uuid)', 'product_metrics_daily_append_only()',
+        'overview_unique_learners(uuid)', 'snapshot_product_metrics()', 'refresh_report_views()',
+        'refresh_gamification_views()', 'learning_path_complete_finished(uuid)']) x
+    ),
+    a as (
+      select o.obj, o.kind,
+             case when o.kind = 'r'
+                  then (select coalesce(c.relacl, acldefault('r', c.relowner)) from pg_class c where c.oid = to_regclass(o.obj))
+                  else (select coalesce(p.proacl, acldefault('f', p.proowner)) from pg_proc p where p.oid = to_regprocedure(o.obj))
+             end as acl
+        from o
+    )
+    select a.obj,
+           case when a.acl is null then 'absent' else coalesce(
+             (select string_agg(g.who || ' ' || g.priv, ', ' order by g.who, g.priv)
+                from (select case when x.grantee = 0 then 'PUBLIC' else ro.rolname::text end as who, x.privilege_type as priv
+                        from aclexplode(a.acl) x left join pg_roles ro on ro.oid = x.grantee) g
+               where g.who in ('PUBLIC', 'anon', 'authenticated', 'service_role')), 'nothing') end as got,
+           case when a.obj = 'public.v_individual_enrollment_status' then 'authenticated SELECT, service_role SELECT'
+                when a.kind = 'r' then 'service_role SELECT'
+                else 'service_role EXECUTE' end as want
+      from a
+  loop
+    if m.got is distinct from m.want then
+      bad := bad || format('the privileges of %s read %s, not %s', m.obj, m.got, m.want);
+    end if;
+  end loop;
 
   -- journey_day_funnel(uuid) of 0059 is still there: 0109 does not touch it
   if to_regprocedure('public.journey_day_funnel(uuid)') is null then

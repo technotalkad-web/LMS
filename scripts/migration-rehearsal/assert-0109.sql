@@ -1,7 +1,7 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1 and 3 to 10
--- of 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
+-- after its reverse and a third paste) and "0109-refused-without-0108-or-0112"
+-- (no default privileges): what 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
 -- 52) must have done.
 --   (0) the two objects, read again from outside the file: the table's
 --       columns, defaults, index, comment, row level security and its one
@@ -7009,6 +7009,7 @@ declare
   bad text[] := '{}';
   r   record;
   agg bigint;
+  got text;
 begin
   select * into r from pg_temp.run_0109('refresh_gamification_views');
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select quarter_hour from t14_names)
@@ -7039,6 +7040,25 @@ begin
      or r.entries !~ E'\nproduct_metrics_snapshot 0 ok$' or (select count(*) from public.product_metrics_daily) <> agg then
     bad := bad || format('the second nightly run answers %s; %s log rows (expected 11), %s daily rows (expected %s); faults: %s',
                          r.entries, r.added, (select count(*) from public.product_metrics_daily), agg, coalesce(r.faults, 'none'));
+  end if;
+  -- the header's read after a refresh: per product and by context the same
+  select string_agg(x::text, ' ') into got from (
+    select what, kind, report, by_context from (
+      select 'answers' as what, context_kind as kind, sum(total_responses) as report from public.mv_course_interaction_breakdown where context_kind <> 'all' group by 2
+      union all
+      select 'results', context_kind, sum(completions) from public.mv_product_leaderboard where instance_id <> '00000000-0000-0000-0000-000000000000' group by 2) r
+      full join (
+      select 'answers' as what, ca.context_kind as kind, count(*) as by_context from public.xapi_statements s join public.course_attempts ca on ca.id = s.attempt_id
+       where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered') and s.raw->'object'->>'id' is not null and not ca.is_revision and ca.context_kind <> 'preview' and ca.status <> 'abandoned' group by 2
+      union all
+      select 'results', s.context_kind, count(*) from public.v_context_attempt_summary s join public.courses c on c.id = s.course_id
+        join public.organization_members om on om.organization_id = c.organization_id and om.user_id = s.user_id
+       where s.context_kind in ('individual', 'path') and s.official_attempt_id is not null group by 2) b using (what, kind)
+     where report is distinct from by_context
+  ) x;
+  if got is not null or (select count(distinct context_kind) from public.mv_course_interaction_breakdown) <> 4
+     or (select count(distinct context_kind) from public.mv_product_leaderboard) <> 2 then
+    bad := bad || format('per product against by context: %s, or a product has no row', coalesce(got, 'equal'));
   end if;
   if exists (select 1 from public.report_refresh_log where view_name = 'completion_sweep') then
     bad := bad || 'the run log holds a row of the sweep'::text;

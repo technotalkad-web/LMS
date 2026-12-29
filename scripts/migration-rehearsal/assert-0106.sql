@@ -191,6 +191,9 @@ begin
     bad := bad || 'a row''s course, learner, organisation, package, email or slot language is wrong'::text;
   end if;
   -- is_latest: only f3's s1 answer is superseded (by the second attempt's)
+  -- (0106 decides it per course, learner and question; from 0109 on it is
+  -- decided per product context, assert-0109.sql (10), so this file never runs
+  -- after 0109)
   select count(*) into n from public.v_course_feedback_responses where not is_latest;
   if n <> 1 or not exists (
     select 1 from public.v_course_feedback_responses

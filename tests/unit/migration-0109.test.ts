@@ -5,10 +5,10 @@
  *   (a) the header's NEVER PASTE AGAIN paragraph names exactly the thirteen
  *       files 0031, 0035, 0049, 0053, 0056, 0059, 0073, 0087, 0090, 0099,
  *       0106, 0107 and 0112;
- *   (b) the draft lock: while the header's second line says DRAFT, the code
- *       (comments dropped) reads the session setting adr0024.rehearsal_0109
- *       in section 0, and the other way round, so the last slice must drop
- *       both together;
+ *   (b) the file is whole: neither it nor its reverse holds a draft word (DRAFT,
+ *       slice, "grows with") or a rehearsal-only setting, its
+ *       second line says it is complete, and the header still says that the
+ *       timed run comes before the paste;
  *   (c) neither file holds (raw text, comments included, any case) the name
  *       of the preview delete function, `delete from public.course_attempts`,
  *       `delete from public.preview_runs` or `pg_policies`;
@@ -244,7 +244,6 @@ const REVERSE = "ops/0109-reverse.sql";
 const NEVER_PASTE = ["0031", "0035", "0049", "0053", "0056", "0059", "0073", "0087", "0090", "0099", "0106", "0107", "0112"];
 const PREVIEW_DELETE_FN = "purge_preview_data";
 const FORBIDDEN = [PREVIEW_DELETE_FN, "delete from public.course_attempts", "delete from public.preview_runs", "pg_policies"];
-const LOCK_READ = "current_setting('adr0024.rehearsal_0109', true)";
 
 /** The text before the file's own `begin;` line: its header. */
 const header = (sql: string) => {
@@ -316,11 +315,9 @@ const neverPaste = (sql: string) => {
   return [...para.split("(")[0].matchAll(/\b0\d{3}\b/g)].map((m) => m[0]);
 };
 
-/** (b): the header's second line says DRAFT exactly when the code reads the lock. */
-const draftState = (sql: string) => ({
-  draft: /^-- STATUS: DRAFT, slice \d+ of 12, NOT PASTEABLE\.$/.test(sql.split("\n")[1] ?? ""),
-  lock: statements(sql).some((s) => s.includes(LOCK_READ)),
-});
+/** (b): what a finished file no longer holds. */
+const DRAFT_WORDS = /\bDRAFT\b|\bslices?\b|grows with|draft lock|adr0024\.rehearsal/i;
+const draftLines = (sql: string) => sql.split("\n").filter((l) => DRAFT_WORDS.test(l)).map((l) => l.trim());
 
 const createdTables = (stmts: string[]) =>
   stmts.flatMap((s) => {
@@ -364,18 +361,13 @@ eq("the header names exactly the thirteen files", neverPaste(mig), NEVER_PASTE);
 eq("control: a list without 0112 differs",
   neverPaste(mig.replace(/, 0107 and 0112 \(/, ", and 0107 (")).join(",") === NEVER_PASTE.join(","), false);
 
-console.log("\n(b) the draft lock");
+console.log("\n(b) the file is whole");
 {
-  const st = draftState(mig);
-  eq("the header's second line says DRAFT and the code reads the lock (slice by slice, together)", st, { draft: true, lock: true });
-  eq("the lock is read in section 0, the first DO block",
-    migStmts.find((s) => /^do\s/i.test(s))?.includes(LOCK_READ) ?? false, true);
-  const unlocked = mig.split("\n").filter((l) => !l.includes(LOCK_READ)).join("\n");
-  const st2 = draftState(unlocked);
-  eq("control: the lock removed while the header says DRAFT is a mismatch", st2.draft === st2.lock, false);
-  const undrafted = mig.replace(/^(-- )STATUS: DRAFT[^\n]*$/m, "$1STATUS: WHOLE.");
-  const st3 = draftState(undrafted);
-  eq("control: DRAFT removed while the lock stays is a mismatch", st3.draft === st3.lock, false);
+  eq("no draft word in the migration", draftLines(mig), []);
+  eq("no draft word in the reverse", draftLines(rev), []);
+  eq("the second line says it is complete", /^-- STATUS: complete, /.test(mig.split("\n")[1]), true);
+  eq("the header names the timed run", header(mig).includes("scripts/refresh-timing, --gate"), true);
+  eq("control: a draft line is caught", draftLines(`-- STATUS: DRAFT, slice 10 of 12\n${mig}`).length, 1);
 }
 
 console.log("\n(c) forbidden text");
