@@ -13,22 +13,25 @@
  *       of the preview delete function, `delete from public.course_attempts`,
  *       `delete from public.preview_runs` or `pg_policies`;
  *   (d) every statement of the migration that holds the word "policy" names
- *       a table the migration itself creates, and no statement of the
- *       reverse script holds the word;
+ *       a table the migration itself creates (report_refresh_log and
+ *       product_metrics_daily), and no statement of the reverse script holds
+ *       the word;
  *   (e) every `create ... public.X` of a table, view or materialized view in
  *       the migration is followed by a literal `grant ... on public.X to`
- *       (the two path, the two question, the three leaderboard and the
- *       journey matviews of ADR 0024 step 21 among them, the Learner
- *       feedback view and v_journey_progress);
+ *       (the two path, the two question, the three leaderboard, the journey
+ *       and the two Overview matviews of ADR 0024 step 21 among them, the
+ *       Learner feedback view, v_journey_progress, product_metrics_daily and
+ *       v_product_enrollments);
  *   (f) the migration's drop and create materialized view statements name
  *       exactly mv_path_enrollment_status, mv_path_performance,
  *       mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
- *       mv_leaderboard, mv_learner_metrics, mv_product_leaderboard and
- *       mv_journey_enrollment_status, once each, and no drop, create, create
+ *       mv_leaderboard, mv_learner_metrics, mv_product_leaderboard,
+ *       mv_journey_enrollment_status, mv_product_dashboard and
+ *       mv_product_dashboard_agg, once each, and no drop, create, create
  *       index, revoke, grant or comment statement names
  *       mv_course_enrollment_status or mv_course_performance (the two course
  *       matviews are left alone);
- *   (g) each created matview (eight) is followed by one create unique index
+ *   (g) each created matview (ten) is followed by one create unique index
  *       on it, `revoke all on public.X from public, anon, authenticated,
  *       service_role` and `grant select on public.X to service_role`, and
  *       by no other grant on it;
@@ -152,7 +155,32 @@
  *       pg_temp.arm_0109, with its "e.id as enrollment_id, " cut, holds the
  *       migration's arm from "select e.organization_id, e.user_id," to "and
  *       jp.deadline_days is not null" (whitespace collapsed; the control:
- *       least( removed from the copy is reported).
+ *       least( removed from the copy is reported);
+ *   (r) the Overview objects count enrolments with no rule of their own
+ *       (ADR 0024 steps 21, 49 and 52): the create statement of
+ *       v_product_enrollments reads exactly the three product views, holds
+ *       "union all" twice, no join and no where, and names no attempt, no
+ *       completion or success column, no official result, no pass rule, no
+ *       membership and no is_active; mv_product_dashboard reads only the
+ *       view; mv_product_dashboard_agg reads only mv_product_dashboard and
+ *       organizations, counts `count(distinct d.user_id)` and holds no sum;
+ *       overview_unique_learners counts distinct learners of `p_org`, is
+ *       stable, not security definer, and holds no sum;
+ *       snapshot_product_metrics is security definer with a pinned
+ *       search_path, holds the literal `on conflict (organization_id,
+ *       snapshot_date, product_kind, instance_id) do nothing`, joins
+ *       organizations, reads no clock (now(, current_date,
+ *       current_timestamp, clock_timestamp) and holds no `do update`, and is
+ *       the file's only statement that inserts into a public table; neither
+ *       function body holds `--`; product_metrics_daily has no generated
+ *       column, organization_id cascades on delete, the split check is
+ *       there, and its one trigger is before update or delete for each row;
+ *       the three functions and four relations carry exactly the literal
+ *       revoke and grant lines; no statement of the section names the
+ *       membership table or auth.uid; the reverse drops the seven in the
+ *       order their dependants require, before the drops of
+ *       mv_journey_enrollment_status, v_journey_progress and
+ *       v_individual_enrollment_status, and creates none of them.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -327,21 +355,33 @@ eq("control: the preview delete function exists under that name in 0107",
 console.log("\n(d) policy statements");
 {
   const tables = createdTables(migStmts);
-  eq("the migration creates exactly report_refresh_log", tables, ["report_refresh_log"]);
-  eq("it holds at least its drop and its create of the policy",
-    migStmts.filter((s) => /^(drop|create)\s+policy\b/i.test(s)).length, 2);
+  eq("the migration creates exactly report_refresh_log and product_metrics_daily", tables,
+    ["report_refresh_log", "product_metrics_daily"]);
+  eq("it holds the drop and the create of each table's policy",
+    migStmts.filter((s) => /^(drop|create)\s+policy\b/i.test(s)).length, 4);
   eq("every statement holding the word names a table the file creates", strayPolicy(migStmts, tables), []);
   eq("the reverse holds no statement with the word", revStmts.filter((s) => /\bpolicy\b/i.test(s)).length, 0);
   const planted = statements(mig + "\ncreate policy \"x\" on public.courses for select using (true);");
   eq("control: a policy on a table the file does not create is caught",
     strayPolicy(planted, createdTables(planted)).length, 1);
+  // the daily table's two policy statements pass only because the file
+  // creates the table: with its create statement naming another table, both
+  // are caught
+  const plantedT = statements(mig.replace("create table if not exists public.product_metrics_daily (",
+    "create table if not exists public.product_metrics_daily_x ("));
+  eq("control: the daily table's policy statements, the table not created, are caught",
+    [plantedT.join("\n") !== migStmts.join("\n"), strayPolicy(plantedT, createdTables(plantedT)).length], [true, 2]);
 }
 
 console.log("\n(e) literal grants");
 {
   eq("every created table or view has a grant after it", ungranted(migStmts), []);
-  eq("the four relations are seen",
-    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 4);
+  eq("the six relations are seen",
+    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 6);
+  const plantedD = statements(mig.replace(/^grant select on public\.product_metrics_daily to [^;]*;$/m, ""));
+  eq("control: product_metrics_daily without its grant is caught", ungranted(plantedD), ["product_metrics_daily"]);
+  const plantedV = statements(mig.replace(/^grant select on public\.v_product_enrollments to [^;]*;$/m, ""));
+  eq("control: v_product_enrollments without its grant is caught", ungranted(plantedV), ["v_product_enrollments"]);
   const planted = statements(mig.replace(/^grant select on public\.v_individual_enrollment_status to [^;]*;$/m, ""));
   eq("control: the view without its grant is caught", ungranted(planted), ["v_individual_enrollment_status"]);
   const plantedFb = statements(mig.replace(/^grant select on public\.v_course_feedback_responses to [^;]*;$/m, ""));
@@ -569,16 +609,18 @@ const plantInLeaderboard = (stmts: string[], name: string, from: string, to: str
 
 console.log("\n(f) the matviews 0109 recreates");
 {
-  eq("drop and create materialized view name exactly the two path, the two question, the three leaderboard and the journey matviews, once each",
+  eq("drop and create materialized view name exactly the two path, the two question, the three leaderboard, the journey and the two Overview matviews, once each",
     matviewDdl(migStmts),
     ["create mv_course_interaction_breakdown", "create mv_course_interaction_top_wrong",
       "create mv_journey_enrollment_status",
       "create mv_leaderboard", "create mv_learner_metrics",
-      "create mv_path_enrollment_status", "create mv_path_performance", "create mv_product_leaderboard",
+      "create mv_path_enrollment_status", "create mv_path_performance",
+      "create mv_product_dashboard", "create mv_product_dashboard_agg", "create mv_product_leaderboard",
       "drop mv_course_interaction_breakdown", "drop mv_course_interaction_top_wrong",
       "drop mv_journey_enrollment_status",
       "drop mv_leaderboard", "drop mv_learner_metrics",
-      "drop mv_path_enrollment_status", "drop mv_path_performance", "drop mv_product_leaderboard"]);
+      "drop mv_path_enrollment_status", "drop mv_path_performance",
+      "drop mv_product_dashboard", "drop mv_product_dashboard_agg", "drop mv_product_leaderboard"]);
   eq("no drop, create, create index, revoke, grant or comment statement names a course matview", courseTouched(migStmts), []);
   const planted = statements(mig + "\ndrop materialized view if exists public.mv_course_performance;");
   eq("control: a planted drop of mv_course_performance is caught",
@@ -599,8 +641,16 @@ console.log("\n(g) the matviews' index and grants");
         "grant select on public.mv_course_interaction_breakdown to authenticated",
       ])}`,
     ]);
-  eq("eight created matviews are judged",
-    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 8);
+  eq("ten created matviews are judged",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 10);
+  const planted5 = statements(mig + "\ngrant select on public.mv_product_dashboard_agg to authenticated;");
+  eq("control: a planted grant on mv_product_dashboard_agg to authenticated is caught",
+    matviewGrantProblems(planted5), [
+      `mv_product_dashboard_agg: its grants read ${JSON.stringify([
+        "grant select on public.mv_product_dashboard_agg to service_role",
+        "grant select on public.mv_product_dashboard_agg to authenticated",
+      ])}`,
+    ]);
   const planted3 = statements(mig + "\ngrant select on public.mv_product_leaderboard to authenticated;");
   eq("control: a planted grant on mv_product_leaderboard to authenticated is caught",
     matviewGrantProblems(planted3), [
@@ -1247,6 +1297,187 @@ console.log("\n(q) the rehearsal's copy of the overdue count's journey arm is th
   const a = ASSERT.indexOf("create function pg_temp.arm_0109(");
   const planted = a < 0 ? ASSERT : ASSERT.slice(0, a) + ASSERT.slice(a).replace("least((now()", () => "((now()");
   eq("control: least( removed from the copy is reported", [planted !== ASSERT, armHeld(planted)], [true, false]);
+}
+
+const OV_VIEW_CREATE = /create\s+or\s+replace\s+view\s+public\.v_product_enrollments\s/i;
+const OV_DASH_CREATE = /create\s+materialized\s+view\s+public\.mv_product_dashboard\s/i;
+const OV_AGG_CREATE = /create\s+materialized\s+view\s+public\.mv_product_dashboard_agg\s/i;
+const OV_LEARNERS_CREATE = /create\s+or\s+replace\s+function\s+public\.overview_unique_learners\(/i;
+const OV_SNAPSHOT_CREATE = /create\s+or\s+replace\s+function\s+public\.snapshot_product_metrics\(/i;
+const OV_TABLE_CREATE = /create\s+table\s+if\s+not\s+exists\s+public\.product_metrics_daily\s/i;
+const OV_VIEW_NOT = ["course_attempts", "completion_status", "success_status", "official_", "pass_required",
+  "organization_members", "is_active"];
+const OV_CLOCK = ["now(", "current_date", "current_timestamp", "clock_timestamp"];
+const OV_CONFLICT = "on conflict (organization_id, snapshot_date, product_kind, instance_id) do nothing";
+const OV_FUNCTIONS = ["public.overview_unique_learners(uuid)", "public.snapshot_product_metrics()",
+  "public.product_metrics_daily_append_only()"];
+const OV_RELATIONS = ["product_metrics_daily", "v_product_enrollments", "mv_product_dashboard", "mv_product_dashboard_agg"];
+const OV_DROPS = [
+  "drop function if exists public.snapshot_product_metrics()",
+  "drop function if exists public.overview_unique_learners(uuid)",
+  "drop materialized view if exists public.mv_product_dashboard_agg",
+  "drop materialized view if exists public.mv_product_dashboard",
+  "drop view if exists public.v_product_enrollments",
+  "drop table if exists public.product_metrics_daily",
+  "drop function if exists public.product_metrics_daily_append_only()",
+];
+const OV_LATER_DROPS = [
+  "drop materialized view if exists public.mv_journey_enrollment_status",
+  "drop view if exists public.v_journey_progress",
+  "drop view if exists public.v_individual_enrollment_status",
+];
+const OV_NAMES = /\bpublic\.(product_metrics_daily|v_product_enrollments|mv_product_dashboard|mv_product_dashboard_agg|overview_unique_learners|snapshot_product_metrics|product_metrics_daily_append_only)\b/i;
+const OV_SECTION_FROM = "-- 9. The Overview objects";
+const OV_SECTION_TO = "-- 10. After-checks";
+
+/** (r): the relations a create statement names, the one it creates left out. */
+const readsOf = (st: string, self: string) =>
+  [...new Set([...st.matchAll(/\bpublic\.(\w+)/gi)].map((m) => m[1].toLowerCase()))].filter((x) => x !== self).sort();
+
+/** (r): where the Overview objects of the migration leave counting enrolments with no rule of their own. */
+const overviewProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql);
+  const vw = rawStatementAt(sql, OV_VIEW_CREATE);
+  if (vw === null) out.push("no create statement of v_product_enrollments");
+  else {
+    const s = collapse(vw);
+    const reads = readsOf(s, "v_product_enrollments");
+    if (JSON.stringify(reads) !== JSON.stringify(["v_individual_enrollment_status", "v_journey_progress", "v_path_progress"])) {
+      out.push(`the view reads ${JSON.stringify(reads)}`);
+    }
+    const unions = s.split(/\bunion all\b/i).length - 1;
+    if (unions !== 2) out.push(`the view holds "union all" ${unions} time(s)`);
+    if (/\bjoin\b/i.test(s)) out.push('the view holds "join"');
+    if (/\bwhere\b/i.test(s)) out.push('the view holds "where"');
+    for (const x of OV_VIEW_NOT) if (s.includes(x)) out.push(`the view holds "${x}"`);
+  }
+  const dash = rawStatementAt(sql, OV_DASH_CREATE);
+  if (dash === null) out.push("no create statement of mv_product_dashboard");
+  else if (JSON.stringify(readsOf(dash, "mv_product_dashboard")) !== JSON.stringify(["v_product_enrollments"])) {
+    out.push(`the dashboard reads ${JSON.stringify(readsOf(dash, "mv_product_dashboard"))}`);
+  }
+  const agg = rawStatementAt(sql, OV_AGG_CREATE);
+  if (agg === null) out.push("no create statement of mv_product_dashboard_agg");
+  else {
+    const s = collapse(agg);
+    const reads = readsOf(s, "mv_product_dashboard_agg");
+    if (JSON.stringify(reads) !== JSON.stringify(["mv_product_dashboard", "organizations"])) {
+      out.push(`the aggregate reads ${JSON.stringify(reads)}`);
+    }
+    if (!s.includes("count(distinct d.user_id)")) out.push('the aggregate lacks "count(distinct d.user_id)"');
+    if (s.includes("sum(")) out.push('the aggregate holds "sum("');
+  }
+  const ul = rawStatementAt(sql, OV_LEARNERS_CREATE);
+  if (ul === null) out.push("no create statement of overview_unique_learners");
+  else {
+    const s = collapse(ul);
+    for (const x of ["count(distinct", "where d.organization_id = p_org", " stable "]) {
+      if (!s.includes(x)) out.push(`overview_unique_learners lacks "${x.trim()}"`);
+    }
+    if (s.includes("security definer")) out.push('overview_unique_learners holds "security definer"');
+    if (s.includes("sum(")) out.push('overview_unique_learners holds "sum("');
+    if (fnBody(ul).includes("--")) out.push('the body of overview_unique_learners holds "--"');
+  }
+  const sn = rawStatementAt(sql, OV_SNAPSHOT_CREATE);
+  if (sn === null) out.push("no create statement of snapshot_product_metrics");
+  else {
+    const s = collapse(sn);
+    for (const x of [" security definer ", "set search_path = pg_catalog, public", OV_CONFLICT, "join public.organizations o"]) {
+      if (!s.includes(x)) out.push(`the snapshot lacks "${x.trim()}"`);
+    }
+    for (const x of [...OV_CLOCK, "do update"]) if (s.includes(x)) out.push(`the snapshot holds "${x}"`);
+    if (fnBody(sn).includes("--")) out.push('the body of snapshot_product_metrics holds "--"');
+  }
+  const inserts = stmts.filter((s) => /\binsert\s+into\s+public\./i.test(s)).map(short);
+  if (inserts.length !== 1 || !OV_SNAPSHOT_CREATE.test(inserts[0])) out.push(`the statements inserting into public read ${JSON.stringify(inserts)}`);
+  const tb = rawStatementAt(sql, OV_TABLE_CREATE);
+  if (tb === null) out.push("no create statement of product_metrics_daily");
+  else {
+    const s = collapse(tb);
+    if (/\bgenerated\b/i.test(s)) out.push('the table holds "generated"');
+    if (!s.includes("organization_id uuid not null references public.organizations(id) on delete cascade")) {
+      out.push("organization_id does not cascade on delete");
+    }
+    if (!s.includes("check (not_started + in_progress + completed + failed = enrolled)")) out.push("the table lacks its split check");
+  }
+  const triggers = stmts.filter((s) => /^create\s+trigger\b/i.test(s) && /\bon\s+public\.product_metrics_daily\b/i.test(s)).map(collapse);
+  const TRIGGER = "create trigger product_metrics_daily_no_mutation before update or delete on public.product_metrics_daily "
+    + "for each row execute function public.product_metrics_daily_append_only()";
+  if (JSON.stringify(triggers) !== JSON.stringify([TRIGGER])) out.push(`the table's triggers read ${JSON.stringify(triggers)}`);
+  const grantsOn = (re: RegExp) => stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && re.test(s)).map(collapse);
+  for (const f of OV_FUNCTIONS) {
+    const got = grantsOn(new RegExp(f.replace(/[.()]/g, (c) => `\\${c}`), "i"));
+    const want = [`revoke all on function ${f} from public, anon, authenticated, service_role`,
+      `grant execute on function ${f} to service_role`];
+    if (JSON.stringify(got) !== JSON.stringify(want)) out.push(`the grants on ${f} read ${JSON.stringify(got)}`);
+  }
+  for (const r of OV_RELATIONS) {
+    const got = grantsOn(new RegExp(`\\bpublic\\.${r}\\b(?!\\()`, "i"));
+    const want = [`revoke all on public.${r} from public, anon, authenticated, service_role`,
+      `grant select on public.${r} to service_role`];
+    if (JSON.stringify(got) !== JSON.stringify(want)) out.push(`the grants on public.${r} read ${JSON.stringify(got)}`);
+  }
+  const a = sql.indexOf(OV_SECTION_FROM);
+  const b = a < 0 ? -1 : sql.indexOf(OV_SECTION_TO, a);
+  if (b < 0) out.push("the section of the Overview objects is not found");
+  else {
+    for (const st of statements(sql.slice(a, b))) {
+      for (const x of ["organization_members", "auth.uid"]) if (st.includes(x)) out.push(`a statement of the section holds "${x}": ${short(st)}`);
+    }
+  }
+  return out;
+};
+
+/** (r): where the reverse leaves the seven drops' order or creates one of the seven. */
+const reverseOverviewProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql).map(collapse);
+  const at = OV_DROPS.map((d) => stmts.indexOf(d));
+  const later = OV_LATER_DROPS.map((d) => stmts.indexOf(d));
+  if (at.some((k) => k < 0)) out.push(`the reverse lacks a drop: ${JSON.stringify(OV_DROPS.filter((_, i) => at[i] < 0))}`);
+  else if (at.some((k, i) => i > 0 && k <= at[i - 1])) out.push("the seven drops are not in their order");
+  if (later.some((k) => k < 0)) out.push(`the reverse lacks a later drop: ${JSON.stringify(OV_LATER_DROPS.filter((_, i) => later[i] < 0))}`);
+  else if (at.some((k) => k >= Math.min(...later))) out.push("a drop of the seven comes after a later drop");
+  const created = stmts.filter((s) => /^create\b/i.test(s) && OV_NAMES.test(s)).map(short);
+  for (const c of created) out.push(`the reverse creates ${c}`);
+  return out;
+};
+
+console.log("\n(r) the Overview objects count enrolments with no rule of their own");
+{
+  eq("the view, the two matviews, the two functions and the table keep their form, and the grants are the literal two lines",
+    overviewProblems(mig), []);
+  eq("the reverse drops the seven in order, before the journey and Individual drops, and creates none of them",
+    reverseOverviewProblems(rev), []);
+  const p1 = mig.replace("  coalesce(c.unique_learners, 0)::bigint as unique_learners,",
+    "  coalesce(sum(c.unique_learners) over (partition by c.organization_id), 0)::bigint as unique_learners,");
+  eq("control: sum(unique_learners) planted in the aggregate is caught", overviewProblems(p1), ['the aggregate holds "sum("']);
+  const p2 = mig.replace("(a.refreshed_at at time zone 'UTC')::date, a.product_kind", "(now() at time zone 'UTC')::date, a.product_kind");
+  eq("control: now() planted in the snapshot is caught", overviewProblems(p2), ['the snapshot holds "now("']);
+  const p3 = mig.replace("from public.v_journey_progress j;",
+    "from public.v_journey_progress j\njoin public.organization_members m on m.user_id = j.user_id;");
+  eq("control: a membership join planted in the view is caught", overviewProblems(p3), [
+    `the view reads ${JSON.stringify(["organization_members", "v_individual_enrollment_status", "v_journey_progress", "v_path_progress"])}`,
+    'the view holds "join"', 'the view holds "organization_members"',
+    'a statement of the section holds "organization_members": '
+      + short("create or replace view public.v_product_enrollments with (security_invoker = on) as select s.organization_id,"),
+  ]);
+  const p4 = mig + "\ngrant select on public.product_metrics_daily to authenticated;";
+  eq("control: a grant to authenticated planted on the table is caught", overviewProblems(p4), [
+    `the grants on public.product_metrics_daily read ${JSON.stringify([
+      "revoke all on public.product_metrics_daily from public, anon, authenticated, service_role",
+      "grant select on public.product_metrics_daily to service_role",
+      "grant select on public.product_metrics_daily to authenticated",
+    ])}`,
+  ]);
+  const p5 = rev.replace("drop view if exists public.v_product_enrollments;\n", "")
+    .replace("drop view if exists public.v_journey_progress;\n",
+      "drop view if exists public.v_journey_progress;\ndrop view if exists public.v_product_enrollments;\n");
+  eq("control: the view's drop moved after v_journey_progress in the reverse is caught", reverseOverviewProblems(p5),
+    ["the seven drops are not in their order", "a drop of the seven comes after a later drop"]);
+  eq("control: the five planted texts were found", [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== mig, p5 !== rev],
+    [true, true, true, true, true]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

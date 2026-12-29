@@ -1,7 +1,7 @@
 -- scripts/migration-rehearsal/assert-0109.sql
 -- Scenario "0107-0112-0108-then-0109" (after 0109's two pastes, and again
--- after its reverse and a third paste): what slices 1, 3, 4, 5, 6, 7 and 8 of
--- 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
+-- after its reverse and a third paste): what slices 1, 3, 4, 5, 6, 7, 8 and 9
+-- of 0109_product_reporting.sql (ADR 0024 phase 7, step 21; steps 49, 50 and
 -- 52) must have done.
 --   (0) the two objects, read again from outside the file: the table's
 --       columns, defaults, index, comment, row level security and its one
@@ -141,7 +141,32 @@
 --       none), reads the view, the matview and the funnel (no row) and calls
 --       the state function on the seed's EJ (one row); with execute on the
 --       state function taken back (given back right after) its call and a
---       read of the view raise 42501; 74 role cases (pinned)
+--       read of the view raise 42501. Then the Overview objects (ADR 0024
+--       steps 21, 49 and 52), new, from the catalog: product_metrics_daily,
+--       a table, its 14 columns with their types, not null and defaults,
+--       its primary key, its two checks and its foreign key to organizations
+--       with delete cascade and nothing more, no generated column, row level
+--       security on and not forced, its one deny-all access rule and its one
+--       append-only trigger (before update or delete, for each row);
+--       v_product_enrollments, security_invoker, its 11 columns with their
+--       types, reading exactly the three product views; mv_product_dashboard
+--       and mv_product_dashboard_agg, filled, their 12 columns with their
+--       types and their unique indexes, reading v_product_enrollments, and
+--       mv_product_dashboard and organizations;
+--       product_metrics_daily_append_only(), overview_unique_learners(uuid)
+--       and snapshot_product_metrics() with their attributes (security
+--       definer on the snapshot only) and a search_path pinned to
+--       pg_catalog, public; none of the seven in the pre_0109 tables, the
+--       relations and the two functions not the trigger's with a comment
+--       that names ADR 0024, select or execute for service_role only and
+--       nothing for PUBLIC. Real refusals: as anon and as authenticated a
+--       select on the four relations and a call of the two functions raise
+--       42501; the controls: service_role (still granted every table) reads
+--       the four and calls both (one row each; the snapshot's rows are
+--       undone with the savepoint), and an insert, an update and a delete
+--       on the daily table raise 42501 for it; in a savepoint of its own,
+--       with one row written as postgres, authenticated granted select reads
+--       no row of it (the access rule); 95 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -1455,6 +1480,263 @@ begin
 end
 $$;
 
+-- (0) the Overview objects (ADR 0024 steps 21, 49 and 52), new, from the
+-- catalog: product_metrics_daily, one table, its 14 columns with their
+-- types, not null and defaults (instance_id the zero uuid, created_at
+-- now()), its primary key, its two checks and its foreign key to
+-- organizations with delete cascade and no other key or check, row level
+-- security on and not forced, exactly one access rule (for all, false and
+-- false) and one user trigger, before update or delete, for each row,
+-- enabled, calling product_metrics_daily_append_only(); v_product_enrollments,
+-- one view, security_invoker, its 11 columns with their types, reading
+-- exactly the three product views; mv_product_dashboard and
+-- mv_product_dashboard_agg, one filled matview each, their 12 columns with
+-- their types, the one unique index of each, reading exactly
+-- v_product_enrollments, and mv_product_dashboard and organizations; the
+-- three functions, one of each name, with argument, result, language,
+-- volatility, security definer on the snapshot only, not set-returning, no
+-- argument default and a pinned search_path. None of the seven has a row in
+-- the pre_0109 tables (each is new), and the four relations and the two
+-- functions that are not the trigger's carry a comment that names ADR 0024.
+-- The privilege matrix of the three API roles (maintain included): select
+-- on the four relations and execute on the three functions for service_role
+-- only, and nothing for PUBLIC.
+do $$
+declare
+  bad text[] := '{}';
+  n   bigint;
+  v   text;
+  m   record;
+begin
+  -- the three functions
+  for m in
+    select * from (values
+      ('product_metrics_daily_append_only', 'public.product_metrics_daily_append_only()',
+       '|trigger|plpgsql|v|false|false|0', false),
+      ('overview_unique_learners', 'public.overview_unique_learners(uuid)',
+       'p_org uuid|integer|sql|s|false|false|0', true),
+      ('snapshot_product_metrics', 'public.snapshot_product_metrics()',
+       '|integer|sql|v|true|false|0', true)
+    ) as t(name, sig, attrs, commented)
+  loop
+    select count(*) into n from pg_proc pr
+     where pr.pronamespace = 'public'::regnamespace and pr.proname = m.name;
+    if n <> 1 or to_regprocedure(m.sig) is null then
+      bad := bad || format('%s function(s) named public.%s, not the one %s', n, m.name, m.sig);
+      continue;
+    end if;
+    select concat_ws('|', pg_get_function_identity_arguments(pr.oid), pg_get_function_result(pr.oid), l.lanname,
+                     pr.provolatile, pr.prosecdef::text, pr.proretset::text, pr.pronargdefaults)
+      into v
+      from pg_proc pr
+      join pg_language l on l.oid = pr.prolang
+     where pr.oid = to_regprocedure(m.sig);
+    if v is distinct from m.attrs then
+      bad := bad || format('%s reads %s (expected %s)', m.sig, coalesce(v, 'none'), m.attrs);
+    end if;
+    if (select array_to_string(pr.proconfig, ',') from pg_proc pr where pr.oid = to_regprocedure(m.sig))
+       is distinct from 'search_path=pg_catalog, public' then
+      bad := bad || format('%s does not pin search_path to pg_catalog, public', m.sig);
+    end if;
+    if exists (select 1 from pg_temp.pre_0109_functions where name = m.name) then
+      bad := bad || format('%s existed before 0109', m.sig);
+    end if;
+    if m.commented and coalesce(obj_description(to_regprocedure(m.sig), 'pg_proc'), '') !~ 'ADR 0024\M' then
+      bad := bad || format('%s carries no comment that names ADR 0024', m.sig);
+    end if;
+  end loop;
+
+  -- the table
+  if not exists (select 1 from pg_class c
+                  where c.oid = to_regclass('public.product_metrics_daily') and c.relkind = 'r'
+                    and c.relrowsecurity and not c.relforcerowsecurity) then
+    bad := bad || 'product_metrics_daily is not a table with row level security on and not forced'::text;
+  end if;
+  select string_agg(format('%s %s%s%s', a.attname, format_type(a.atttypid, a.atttypmod),
+                           case when a.attnotnull then ' not null' else '' end,
+                           coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '')), ', ' order by a.attnum)
+    into v
+    from pg_attribute a
+    left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+   where a.attrelid = to_regclass('public.product_metrics_daily') and a.attnum > 0 and not a.attisdropped;
+  if v is distinct from 'organization_id uuid not null, snapshot_date date not null, product_kind text not null, '
+                        || 'instance_id uuid not null default ''00000000-0000-0000-0000-000000000000''::uuid, '
+                        || 'enrolled bigint not null, not_started bigint not null, in_progress bigint not null, '
+                        || 'completed bigint not null, failed bigint not null, overdue bigint not null, '
+                        || 'behind bigint not null, unique_learners bigint not null, '
+                        || 'refreshed_at timestamp with time zone not null, '
+                        || 'created_at timestamp with time zone not null default now()' then
+    bad := bad || format('product_metrics_daily columns: %s', coalesce(v, 'none'));
+  end if;
+  if exists (select 1 from pg_attribute a
+              where a.attrelid = to_regclass('public.product_metrics_daily') and a.attnum > 0
+                and (a.attgenerated <> '' or a.attidentity <> '')) then
+    bad := bad || 'product_metrics_daily has a generated or identity column'::text;
+  end if;
+  -- the foreign key by its column, target and delete action (its text names
+  -- the target as the search path shows it); the others by their text
+  select string_agg(format('%s|%s|%s', co.conname, co.contype,
+                           case co.contype
+                             when 'f' then format('(%s) organizations %s, on delete %s',
+                                                  (select string_agg(a.attname, ',' order by k.ord)
+                                                     from unnest(co.conkey) with ordinality as k(attnum, ord)
+                                                     join pg_attribute a on a.attrelid = co.conrelid and a.attnum = k.attnum),
+                                                  (co.confrelid = to_regclass('public.organizations'))::text, co.confdeltype)
+                             else pg_get_constraintdef(co.oid) end), '; ' order by co.conname)
+    into v
+    from pg_constraint co
+   where co.conrelid = to_regclass('public.product_metrics_daily') and co.contype in ('p', 'u', 'c', 'f', 'x');
+  if v is distinct from
+       'product_metrics_daily_organization_id_fkey|f|(organization_id) organizations true, on delete c; '
+       || 'product_metrics_daily_pkey|p|PRIMARY KEY (organization_id, snapshot_date, product_kind, instance_id); '
+       || 'product_metrics_daily_product_kind_check|c|CHECK ((product_kind = ANY (ARRAY[''individual''::text, ''path''::text, ''journey''::text, ''all''::text]))); '
+       || 'product_metrics_daily_split_check|c|CHECK (((((not_started + in_progress) + completed) + failed) = enrolled))' then
+    bad := bad || format('product_metrics_daily keys and checks: %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(format('%s|%s|%s|%s|%s|%s', p.polname, p.polcmd, p.polpermissive::text,
+                           (select coalesce(string_agg(r.rolname, ',' order by r.rolname), '')
+                              from pg_roles r where r.oid = any (p.polroles)),
+                           coalesce(pg_get_expr(p.polqual, p.polrelid), ''),
+                           coalesce(pg_get_expr(p.polwithcheck, p.polrelid), '')), '; ' order by p.polname)
+    into v
+    from pg_policy p where p.polrelid = to_regclass('public.product_metrics_daily');
+  if v is distinct from 'no direct access to product_metrics_daily|*|true||false|false' then
+    bad := bad || format('product_metrics_daily access rules: %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(format('%s|%s|%s|%s', t.tgname, t.tgtype, t.tgenabled, t.tgfoid::regprocedure::text),
+                    '; ' order by t.tgname)
+    into v
+    from pg_trigger t
+   where t.tgrelid = to_regclass('public.product_metrics_daily') and not t.tgisinternal;
+  if v is distinct from 'product_metrics_daily_no_mutation|27|O|product_metrics_daily_append_only()' then
+    bad := bad || format('product_metrics_daily user triggers: %s', coalesce(v, 'none'));
+  end if;
+  if coalesce(obj_description(to_regclass('public.product_metrics_daily'), 'pg_class'), '') !~ 'ADR 0024\M' then
+    bad := bad || 'product_metrics_daily carries no comment that names ADR 0024'::text;
+  end if;
+
+  -- the view
+  if not exists (select 1 from pg_class c, unnest(c.reloptions) o
+                  where c.oid = to_regclass('public.v_product_enrollments') and c.relkind = 'v'
+                    and o in ('security_invoker=on', 'security_invoker=true')) then
+    bad := bad || 'v_product_enrollments is not a security_invoker view'::text;
+  end if;
+  select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+    from pg_attribute a
+   where a.attrelid = to_regclass('public.v_product_enrollments') and a.attnum > 0 and not a.attisdropped;
+  if v is distinct from 'organization_id uuid, product_kind text, instance_id uuid, user_id uuid, enrollment_id uuid, '
+                        || 'status text, overdue boolean, behind boolean, due_at timestamp with time zone, '
+                        || 'started_at timestamp with time zone, completed_at timestamp with time zone' then
+    bad := bad || format('v_product_enrollments columns: %s', coalesce(v, 'none'));
+  end if;
+  if exists (select 1 from pg_temp.pre_0109_views where name = 'v_product_enrollments') then
+    bad := bad || 'v_product_enrollments existed before 0109'::text;
+  end if;
+  if coalesce(obj_description(to_regclass('public.v_product_enrollments'), 'pg_class'), '') !~ 'ADR 0024\M' then
+    bad := bad || 'v_product_enrollments carries no comment that names ADR 0024'::text;
+  end if;
+
+  -- the two matviews
+  for m in
+    select * from (values
+      ('mv_product_dashboard',
+       'organization_id uuid, product_kind text, instance_id uuid, user_id uuid, enrollment_id uuid, status text, '
+       || 'overdue boolean, behind boolean, due_at timestamp with time zone, started_at timestamp with time zone, '
+       || 'completed_at timestamp with time zone, refreshed_at timestamp with time zone',
+       'CREATE UNIQUE INDEX mv_product_dashboard_idx ON public.mv_product_dashboard USING btree '
+       || '(organization_id, product_kind, instance_id, user_id, enrollment_id)'),
+      ('mv_product_dashboard_agg',
+       'organization_id uuid, product_kind text, instance_id uuid, enrolled bigint, not_started bigint, '
+       || 'in_progress bigint, completed bigint, failed bigint, overdue bigint, behind bigint, unique_learners bigint, '
+       || 'refreshed_at timestamp with time zone',
+       'CREATE UNIQUE INDEX mv_product_dashboard_agg_idx ON public.mv_product_dashboard_agg USING btree '
+       || '(organization_id, product_kind, instance_id)')
+    ) as t(name, cols, idx)
+  loop
+    if not exists (select 1 from pg_class c
+                    where c.oid = to_regclass('public.' || m.name) and c.relkind = 'm' and c.relispopulated) then
+      bad := bad || format('%s is not a populated materialized view', m.name);
+      continue;
+    end if;
+    select string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum) into v
+      from pg_attribute a
+     where a.attrelid = to_regclass('public.' || m.name) and a.attnum > 0 and not a.attisdropped;
+    if v is distinct from m.cols then
+      bad := bad || format('%s columns: %s', m.name, coalesce(v, 'none'));
+    end if;
+    select string_agg(pg_get_indexdef(i.indexrelid), ' | ' order by pg_get_indexdef(i.indexrelid)) into v
+      from pg_index i where i.indrelid = to_regclass('public.' || m.name);
+    if v is distinct from m.idx then
+      bad := bad || format('%s indexes: %s', m.name, coalesce(v, 'none'));
+    end if;
+    if exists (select 1 from pg_temp.pre_0109_matviews where name = m.name) then
+      bad := bad || format('%s existed before 0109', m.name);
+    end if;
+    if coalesce(obj_description(to_regclass('public.' || m.name), 'pg_class'), '') !~ 'ADR 0024\M' then
+      bad := bad || format('%s carries no comment that names ADR 0024', m.name);
+    end if;
+  end loop;
+
+  -- what the view and the two matviews read
+  for m in
+    select * from (values
+      ('v_product_enrollments', '{v_individual_enrollment_status,v_journey_progress,v_path_progress}'),
+      ('mv_product_dashboard', '{v_product_enrollments}'),
+      ('mv_product_dashboard_agg', '{mv_product_dashboard,organizations}')
+    ) as t(name, reads)
+  loop
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}')::text into v
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.' || m.name);
+    if v is distinct from m.reads then
+      bad := bad || format('%s reads %s (expected %s)', m.name, v, m.reads);
+    end if;
+  end loop;
+
+  -- the privileges: the matrix of the three API roles, and PUBLIC's
+  for m in
+    select o.obj, ro.rol, p.priv
+    from (values ('public.product_metrics_daily'), ('public.v_product_enrollments'), ('public.mv_product_dashboard'),
+                 ('public.mv_product_dashboard_agg')) as o(obj)
+    cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+    cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
+                       ('maintain')) as p(priv)
+    where to_regclass(o.obj) is not null
+      and has_table_privilege(ro.rol, o.obj, p.priv) is distinct from (p.priv = 'select' and ro.rol = 'service_role')
+  loop
+    bad := bad || format('%s: %s %s differs from the expectation', m.obj, m.rol, m.priv);
+  end loop;
+  for m in
+    select s.sig, ro.rol
+      from (values ('public.product_metrics_daily_append_only()'), ('public.overview_unique_learners(uuid)'),
+                   ('public.snapshot_product_metrics()')) as s(sig)
+      cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+     where to_regprocedure(s.sig) is not null
+       and has_function_privilege(ro.rol, s.sig, 'execute') is distinct from (ro.rol = 'service_role')
+  loop
+    bad := bad || format('%s: execute for %s differs from the expectation', m.sig, m.rol);
+  end loop;
+  if exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+              where c.oid in (to_regclass('public.product_metrics_daily'), to_regclass('public.v_product_enrollments'),
+                              to_regclass('public.mv_product_dashboard'), to_regclass('public.mv_product_dashboard_agg'))
+                and x.grantee = 0)
+     or exists (select 1 from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
+                 where pr.oid in (to_regprocedure('public.product_metrics_daily_append_only()'),
+                                  to_regprocedure('public.overview_unique_learners(uuid)'),
+                                  to_regprocedure('public.snapshot_product_metrics()'))
+                   and x.grantee = 0) then
+    bad := bad || 'PUBLIC holds a privilege on an Overview object'::text;
+  end if;
+
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+
 -- (0) real refusals, as each API role, in a savepoint. One row of the log
 -- exists (written as postgres), so a read that passes reads it.
 insert into public.report_refresh_log (view_name, duration_ms, rows, error)
@@ -1487,7 +1769,13 @@ from (values
   ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
   ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
   ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
-  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
+  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')'),
+  ('select the product enrolments view', 'select 1 from public.v_product_enrollments where false'),
+  ('select the product dashboard matview', 'select 1 from public.mv_product_dashboard where false'),
+  ('select the product dashboard aggregate', 'select 1 from public.mv_product_dashboard_agg where false'),
+  ('select the daily table', 'select 1 from public.product_metrics_daily where false'),
+  ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
+  ('call the daily snapshot', 'select public.snapshot_product_metrics()')
 ) as s(what, stmt);
 reset role;
 
@@ -1512,7 +1800,13 @@ from (values
   ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
   ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
   ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
-  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
+  ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')'),
+  ('select the product enrolments view', 'select 1 from public.v_product_enrollments where false'),
+  ('select the product dashboard matview', 'select 1 from public.mv_product_dashboard where false'),
+  ('select the product dashboard aggregate', 'select 1 from public.mv_product_dashboard_agg where false'),
+  ('select the daily table', 'select 1 from public.product_metrics_daily where false'),
+  ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
+  ('call the daily snapshot', 'select public.snapshot_product_metrics()')
 ) as s(what, stmt);
 reset role;
 
@@ -1690,14 +1984,65 @@ from (values
 reset role;
 grant execute on function public.journey_enrollment_state(uuid) to service_role;
 
+-- the Overview objects as service_role (every table of public still granted
+-- to it): the four relations read, the unique learner count answers its one
+-- row and so does the daily snapshot (its rows are undone with the
+-- savepoint); an insert, an update and a delete on the daily table raise
+-- 42501: service_role holds select only, and the snapshot writes as the
+-- table's owner
+set local role service_role;
+insert into pg_temp.r0109_roles
+select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
+from (values
+  ('select the product enrolments view (control)', 'select 1 from public.v_product_enrollments where false'),
+  ('select the product dashboard matview (control)', 'select 1 from public.mv_product_dashboard where false'),
+  ('select the product dashboard aggregate (control)', 'select 1 from public.mv_product_dashboard_agg where false'),
+  ('select the daily table (control)', 'select 1 from public.product_metrics_daily where false'),
+  ('call the unique learner count (control)', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
+  ('call the daily snapshot (control)', 'select public.snapshot_product_metrics()'),
+  ('insert into the daily table', 'insert into public.product_metrics_daily (organization_id, snapshot_date, product_kind, enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, refreshed_at) values (''00000000-0000-0000-0000-00000000000a'', date ''2000-01-02'', ''all'', 0, 0, 0, 0, 0, 0, 0, 0, now())'),
+  ('update the daily table', 'update public.product_metrics_daily set overdue = overdue'),
+  ('delete from the daily table', 'delete from public.product_metrics_daily')
+) as s(what, stmt);
+reset role;
+
+-- the access rule of the daily table, in its own savepoint: with one row
+-- written as postgres and select granted to authenticated, a read as
+-- authenticated passes and sees no row (the rule is false), while postgres
+-- sees the row. It is checked before its savepoint is undone, so it is not
+-- one of the pinned role cases below
+savepoint s0_daily;
+insert into public.product_metrics_daily (organization_id, snapshot_date, product_kind, enrolled, not_started,
+                                          in_progress, completed, failed, overdue, behind, unique_learners, refreshed_at)
+values ('00000000-0000-0000-0000-00000000000a', date '2000-01-01', 'all', 0, 0, 0, 0, 0, 0, 0, 0, now());
+grant select on public.product_metrics_daily to authenticated;
+set local role authenticated;
+insert into pg_temp.r0109_roles
+values ('authenticated', 'select the daily table, granted (control: the access rule)',
+        pg_temp.as_owner_state('select 1 from public.product_metrics_daily'));
+reset role;
+do $$
+declare
+  got text := (select string_agg(r.got, ', ') from pg_temp.r0109_roles r
+                where r.who = 'authenticated' and r.what = 'select the daily table, granted (control: the access rule)');
+  n   bigint := (select count(*) from public.product_metrics_daily where snapshot_date = date '2000-01-01');
+begin
+  if got is distinct from 'no error, 0 row(s)' or n <> 1 then
+    raise exception 'assert-0109: (0) the daily table''s access rule: as authenticated, granted select, the read gave %, and postgres sees % row(s) of the one written (expected no error, 0 row(s) and 1)',
+      coalesce(got, 'null'), n;
+  end if;
+end
+$$;
+rollback to savepoint s0_daily;
+
 do $$
 declare
   bad text[] := '{}';
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 74 then
-    bad := bad || format('%s of the 74 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 95 then
+    bad := bad || format('%s of the 95 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -1732,6 +2077,12 @@ begin
       when 'service_role/select the journey status matview (control)' then 'no error, 0 row(s)'
       when 'service_role/call the journey state (control)' then 'no error, 1 row(s)'
       when 'service_role/call the journey day funnel by day id (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the product enrolments view (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the product dashboard matview (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the product dashboard aggregate (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the daily table (control)' then 'no error, 0 row(s)'
+      when 'service_role/call the unique learner count (control)' then 'no error, 1 row(s)'
+      when 'service_role/call the daily snapshot (control)' then 'no error, 1 row(s)'
       else '42501'
     end;
     if r.got is distinct from exp then
