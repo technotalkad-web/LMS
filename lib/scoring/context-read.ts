@@ -336,7 +336,11 @@ export async function readContextResult(
  * no column of 0107 looks like a database without it, so it is not enough.
  */
 export type HeldAttempt = { id: string; course_version_id: string };
-/** An approved grant as a page holds it (readGrantRows, grantSnapshotFor, or a raw row). */
+/**
+ * An approved grant as a page holds it, with its context_key: readGrantRows
+ * answers it. grantSnapshotFor does not select it, so on a database with 0107
+ * its rows are refused beside attempts, and alone they read as undivided.
+ */
 export type HeldGrant = { id: string };
 
 export type IndividualResult<A extends HeldAttempt = HeldAttempt, G extends HeldGrant = HeldGrant> =
