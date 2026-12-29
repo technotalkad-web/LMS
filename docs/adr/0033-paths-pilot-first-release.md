@@ -403,6 +403,61 @@ What this note does not change. The six answers of 2026-11-25. No migration, tab
 - **The five counts of section 6** were read on production on 2026-12-21, read-only: each 0. They were read for the interim tag. They are not the gate's reading and not a weekly pilot check; both are read again when due.
 - **ADR 0034's name check** on production gave no rows the same day. It is no longer a line owed to this record's sitting runbook (ADR 0034, note of 2026-12-21).
 
+**Note 2026-12-29 (step 2 as built: two added rows, how a closed page is checked, what the switch does not close, and what is not built).**
+
+The architect's note for the build that carries the CRM switch module (step 1), the other rows of step 2, and the Journeys half of step 5. No earlier text of this record is edited. Where a row or a sentence is restated below, this note is its current text.
+
+Who decided. The two added rows, the screen check, the three lists of the scan and the hourly job's exception are the architect's decisions, reported to the owner. None of them is an owner approval. The paragraph "What the switch does not close" states a limit and reports it to the owner; this note neither accepts it nor closes it.
+
+Where the build stands on this date. It is on a branch that is not merged. Its unit tests are written, and the architect read them and the code; the architect ran nothing. The whole local gate set passed on the build, and one independent review approved it with corrections: this note, and forms the scan missed, which it now refuses. No lifecycle spec is recorded as run for it, and nothing of it has run on staging or on production. It carries no migration, table, policy or grant.
+
+What is built.
+
+- Step 1. Both switch modules exist. `lib/integrations/flag.ts` (`CRM_INTEGRATION`, `crmEnabled()`) is there, and nothing reads it yet: no file of `app/`, `lib/` or `components/` calls `crmEnabled()`. So this build closes no CRM entry point. Every row of step 3 is as open as before, wherever this build runs.
+- Step 4. Both names are set `on` in the top-level `[vars]` of `wrangler.toml`, in `scripts/e2e-in-runner.sh`, `scripts/lifecycle-nightly.sh` and `scripts/run-unit-tests.mjs`. `[env.production.vars]` carries neither. `tests/unit/release-switches.test.ts` holds both names, and the list of files that read each: ten for Journeys, none for the CRM.
+- Step 2. Every row of its table, the hourly job's row as the note of 2026-12-02 reads it, and the two rows added below. The learner menu's row also skips its read of the learner's enrolments when Journeys are off.
+- Step 5, the Journeys half. `tests/unit/release-switch-sites.test.ts` (the source scan); `tests/unit/journeys-switch.test.ts` (the off and on answers of the two routes, the three pages, both layouts and the dashboard, for an anonymous caller, a learner and an administrator); the off case in `tests/unit/manager-remind-calls.test.ts`.
+
+Two rows added to step 2's table. Both were outside the table. Without a program row both do nothing, so neither changes what production does today. They are closed by the switch so that they do not rest on a count.
+
+| Entry point | File | When off |
+|---|---|---|
+| The dashboard's journey banner and its focus mode | `app/[org]/(learner)/dashboard/page.tsx` | Not shown. The enrolment read behind them is not made. The rest of the page is the same |
+| The manager's reminder for a journey (the Report Card's "send reminder", target `journey`) | `app/api/manager/remind/route.ts` | 404 `journeys_off`, after the manager check and before the send: no day claimed, no mail. The course and start reminders are unchanged |
+
+How a closed page is checked: on the screen. A closed journey page calls Next's `notFound()`, after the page's own sign-in and role check. All three journey pages sit under a `loading.tsx`. The build found two things about the installed Next, and states them in the header of `journeys-switch.test.ts`: a not-found thrown below a loading boundary is sent with status 200, because the answer has already begun; and the not-found text travels in the HTML of every ordinary page, as the fallback. The unit test asserts only what `notFound()` throws; the two findings themselves are not held by a test of this build. So:
+
+- A closed page is checked by what the screen shows: "This page could not be found." in place of the whole page, the menu included. It is not checked by the status code, and not by a search of the answer's HTML.
+- Step 10's spec asserts each closed page in a browser, on the visible text.
+- Step 11's line "the journey pages answer not found" reads: the owner opens the page and reads the screen. A check that reads only the status code would read 200 and proves nothing.
+- The two routes are not affected: they answer 404 `journeys_off` as JSON.
+
+What the switch does not close: a row written straight to the database. Step 2 says "All of them need a program, and only the program route makes one." Its current text: the app makes a program only through the program route. Migration 0058's policy on `journey_programs` (administrators of the organisation, every command) still allows an administrator's own session to insert a program row directly. The same migration's policies allow that session to insert a published version and an enrolment. No switch is read on that path, and the launch resolver reads no switch (step 5). So everything that is open "because no program exists" rests on the counts of section 6: the count of programs and the count of enrolments, read at the gate and at each weekly check. A row made this way can stand until the next weekly check. A count above 0 goes to the owner before anything is changed, as section 6 says. This build changes no policy, because this record adds no migration (section 4). Risk 1's protection reads accordingly: the scan and the hand run cover the app's entry points; the counts cover the database.
+
+Entry points found to need no switch. The scan puts every file of `app/`, `lib/` and `components/` that names a journey table or function, a journey route or page, a journey mail event or the manager's reminder on exactly one of three lists: closed, inert with the reason nothing happens there while the switch is off, or core (step 5's list). A file on no list fails, and an inert file may not import the switch. Among the inert ones:
+
+| Surface | Files | Why nothing happens when off |
+|---|---|---|
+| The Report Card's "Send journey reminder" button | `app/[org]/(learner)/team-performance/[userId]/page.tsx`; its sender `lib/manager/actions.ts` | The button is drawn only for a learner with an active enrolment, and the route it calls is closed (the row above). The sender is called by that route only |
+| The tenant LRS readers | `lib/lrs/context.ts`, `lib/lrs/sweep.ts`; `lib/lrs/profile.ts` | The first two name the journey of an attempt that has one, or forward a journey completion: each needs a program row. The third holds the analytics profile's own names and reads nothing |
+| Tickets | `lib/tickets/context.ts`, the admin tickets page | They read a program's name, or link to it. Each needs a program row |
+| Reference codes | `lib/reference-codes.ts` | It reads a program's code. It needs a program row |
+| The rest | The Analytics journey section, the master-data pages, the `content-scopes` and `scoring-rules` routes, the Report Card's journey figures, three integration feeds, and the two journey mail texts in admin Settings | Each needs a program row; the mail texts can be edited and nothing sends them. The scan's inert list holds each file with its reason |
+
+"Needs a program row" is as strong as the paragraph above it: the app makes none while the switch is off, and the counts watch the database.
+
+The hourly job's order is held by its own test. The scan holds more than step 5 asks: in each closed file the switch is read after the file's own access check and before anything else is awaited or written, or everything that names a journey stands inside the arm the switch opens. That rule cannot hold for `app/api/cron/journey-nudges/route.ts`: its alert step runs before the switch, as the note of 2026-12-02 orders. So the scan lists the job as closed with its order "held by" `tests/unit/journey-nudges-switch.test.ts`. For that one file the scan checks only that the route imports and reads the switch and that the test names it. The order and the off answer are that test's.
+
+Not built on this date.
+
+- Step 3, every row; the scan's CRM half; step 5's unit test of the webhook's send with the CRM off.
+- Step 10's spec on production's settings. No such spec exists yet, so no closed entry point has been proven on a build made with production's settings.
+- Step 3's webhook row waits for the merge of ADR 0024 phase 3, which edits the same file on its own branch. On that branch the exported `fireCompletionWebhook` is gone, and a private function of that name in `lib/integrations/webhook.ts` is the one function that sends, called after the latch by `fireCompletionWebhookForAttempt`. Once that is merged, step 3's row stands as written, and step 5's unit test goes through `fireCompletionWebhookForAttempt`.
+
+What a tag of this build does. It ends the state "Between the two builds" of the note of 2026-12-02 for Journeys: on production the journey menu items, pages, routes, banner and reminder are closed, and the hourly job is as before. It closes no CRM entry point. The pilot's tag needs step 3 as well. Production holds no active key and no webhook address (section 6; read on 2026-12-21, and read again when due).
+
+What this note does not change. The six answers of 2026-11-25. No migration, table, policy or grant. No role or permission. No production action is approved by it: the build reaches production with a tag, which stays owner-run and explained beforehand.
+
 **Note 2026-12-29 (the owner's answers of that date: no card for a course held only inside a path; the words on the cards; a sixth reading for outside destinations of learning data).** Three questions were put to the owner on 2026-12-29, in chat, each with a recommended answer. The owner answered "all as recommended", with one remark on the third, recorded in point 3. No earlier text of this record is edited; where this note differs from it, this note is the current text. Three more answers of the same message are in ADR 0024's note of 2026-12-29 on migration 0122, a file planned for the sitting; that note is the separate record section 4 asks for.
 
 1. **A course the learner holds only inside a Learning Path has no card of its own: yes.** The dashboard and the Library show a card only for a course the learner holds individually (ADR 0024 step 42: the cards read the Individual context only). A course reached only through a path is shown in its path: the path tile and the path page. Under the Individual-only rule its own card would read "Not started" for ever. Today the dashboard still builds such a card in at least one case, a course reached only through an "Everyone" path (`app/[org]/(learner)/dashboard/page.tsx:962-1001`); every such card goes with the build of phase 6's cards. The course page is not closed by this answer: it keeps step 42's line for each path that holds the course.
