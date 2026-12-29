@@ -1,5 +1,5 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: DRAFT, slice 9 of 12, NOT PASTEABLE.
+-- STATUS: DRAFT, slice 10 of 12, NOT PASTEABLE.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -10,17 +10,16 @@
 -- role selector on postgres, staging first; never `supabase db push` and
 -- never the Supabase CLI (the CLI is linked to production).
 --
--- WHAT THE FILE HOLDS SO FAR (slices 1, 3, 4, 5, 6, 7, 8 and 9; one transaction):
+-- WHAT THE FILE HOLDS SO FAR (slices 1, 3 to 10; one transaction):
 --   0. Prerequisites: the draft lock, then 0107 whole, 0112, 0108's end state
 --      and 0106's feedback objects. One block collects every reason and
 --      raises once, so a refused paste changes nothing.
 --   1. public.report_refresh_log, new: one row per refreshed view per run
 --      (name, time, duration, row count, error text), no learner data: the
---      refresh functions (a later slice) must write only the error's main
+--      refresh functions (section 10) write only the error's main
 --      message (SQLERRM), never its detail text. Row level security on with
 --      one deny-all policy; service_role reads it; no API role writes it
---      (only the two refresh functions will, as security definer, in a later
---      slice).
+--      (only the two refresh functions do, as security definer).
 --   2. public.v_individual_enrollment_status, new, security_invoker: one row
 --      per (course, learner) of v_course_enrollments_expanded, with the
 --      Individual status in four words (not_started, in_progress, completed,
@@ -148,17 +147,40 @@
 --      public.snapshot_product_metrics(), security definer: copies the
 --      aggregate into the table once per organisation and day, the day being
 --      the UTC date of the aggregate's refreshed_at, and returns the rows it
---      inserted. Both matviews are refreshed by no function yet; a later
---      slice adds them to the nightly list, the dashboard before the
---      aggregate, and calls the snapshot after both. The paste writes no row
---      to product_metrics_daily. Select or execute for service_role only on
+--      inserted. refresh_report_views() (section 10) refreshes both matviews,
+--      the dashboard before the aggregate, and calls the snapshot after
+--      both. The paste writes no row to product_metrics_daily. Select or execute for service_role only on
 --      all seven.
---  11. After-checks, in this file (section 10): they read the catalog only
---      and compare no row. They cover sixteen relations and eight functions:
+--  11. The two refresh functions (steps 21 and 71), recreated from 0112.
+--      public.refresh_report_views(), the nightly run: 0112's six matviews
+--      in 0112's order, then mv_journey_enrollment_status,
+--      mv_product_leaderboard, mv_product_dashboard and
+--      mv_product_dashboard_agg (the aggregate reads the dashboard, so it is
+--      refreshed after it), each in its own exception block; then
+--      snapshot_product_metrics() in a block of its own, answered as the
+--      entry product_metrics_snapshot with the rows it inserted. The
+--      snapshot runs only when both Overview matviews refreshed in the same
+--      run: an aggregate over an empty dashboard is stamped with the time of
+--      its refresh, so on a database whose dashboard is still empty a failed
+--      dashboard refresh would otherwise store a day of zeros for ever.
+--      public.refresh_gamification_views(), every 15 minutes: the same two
+--      matviews as before. Each function then writes one row per entry to
+--      report_refresh_log, the snapshot's among them and the sweep's not (it
+--      is no view, and its answer names attempts), in a block of its own: a
+--      log that cannot be written undoes no refresh and is answered as one
+--      more entry, report_refresh_log, with its error. completion_sweep
+--      stays the last entry, and both bodies call
+--      sweep_completion_side_effects_timed(200, 1500), as 0112's do. A
+--      duration is the whole elapsed time: 0112 read the seconds field of
+--      the interval, which loses every full minute. Execute for service_role
+--      only.
+--  12. After-checks, in this file (section 11): they read the catalog only
+--      and compare no row. They cover sixteen relations and ten functions:
 --      attention_overdue_count(uuid), the two forms of
 --      course_feedback_summary, journey_enrollment_state(uuid),
 --      journey_day_funnel_svc(uuid, uuid), overview_unique_learners(uuid),
---      snapshot_product_metrics() and product_metrics_daily_append_only().
+--      snapshot_product_metrics(), product_metrics_daily_append_only(),
+--      refresh_report_views() and refresh_gamification_views().
 --      The relations: report_refresh_log, v_individual_enrollment_status,
 --      mv_path_enrollment_status, mv_path_performance,
 --      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
@@ -180,14 +202,18 @@
 -- (user_gamification) and does not change.
 -- mv_learner_metrics.courses_completed is the one this file moves.
 --
--- mv_product_leaderboard is refreshed by no function yet; a later slice adds
--- it to the nightly list. Until then its rows are those of the paste.
--- mv_journey_enrollment_status is refreshed by no function yet; a later slice
--- adds it to the nightly list. mv_product_dashboard and
--- mv_product_dashboard_agg are refreshed by no function yet either; a later
--- slice adds both, the dashboard before the aggregate, and calls
--- snapshot_product_metrics() after them. Until then their rows are those of
--- the paste, and product_metrics_daily holds no row.
+-- mv_product_leaderboard, mv_journey_enrollment_status,
+-- mv_product_dashboard and mv_product_dashboard_agg are refreshed by the
+-- nightly run only. Until the first run after the paste their rows are those
+-- of the paste, and product_metrics_daily holds no row.
+--
+-- The nightly run is one statement: a caller whose statement timeout ends it
+-- gets no refresh, no log row and no daily row. The timed run of step 71
+-- says at which size that happens. That run is open, and it decides whether
+-- this file may be pasted: journey_enrollment_state reads one context of
+-- v_context_attempt_summary, whose scoring view scores every attempt before
+-- it is filtered, so the two matviews that read v_journey_progress cost one
+-- whole scoring (or two) per journey enrolment.
 --
 -- journey_day_funnel(uuid) of 0059 is not touched.
 --
@@ -284,6 +310,9 @@
 -- so the journey state runs once more per enrolment that is not reset; the
 -- aggregate reads the dashboard and public.organizations. No page reads
 -- these objects.
+-- Slice 10 replaces the two refresh functions in place and locks no table. A
+-- run that began before the commit ends on the earlier body. From then on
+-- the nightly run refreshes four matviews more and writes two tables.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -324,9 +353,13 @@
 -- overview_unique_learners(uuid), snapshot_product_metrics() and
 -- product_metrics_daily_append_only(): every privilege revoked from public,
 -- anon, authenticated and service_role, then execute granted to
--- service_role.
+-- service_role. refresh_report_views() and refresh_gamification_views():
+-- execute revoked from public, anon and authenticated and granted to
+-- service_role, 0112's statements restated.
 --
--- RETENTION: report_refresh_log rows are kept 90 days. The owner removes
+-- RETENTION: report_refresh_log grows by about 200 rows a day (two for each
+-- 15-minute run, eleven for the nightly one). Its rows are kept 90 days. The
+-- owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
 -- postgres (monthly is enough):
 --   delete from public.report_refresh_log where refreshed_at < now() - interval '90 days';
@@ -372,7 +405,7 @@
 --   (expected: 0 on each of the three rows; a duplicate makes the paste fail
 --   at the dashboard's unique index and changes nothing)
 --
--- AFTER the apply (grows with each slice): the after-checks of section 10 run
+-- AFTER the apply (grows with each slice): the after-checks of section 11 run
 -- inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
@@ -478,6 +511,15 @@
 --   other three kinds)
 --   select count(*) from public.product_metrics_daily;
 --   (expected: 0 after the first paste; the paste writes no row)
+--   select r.rol, has_function_privilege(r.rol, 'public.refresh_report_views()', 'execute') as on_nightly, has_function_privilege(r.rol, 'public.refresh_gamification_views()', 'execute') as on_quarter_hour from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   (true only for service_role)
+--   after the first nightly run (it refreshes; the paste does not):
+--   select view_name, refreshed_at, duration_ms, rows, error from public.report_refresh_log order by refreshed_at desc, view_name limit 30;
+--   (the nightly run writes eleven rows, product_metrics_snapshot among them,
+--   the 15-minute run two; error null on each)
+--   select snapshot_date, count(*) as rows, count(distinct organization_id) as organisations from public.product_metrics_daily group by 1 order by 1 desc limit 5;
+--   (one new day per night, with the rows the run log gives for
+--   product_metrics_snapshot)
 --   select r.rol, has_table_privilege(r.rol, 'public.product_metrics_daily', 'select') as on_daily, has_table_privilege(r.rol, 'public.v_product_enrollments', 'select') as on_view, has_table_privilege(r.rol, 'public.mv_product_dashboard', 'select') as on_dashboard, has_table_privilege(r.rol, 'public.mv_product_dashboard_agg', 'select') as on_agg, has_function_privilege(r.rol, 'public.overview_unique_learners(uuid)', 'execute') as on_learners, has_function_privilege(r.rol, 'public.snapshot_product_metrics()', 'execute') as on_snapshot from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
 --
@@ -491,7 +533,10 @@
 -- v_course_feedback_responses and creates it from 0106 (a view cannot lose
 -- columns), restores course_feedback_summary(uuid) from 0106 statement for
 -- statement, with its comment and with execute for service_role only, and
--- drops course_feedback_summary(uuid, text, uuid). It drops
+-- drops course_feedback_summary(uuid, text, uuid). It restores
+-- refresh_report_views() and refresh_gamification_views() from 0112, each
+-- statement, comment and grant copied without a change, before the matviews
+-- and the function they name are dropped. It drops
 -- snapshot_product_metrics(), overview_unique_learners(uuid),
 -- mv_product_dashboard_agg, mv_product_dashboard, v_product_enrollments,
 -- product_metrics_daily and product_metrics_daily_append_only(), then
@@ -520,9 +565,9 @@ declare
   v_missing text[];
   v_name    text;
 begin
-  -- (a) the draft lock (slice 9 of 12): only the local rehearsal sets it
+  -- (a) the draft lock (slice 10 of 12): only the local rehearsal sets it
   if current_setting('adr0024.rehearsal_0109', true) is distinct from 'on' then
-    v_refused := v_refused || ('draft: slice 9 of 12 of this file is not pasteable (the draft lock '
+    v_refused := v_refused || ('draft: slice 10 of 12 of this file is not pasteable (the draft lock '
                                || 'adr0024.rehearsal_0109 is not on)')::text;
   end if;
 
@@ -619,7 +664,7 @@ create index if not exists report_refresh_log_view_time_idx
   on public.report_refresh_log (view_name, refreshed_at desc);
 
 comment on table public.report_refresh_log is
-  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error text, null when it refreshed. No learner data: the refresh functions (a later slice) must write only the error''s main message (SQLERRM), never its detail text. Written only by the refresh functions; service_role reads it.';
+  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error text, null when it refreshed. No learner data: the refresh functions write only the error''s main message (SQLERRM), never its detail text. Written only by the refresh functions; service_role reads it.';
 
 alter table public.report_refresh_log enable row level security;
 drop policy if exists "no direct access to report_refresh_log" on public.report_refresh_log;
@@ -1049,7 +1094,8 @@ grant select on public.mv_course_interaction_top_wrong to service_role;
 -- created again; nothing depends on either (get_my_gamification names
 -- mv_leaderboard inside a function body). The refresh functions name the two
 -- in dynamic SQL, which needs only the name and the unique index for its
--- concurrent refresh. mv_product_leaderboard is refreshed by no function yet.
+-- concurrent refresh. mv_product_leaderboard is refreshed by the nightly run
+-- (section 10), mv_leaderboard and mv_learner_metrics every 15 minutes.
 -- The instance and the kind are aliased "instance" and "kind" so that the
 -- grouping sets name input columns only.
 drop materialized view if exists public.mv_leaderboard;
@@ -1903,8 +1949,8 @@ grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_r
 -- aggregate's refreshed_at (never the time of the call), so an aggregate that
 -- was not refreshed adds nothing; an organisation that already has that day
 -- gets no row, and one that no longer exists is skipped. The paste writes no
--- row to the table: the snapshot is called by a later slice's nightly
--- refresh. Both functions are language sql, so a wrong column fails the
+-- row to the table: the snapshot is called by the nightly run
+-- (section 10). Both functions are language sql, so a wrong column fails the
 -- paste. Their bodies hold no comment.
 create or replace function public.product_metrics_daily_append_only()
 returns trigger
@@ -2108,7 +2154,200 @@ revoke all on function public.snapshot_product_metrics() from public, anon, auth
 grant execute on function public.snapshot_product_metrics() to service_role;
 
 -- ---------------------------------------------------------------------------
--- 10. After-checks (from the catalog; the paste handles no row)
+-- 10. The two refresh functions (steps 21 and 71)
+-- ---------------------------------------------------------------------------
+-- Recreated from 0112. The completion sweep still runs first, with its
+-- 1500 ms box, and its answer stays the last entry, completion_sweep. Each
+-- matview is refreshed concurrently in its own exception block, so one that
+-- fails leaves the others refreshed and its entry carries the error.
+-- mv_product_dashboard comes before mv_product_dashboard_agg, which reads it.
+-- What is new: the four matviews at the end of the nightly list; the daily
+-- snapshot; one row per entry in report_refresh_log; the durations, which are
+-- whole elapsed times (extract(milliseconds ...) reads the seconds field only,
+-- so 75 seconds read as 15). Only sqlerrm is kept from an error: its detail
+-- text can hold a row's values.
+create or replace function public.refresh_report_views()
+returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  result jsonb := '[]'::jsonb;
+  view_name text;
+  t0 timestamptz;
+  rowcount bigint;
+  ms numeric;
+  err text;
+  sweep jsonb;
+  sweep_ms numeric;
+  sweep_err text;
+begin
+  -- the completion sweep first (step 16)
+  t0 := clock_timestamp();
+  begin
+    sweep := public.sweep_completion_side_effects_timed(200, 1500);
+  exception when others then
+    sweep_err := sqlerrm;
+  end;
+  sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+
+  -- the order matters at the end: the aggregate reads the dashboard
+  foreach view_name in array array[
+    'mv_course_enrollment_status',
+    'mv_path_enrollment_status',
+    'mv_course_performance',
+    'mv_path_performance',
+    'mv_course_interaction_breakdown',
+    'mv_course_interaction_top_wrong',
+    'mv_journey_enrollment_status',
+    'mv_product_leaderboard',
+    'mv_product_dashboard',
+    'mv_product_dashboard_agg'
+  ]
+  loop
+    t0 := clock_timestamp();
+    err := null;
+    rowcount := null;
+    begin
+      execute format('refresh materialized view concurrently public.%I', view_name);
+      execute format('select count(*) from public.%I', view_name) into rowcount;
+    exception when others then
+      err := sqlerrm;
+    end;
+    ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+    result := result || jsonb_build_object(
+      'view', view_name,
+      'ms', ms,
+      'rows', rowcount,
+      'error', err
+    );
+  end loop;
+
+  -- the day's snapshot, from an aggregate this run refreshed over a dashboard
+  -- this run refreshed, or not at all: a day is stored once and never changed
+  t0 := clock_timestamp();
+  err := null;
+  rowcount := null;
+  if (select count(*) from jsonb_array_elements(result) e
+       where e ->> 'view' in ('mv_product_dashboard', 'mv_product_dashboard_agg')
+         and e ->> 'error' is null) = 2 then
+    begin
+      rowcount := public.snapshot_product_metrics();
+    exception when others then
+      err := sqlerrm;
+    end;
+  else
+    err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh';
+  end if;
+  ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+  result := result || jsonb_build_object(
+    'view', 'product_metrics_snapshot',
+    'ms', ms,
+    'rows', rowcount,
+    'error', err
+  );
+
+  -- the run log: one row per entry so far, the snapshot's among them
+  t0 := clock_timestamp();
+  begin
+    insert into public.report_refresh_log (view_name, duration_ms, rows, error)
+    select e ->> 'view', (e ->> 'ms')::numeric, (e ->> 'rows')::bigint, e ->> 'error'
+      from jsonb_array_elements(result) e;
+  exception when others then
+    result := result || jsonb_build_object(
+      'view', 'report_refresh_log',
+      'ms', round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3),
+      'rows', null,
+      'error', sqlerrm
+    );
+  end;
+
+  -- the sweep's entry, last
+  result := result || jsonb_build_object(
+    'view', 'completion_sweep',
+    'ms', sweep_ms,
+    'rows', (sweep ->> 'handled')::bigint,
+    'error', sweep_err,
+    'sweep', sweep
+  );
+  return result;
+end;
+$$;
+
+comment on function public.refresh_report_views() is
+  'The nightly refresh (ADR 0024 steps 16, 21 and 71). After one run of the completion sweep with a 1500 ms box it refreshes ten report matviews, each in its own exception block, mv_product_dashboard before mv_product_dashboard_agg; then it calls snapshot_product_metrics(), only when both of those refreshed in this run, and answers it as the entry product_metrics_snapshot with the rows it inserted; then it writes one row per entry to report_refresh_log. Returns a jsonb array of {view, ms, rows, error}; a log that could not be written adds the entry report_refresh_log; the sweep''s answer is the last entry, completion_sweep. Service role only.';
+
+revoke execute on function public.refresh_report_views() from public, anon, authenticated;
+grant execute on function public.refresh_report_views() to service_role;
+
+create or replace function public.refresh_gamification_views()
+returns jsonb
+language plpgsql security definer set search_path = pg_catalog, public as $$
+declare
+  view_name text;
+  t0 timestamptz;
+  ms numeric;
+  rowcount bigint;
+  err text;
+  result jsonb := '[]'::jsonb;
+  sweep jsonb;
+  sweep_ms numeric;
+  sweep_err text;
+begin
+  -- the completion sweep first (step 16)
+  t0 := clock_timestamp();
+  begin
+    sweep := public.sweep_completion_side_effects_timed(200, 1500);
+  exception when others then
+    sweep_err := sqlerrm;
+  end;
+  sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+
+  foreach view_name in array array['mv_leaderboard', 'mv_learner_metrics']
+  loop
+    t0 := clock_timestamp(); err := null; rowcount := null;
+    begin
+      execute format('refresh materialized view concurrently public.%I', view_name);
+      execute format('select count(*) from public.%I', view_name) into rowcount;
+    exception when others then
+      err := sqlerrm;
+    end;
+    ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+    result := result || jsonb_build_object('view', view_name, 'ms', ms, 'rows', rowcount, 'error', err);
+  end loop;
+
+  -- the run log: one row per entry so far
+  t0 := clock_timestamp();
+  begin
+    insert into public.report_refresh_log (view_name, duration_ms, rows, error)
+    select e ->> 'view', (e ->> 'ms')::numeric, (e ->> 'rows')::bigint, e ->> 'error'
+      from jsonb_array_elements(result) e;
+  exception when others then
+    result := result || jsonb_build_object(
+      'view', 'report_refresh_log',
+      'ms', round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3),
+      'rows', null,
+      'error', sqlerrm
+    );
+  end;
+
+  -- the sweep's entry, last
+  result := result || jsonb_build_object('view', 'completion_sweep', 'ms', sweep_ms,
+                                         'rows', (sweep ->> 'handled')::bigint, 'error', sweep_err,
+                                         'sweep', sweep);
+  return result;
+end;
+$$;
+
+comment on function public.refresh_gamification_views() is
+  'The 15-minute refresh (ADR 0024 steps 16, 21 and 71). After one run of the completion sweep with a 1500 ms box it refreshes mv_leaderboard and mv_learner_metrics, each in its own exception block, then writes one row per entry to report_refresh_log. Returns a jsonb array of {view, ms, rows, error}; a log that could not be written adds the entry report_refresh_log; the sweep''s answer is the last entry, completion_sweep. Service role only.';
+
+revoke execute on function public.refresh_gamification_views() from public, anon, authenticated;
+grant execute on function public.refresh_gamification_views() to service_role;
+
+-- ---------------------------------------------------------------------------
+-- 11. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -3100,6 +3339,64 @@ begin
         bad := bad || format('%s: the ACL gives %s %s', m.sig, q.who, coalesce(nullif(q.privs, ''), 'nothing'));
       end if;
     end loop;
+  end loop;
+
+  -- the two refresh functions (section 10): one function of each name, with
+  -- its result, language, volatility, security definer and search_path;
+  -- execute for service_role only; each calls the timed sweep with its
+  -- 1500 ms box and not the unboxed one; the matviews each refreshes, in
+  -- order; the snapshot is called by the nightly one only; both write the
+  -- run log. No call: a call would refresh and write rows.
+  for m in
+    select * from (values
+      ('refresh_report_views', 'public.refresh_report_views()',
+       'mv_course_enrollment_status,mv_path_enrollment_status,mv_course_performance,mv_path_performance,'
+       || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_journey_enrollment_status,'
+       || 'mv_product_leaderboard,mv_product_dashboard,mv_product_dashboard_agg', true),
+      ('refresh_gamification_views', 'public.refresh_gamification_views()',
+       'mv_leaderboard,mv_learner_metrics', false)
+    ) as t(name, sig, views, snapshots)
+  loop
+    select count(*) into n from pg_proc p
+     where p.pronamespace = 'public'::regnamespace and p.proname = m.name;
+    if n <> 1 or to_regprocedure(m.sig) is null then
+      bad := bad || format('public.%s: %s function(s) of that name, not the one %s', m.name, n, m.sig);
+      continue;
+    end if;
+    select concat_ws('|', pg_get_function_result(p.oid), l.lanname, p.provolatile, p.prosecdef::text, p.proretset::text,
+                     ('search_path=pg_catalog, public' = any(coalesce(p.proconfig, '{}')))::text)
+      into v
+      from pg_proc p
+      join pg_language l on l.oid = p.prolang
+     where p.oid = to_regprocedure(m.sig);
+    if v is distinct from 'jsonb|plpgsql|v|true|false|true' then
+      bad := bad || format('%s reads %s, not a jsonb security definer function with its search_path', m.sig, coalesce(v, 'none'));
+    end if;
+    for q in
+      select ro.rol from (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+       where has_function_privilege(ro.rol, m.sig, 'execute') is distinct from (ro.rol = 'service_role')
+    loop
+      bad := bad || format('%s: execute for %s differs from the expectation', m.sig, q.rol);
+    end loop;
+    if exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                where p.oid = to_regprocedure(m.sig) and x.grantee = 0) then
+      bad := bad || format('%s: PUBLIC holds a privilege', m.sig);
+    end if;
+    select p.prosrc into v from pg_proc p where p.oid = to_regprocedure(m.sig);
+    if position('sweep_completion_side_effects_timed(200, 1500)' in v) = 0
+       or position('sweep_completion_side_effects(' in v) > 0 then
+      bad := bad || format('%s does not call sweep_completion_side_effects_timed(200, 1500) alone', m.sig);
+    end if;
+    if regexp_replace(coalesce(substring(v from 'foreach view_name in array array\[([^]]*)\]'), ''), '[''[:space:]]', '', 'g')
+       is distinct from m.views then
+      bad := bad || format('%s does not refresh exactly %s, in that order', m.sig, m.views);
+    end if;
+    if (position('public.snapshot_product_metrics()' in v) > 0) is distinct from m.snapshots then
+      bad := bad || format('%s: the call of snapshot_product_metrics() differs from the expectation', m.sig);
+    end if;
+    if position('insert into public.report_refresh_log' in v) = 0 then
+      bad := bad || format('%s does not write report_refresh_log', m.sig);
+    end if;
   end loop;
 
   -- journey_day_funnel(uuid) of 0059 is still there: 0109 does not touch it

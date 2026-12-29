@@ -3,7 +3,7 @@
 -- 0109 is never reversed once it holds a learner (step 61). Hand-apply in the
 -- SQL editor with the role selector on postgres; never `supabase db push`
 -- and never the Supabase CLI (the CLI is linked to production).
--- STATUS: DRAFT, it follows 0109's slices (slice 9 of 12).
+-- STATUS: DRAFT, it follows 0109's slices (slice 10 of 12).
 --
 -- WHEN: 0109 is on staging and has to come out (a defect in its objects). A
 -- code rollback never needs this script: the phase 7 readers work on the
@@ -27,8 +27,9 @@
 --       holds (0109's when its body reads v_individual_enrollment_status,
 --       else the earlier one), which definition v_course_feedback_responses
 --       holds (0109's when it has a column context_kind, else the earlier
---       one), and whether course_feedback_summary(uuid, text, uuid) is
---       present. The journey SQL's four objects (journey_enrollment_state,
+--       one), which definition each refresh function holds (0109's when its
+--       body writes report_refresh_log, else the earlier one), and whether
+--       course_feedback_summary(uuid, text, uuid) is present. The journey SQL's four objects (journey_enrollment_state,
 --       v_journey_progress, mv_journey_enrollment_status and
 --       journey_day_funnel_svc) and the seven Overview objects
 --       (product_metrics_daily, v_product_enrollments, mv_product_dashboard,
@@ -47,12 +48,13 @@
 --       before part (3) drops the view the 0109 body reads. It drops
 --       v_course_feedback_responses and creates it from 0106, and restores
 --       course_feedback_summary(uuid) from 0106, each statement, comment and
---       grant copied without a change. When 0109 is
---       whole, this part also restores 0112's bodies of refresh_report_views()
---       and refresh_gamification_views() (never 0107's, never older ones), and
---       the definitions each other object 0109 recreates had on a database
---       at 0107 + 0112 + 0108 (from the 0099, 0090, 0031, 0035, 0073, 0087
---       and 0106 bodies), with their grants.
+--       grant copied without a change. It restores
+--       refresh_report_views() and refresh_gamification_views() from 0112
+--       (never 0107's bodies, never older ones), each statement, comment and
+--       grant copied without a change, before part (3) drops the matviews,
+--       the snapshot and the run log the 0109 bodies name. So every object
+--       0109 recreates ends with the definition it had on a database at
+--       0107 + 0112 + 0108.
 --   (3) Drops every object 0109 creates, each `if exists`, none with
 --       cascade: first the Overview objects, in the order their dependants
 --       require (snapshot_product_metrics(), overview_unique_learners(uuid),
@@ -74,8 +76,9 @@
 -- attention_overdue_count(uuid) again with the same statement, grants and
 -- null comment. It drops and creates v_course_feedback_responses again and
 -- replaces course_feedback_summary(uuid) again with the same statements,
--- comments and grants. The seven Overview drops and the journey SQL's four
--- find nothing the second time.
+-- comments and grants. It replaces the two refresh functions again with the
+-- same statements, comments and grants. The seven Overview drops and the
+-- journey SQL's four find nothing the second time.
 --
 -- Row writes: none but the rows of report_refresh_log and of
 -- product_metrics_daily, which go with their tables (save them first,
@@ -99,7 +102,9 @@
 -- Dropping the journey SQL takes ACCESS EXCLUSIVE on its view and matview
 -- until commit; no page reads them. Dropping the Overview objects takes
 -- ACCESS EXCLUSIVE on their table, view and two matviews until commit; no
--- page reads them.
+-- page reads them. Replacing the two refresh functions locks no table; a
+-- nightly or 15-minute run that is still going holds locks on the matviews
+-- it refreshed, so paste between two runs.
 -- lock_timeout 5 s: if a lock is not granted the whole
 -- script rolls back; paste it again, clear of the staging crons and harness
 -- runs listed in 0107's header.
@@ -123,6 +128,9 @@
 -- v_course_feedback_responses ends with select for service_role and
 -- course_feedback_summary(uuid) with execute for service_role, and nothing
 -- for public, anon or authenticated on either, which is what 0106 states.
+-- refresh_report_views() and refresh_gamification_views() end with execute
+-- for service_role and nothing for public, anon or authenticated, which is
+-- what 0112 states.
 -- The journey SQL's four objects and the seven Overview objects take their
 -- grants with them.
 
@@ -219,6 +227,18 @@ begin
                                     else 'the earlier definition'
                                   end)
     into v_defs;
+  select v_defs || '; ' || string_agg(format('%s holds %s', m.name,
+                                             case
+                                               when to_regprocedure('public.' || m.name || '()') is null
+                                                 then 'no definition (absent)'
+                                               when exists (select 1 from pg_proc p
+                                                             where p.oid = to_regprocedure('public.' || m.name || '()')
+                                                               and position('report_refresh_log' in p.prosrc) > 0)
+                                                 then '0109''s definition'
+                                               else 'the earlier definition'
+                                             end), '; ' order by m.name)
+    into v_defs
+    from unnest(array['refresh_gamification_views', 'refresh_report_views']) as m(name);
   raise notice '0109 reverse: present before the drops: %. %. product_metrics_daily holds %.',
     coalesce(v_names, 'nothing of 0109'), v_defs, coalesce(v_rows::text || ' row(s)', 'no table');
 end
@@ -227,8 +247,9 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 2. Restores: the two path report matviews, from 0099 and 0090, the two
 -- question matviews, from 0031 and 0035, the two leaderboard matviews, from
--- 0073, the Attention Center's overdue count, from 0087, and the Learner
--- feedback view and its summary, from 0106
+-- 0073, the Attention Center's overdue count, from 0087, the Learner
+-- feedback view and its summary, from 0106, and the two refresh functions,
+-- from 0112
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -743,6 +764,129 @@ comment on function public.course_feedback_summary(uuid) is
 revoke all on function public.course_feedback_summary(uuid) from public, anon, authenticated, service_role;
 grant execute on function public.course_feedback_summary(uuid) to service_role;
 
+-- the two refresh functions, 0112's statements: from here on they name none
+-- of the objects part 3 drops
+create or replace function public.refresh_report_views()
+returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  result jsonb := '[]'::jsonb;
+  view_name text;
+  t0 timestamptz;
+  rowcount bigint;
+  ms numeric;
+  err text;
+  sweep jsonb;
+  sweep_ms numeric;
+  sweep_err text;
+begin
+  -- 0107: the completion sweep first (ADR 0024 step 16)
+  t0 := clock_timestamp();
+  begin
+    sweep := public.sweep_completion_side_effects_timed(200, 1500);
+  exception when others then
+    sweep_err := sqlerrm;
+  end;
+  sweep_ms := extract(milliseconds from (clock_timestamp() - t0));
+
+  foreach view_name in array array[
+    'mv_course_enrollment_status',
+    'mv_path_enrollment_status',
+    'mv_course_performance',
+    'mv_path_performance',
+    'mv_course_interaction_breakdown',
+    'mv_course_interaction_top_wrong'
+  ]
+  loop
+    t0 := clock_timestamp();
+    err := null;
+    rowcount := null;
+    begin
+      execute format('refresh materialized view concurrently public.%I', view_name);
+      execute format('select count(*) from public.%I', view_name) into rowcount;
+    exception when others then
+      err := sqlerrm;
+    end;
+    ms := extract(milliseconds from (clock_timestamp() - t0));
+    result := result || jsonb_build_object(
+      'view', view_name,
+      'ms', ms,
+      'rows', rowcount,
+      'error', err
+    );
+  end loop;
+
+  -- 0107: the sweep's entry, last
+  result := result || jsonb_build_object(
+    'view', 'completion_sweep',
+    'ms', sweep_ms,
+    'rows', (sweep ->> 'handled')::bigint,
+    'error', sweep_err,
+    'sweep', sweep
+  );
+  return result;
+end;
+$$;
+
+comment on function public.refresh_report_views() is
+  'Refreshes the six report matviews, each in its own exception block, after one run of the completion sweep with a 1500 ms box (ADR 0024 step 16, note of 2026-11-16), whose answer is the last entry, completion_sweep. Never deletes Preview data. Service role only.';
+
+revoke execute on function public.refresh_report_views() from public, anon, authenticated;
+grant execute on function public.refresh_report_views() to service_role;
+
+create or replace function public.refresh_gamification_views()
+returns jsonb
+language plpgsql security definer set search_path = pg_catalog, public as $$
+declare
+  view_name text;
+  t0 timestamptz;
+  ms numeric;
+  rowcount bigint;
+  err text;
+  result jsonb := '[]'::jsonb;
+  sweep jsonb;
+  sweep_ms numeric;
+  sweep_err text;
+begin
+  -- 0107: the completion sweep first (ADR 0024 step 16)
+  t0 := clock_timestamp();
+  begin
+    sweep := public.sweep_completion_side_effects_timed(200, 1500);
+  exception when others then
+    sweep_err := sqlerrm;
+  end;
+  sweep_ms := extract(milliseconds from (clock_timestamp() - t0));
+
+  foreach view_name in array array['mv_leaderboard', 'mv_learner_metrics']
+  loop
+    t0 := clock_timestamp(); err := null; rowcount := null;
+    begin
+      execute format('refresh materialized view concurrently public.%I', view_name);
+      execute format('select count(*) from public.%I', view_name) into rowcount;
+    exception when others then
+      err := sqlerrm;
+    end;
+    ms := extract(milliseconds from (clock_timestamp() - t0));
+    result := result || jsonb_build_object('view', view_name, 'ms', ms, 'rows', rowcount, 'error', err);
+  end loop;
+
+  -- 0107: the sweep's entry, last
+  result := result || jsonb_build_object('view', 'completion_sweep', 'ms', sweep_ms,
+                                         'rows', (sweep ->> 'handled')::bigint, 'error', sweep_err,
+                                         'sweep', sweep);
+  return result;
+end;
+$$;
+
+comment on function public.refresh_gamification_views() is
+  'Refreshes mv_leaderboard and mv_learner_metrics, each in its own exception block, after one run of the completion sweep with a 1500 ms box (ADR 0024 step 16, note of 2026-11-16), whose answer is the last entry, completion_sweep. Never deletes Preview data. Service role only.';
+
+revoke execute on function public.refresh_gamification_views() from public, anon, authenticated;
+grant execute on function public.refresh_gamification_views() to service_role;
+
 -- ---------------------------------------------------------------------------
 -- 3. Drops
 -- ---------------------------------------------------------------------------
@@ -1012,6 +1156,33 @@ begin
       bad := bad || 'public.course_feedback_summary(uuid): its privileges for PUBLIC, anon, authenticated and service_role are not execute for service_role only'::text;
     end if;
   end if;
+
+  -- each refresh function holds 0112's definition: its body calls the timed
+  -- sweep with its box and names nothing 0109 creates; it is a security
+  -- definer function; among PUBLIC, anon, authenticated and service_role
+  -- only service_role holds a privilege on it: execute
+  for m in select unnest(array['public.refresh_report_views()', 'public.refresh_gamification_views()']) as sig loop
+    if to_regprocedure(m.sig) is null then
+      bad := bad || format('%s is missing', m.sig);
+      continue;
+    end if;
+    select p.prosrc into v from pg_proc p where p.oid = to_regprocedure(m.sig);
+    if position('sweep_completion_side_effects_timed(200, 1500)' in v) = 0
+       or v ~ '(report_refresh_log|snapshot_product_metrics|mv_product_|mv_journey_enrollment_status)' then
+      bad := bad || format('%s does not hold the earlier definition', m.sig);
+    end if;
+    if not (select p.prosecdef from pg_proc p where p.oid = to_regprocedure(m.sig)) then
+      bad := bad || format('%s is not security definer', m.sig);
+    end if;
+    if exists (select 1
+                 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
+                where p.oid = to_regprocedure(m.sig)
+                  and (x.grantee = 0
+                       or x.grantee in (select ro.oid from pg_roles ro where ro.rolname in ('anon', 'authenticated'))))
+       or not has_function_privilege('service_role', m.sig, 'execute') then
+      bad := bad || format('%s: its privileges for PUBLIC, anon, authenticated and service_role are not execute for service_role only', m.sig);
+    end if;
+  end loop;
 
   if cardinality(bad) > 0 then
     raise exception '0109 reverse after-check failed: %. Nothing changed.', array_to_string(bad, '; ');

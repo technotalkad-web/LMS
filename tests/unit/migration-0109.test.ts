@@ -30,7 +30,8 @@
  *       mv_product_dashboard_agg, once each, and no drop, create, create
  *       index, revoke, grant or comment statement names
  *       mv_course_enrollment_status or mv_course_performance (the two course
- *       matviews are left alone);
+ *       matviews are left alone; the nightly refresh function, which
+ *       refreshes them, is judged by rule (s));
  *   (g) each created matview (ten) is followed by one create unique index
  *       on it, `revoke all on public.X from public, anon, authenticated,
  *       service_role` and `grant select on public.X to service_role`, and
@@ -170,8 +171,9 @@
  *       search_path, holds the literal `on conflict (organization_id,
  *       snapshot_date, product_kind, instance_id) do nothing`, joins
  *       organizations, reads no clock (now(, current_date,
- *       current_timestamp, clock_timestamp) and holds no `do update`, and is
- *       the file's only statement that inserts into a public table; neither
+ *       current_timestamp, clock_timestamp) and holds no `do update`; it and
+ *       the two refresh functions (rule (s)) are the file's only statements
+ *       that insert into a public table; neither
  *       function body holds `--`; product_metrics_daily has no generated
  *       column, organization_id cascades on delete, the split check is
  *       there, and its one trigger is before update or delete for each row;
@@ -180,7 +182,22 @@
  *       membership table or auth.uid; the reverse drops the seven in the
  *       order their dependants require, before the drops of
  *       mv_journey_enrollment_status, v_journey_progress and
- *       v_individual_enrollment_status, and creates none of them.
+ *       v_individual_enrollment_status, and creates none of them;
+ *   (s) the two refresh functions (ADR 0024 steps 16, 21 and 71): each is a
+ *       plpgsql security definer function with a pinned search_path and
+ *       0112's two grant lines; refresh_report_views refreshes exactly the
+ *       ten matviews in their order (the dashboard before the aggregate)
+ *       and refresh_gamification_views its two; each calls the timed sweep
+ *       once with its 1500 ms box, before the loop, and never the unboxed
+ *       one, and answers completion_sweep last; the nightly body calls the
+ *       snapshot once, after the loop, in an exception block of its own,
+ *       only when both Overview matviews refreshed, and answers its count;
+ *       each writes report_refresh_log once, in a block of its own, before
+ *       the sweep's entry is added; no body reads the seconds field of an
+ *       interval (extract(milliseconds), an error's detail
+ *       (pg_exception_detail), or deletes or updates a row; the 15-minute
+ *       body names no snapshot. The reverse holds 0112's two statements,
+ *       comments and grants byte for byte, before its first drop of part 3.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -406,6 +423,8 @@ console.log("\n(e) literal grants");
 /** One line of a statement, for a message. */
 const short = (s: string) => s.replace(/\s+/g, " ").slice(0, 90);
 const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
+/** (f): the nightly refresh names every matview it refreshes; rule (s) judges it. */
+const REFRESH_FN = /^create\s+or\s+replace\s+function\s+public\.refresh_report_views\(\)/i;
 const COURSE_MV = /\bmv_course_(?:enrollment_status|performance)\b/i;
 
 /** (f): "drop X" and "create X" for each drop and create materialized view statement. */
@@ -417,7 +436,7 @@ const matviewDdl = (stmts: string[]) =>
 
 /** (f): the drop, create, revoke, grant or comment statements that name a course matview. */
 const courseTouched = (stmts: string[]) =>
-  stmts.filter((s) => /^(drop|create|revoke|grant|comment)\b/i.test(s) && COURSE_MV.test(s)).map(short);
+  stmts.filter((s) => /^(drop|create|revoke|grant|comment)\b/i.test(s) && COURSE_MV.test(s) && !REFRESH_FN.test(s)).map(short);
 
 /** (g): what each created matview lacks or holds beyond its index, its revoke and its one grant. */
 const matviewGrantProblems = (stmts: string[]) =>
@@ -1308,6 +1327,9 @@ const OV_TABLE_CREATE = /create\s+table\s+if\s+not\s+exists\s+public\.product_me
 const OV_VIEW_NOT = ["course_attempts", "completion_status", "success_status", "official_", "pass_required",
   "organization_members", "is_active"];
 const OV_CLOCK = ["now(", "current_date", "current_timestamp", "clock_timestamp"];
+/** (r) and (s): the only statements that insert into a public table, each with the tables it writes (the after-checks' DO block only names the text). */
+const OV_INSERTS = ["snapshot_product_metrics > product_metrics_daily", "refresh_report_views > report_refresh_log",
+  "refresh_gamification_views > report_refresh_log"];
 const OV_CONFLICT = "on conflict (organization_id, snapshot_date, product_kind, instance_id) do nothing";
 const OV_FUNCTIONS = ["public.overview_unique_learners(uuid)", "public.snapshot_product_metrics()",
   "public.product_metrics_daily_append_only()"];
@@ -1328,7 +1350,7 @@ const OV_LATER_DROPS = [
 ];
 const OV_NAMES = /\bpublic\.(product_metrics_daily|v_product_enrollments|mv_product_dashboard|mv_product_dashboard_agg|overview_unique_learners|snapshot_product_metrics|product_metrics_daily_append_only)\b/i;
 const OV_SECTION_FROM = "-- 9. The Overview objects";
-const OV_SECTION_TO = "-- 10. After-checks";
+const OV_SECTION_TO = "-- 10. The two refresh functions";
 
 /** (r): the relations a create statement names, the one it creates left out. */
 const readsOf = (st: string, self: string) =>
@@ -1389,8 +1411,9 @@ const overviewProblems = (sql: string) => {
     for (const x of [...OV_CLOCK, "do update"]) if (s.includes(x)) out.push(`the snapshot holds "${x}"`);
     if (fnBody(sn).includes("--")) out.push('the body of snapshot_product_metrics holds "--"');
   }
-  const inserts = stmts.filter((s) => /\binsert\s+into\s+public\./i.test(s)).map(short);
-  if (inserts.length !== 1 || !OV_SNAPSHOT_CREATE.test(inserts[0])) out.push(`the statements inserting into public read ${JSON.stringify(inserts)}`);
+  const inserts = stmts.filter((s) => /\binsert\s+into\s+public\./i.test(s) && !/^do\b/i.test(s))
+    .map((s) => [/\bfunction\s+public\.(\w+)/i.exec(s)?.[1] ?? short(s), ...[...s.matchAll(/\binsert\s+into\s+public\.(\w+)/gi)].map((m) => m[1])].join(" > "));
+  if (JSON.stringify(inserts) !== JSON.stringify(OV_INSERTS)) out.push(`the statements inserting into public read ${JSON.stringify(inserts)}`);
   const tb = rawStatementAt(sql, OV_TABLE_CREATE);
   if (tb === null) out.push("no create statement of product_metrics_daily");
   else {
@@ -1478,6 +1501,131 @@ console.log("\n(r) the Overview objects count enrolments with no rule of their o
     ["the seven drops are not in their order", "a drop of the seven comes after a later drop"]);
   eq("control: the five planted texts were found", [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== mig, p5 !== rev],
     [true, true, true, true, true]);
+}
+
+const RF_CREATE = {
+  report: /create\s+or\s+replace\s+function\s+public\.refresh_report_views\(/i,
+  gamification: /create\s+or\s+replace\s+function\s+public\.refresh_gamification_views\(/i,
+};
+const RF_VIEWS = {
+  report: ["mv_course_enrollment_status", "mv_path_enrollment_status", "mv_course_performance", "mv_path_performance",
+    "mv_course_interaction_breakdown", "mv_course_interaction_top_wrong", "mv_journey_enrollment_status",
+    "mv_product_leaderboard", "mv_product_dashboard", "mv_product_dashboard_agg"],
+  gamification: ["mv_leaderboard", "mv_learner_metrics"],
+};
+const RF_KINDS = ["report", "gamification"] as const;
+const RF_SWEEP = "sweep := public.sweep_completion_side_effects_timed(200, 1500);";
+const RF_SNAPSHOT = "rowcount := public.snapshot_product_metrics();";
+const RF_CATCH = "exception when others then err := sqlerrm; end;";
+const RF_GUARD = "if (select count(*) from jsonb_array_elements(result) e where e ->> 'view' in "
+  + "('mv_product_dashboard', 'mv_product_dashboard_agg') and e ->> 'error' is null) = 2 then begin " + RF_SNAPSHOT + " " + RF_CATCH
+  + " else err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh'; end if;";
+const RF_SNAPSHOT_ENTRY = "result := result || jsonb_build_object( 'view', 'product_metrics_snapshot', 'ms', ms, 'rows', rowcount, 'error', err );";
+const RF_LOG = "begin insert into public.report_refresh_log (view_name, duration_ms, rows, error) "
+  + "select e ->> 'view', (e ->> 'ms')::numeric, (e ->> 'rows')::bigint, e ->> 'error' from jsonb_array_elements(result) e; "
+  + "exception when others then result := result || jsonb_build_object( 'view', 'report_refresh_log',";
+const RF_NOT = ["extract(milliseconds", "pg_exception_detail", "delete from", "update public.", "sweep_completion_side_effects("];
+
+/** One statement's text without its line comments, whitespace collapsed (no string literal of these bodies holds "--"). */
+const uncommented = (s: string) => collapse(s.replace(/--[^\n]*/g, ""));
+
+/** (s): where the migration's two refresh functions leave their form. */
+const refreshProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql).map(collapse);
+  for (const kind of RF_KINDS) {
+    const name = `refresh_${kind}_views`;
+    const st = rawStatementAt(sql, RF_CREATE[kind]);
+    if (st === null) { out.push(`no create statement of ${name}`); continue; }
+    const s = uncommented(st);
+    for (const x of ["returns jsonb", "language plpgsql", "security definer", "set search_path = pg_catalog, public"]) {
+      if (!s.includes(x)) out.push(`${name} lacks "${x}"`);
+    }
+    for (const x of RF_NOT) if (s.toLowerCase().includes(x)) out.push(`${name} holds "${x}"`);
+    const list = [...(/foreach view_name in array array\[([^\]]*)\]/.exec(s)?.[1] ?? "").matchAll(/'(\w+)'/g)].map((m) => m[1]);
+    if (JSON.stringify(list) !== JSON.stringify(RF_VIEWS[kind])) out.push(`${name} refreshes ${JSON.stringify(list)}`);
+    const once = (what: string, text: string) => {
+      const n = s.split(text).length - 1;
+      if (n !== 1) out.push(`${name}: ${what} ${n} time(s)`);
+      return s.indexOf(text);
+    };
+    const sweep = once("the timed sweep", RF_SWEEP);
+    const loop = once("the loop", "foreach view_name in array array[");
+    const loopEnd = once("the loop's end", "end loop;");
+    const log = once("the log insert in its own block", RF_LOG);
+    const last = once("the sweep's entry", "'view', 'completion_sweep'");
+    const order = [sweep, loop, loopEnd];
+    if (kind === "report") {
+      order.push(once("the guarded snapshot in its own block", RF_GUARD), once("the snapshot's entry", RF_SNAPSHOT_ENTRY));
+      if (s.split("snapshot_product_metrics").length !== 2) out.push(`${name} names the snapshot more than once`);
+    } else if (/snapshot|mv_product/.test(s)) out.push(`${name} names the snapshot or an Overview matview`);
+    order.push(log, last);
+    if (order.some((k, i) => i > 0 && k <= order[i - 1])) out.push(`${name}: its steps are out of order`);
+    const grants = stmts.filter((x) => /^(grant|revoke)\b/i.test(x) && x.includes(`public.${name}(`));
+    const want = [`revoke execute on function public.${name}() from public, anon, authenticated`,
+      `grant execute on function public.${name}() to service_role`];
+    if (JSON.stringify(grants) !== JSON.stringify(want)) out.push(`the grants on ${name} read ${JSON.stringify(grants)}`);
+  }
+  return out;
+};
+
+/** (s): 0112's text from its first refresh function to the last grant of its second. */
+const REFRESH_0112 = (() => {
+  const sql = read("supabase/migrations/0112_sweep_time_box.sql");
+  const end = "grant execute on function public.refresh_gamification_views() to service_role;";
+  const a = sql.search(RF_CREATE.report);
+  const b = sql.indexOf(end, a);
+  return a < 0 || b < 0 ? "" : sql.slice(a, b + end.length);
+})();
+
+/** (s): where the reverse leaves 0112's refresh functions. */
+const reverseRefreshProblems = (sql: string) => {
+  const out: string[] = [];
+  const at = sql.indexOf(REFRESH_0112);
+  if (at < 0) out.push("the reverse does not hold 0112's two refresh functions unchanged");
+  const n = sql.split(/create\s+or\s+replace\s+function\s+public\.refresh_/i).length - 1;
+  if (n !== 2) out.push(`the reverse creates ${n} refresh function(s), not 2`);
+  if (at >= 0 && at > sql.indexOf(OV_DROPS[0])) out.push("the reverse restores the refresh functions after its drops");
+  return out;
+};
+
+console.log("\n(s) the two refresh functions");
+{
+  eq("both functions keep their lists, their order, their blocks and their grants", refreshProblems(mig), []);
+  eq("0112's text of both functions was found", [REFRESH_0112.length > 3000, RF_CREATE.gamification.test(REFRESH_0112)], [true, true]);
+  eq("the reverse restores 0112's two functions, comments and grants unchanged, before its drops", reverseRefreshProblems(rev), []);
+  const plant = (sql: string, from: string, to: string) => {
+    const p = sql.replace(from, () => to);
+    if (p === sql) throw new Error(`the planted text was not found: ${from}`);
+    return p;
+  };
+  const swapped = plant(mig, "    'mv_product_dashboard',\n    'mv_product_dashboard_agg'\n", "    'mv_product_dashboard_agg',\n    'mv_product_dashboard'\n");
+  eq("control: the aggregate before the dashboard is caught", refreshProblems(swapped),
+    [`refresh_report_views refreshes ${JSON.stringify([...RF_VIEWS.report.slice(0, 8), "mv_product_dashboard_agg", "mv_product_dashboard"])}`]);
+  const missing = plant(mig, "    'mv_journey_enrollment_status',\n    'mv_product_leaderboard',\n", "    'mv_product_leaderboard',\n");
+  eq("control: a matview left out of the nightly list is caught", refreshProblems(missing).length, 1);
+  const noGuard = plant(mig, "and e ->> 'error' is null) = 2 then", ") > 0 then");
+  eq("control: the snapshot run after a failed refresh is caught", refreshProblems(noGuard).includes(
+    "refresh_report_views: the guarded snapshot in its own block 0 time(s)"), true);
+  const noBlock = plant(mig, `    begin\n      ${RF_SNAPSHOT}\n    exception when others then\n      err := sqlerrm;\n    end;`, `    ${RF_SNAPSHOT}`);
+  eq("control: the snapshot outside a block of its own is caught", refreshProblems(noBlock).includes(
+    "refresh_report_views: the guarded snapshot in its own block 0 time(s)"), true);
+  const unboxed = plant(mig, RF_SWEEP, "sweep := public.sweep_completion_side_effects(200);");
+  eq("control: the unboxed sweep is caught", refreshProblems(unboxed).includes('refresh_report_views holds "sweep_completion_side_effects("'), true);
+  const noLog = plant(mig, "    insert into public.report_refresh_log (view_name, duration_ms, rows, error)\n", "    perform 1;\n");
+  eq("control: a missing log insert is caught", refreshProblems(noLog).includes(
+    "refresh_report_views: the log insert in its own block 0 time(s)"), true);
+  const field = plant(mig, "ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);", "ms := extract(milliseconds from (clock_timestamp() - t0));");
+  eq("control: the seconds field read as a duration is caught", refreshProblems(field).includes('refresh_report_views holds "extract(milliseconds"'), true);
+  const detail = plant(mig, "      err := sqlerrm;\n    end;\n    ms :=", "      get stacked diagnostics err = pg_exception_detail;\n    end;\n    ms :=");
+  eq("control: an error's detail is caught", refreshProblems(detail).includes('refresh_report_views holds "pg_exception_detail"'), true);
+  const removes = plant(mig, "  -- the sweep's entry, last\n", "  delete from public.report_refresh_log;\n");
+  eq("control: a delete in the body is caught", refreshProblems(removes), ['refresh_report_views holds "delete from"']);
+  const open = mig + "\ngrant execute on function public.refresh_report_views() to authenticated;";
+  eq("control: a grant to authenticated is caught", refreshProblems(open).length, 1);
+  const revChanged = plant(rev, "extract(milliseconds from (clock_timestamp() - t0))", "extract(epoch from (clock_timestamp() - t0))");
+  eq("control: a changed 0112 body in the reverse is caught", reverseRefreshProblems(revChanged),
+    ["the reverse does not hold 0112's two refresh functions unchanged"]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
