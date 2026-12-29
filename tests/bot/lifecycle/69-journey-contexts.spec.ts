@@ -23,7 +23,7 @@
  *         old attempts keep their enrolment and context;
  *   (c)   review of a credited day and of a completed journey: a revision
  *         visit, never a new official attempt; the journey completes once,
- *         with one badge and one claim (origin learner);
+ *         with one badge, one claim (origin learner) and one completion mail;
  *   (d)   several active journeys holding one course: a launch with no
  *         product parameter goes to the dashboard (the chooser until phase
  *         6); each journey's launch tags its own enrolment and credits only
@@ -36,7 +36,14 @@
  *   (f)   the two last days completed at the same moment: day 1 is started,
  *         a publish puts a new day before it, the new day is started too, and
  *         the two passed commits go in parallel. Both days are credited, and
- *         the journey completes once: one badge, one claim (origin learner).
+ *         the journey completes once: one badge, one claim (origin learner),
+ *         one completion mail.
+ *
+ *   The journey's completion mail (step 32) is read on the waiting list
+ *   (migration 0118): the organisations of blocks A and C have SMTP settings
+ *   that reach no server, so it waits there under its claim's notice: key,
+ *   and afterAll cancels it. A learner's completion queues one; a day, a
+ *   review and a completion made by a publish (C-pub) queue none.
  *
  *   Block "editor" (B, in the browser):
  *   (b1)  two saves in one page session, the second after "Insert a day
@@ -73,7 +80,8 @@
  *              sent_back 1 (the open day is now the inserted day 2), and
  *              started_days_kept 1 (the started day moved from 4 to 5); the
  *              learner then finishes every day: one completion, one badge,
- *              one claim (origin learner);
+ *              one claim (origin learner), one mail (as in C-swap, C-course
+ *              and C-rem);
  *   (C-swap)   two completed days swapped by Move down: repinned 1, every
  *              other count 0 (credits follow their days); the learner then
  *              finishes the journey: one completion, one badge, one claim
@@ -91,7 +99,8 @@
  *   (C-pub)    the learner's only uncredited required day, open, removed: the
  *              publish completes the enrolment (completed_now 1,
  *              started_days_kept 1; the dry run said the same), with one
- *              badge and one claim (origin publish); the removed day's attempt
+ *              badge and one claim (origin publish), and no mail, then or
+ *              after the attempt's completion; the removed day's attempt
  *              still resumes and its completion writes a history credit and
  *              nothing else (R13);
  *   (C-fail)   step 64's "a republish that moves a failed day keeps its
@@ -114,10 +123,8 @@
  *              day's context, as the launch serves it); no grant exists and
  *              the enrolment stays active.
  *
- * Not here yet (each comes with its phase): the journey's completion mail
- * (after the phase 3 merge; the comment in (f) says what is owed), the CRM
- * days[] (9a), the dashboard card and the "Started earlier" list (6), a
- * failed day blocked, then granted and credited (4; C-fail covers only a
+ * Not here yet (each comes with its phase): the CRM days[] (9a), the
+ * dashboard card and the "Started earlier" list (6), a failed day blocked, then granted and credited (4; C-fail covers only a
  * failed day that a republish moves), the deadline edit and overdue (7, 8),
  * a credited swapped day's course, code and score on journey admin and the CRM
  * (6, 7, 9a), and a stricter pass rule (the phase 6 day editor).
@@ -409,6 +416,59 @@ async function claimsOf(enrIds: string[]): Promise<Row[]> {
   return (data ?? []) as Row[];
 }
 
+/** As spec 68's: SMTP settings that are complete and reach no server, and an alert "sent just now", so no drain marks one. */
+async function letMailWait(orgId: string) {
+  const now = new Date().toISOString();
+  const writes = [
+    await svc().from("tenant_smtp_state").upsert({ organization_id: orgId, last_alert_at: now, updated_at: now }, { onConflict: "organization_id" }),
+    await svc().from("notification_settings").upsert(
+      {
+        organization_id: orgId,
+        smtp_host: "smtp.lifecycle-69.invalid",
+        smtp_port: 465,
+        smtp_secure: true,
+        smtp_user: "mailer@lifecycle.test",
+        smtp_password: `S69-${rand(12)}`,
+        from_email: "mailer@lifecycle.test",
+        from_name: "Lifecycle 69",
+        email_paused: false,
+      },
+      { onConflict: "organization_id" }
+    ),
+  ];
+  expect(writes.map((w) => w.error?.code ?? null), "the SMTP state and settings").toEqual([null, null]);
+}
+
+/** After a block: nothing of its organisation is left waiting to be sent, by any app on this database. */
+async function cancelWaitingMail(orgId: string | undefined) {
+  if (!orgId) return;
+  const { error } = await svc()
+    .from("mail_outbox")
+    .update({ status: "cancelled", to_address: null, payload: null, error_code: "spec_69_cleanup", finished_at: new Date().toISOString() })
+    .eq("organization_id", orgId)
+    .eq("status", "pending");
+  expect(error?.code ?? null, "the waiting mail cancelled").toBeNull();
+}
+
+/** One learner's completion mail on the waiting list, of any product: the event and the key, whatever became of the row. */
+async function completionMails(userId: string): Promise<Array<[string, string | null]>> {
+  const { data, error } = await svc()
+    .from("mail_outbox")
+    .select("event_type, dedupe_key")
+    .eq("to_user_id", userId)
+    .in("event_type", ["asset_completion", "path_completion", "journey_completion"])
+    .order("created_at");
+  expect(error, `waiting list read: ${error?.message}`).toBeNull();
+  return ((data ?? []) as Array<{ event_type: string; dedupe_key: string | null }>).map((r) => [r.event_type, r.dedupe_key]);
+}
+
+/** A learner's completion of an enrolment: one claim (origin learner) and one mail, the journey's, under that claim's key. */
+async function expectOneClaimAndMail(userId: string, enr: string) {
+  const claims = await claimsOf([enr]);
+  expect(claims.map((c) => c.origin), "one claim, origin learner").toEqual(["learner"]);
+  expect(await completionMails(userId), "one completion mail, the journey's, under the claim's key").toEqual([["journey_completion", `notice:${String(claims[0].id)}`]]);
+}
+
 // ── the learner, through the app ────────────────────────────────────────────
 const launchUrl = (slug: string, course: string, enr: string, day: string | number) => `/${slug}/courses/${course}/launch?journey=${enr}&day=${day}`;
 
@@ -616,6 +676,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
   test.afterAll(async () => {
     await s.laCtx?.close().catch(() => {});
     await s.adminCtx?.close().catch(() => {});
+    await cancelWaitingMail(s.org?.id);
   });
 
   test("seed: courses X, Y and W (SCORM, uploaded); journey PA with X on days 1 and 2; learner LA enrolled", async ({ browser, baseURL }) => {
@@ -623,6 +684,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
     expect(await has0107(), "0107 is not applied on this database: P2-8's save and publish need it").toBe(true);
     const org = await createOrg({ name: "Lifecycle Journey Contexts A" });
     s.org = org;
+    await letMailWait(org.id);
     const admin = await newUser(org.id, "admin", "Admin A");
     s.adminCtx = await authedContext(browser, baseURL!, admin.email, admin.password);
     const areq = s.adminCtx.request;
@@ -691,14 +753,16 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
       expect(html, `${what}: the revision visit's badge`).toContain('data-testid="practice-badge"');
     };
     await review(d1, "a credited day of an active enrolment");
+    expect(await completionMails(u.id), "no mail for a day").toEqual([]);
     await passDay(req, u, slug(), s.x!, s.ea2!, d2);
     const done = await enrolment(s.ea2!);
     expect([done.status, typeof done.completed_at], "the journey completed").toEqual(["completed", "string"]);
     expect((await badgesOf([s.ea2!])).length, "one badge").toBe(1);
-    expect((await claimsOf([s.ea2!])).map((c) => c.origin), "one claim, origin learner").toEqual(["learner"]);
+    await expectOneClaimAndMail(u.id, s.ea2!);
     await review(d2, "a day of a completed journey");
     await review(d1, "another day of the completed journey");
     expect((await badgesOf([s.ea2!])).length, "still one badge").toBe(1);
+    await expectOneClaimAndMail(u.id, s.ea2!);
   });
 
   test("(d) several active journeys holding one course: each launch tags its own enrolment and credits only it", async ({ browser, baseURL }) => {
@@ -807,11 +871,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
       const done = await enrolment(e);
       expect([done.status, typeof done.completed_at], "the journey completed").toEqual(["completed", "string"]);
       expect((await badgesOf([e])).length, "one badge").toBe(1);
-      expect((await claimsOf([e])).map((c) => c.origin), "one claim, origin learner").toEqual(["learner"]);
-      // THE JOURNEY'S COMPLETION MAIL GOES HERE, with its template (it comes
-      // after the phase 3 merge): one journey_completion mail on the waiting
-      // list under the claim's notice: key for a learner's completion (this
-      // case, and (c)), and none for one a publish makes (C-pub).
+      await expectOneClaimAndMail(u.id, e);
     } finally {
       await ctx.close().catch(() => {});
     }
@@ -944,6 +1004,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
   test.afterAll(async () => {
     for (const ctx of s.contexts) await ctx.close().catch(() => {});
     await s.adminCtx?.close().catch(() => {});
+    await cancelWaitingMail(s.org?.id);
   });
 
   test("seed: six SCORM courses A to F", async ({ browser, baseURL }) => {
@@ -951,6 +1012,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
     expect(await has0107(), "0107 is not applied on this database: P2-8's publish needs it").toBe(true);
     const org = await createOrg({ name: "Lifecycle Journey Contexts C" });
     s.org = org;
+    await letMailWait(org.id);
     s.admin = await newUser(org.id, "admin", "Admin C");
     s.adminCtx = await authedContext(browser, baseURL!, s.admin.email, s.admin.password);
     const tag = rand(4);
@@ -999,14 +1061,15 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
 
   /**
    * The learner finished every remaining day: the enrolment completed once
-   * (status and completed_at), one badge, one claim (origin learner), and
+   * (status and completed_at), one badge, one claim (origin learner), one
+   * completion mail, and
    * journey admin counts every required day of the pinned version.
    */
   async function expectCompleted(w: Awaited<ReturnType<typeof world>>, total: number) {
     const done = await enrolment(w.enr);
     expect([done.status, typeof done.completed_at], "completed").toEqual(["completed", "string"]);
     expect((await badgesOf([w.enr])).length, "one badge").toBe(1);
-    expect((await claimsOf([w.enr])).map((x) => x.origin), "one claim, origin learner").toEqual(["learner"]);
+    await expectOneClaimAndMail(w.u.id, w.enr);
     expect(await adminCredited(s.adminCtx!.request, slug(), w.programId, w.enr), "journey admin counts every required day").toBe(total);
   }
 
@@ -1043,7 +1106,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
     const done = await enrolment(w.enr);
     expect([done.status, typeof done.completed_at], "completed").toEqual(["completed", "string"]);
     expect((await badgesOf([w.enr])).length, "one badge").toBe(1);
-    expect((await claimsOf([w.enr])).map((x) => x.origin), "one claim, origin learner").toEqual(["learner"]);
+    await expectOneClaimAndMail(w.u.id, w.enr);
   });
 
   test("(C-swap) two completed days swapped by Move down: credits follow their days; nothing is offered again", async ({ browser, baseURL }) => {
@@ -1147,6 +1210,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
     expect(s2.enrolments.map((e) => [e.status, typeof e.completed_at]), "completed, with completed_at").toEqual([["completed", "string"]]);
     expect(s2.badges.length, "one badge").toBe(1);
     expect(s2.claims.map((x) => x.origin), "one claim, origin publish").toEqual(["publish"]);
+    expect(await completionMails(w.u.id), "no mail for a completion a publish made").toEqual([]);
 
     // R13: the started day survives the completing publish.
     await expectResume(w.req, w.u, launchUrl(slug(), c.C, w.enr, w.days[3]), w.open, w.bookmark, "the removed day of a completed journey");
@@ -1154,6 +1218,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — republish by day identity: the d
     expect((await creditsOf([w.enr])).find((x) => x.attempt_id === w.open)?.day_id, "a history credit on its own day id").toBe(w.days[3]);
     expect((await badgesOf([w.enr])).length, "still one badge").toBe(1);
     expect((await claimsOf([w.enr])).map((x) => x.origin), "still one claim").toEqual(["publish"]);
+    expect(await completionMails(w.u.id), "and still no mail").toEqual([]);
     expect((await enrolment(w.enr)).status).toBe("completed");
   });
 
