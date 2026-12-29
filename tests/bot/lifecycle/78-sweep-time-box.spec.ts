@@ -14,9 +14,15 @@
  *   and the statement production's routes send): refresh_report_views(),
  *   then refresh_gamification_views(). Each: no error, every view entry's
  *   error null, the last entry's error null with sweep.stopped 'time' (its
- *   1.5 s box ran out with rows left), the call under 6 s, and the global
- *   backlog lower than before and above 0. On 0107's bodies part A cannot
- *   pass, by construction: their sweep answer has no `stopped` key.
+ *   1.5 s box ran out) or 'limit' (it took its 200 rows inside the box),
+ *   the sweep's own time under 3 s, the call under 6 s, and the global
+ *   backlog lower than before and above 0. Since 0122 (2026-12-29 on
+ *   staging) a row costs a few milliseconds, so 'limit' is as good an end as
+ *   'time': either way the call is bounded with rows left. 'done' fails: a
+ *   queue one call can finish proves nothing. That the box itself stops a
+ *   sweep is proven in the migration rehearsal (assert-0112.sql). On 0107's
+ *   bodies part A cannot pass, by construction: their sweep answer has no
+ *   `stopped` key.
  *   Part B, the two cron routes on the app under test with that app's own
  *   cron secret: gamification-refresh, then refresh-report-views. Each: 200,
  *   ok true, every view entry's error null, completion_sweep_drain.handled
@@ -84,18 +90,23 @@ import { test, expect } from "@playwright/test";
 import { addMember, createAuthUser, createOrg, rand, svc } from "./data";
 import { fixtureAttemptContext } from "./p0-helpers";
 
-/** Batch 1, before part A. Start: 150 (the note's S6); reset from the hand run's measured counts. */
-const BATCH_1 = 150;
+/**
+ * Batch 1, before part A: more than the two calls and one run of the staging
+ * job (D-S3) between them can take together at their limit of 200 rows each,
+ * so rows are left after all three. 150 until 0122, whose faster scoring let
+ * one call finish that queue.
+ */
+const BATCH_1 = 630;
 /** Batches 2 and 3, before each route. */
 const BATCH_ROUTE = 30;
 /**
- * Learners of the seed; each course gives one official row per learner. 30,
+ * Learners of the seed; each course gives one official row per learner. 45,
  * so a run makes few courses: the organisation has no subscription, so the
  * basic plan's caps apply (0021, enforced at insert by 0038: 25 courses and
- * 100 members); batch 1 makes 5 courses, each route batch 1, a 'busy' retry
- * 1 more, at most 9 in all, and BATCH_1 can grow to 600 rows within the cap.
+ * 100 members); batch 1 makes 14 courses, each route batch 1, a 'busy' retry
+ * 1 more, at most 18 in all, and BATCH_1 can grow to 945 rows within the cap.
  */
-const LEARNERS = 30;
+const LEARNERS = 45;
 const CRON_SECRET = process.env.LIFECYCLE_CRON_SECRET || "";
 
 type Entry = { view?: string; ms?: number; rows?: number | null; error?: string | null; sweep?: Record<string, unknown> | null };
@@ -196,7 +207,7 @@ test.describe.serial("ADR 0024 step 16 (note of 2026-11-16): the completion swee
     }
   });
 
-  test("A: each refresh function's sweep stops on its 1.5 s box and keeps what it handled", async () => {
+  test("A: each refresh function's sweep stops on its 1.5 s box or its 200 rows and keeps what it handled", async () => {
     test.setTimeout(600_000);
     await seedBatch(BATCH_1);
     const record: Array<Record<string, unknown>> = [];
@@ -227,7 +238,8 @@ test.describe.serial("ADR 0024 step 16 (note of 2026-11-16): the completion swee
       expect(entries.slice(0, -1).filter((e) => e.error !== null).map((e) => e.view), `${fn}: every view entry's error null`).toEqual([]);
       expect(last?.view, `${fn}: the completion sweep's entry is last`).toBe("completion_sweep");
       expect(last?.error ?? null, `${fn}: the sweep's own error`).toBeNull();
-      expect(sweep?.stopped, `${fn}: sweep.stopped (0107's bodies have no stopped key; 'time' means the 1.5 s box ran out with rows left)`).toBe("time");
+      expect(["time", "limit"], `${fn}: sweep.stopped (0107's bodies have no stopped key; 'time' means the 1.5 s box ran out, 'limit' that 200 rows were taken; 'done' means BATCH_1 is too small)`).toContain(sweep?.stopped);
+      expect(sweep?.ms ?? Infinity, `${fn}: the sweep's own time, its box and one row`).toBeLessThan(3_000);
       expect(r.ms, `${fn}: the call under 6 s`).toBeLessThan(6_000);
       expect(after, `${fn}: the backlog lower than before (${before})`).toBeLessThan(before);
       expect(after, `${fn}: the backlog above 0 (a queue one call can finish proves nothing; raise BATCH_1)`).toBeGreaterThan(0);
