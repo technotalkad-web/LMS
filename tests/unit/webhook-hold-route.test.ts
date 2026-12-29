@@ -83,8 +83,11 @@ type Failure =
 // The exact select strings (supabase-js strips the spaces of the code's own). An
 // unmatched read answers [] and is collected, so a drift fails loudly.
 const AFTER_SELECT = "completion_status,success_status,score,completed_at,course_version_id";
-const PAYLOAD_SELECT = "organization_id,user_id,score,success_status,completed_at,course_versions(course_id,courses!course_versions_course_id_fkey(title))";
-const SETTINGS_SELECT = "webhook_url,webhook_secret";
+const PAYLOAD_BASE = "organization_id,user_id,score,success_status,completed_at,course_versions(course_id,courses!course_versions_course_id_fkey(title))";
+// ADR 0024 step 31: the context, the marker and the scope, on a database with 0107.
+const PAYLOAD_SELECT = `${PAYLOAD_BASE},context_kind,learning_path_id,journey_enrollment_id,journey_day_id,journey_day,webhook_skip_reason`;
+const SETTINGS_BASE = "webhook_url,webhook_secret";
+const SETTINGS_SELECT = `${SETTINGS_BASE},webhook_contexts`;
 const HELD_SELECT = "id,completed_at,course_versions!inner(manifest_type)";
 const KIND_BASE = "id,user_id,organization_id,course_version_id,course_versions!inner(course_id)";
 const LIST_BASE = "id,score,started_at,completed_at,completion_status,success_status,status";
@@ -194,7 +197,8 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       return json(row ? [{ completion_status: row.completion_status, success_status: row.success_status, score: row.score, completed_at: row.completed_at, course_version_id: row.course_version_id }] : []);
     }
     if (select === "organization_id") return json(row ? [{ organization_id: row.organization_id }] : []);
-    if (select === PAYLOAD_SELECT) {
+    if (select === PAYLOAD_SELECT || select === PAYLOAD_BASE) {
+      if (select === PAYLOAD_SELECT && (fails.has("no0107") || fails.has("no0103"))) return json(NO_CONTEXT_COLUMN, 400);
       if (fails.has("payload")) return json(PG_TIMEOUT, 500);
       if (!row) return json([]);
       return json([{
@@ -204,6 +208,9 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
         success_status: row.success_status,
         completed_at: row.completed_at,
         course_versions: { course_id: "c1", courses: { title: "Stub course" } },
+        ...(select === PAYLOAD_SELECT
+          ? { context_kind: "individual", learning_path_id: null, journey_enrollment_id: null, journey_day_id: null, journey_day: null, webhook_skip_reason: row.webhook_skip_reason ?? null }
+          : {}),
       }]);
     }
     // ADR 0024 P2-5 item 5b: the preview filter, on a database without 0107.
@@ -270,7 +277,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return json(fails.has("memberAbsent") ? [] : [{ employee_id: "E1" }]);
   }
   if (p === "/rest/v1/profiles") return fails.has("profileRead") ? json(PG_TIMEOUT, 500) : json([{ email: "stub-address" }]);
-  if (p === "/rest/v1/org_integration_settings" && select === SETTINGS_SELECT) {
+  if (p === "/rest/v1/org_integration_settings" && (select === SETTINGS_SELECT || select === SETTINGS_BASE)) {
     if (fails.has("settings")) return json(PG_TIMEOUT, 500);
     return json(settings ? [settings] : []);
   }
@@ -396,6 +403,8 @@ async function main() {
       event: "course_completed", organization: "qa-org", employee_id: "E1", email: "stub-address", user_id: "u1", course_id: "c1",
       course_code: "MOD0001", course_title: "Stub course", score: 93, passed: true, completed_at: attempts.get(BOUND)?.completed_at,
       attempt_number: 1, official: true,
+      context: { kind: "individual", learning_path_id: null, journey_program_id: null, journey_enrollment_id: null, journey_day_id: null, journey_day: null },
+      context_attempt_number: 1,
     }));
     eq("the event header, and no signature without a secret", [crm()[0].headers.get("x-ambak-event"), crm()[0].headers.get("x-ambak-signature")], ["course_completed", null]);
     noLogs("the pair");
@@ -614,7 +623,7 @@ async function main() {
     reset();
     settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
     await fireCompletionWebhook("o1", { event: "course_completed", organization: "qa-org", employee_id: null, email: null, user_id: "u1", course_id: "c1", course_code: null, course_title: "t", score: null, passed: false, completed_at: T0, attempt_number: null, official: true });
-    eq("two arguments, as the SCORM commit route calls it: the settings read here, one POST", [requests.filter((r) => r.select === SETTINGS_SELECT).length, crm().length], [1, 1]);
+    eq("two arguments, as the SCORM commit route calls it: the settings read here, with today's columns, one POST", [requests.filter((r) => r.select === SETTINGS_BASE).length, crm().length], [1, 1]);
     eq("…signed with the secret", crm()[0]?.headers.get("x-ambak-signature"), `sha256=${createHmac("sha256", "stub-secret").update(crm()[0]?.body ?? "").digest("hex")}`);
     reset(attemptRow());
     settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
@@ -1210,16 +1219,16 @@ async function main() {
         [w.drainCalls, w0107Absent.drainCalls, w0107Out.drainCalls, w0103Out.drainCalls], [GAMIFICATION_DRAIN_MAX_CALLS, 1, 1, 1]);
       eq("with 0107 and 0112 (every drain call 'time') and on production's shape (0103, no 0107), a whole cron request at the caps makes no more subrequests than the rule's sum, within 0.8 of the budget",
         [worst <= sweepSum, worstWithout0107 <= sweepSum, sweepSum <= 0.8 * WORKERS_SUBREQUEST_BUDGET], [true, true, true]);
-      eq("…the figures of the ADR 0024 note of 2026-11-16: 38 with the drain's worst case, 36 on production's shape", [worst, worstWithout0107], [38, 36]);
+      eq("…the figures of the ADR 0024 note of 2026-11-16: 38 with the drain's worst case; on production's shape its 36, and one failed row read per fire", [worst, worstWithout0107], [38, 36 + SWEEP_MAX_FIRES]);
       eq("…the preview filter costs one failed read per run without 0107, not one per row (two runs with the same one PGRST202 drain call)",
-        worstWithout0107 - worstWith0107NoDrain, 1);
+        worstWithout0107 - worstWith0107NoDrain - SWEEP_MAX_FIRES, 1);
       // Recorded, not hidden (ADR 0024 P2-5; note of 2026-11-16): on a
       // database without 0103, which has no 0107 either and which no
       // environment runs any more (production and staging have 0103), the run
       // is the rule's sum plus that one read and the one PGRST202 drain call:
       // two over 0.8 of the budget, and within the budget.
       eq("without 0103 (and so without 0107 or 0112): the rule's sum plus the one failed read and the one drain call, within the budget",
-        [worstWithout0103 - sweepSum, worstWithout0103 <= WORKERS_SUBREQUEST_BUDGET], [2, true]);
+        [worstWithout0103 - sweepSum - SWEEP_MAX_FIRES, worstWithout0103 <= WORKERS_SUBREQUEST_BUDGET], [2, true]);
       // The condition of the note's "Subrequests": the drain calls ride the
       // rule's per-row + 2, an allowance of 2 x SWEEP_MAX_SCANNED spent only
       // without 0103, where the drain makes one call.

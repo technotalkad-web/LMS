@@ -450,7 +450,7 @@ const READERS: Array<[string, string]> = [
 ];
 /** In scope, not filtered by this slice: each with its reason and the phase that closes it. */
 const EXEMPT: Array<[string, string]> = [
-  ["lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt :: none",
+  ["lib/integrations/webhook.ts :: readRow :: none",
     "the completion webhook of one attempt, not a feed: P2-5 item 5 (step 60) keeps the write routes from calling it for a preview, and phase 3 fires it from the writer's official claim (step 80's webhook row)"],
   ["lib/interactions/labels.ts :: readChunk :: none",
     "question labels only: the text a stored statement gives a question id, through an attempts embed by version; no learner identity, no count and no date (no phase: not a learner record)"],
@@ -462,7 +462,10 @@ const EXEMPT: Array<[string, string]> = [
   eq("no listed reader reads without a filter", READERS.filter(([k]) => k.endsWith(":: none")).map(([k]) => k), []);
   eq("non-vacuous: the scan found the plan's item 1 and 1c readers and P2-5's held selection", raw.filter((s) => s.filter === "preview").length, 16);
   const writes = allSites.filter((s) => s.kind === "write" && RAW_SCOPE(s.file)).map((s) => `${s.file} :: ${s.fn}`);
-  eq("the only write in scope is the webhook latch (not a read)", writes, ["lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt"]);
+  eq("the only writes in scope are the webhook latch and the out_of_scope marker of ADR 0024 step 31 (not reads)", writes, [
+    "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
+    "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
+  ]);
   // The progress route shares one decision for the pre-selection and every batch.
   const route = read("app/api/integrations/progress/route.ts");
   eq("the CRM progress route: one decision for the request, passed to the pre-selection and every buildProgress call",

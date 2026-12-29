@@ -229,7 +229,8 @@ const ATTEMPT_WRITES: Record<string, Site> = {
   // and lib/courses/direct-upload.ts (direct upload) moved here, one write
   // for both paths; its client is the parameter, checked at both callers below.
   "lib/attempts/force-restart.ts": { receivers: ["svc"], params: ["svc"], what: "forced restart (both replace paths)" },
-  "lib/integrations/webhook.ts": { receivers: ["svc"], what: "webhook latch" },
+  // ADR 0024 step 31: the out_of_scope marker, then the latch.
+  "lib/integrations/webhook.ts": { receivers: ["svc", "svc"], what: "webhook out_of_scope marker, webhook latch" },
   // updateAttemptFailSoft's own write: its client is the parameter, checked at every call below.
   "lib/courses/progress.ts": { receivers: ["svc"], params: ["svc"], what: "updateAttemptFailSoft" },
 };
@@ -459,6 +460,14 @@ console.log("\ncourse_attempts: the moved writes carry their explicit filters (A
   eq("SCORM commit: an abandoned attempt still answers 410",
     /if \(a\?\.status === "abandoned"\) return attemptAbandonedResponse\(\);/.test(commit) &&
     /if \(error\?\.abandoned\) return attemptAbandonedResponse\(\);/.test(commit), true);
+  // ADR 0024 step 31: each terminal marker names the marker column alone, one
+  // literal value, and is guarded by the row's id, a null marker and a null
+  // latch, so it is written once and never over a sent message.
+  const isMarker = (value: string) => (w: Write) =>
+    new RegExp(`^\\s*\\.update\\(\\{ webhook_skip_reason: "${value}" \\}\\)\\s*\\.eq\\("id", attemptId\\)\\s*\\.is\\("webhook_skip_reason", null\\)\\s*\\.is\\("completion_webhook_at", null\\)$`).test(w.stmt);
+  eq("webhook.ts: the out_of_scope marker, by id, marker null, latch null; then the latch",
+    (attemptWrites.get("lib/integrations/webhook.ts") ?? []).map((w) => [isMarker("out_of_scope")(w), /^\s*\.update\(\{ completion_webhook_at:/.test(w.stmt)]),
+    [[true, false], [false, true]]);
   // ADR 0011: the forced restart's update is id-bound and keeps today's conditions.
   const fr = (attemptWrites.get("lib/attempts/force-restart.ts") ?? [])[0];
   eq("forced restart: .update({ status: abandoned }) .in(id) .in(course_version_id) .eq(status, in_progress)", !!fr &&
