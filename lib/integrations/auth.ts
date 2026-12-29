@@ -3,6 +3,7 @@ import {
   createClient as createServiceClient,
   type SupabaseClient,
 } from "@supabase/supabase-js";
+import { crmEnabled } from "./flag";
 
 /**
  * Machine authentication for /api/integrations/* — the CRM backend calls
@@ -33,9 +34,15 @@ export type IntegrationAuth = {
   keyId: string;
 };
 
+/**
+ * The caller's key, or null for a missing, unknown or revoked one. With the
+ * CRM switched off (ADR 0033 step 3) every caller is answered as for a missing
+ * key, before the key is looked at: no read, no usage stamp.
+ */
 export async function authenticateApiKey(
   request: Request
 ): Promise<IntegrationAuth | null> {
+  if (!crmEnabled()) return null;
   const bearer = request.headers.get("authorization");
   const raw =
     (bearer?.toLowerCase().startsWith("bearer ") ? bearer.slice(7) : null) ??
