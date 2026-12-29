@@ -8,11 +8,13 @@ import type { NotificationContext } from "./types";
 
 /**
  * The completion mail, made from completion notices (ADR 0024 step 32, phase
- * 3): one mail for each notice, the course's for an Individual completion
- * and the path's for a path's. A notice exists once for a learner and a
- * course, path or journey, and only the call that claimed it returns it, so
- * a retake, a revision visit, a Preview, a path step or a second save gives
- * no mail here: they have no notice.
+ * 3): one mail for each notice, the course's for an Individual completion,
+ * the path's for a path's and the journey's for a journey enrolment's. A
+ * notice exists once for a learner and a course, path or enrolment, and only
+ * the call that claimed it returns it, so a retake, a revision visit, a
+ * Preview, a path step, a journey day or a second save gives no mail here:
+ * they have no notice. Nor has a journey that an administrator's publish
+ * completed: the publish keeps its claim to itself (the owner's decision A20).
  *
  *   queueCompletionNotices()     one learner's notices, from the completion
  *                                writer's answer: the two routes that store
@@ -54,8 +56,8 @@ import type { NotificationContext } from "./types";
  * later run repeats this mail: a mail with a plain word in place of a name
  * is better than none.
  *
- * A journey's notice is "unsupported": its mail has no template yet. Nothing
- * is read or sent for it, and its claim stays unsent.
+ * A notice whose event is not its product's own is "unsupported": nothing is
+ * read or sent for it.
  *
  * Never throws: what completed is stored before this is called. No log line
  * names an address.
@@ -64,8 +66,9 @@ import type { NotificationContext } from "./types";
  * mail: 6 when the caller gives the address (the organisation, the name, the
  * run's three reads, one insert), 7 when it is read here, 0 with nothing to
  * mail. The list form: the same 7 for 1 to ADDRESS_CHUNK learners of one
- * path; one more for each further ADDRESS_CHUNK, and one for each further
- * insert (QUEUE_INSERT_MAX_BYTES of outbox.ts, about 350 mails).
+ * path or journey; one or two more for each further ADDRESS_CHUNK (their
+ * addresses, and a journey's enrolments), and one for each further insert
+ * (QUEUE_INSERT_MAX_BYTES of outbox.ts, about 350 mails).
  *
  * Too many for one call. The list form takes NOTICE_LIST_MAX learners, and
  * queueMail at most QUEUE_REQUEST_MAX_BYTES. On a database without the list
@@ -135,6 +138,8 @@ type NotTaken = { mail: Mail; error: string };
 
 const isCourse = (n: WriterNotice): boolean => n.productKind === "individual" && n.eventType === "asset_completion";
 const isPath = (n: WriterNotice): boolean => n.productKind === "path" && n.eventType === "path_completion";
+const isJourney = (n: WriterNotice): boolean => n.productKind === "journey" && n.eventType === "journey_completion";
+const chunksOf = (ids: readonly string[]): string[][] => Array.from({ length: Math.ceil(ids.length / ADDRESS_CHUNK) }, (_, i) => ids.slice(i * ADDRESS_CHUNK, (i + 1) * ADDRESS_CHUNK));
 
 /** A text column of one row, or null when it is empty, not there or could not be read: each has a fallback. */
 async function textOf(read: PromiseLike<{ data: unknown; error: unknown }>, column: string): Promise<string | null> {
@@ -154,10 +159,29 @@ function nameOf(svc: SupabaseClient, n: WriterNotice): Promise<string | null> {
     : textOf(svc.from("courses").select("title").eq("id", n.instanceId).maybeSingle(), "title");
 }
 
+/**
+ * The journey's name of each enrolment. A learner's notice names their own
+ * enrolment, so many learners of one journey are read together: one read for
+ * each ADDRESS_CHUNK. An enrolment that could not be read has no entry.
+ */
+async function journeyNames(svc: SupabaseClient, enrolmentIds: readonly string[]): Promise<Array<[string, string]>> {
+  const read = async (ids: string[]): Promise<Array<[string, string]>> => {
+    try {
+      const { data } = await svc.from("journey_enrollments").select("id, journey_programs(name)").in("id", ids);
+      return ((data ?? []) as Array<{ id: string; journey_programs: { name: string } | Array<{ name: string }> | null }>).flatMap((e) => {
+        const program = Array.isArray(e.journey_programs) ? e.journey_programs[0] : e.journey_programs;
+        return program?.name ? [[e.id, program.name] as [string, string]] : [];
+      });
+    } catch {
+      return [];
+    }
+  };
+  return (await Promise.all(chunksOf(enrolmentIds).map(read))).flat();
+}
+
 /** The addresses of these people, and those whose read failed: a failed chunk holds back its own people only. */
 async function addressesOf(svc: SupabaseClient, userIds: readonly string[]): Promise<{ found: Map<string, string>; unreadable: Set<string> }> {
-  const chunks: string[][] = [];
-  for (let i = 0; i < userIds.length; i += ADDRESS_CHUNK) chunks.push(userIds.slice(i, i + ADDRESS_CHUNK));
+  const chunks = chunksOf(userIds);
   const found = new Map<string, string>();
   const unreadable = new Set<string>();
   const answers = await Promise.all(chunks.map((ids) => resolveEmailsStrict(svc, ids)));
@@ -181,6 +205,17 @@ function contextOf(run: MailRun, notice: WriterNotice, name: string | null, emai
       path_id: notice.instanceId,
     };
     return pathContext;
+  }
+  if (isJourney(notice)) {
+    const journeyContext = {
+      learner_name: email || "Learner",
+      learner_email: email || undefined,
+      org_name: run.orgName,
+      portal_url: portal,
+      direct_link: portal,
+      journey_name: name ?? "your journey",
+    };
+    return journeyContext;
   }
   const courseContext = {
     learner_name: email || "Learner",
@@ -209,16 +244,22 @@ async function stampSent(svc: SupabaseClient, noticeIds: string[]): Promise<void
 async function sendThroughRun(run: MailRun, mails: readonly Mail[]): Promise<Array<{ mail: Mail; result: SendResult }>> {
   const courses = mails.filter((m) => isCourse(m.notice));
   const paths = mails.filter((m) => isPath(m.notice));
+  const journeys = mails.filter((m) => isJourney(m.notice));
   const sentCourses = courses.length > 0 ? await sendMany(run, courses, ({ to, context: courseContext }) => ({ event: "asset_completion", to, context: courseContext })) : [];
   const sentPaths = paths.length > 0 ? await sendMany(run, paths, ({ to, context: pathContext }) => ({ event: "path_completion", to, context: pathContext })) : [];
-  return [...courses.map((mail, i) => ({ mail, result: sentCourses[i] })), ...paths.map((mail, i) => ({ mail, result: sentPaths[i] }))];
+  const sentJourneys = journeys.length > 0 ? await sendMany(run, journeys, ({ to, context: journeyContext }) => ({ event: "journey_completion", to, context: journeyContext })) : [];
+  return [
+    ...courses.map((mail, i) => ({ mail, result: sentCourses[i] })),
+    ...paths.map((mail, i) => ({ mail, result: sentPaths[i] })),
+    ...journeys.map((mail, i) => ({ mail, result: sentJourneys[i] })),
+  ];
 }
 
 /** Both forms. `emptyAddress`: what a learner with no address gets, the run's own attempt or one failed row (the header says why). */
 async function mailNotices(svc: SupabaseClient, args: Omit<CompletionNoticeListArgs, "budget"> & { budget: MailBudget; emptyAddress: "run" | "row" }): Promise<NoticeOutcome[]> {
   const { organizationId, learners, budget } = args;
   /** Each notice's outcome, null until it is decided. */
-  const outcomes: Array<NoticeOutcome | null> = learners.map(({ notice }) => (isCourse(notice) || isPath(notice) ? null : "unsupported"));
+  const outcomes: Array<NoticeOutcome | null> = learners.map(({ notice }) => (isCourse(notice) || isPath(notice) || isJourney(notice) ? null : "unsupported"));
   const logLine = (code: string, count: number) =>
     console.warn(JSON.stringify({ event: COMPLETION_NOT_QUEUED_EVENT, attempt_id: args.attemptId, ...(args.attemptId === null ? { org_id: organizationId } : {}), code, count }));
   const mine = learners.map((l, k) => ({ ...l, k })).filter(({ k }) => outcomes[k] === null);
@@ -228,12 +269,14 @@ async function mailNotices(svc: SupabaseClient, args: Omit<CompletionNoticeListA
   try {
     const taken = mine.slice(0, NOTICE_LIST_MAX);
     const past = mine.slice(NOTICE_LIST_MAX);
-    const instances = new Map(mine.map(({ notice }) => [notice.instanceId, notice]));
+    const instances = new Map(mine.filter(({ notice }) => !isJourney(notice)).map(({ notice }) => [notice.instanceId, notice]));
+    const enrolments = [...new Set(mine.filter(({ notice }) => isJourney(notice)).map(({ notice }) => notice.instanceId))];
     const toRead = [...new Set(taken.filter((l) => l.learnerEmail === undefined).map((l) => l.userId))];
-    spendCalls(budget, 1 + instances.size + Math.ceil(toRead.length / ADDRESS_CHUNK));
-    const [slug, names, { found, unreadable }] = await Promise.all([
+    spendCalls(budget, 1 + instances.size + Math.ceil(enrolments.length / ADDRESS_CHUNK) + Math.ceil(toRead.length / ADDRESS_CHUNK));
+    const [slug, names, journeys, { found, unreadable }] = await Promise.all([
       textOf(svc.from("organizations").select("slug").eq("id", organizationId).maybeSingle(), "slug"),
       Promise.all([...instances.values()].map(async (n) => [n.instanceId, await nameOf(svc, n)] as const)).then((e) => new Map(e)),
+      journeyNames(svc, enrolments).then((e) => new Map(e)),
       addressesOf(svc, toRead),
     ]);
     const held = taken.filter((l) => l.learnerEmail === undefined && unreadable.has(l.userId));
@@ -254,7 +297,7 @@ async function mailNotices(svc: SupabaseClient, args: Omit<CompletionNoticeListA
       k: l.k,
       notice: l.notice,
       to: { user_id: l.userId, email },
-      context: contextOf(run, l.notice, names.get(l.notice.instanceId) ?? null, email, l.score, portal),
+      context: contextOf(run, l.notice, (isJourney(l.notice) ? journeys : names).get(l.notice.instanceId) ?? null, email, l.score, portal),
     });
     const mails = reachable.map((l) => mailOf(l, (l.learnerEmail === undefined ? found.get(l.userId) : l.learnerEmail) ?? ""));
 
@@ -262,7 +305,7 @@ async function mailNotices(svc: SupabaseClient, args: Omit<CompletionNoticeListA
     const recordNotTaken = async (items: readonly NotTaken[], codes: ReadonlyMap<string, number>) => {
       for (const [code, count] of codes) logLine(code, count);
       const rows = items.map(({ mail, error }) => ({
-        args: { organizationId, event: isPath(mail.notice) ? "path_completion" : "asset_completion", to: mail.to, context: mail.context } satisfies SendArgs,
+        args: { organizationId, event: mail.notice.eventType, to: mail.to, context: mail.context } satisfies SendArgs,
         error,
       }));
       if (rows.length > 0) await logNotQueued(run, rows);
@@ -288,10 +331,12 @@ async function mailNotices(svc: SupabaseClient, args: Omit<CompletionNoticeListA
     if (waiting.length > 0) {
       const courses = waiting.filter((m) => isCourse(m.notice));
       const paths = waiting.filter((m) => isPath(m.notice));
-      const inOrder = [...courses, ...paths];
+      const journeyMails = waiting.filter((m) => isJourney(m.notice));
+      const inOrder = [...courses, ...paths, ...journeyMails];
       const queued = await queueMail(run, [
         ...courses.map((m): OutboxMail => ({ event: "asset_completion", to: m.to, context: m.context, key: noticeKey(m.notice.id) })),
         ...paths.map((m): OutboxMail => ({ event: "path_completion", to: m.to, context: m.context, key: noticeKey(m.notice.id) })),
+        ...journeyMails.map((m): OutboxMail => ({ event: "journey_completion", to: m.to, context: m.context, key: noticeKey(m.notice.id) })),
       ]);
       inOrder.forEach((m, i) => {
         const q = queued.kind === "answered" ? queued.results[i] : null;

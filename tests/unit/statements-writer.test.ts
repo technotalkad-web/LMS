@@ -94,6 +94,8 @@ let officialId: string = BOUND;
 let attemptNumber = 1;
 /** The path's last step: its completion comes with this attempt's result. */
 let pathCompletes = false;
+/** The enrolment's last required day: its completion comes with this attempt's result. */
+let journeyCompletes = true;
 let claims: Array<{ id: string; product_kind: string; instance_id: string }> = [];
 let settled: string | null = null;
 let contexts: "individual" | "all" = "individual";
@@ -118,7 +120,7 @@ function writerCall(): Row {
   if (isComplete(row) && !("skipped" in writerAnswer(row)) && settled !== signature) {
     if (official && row.context_kind === "individual" && (!passRequired || row.success_status === "passed")) claim("individual", COURSE, "asset_completion");
     if (official && row.context_kind === "path" && pathCompletes) claim("path", PATH, "path_completion");
-    if (official && row.context_kind === "journey") claim("journey", ENROLMENT, "journey_completion");
+    if (official && row.context_kind === "journey" && journeyCompletes) claim("journey", ENROLMENT, "journey_completion");
     if (!official) row.webhook_skip_reason ??= "not_official";
     settled = signature;
   }
@@ -172,7 +174,8 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     case "v_path_step_status":
       return json([{ passed_ever: false, passed_by_rule: true, done_recorded_at: null }]);
     case "journey_enrollments":
-      return json([{ program_id: uuid(8) }]);
+      // The mail's read of the name, or the webhook's of the program.
+      return json(select.includes("journey_programs") ? [{ id: ENROLMENT, journey_programs: { name: "First 30 days" } }] : [{ program_id: uuid(8) }]);
     case "profiles":
       // The webhook's read of one address; the mail's read by a list is mail-world's.
       if ((query.get("id") ?? "").startsWith("eq.")) return json([{ email: EMAIL }]);
@@ -231,6 +234,7 @@ const reset = (r: Row, over: Partial<World> = {}) => {
   officialId = BOUND;
   attemptNumber = 1;
   pathCompletes = false;
+  journeyCompletes = true;
   claims = [];
   settled = null;
   contexts = "individual";
@@ -474,11 +478,19 @@ async function contextFacts() {
   r = await post([passed()]);
   eq("the second, after a pass", [facts(r), event(r, "webhook_refired").length, r.calls.filter((c) => c.table === "v_path_step_status").length], [[[true, true, false, LATCHED, null, 2, "path"]], 1, 0]);
 
-  console.log("\na journey's day: no mail of its own yet, and its message is not a path's");
-  reset(attempt({ context_kind: "journey", journey_enrollment_id: ENROLMENT, journey_day: 3, journey_day_id: DAY }));
+  console.log("\na journey's day: its message is not a path's, and only the last day's completion has a mail");
+  const day = () => attempt({ context_kind: "journey", journey_enrollment_id: ENROLMENT, journey_day: 3, journey_day_id: DAY });
+  reset(day());
   contexts = "all";
+  journeyCompletes = false;
   r = await post([passed()]);
-  eq("one message with the day, no path field, nothing on the waiting list", [messages(r).map((m) => [(m.context as Row).journey_day, "passed_ever" in m]), mails(), claims.length], [[[3, false]], [], 1]);
+  eq("a day before the last, or the last of a journey a publish has completed: one message with the day, no path field, no mail", [messages(r).map((m) => [(m.context as Row).journey_day, "passed_ever" in m]), mails(), claims.length], [[[3, false]], [], 0]);
+  reset(day());
+  r = await post([stmt("completed"), passed()]);
+  eq("the last day: the journey's one mail, with its name", [mails(), ((world.outboxRows[0].payload as Row).context as Row).journey_name], [[["journey_completion", EMAIL, `notice:${uuid(900)}`]], "First 30 days"]);
+  console.log(`  measured: a journey's last day under the individual scope, N = 2: ${r.made}`);
+  r = await post([stmt("terminated")]);
+  eq("…and none from a later request", [claims.length, mails().length], [1, 1]);
 }
 
 async function steps() {

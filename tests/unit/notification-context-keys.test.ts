@@ -79,8 +79,8 @@ const CREDENTIAL_KEYS = ["password", "otp_code", "direct_link", "portal_url"];
  * no password (lib/email/platform-templates.ts).
  */
 const EXPECTED_CALL_SITES = 8;
-/** sendMany calls (the run's loop helper), under app/ and lib/: every loop of tenant mail since stage 2, and the completion notices' two (lib/notifications/completion-notices.ts). */
-const EXPECTED_RUN_HELPER_SITES = 17;
+/** sendMany calls (the run's loop helper), under app/ and lib/: every loop of tenant mail since stage 2, and the completion notices' three (lib/notifications/completion-notices.ts). */
+const EXPECTED_RUN_HELPER_SITES = 18;
 
 /* ---------------- a small scanner: skips strings, templates and comments ---------------- */
 

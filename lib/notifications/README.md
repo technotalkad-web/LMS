@@ -46,12 +46,13 @@ in `templates.ts`; admins can override per-event in Settings.
 | `account_creation` | `/api/users` (POST), `/api/users/bulk`                | The new learner         |
 | `asset_assignment` | `/api/assignments` (POST)                             | Affected learners       |
 | `asset_unassignment`| `/api/assignments/[id]` (DELETE)                     | Affected learners       |
-| `asset_completion` | `/api/scorm/[id]/commit`, for the completion writer's notice (`completion-notices.ts`) | The completing learner  |
+| `asset_completion` | `/api/scorm/[id]/commit` and `/api/xapi/statements`, for the completion writer's notice (`completion-notices.ts`) | The completing learner  |
 | `asset_reminder`   | `/api/cron/reminders` (POST)                          | Assigned, not-yet-done  |
 | `asset_update`     | `/api/courses/upload` (with `notify_update`) and `/api/learning-paths/[id]/courses` (with `notify_update`) | Assigned learners       |
 | `path_assignment`  | `/api/learning-path-assignments` (POST)               | Affected learners       |
 | `path_unassignment`| `/api/learning-path-assignments/[id]` (DELETE)        | Affected learners       |
 | `path_completion`  | as `asset_completion`; a path's step sends no mail of its own | The completing learner  |
+| `journey_completion` | as `asset_completion`; a journey's day sends no mail of its own, and a journey that an admin's publish completes sends none | The completing learner  |
 | `custom_broadcast` | `/api/notifications/broadcast` (admin-initiated)      | Selected audience       |
 
 The two public credential events, `password_reset` and `magic_link`, are

@@ -103,6 +103,14 @@ You completed **{Path_Name}** on {Org_Name}. Every course in the path is done.
 
 Take a moment — you earned it.`,
   },
+  journey_completion: {
+    subject: "You finished {Journey_Name}! 🎉",
+    body_md: `Hi {Learner_Name},
+
+You completed **{Journey_Name}** on {Org_Name}. Every required day of the journey is done.
+
+Take a moment — you earned it.`,
+  },
   password_reset: {
     subject: "Your {Org_Name} verification code",
     body_md: `Hi there,
@@ -197,6 +205,7 @@ export const DEFAULT_CTAS: Partial<Record<NotificationEvent, string>> = {
   asset_update: "See what's new",
   path_assignment: "Open path",
   path_completion: "See your progress",
+  journey_completion: "See your progress",
   magic_link: "Sign in",
   account_invite: "Activate account",
   journey_nudge: "Continue journey",

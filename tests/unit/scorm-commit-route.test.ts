@@ -110,6 +110,8 @@ const NOTICE = "0a000000-0000-4000-8000-0000000000a1";
 const DONE_AT = "2026-12-01T08:00:00+00:00";
 const COURSE_NOTICE: Row = { id: NOTICE, product_kind: "individual", instance_id: COURSE_1, event_type: "asset_completion" };
 const PATH_NOTICE: Row = { id: NOTICE, product_kind: "path", instance_id: PATH_1, event_type: "path_completion" };
+const ENROLMENT_1 = "0f000000-0000-4000-8000-000000000002";
+const JOURNEY_NOTICE: Row = { id: NOTICE, product_kind: "journey", instance_id: ENROLMENT_1, event_type: "journey_completion" };
 const isComplete = (r: Row) => r.completion_status === "completed" || r.success_status === "passed";
 const writerAnswer = (r: Row): Row => {
   if (r.is_revision === true) return { skipped: "revision" };
@@ -223,6 +225,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
   if (p === "/rest/v1/organizations") return json([{ name: "Org", slug: "org", deleted_at: null }]);
   if (p === "/rest/v1/courses") return json([{ id: COURSE_1, title: "Course one", reference_code: "MOD0001" }]);
+  if (p === "/rest/v1/journey_enrollments") return json([{ id: ENROLMENT_1, journey_programs: { name: "Journey one" } }]);
   if (p === "/rest/v1/learning_paths") return json([{ id: PATH_1, name: "Path one" }]);
   if (p === "/rest/v1/rpc/record_learning_activity") return writer.says ? writer.says() : json(writerAnswer(row));
   // ADR 0029: every tenant send opens its run with tenant_mail_status
@@ -598,6 +601,12 @@ async function main() {
       outboxRows = []; claim(PATH_NOTICE);
       await run(PASSING, true, openRow({ context_kind: "path", learning_path_id: PATH_1 }), {});
       eq("a commit that completes a path: the path's mail only, none for the step's course", outboxRows.map((o) => [o.event_type, o.dedupe_key, context(o).path_name]), [["path_completion", `notice:${NOTICE}`, "Path one"]]);
+      outboxRows = []; claim(JOURNEY_NOTICE);
+      await run(PASSING, true, openRow({ context_kind: "journey", journey_enrollment_id: ENROLMENT_1 }), {});
+      eq("a commit that completes a journey: the journey's mail only, none for the day's course", outboxRows.map((o) => [o.event_type, o.dedupe_key, context(o).journey_name]), [["journey_completion", `notice:${NOTICE}`, "Journey one"]]);
+      outboxRows = []; writer = { notice: null };
+      await run(PASSING, true, openRow({ context_kind: "journey", journey_enrollment_id: ENROLMENT_1 }), {});
+      eq("…a day that completes no journey, or one that a publish has completed: no notice, no mail", outboxRows, []);
       outboxRows = []; claim();
       const frozenClaim = await run(PASSING, true, failedRow(), { engineVersion: A1 });
       eq("a frozen row whose earlier writer call failed: the claim decides, so its mail goes with the row's own score, and still no message",

@@ -184,20 +184,20 @@ async function main() {
     eq("every row names events of its own system", ROUTING_TABLE.flatMap((r) => r.events.filter((e) => systemOf(e) !== r.system).map((e) => `${r.system} ${e}`)), []);
     const rowed = new Set(ROUTING_TABLE.flatMap((r) => r.events));
     eq("every event of both lists has a row", [...TENANT_EVENTS, ...PLATFORM_EVENTS].filter((e) => !rowed.has(e)), []);
-    eq("an event in neither list belongs to no system", [systemOf("journey_completion"), systemOf("smtp_test"), systemOf(""), systemOf(42)], [null, null, null, null]);
+    eq("an event in neither list belongs to no system", [systemOf("journey_started"), systemOf("smtp_test"), systemOf(""), systemOf(42)], [null, null, null, null]);
     eq("isTenantEvent reads the list", [isTenantEvent("magic_link"), isTenantEvent("platform_test"), isTenantEvent("constructor")], [true, false, false]);
     eq("the waiting list's events are tenant events, and none is a credential event",
       [QUEUE_EVENTS.filter((e) => !(TENANT_EVENTS as readonly string[]).includes(e)), QUEUE_EVENTS.filter((e) => ["password_reset", "magic_link", "account_creation", "account_invite"].includes(e))], [[], []]);
-    eq("isQueueEvent reads the list", [isQueueEvent("custom_broadcast"), isQueueEvent("asset_reminder"), isQueueEvent("account_invite"), isQueueEvent("journey_completion"), isQueueEvent("constructor")], [true, true, false, false, false]);
+    eq("isQueueEvent reads the list", [isQueueEvent("custom_broadcast"), isQueueEvent("asset_reminder"), isQueueEvent("account_invite"), isQueueEvent("journey_completion"), isQueueEvent("journey_started"), isQueueEvent("constructor")], [true, true, false, true, false, false]);
     eq("exactly four rows are marked queued: assignments and updates, paths, completion, and the broadcast's",
       ROUTING_TABLE.filter((r) => r.queued === true).map((r) => r.events.join(",")),
-      ["asset_assignment,asset_unassignment,asset_update", "path_assignment,path_unassignment", "asset_completion,path_completion", "custom_broadcast"]);
+      ["asset_assignment,asset_unassignment,asset_update", "path_assignment,path_unassignment", "asset_completion,path_completion,journey_completion", "custom_broadcast"]);
     eq("…the reminders' and nudges' row carries no mark", ROUTING_TABLE.find((r) => r.events.includes("asset_reminder"))?.queued, undefined);
     eq("…a marked row is a tenant row whose events all wait", ROUTING_TABLE.filter((r) => r.queued === true && (r.system !== "tenant" || !r.events.every(isQueueEvent))).length, 0);
     const mig = fs.readFileSync(path.join(ROOT, "supabase/migrations/0118_mail_outbox.sql"), "utf8");
     const check = /constraint\s+mail_outbox_event_type_check\s+check\s*\(\s*event_type\s+in\s*\(([^)]*)\)/i.exec(mig)?.[1] ?? "";
     const listed = [...check.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).sort();
-    eq("migration 0118's event check is QUEUE_EVENTS and journey_completion", [listed.length > 0, listed], [true, [...QUEUE_EVENTS, "journey_completion"].sort()]);
+    eq("migration 0118's event check is QUEUE_EVENTS", [listed.length > 0, listed], [true, [...QUEUE_EVENTS].sort()]);
     eq("the platform sender's importers are the sender, its health reader and section A's platform senders", [...PLATFORM_SENDER_IMPORTERS].sort(), [
       "app/api/super/email/test/route.ts",
       "app/api/super/tenants/[id]/admins/route.ts",
@@ -221,7 +221,7 @@ async function main() {
       const threw = async (fn: () => Promise<unknown>) => { try { await fn(); return "no throw"; } catch (e) { return e instanceof TypeError ? "TypeError" : String(e); } };
       const to = { user_id: "u1", email: "person@tenant.stub" };
       eq("sendNotification refuses a platform event", await threw(() => sendNotification({ organizationId: "o1", event: "platform_test" as never, to, context: {} })), "TypeError");
-      eq("…and a name in neither list", await threw(() => sendNotification({ organizationId: "o1", event: "journey_completion" as never, to, context: {} })), "TypeError");
+      eq("…and a name in neither list", await threw(() => sendNotification({ organizationId: "o1", event: "journey_started" as never, to, context: {} })), "TypeError");
       const fakeRun = { organizationId: "o1" } as never;
       eq("sendMany refuses a platform event", await threw(() => sendMany(fakeRun, [1], () => ({ event: "tenant_smtp_alert" as never, to, context: {} }))), "TypeError");
       eq("the platform sender refuses a tenant event", await threw(() => sendPlatformEmail({ event: "password_reset" as never, to: { userId: "u1", email: "person@tenant.stub", platformOwner: false }, organizationId: "o1", content: {} as never })), "TypeError");
@@ -239,8 +239,8 @@ async function main() {
       await sendNotification({ organizationId: o, event: "asset_assignment", to, context: {} });`;
     eq("a literal event of the file's row passes", scanSource("app/api/assignments/route.ts", clean).findings, []);
     eq("…the same literal in a file the row does not name fails", scanSource("app/api/other/route.ts", clean).findings.map((f) => f.what), ['event "asset_assignment" is not in the table\'s row for this file']);
-    const neither = `await notifyBackground({ organizationId: o, event: "journey_completion", to, context: {} });`;
-    eq("an event in neither list fails", scanSource("app/api/scorm/[attemptId]/commit/route.ts", neither).findings.map((f) => f.what), ['event "journey_completion" is in neither list']);
+    const neither = `await notifyBackground({ organizationId: o, event: "journey_started", to, context: {} });`;
+    eq("an event in neither list fails", scanSource("app/api/scorm/[attemptId]/commit/route.ts", neither).findings.map((f) => f.what), ['event "journey_started" is in neither list']);
     const crossed = `await sendPlatformEmail({ event: "password_reset", to, organizationId: o, content: {} });`;
     eq("a tenant event sent by the platform sender fails", scanSource("app/api/super/email/test/route.ts", crossed).findings.map((f) => f.what), ['event "password_reset" is a tenant event, sent by a platform call']);
     const variable = `const event = kind === "invite" ? "account_invite" : "magic_link";

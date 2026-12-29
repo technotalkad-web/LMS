@@ -10,12 +10,12 @@
  * one mail; a mail the run's gate refuses gets its row and no send; without
  * the list the mail is sent here and its notice stamped once, and only when
  * it was sent; a mail the list did not take is one log line and one failed
- * row; an unreadable address is not "no address"; a journey's notice makes
- * no request at all; no log line names an address; and the calls: 6 when the
+ * row; an unreadable address is not "no address"; a notice with another
+ * product's event makes no request at all; no log line names an address; and the calls: 6 when the
  * caller gives the address, 7 when it is read here.
  *
  * The list form (many learners of one organisation, no attempt): the same 7
- * calls for 1, 2 and 60 learners; each learner's own outcome among others'
+ * calls for 1, 2 and 60 learners of a path or of a journey; each learner's own outcome among others'
  * (a duplicate, no address, an address read that failed); what is past a
  * cap or a budget is counted and recorded, never dropped; and a database
  * without the list keeps the whole request within 40 calls.
@@ -38,6 +38,8 @@ const EMAIL = "learner@example.test";
 const COURSE_NOTICE: WriterNotice = { id: uuid(11), productKind: "individual", instanceId: COURSE, eventType: "asset_completion" };
 const PATH_NOTICE: WriterNotice = { id: uuid(12), productKind: "path", instanceId: PATH, eventType: "path_completion" };
 const JOURNEY_NOTICE: WriterNotice = { id: uuid(13), productKind: "journey", instanceId: ENROLMENT, eventType: "journey_completion" };
+/** The writer never pairs a product with another's event; the parser refuses it too. */
+const ODD_NOTICE: WriterNotice = { ...JOURNEY_NOTICE, eventType: "path_completion" };
 const PORTAL = "https://lms.example.test/tenant-a/dashboard";
 
 const noticeRow = (n: WriterNotice): Row => ({ id: n.id, sent_at: null });
@@ -47,6 +49,7 @@ const fresh = (over: Partial<World> = {}) => freshWorld({
   tables: {
     courses: [{ id: COURSE, title: "Home loans" }],
     learning_paths: [{ id: PATH, name: "Lending basics" }],
+    journey_enrollments: [{ id: ENROLMENT, journey_programs: { name: "First 30 days" } }],
     completion_notices: [COURSE_NOTICE, PATH_NOTICE, JOURNEY_NOTICE].map(noticeRow),
   },
   ...over,
@@ -99,6 +102,18 @@ async function queued() {
     learner_name: EMAIL, learner_email: EMAIL, org_name: "Tenant A", portal_url: PORTAL, direct_link: PORTAL, path_name: "Lending basics", path_id: PATH,
   });
 
+  console.log("\na journey's notice");
+  fresh();
+  const j = await run([JOURNEY_NOTICE]);
+  eq("queued with the journey's event and key, 6 calls, one of them the enrolment", [j.value, j.made, j.calls, world.outboxRows.map((r) => [r.event_type, r.to_address, r.dedupe_key]), sends().length, j.lines, stamped()],
+    [["queued"], 6, ["GET journey_enrollments", "GET organizations", ...RUN_READS, "POST mail_outbox"].sort(), [["journey_completion", EMAIL, `notice:${JOURNEY_NOTICE.id}`]], 0, [], []]);
+  eq("the enrolment is read by its id, for its program's name alone", requests.filter((r) => r.table === "journey_enrollments").map((r) => [r.query.get("id"), r.query.get("select")]), [[`in.(${ENROLMENT})`, "id,journey_programs(name)"]]);
+  eq("the values its mail is rendered from: no score", (world.outboxRows[0].payload as Row).context, {
+    learner_name: EMAIL, learner_email: EMAIL, org_name: "Tenant A", portal_url: PORTAL, direct_link: PORTAL, journey_name: "First 30 days",
+  });
+  const j2 = await run([JOURNEY_NOTICE]);
+  eq("the same notice again: duplicate, one row still", [j2.value, world.outboxRows.length], [["duplicate"], 1]);
+
   console.log("\nthe address read here");
   fresh();
   const r = await run([COURSE_NOTICE], { learnerEmail: undefined });
@@ -116,11 +131,9 @@ async function nothingToMail() {
   fresh();
   const none = await run([]);
   eq("no notice", [none.value, none.made, none.lines], [[], 0, []]);
-  const j = await run([JOURNEY_NOTICE]);
-  eq("a journey's notice: unsupported, not a failure, its claim unsent", [j.value, j.made, j.lines, stamped()], [["unsupported"], 0, [], []]);
-  const odd = await run([{ ...COURSE_NOTICE, eventType: "path_completion" }]);
-  eq("a product with another's event is never mailed", [odd.value, odd.made], [["unsupported"], 0]);
-  const both = await run([JOURNEY_NOTICE, COURSE_NOTICE]);
+  const odd = await run([ODD_NOTICE]);
+  eq("a product with another's event is never mailed: unsupported, not a failure, its claim unsent", [odd.value, odd.made, odd.lines, stamped()], [["unsupported"], 0, [], []]);
+  const both = await run([ODD_NOTICE, COURSE_NOTICE]);
   eq("…and does not stop the next notice; the outcomes keep the notices' order", [both.value, world.outboxRows.map((r) => r.dedupe_key)], [["unsupported", "queued"], [`notice:${COURSE_NOTICE.id}`]]);
 }
 
@@ -147,6 +160,11 @@ async function noList() {
   eq("the stamp is the last request, after the send", requests.indexOf(patch) > requests.indexOf(sends()[0]), true);
   const p = await run([PATH_NOTICE]);
   eq("a path's mail the same way", [p.value, (sends()[0].body as Row).subject, stampOf(PATH_NOTICE) !== null], [["sent"], "You finished Lending basics! 🎉", true]);
+  const j = await run([JOURNEY_NOTICE]);
+  const mail = sends()[0].body as Row;
+  eq("a journey's mail the same way", [j.value, mail.subject, stampOf(JOURNEY_NOTICE) !== null, logged().at(-1)], [["sent"], "You finished First 30 days! 🎉", true, ["journey_completion", LEARNER, "sent", null]]);
+  eq("…its text names the journey and the organisation, holds no token and speaks of no score",
+    [/\{[A-Za-z_]+\}/.test(String(mail.text)), String(mail.text).includes("First 30 days") && String(mail.text).includes("Tenant A"), /score/i.test(String(mail.text)), String(mail.html).includes("See your progress"), String(mail.html).includes(PORTAL)], [false, true, false, true, true]);
 
   fresh({ outbox: "missing" });
   const EARLIER = "2026-12-01T00:00:00.000Z";
@@ -174,6 +192,9 @@ async function notTaken() {
   fresh({ outboxFails: (what) => what === "insert" });
   await run([PATH_NOTICE]);
   eq("a path's failed row is a path's", logged(), [["path_completion", LEARNER, "failed", "queue_unwritable"]]);
+  fresh({ outboxFails: (what) => what === "insert" });
+  await run([JOURNEY_NOTICE]);
+  eq("a journey's is a journey's", logged(), [["journey_completion", LEARNER, "failed", "queue_unwritable"]]);
 }
 
 async function addresses() {
@@ -203,21 +224,35 @@ async function wording() {
   fresh({ outbox: "missing" });
   await run([COURSE_NOTICE], { score: 0 });
   eq("a score of 0 is a score", String((sends()[0].body as Row).text).includes("Final score: 0%."), true);
-  fresh({ tables: { courses: [], learning_paths: [], completion_notices: [] } });
+  fresh({ tables: { courses: [], learning_paths: [], journey_enrollments: [], completion_notices: [] } });
   await run([COURSE_NOTICE]);
   await run([PATH_NOTICE]);
-  eq("a name that cannot be read: a plain word, and the mail still goes", world.outboxRows.map((r) => { const c = (r.payload as Row).context as Row; return c.course_name ?? c.path_name; }), ["the course", "your learning path"]);
+  await run([JOURNEY_NOTICE]);
+  eq("a name that cannot be read: a plain word, and the mail still goes", world.outboxRows.map((r) => { const c = (r.payload as Row).context as Row; return c.course_name ?? c.path_name ?? c.journey_name; }), ["the course", "your learning path", "your journey"]);
   fresh({ org: { id: ORG, name: "Tenant A", slug: null, deleted_at: null } });
   await run([COURSE_NOTICE]);
   eq("no slug: the link is the site, never a broken one", ((world.outboxRows[0].payload as Row).context as Row).portal_url, "https://lms.example.test");
+}
+
+function listedForAdmins() {
+  console.log("\nan administrator can edit and pause each completion mail (source)");
+  const read = (f: string) => fs.readFileSync(path.resolve(__dirname, "../..", f), "utf8");
+  const listOf = (f: string, from: string) => { const src = read(f); const i = src.indexOf(from); return i < 0 ? "" : src.slice(i, src.indexOf("]", src.indexOf("= [", i))); };
+  for (const [f, from] of [
+    ["app/api/notifications/templates/route.ts", "const VALID"],
+    ["app/[org]/(admin)/settings/page.tsx", "const EVENTS"],
+    ["app/[org]/(admin)/settings/settings-client.tsx", "const PAUSE_EVENTS"],
+  ]) {
+    eq(`${f}: ${from.slice(6)}`, ["asset_completion", "path_completion", "journey_completion"].map((e) => listOf(f, from).includes(`"${e}"`)), [true, true, true]);
+  }
 }
 
 async function neverThrows() {
   console.log("\nnever throws");
   fresh();
   const broken = { from: () => { throw new Error(`client broke for ${EMAIL}`); } } as unknown as SupabaseClient;
-  const r = await run([JOURNEY_NOTICE, COURSE_NOTICE], {}, broken);
-  eq("a client that throws: an answer for each notice, one line with a fixed code", [r.value, r.json, r.lines.some((l) => l.includes(EMAIL))], [["unsupported", "not_queued"], [line("thrown")], false]);
+  const r = await run([ODD_NOTICE, COURSE_NOTICE, JOURNEY_NOTICE], {}, broken);
+  eq("a client that throws: an answer for each notice, one line with a fixed code", [r.value, r.json, r.lines.some((l) => l.includes(EMAIL))], [["unsupported", "not_queued", "not_queued"], [line("thrown", 2)], false]);
 }
 
 /* ---------------- the list form ---------------- */
@@ -254,6 +289,15 @@ async function listQueued() {
   }
   eq("each mail names its own learner and the one path", world.outboxRows.slice(0, 2).map((x) => { const c = (x.payload as Row).context as Row; return [c.learner_name, c.path_name, c.path_id, c.portal_url]; }),
     [[learnerEmail(1), "Lending basics", PATH, PORTAL], [learnerEmail(2), "Lending basics", PATH, PORTAL]]);
+  const enrolmentId = (n: number) => `0e000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const travellers = (n: number): LearnerNotice[] => many(n).map((l, i) => ({ ...l, notice: { ...l.notice, productKind: "journey", instanceId: enrolmentId(i + 1), eventType: "journey_completion" } }));
+  const JOURNEY_CALLS = ["GET journey_enrollments", "GET organizations", "GET profiles", ...RUN_READS, "POST mail_outbox"].sort();
+  for (const n of [2, 60]) {
+    freshMany(n);
+    world.tables.journey_enrollments = travellers(n).map((l) => ({ id: l.notice.instanceId, journey_programs: { name: "First 30 days" } }));
+    const r = await runList(travellers(n));
+    eq(`${n} learners of one journey, each with an enrolment of their own: all queued, the same 7 calls`, [count(r.value, "queued"), r.calls, new Set(world.outboxRows.map((x) => `${x.event_type} ${((x.payload as Row).context as Row).journey_name}`)).size, world.outboxRows[0].event_type], [n, JOURNEY_CALLS, 1, "journey_completion"]);
+  }
   const empty = await runList([]);
   eq("no learner: no call", [empty.value, empty.made], [[], 0]);
 
@@ -272,9 +316,10 @@ async function listQueued() {
   eq("…and one call more, that row's", a.made, 8);
 
   freshMany(2);
+  world.tables.journey_enrollments = [{ id: ENROLMENT, journey_programs: { name: "First 30 days" } }];
   const mixed = await runList([many(2)[0], { ...many(2)[1], notice: { ...JOURNEY_NOTICE } }, { userId: LEARNER, learnerEmail: EMAIL, score: 0.5, notice: COURSE_NOTICE }]);
-  eq("a path's, a journey's and a course's notice in one list: the outcomes keep the caller's order, still one insert", [mixed.value, inserts().length, world.outboxRows.map((x) => [x.event_type, x.to_address]).sort()],
-    [["queued", "unsupported", "queued"], 1, [["asset_completion", EMAIL], ["path_completion", learnerEmail(1)]]]);
+  eq("a path's, a journey's and a course's notice in one list: the outcomes keep the caller's order, still one insert", [mixed.value, inserts().length, world.outboxRows.map((x) => [x.event_type, x.to_address, x.dedupe_key]).sort()],
+    [["queued", "queued", "queued"], 1, [["asset_completion", EMAIL, `notice:${COURSE_NOTICE.id}`], ["journey_completion", learnerEmail(2), `notice:${JOURNEY_NOTICE.id}`], ["path_completion", learnerEmail(1), keyOf(1)]]]);
 
   const TWO = ADDRESS_CHUNK + 10;
   freshMany(TWO);
@@ -344,6 +389,7 @@ async function main() {
     await notTaken();
     await addresses();
     await wording();
+    listedForAdmins();
     await neverThrows();
     await listQueued();
     await listLimits();

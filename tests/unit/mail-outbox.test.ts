@@ -533,14 +533,14 @@ async function membersAndFinish() {
     // A row a newer build queued: an event this build does not know.
     const { list } = await queued(2);
     const [plain, odd] = rowsOf();
-    odd.event_type = "journey_completion";
+    odd.event_type = "journey_started";
     const subject = ((odd.payload as Row).log as Row).subject;
     const r = await pageDrain();
     const oddLog = world.log.filter((l) => l.error === QUEUE_UNREADABLE);
     eq("a row this build cannot read, claimed with an ordinary one: the ordinary row is sent; the other is cancelled as unreadable, unsent, its key freed",
       [plain.status, odd.status, odd.error_code, odd.dedupe_key, sends().length], ["sent", "cancelled", "unreadable", null, 1]);
     eq("…one failed log row for it, queue_unreadable, with its own address and the subject it was queued with",
-      [oddLog.length, oddLog[0]?.status, oddLog[0]?.to_address, oddLog[0]?.subject, oddLog[0]?.event_type, typeof subject], [1, "failed", list[1].email, subject, "journey_completion", "string"]);
+      [oddLog.length, oddLog[0]?.status, oddLog[0]?.to_address, oddLog[0]?.subject, oddLog[0]?.event_type, typeof subject], [1, "failed", list[1].email, subject, "journey_started", "string"]);
     eq("…the drain counts it cancelled", [r.sent, r.cancelled], [1, 1]);
   }
   {
