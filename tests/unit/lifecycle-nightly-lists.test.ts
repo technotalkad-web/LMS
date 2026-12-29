@@ -94,7 +94,7 @@ eq("the first job never runs plan-only (it would run nothing and read green)", /
 eq("neither job has a job-level env (a secret there would reach every step)", [field(first, "env"), field(second, "env"), /^ {4}env:/m.test(first + second)], [undefined, undefined, false]);
 eq("the second job: needs the first", field(second, "needs"), "lifecycle");
 eq("the second job: runs unless the run was cancelled", field(second, "if"), "${{ !cancelled() }}");
-eq("the second job: timeout 60 minutes", field(second, "timeout-minutes"), "60");
+eq("the second job: timeout 100 minutes", field(second, "timeout-minutes"), "100");
 eq("the second job: the same runner image as the first", field(second, "runs-on"), field(first, "runs-on"));
 
 // The second job's steps, split at each "      - " item.
