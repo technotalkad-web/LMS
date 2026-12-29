@@ -50,8 +50,9 @@
  *       a paste must not outlive its request); every `applies:` an object
  *       literal writes under app/, lib/ and components/ is `null`, and only
  *       the fallback (lib/scoring/attempt-kind.ts) assigns `.applies`.
- *   (e) step 81: only lib/preview/purge.ts may name purge_preview_data (no
- *       application file names it today), and no workflow names it.
+ *   (e) step 81: only lib/preview/purge.ts names purge_preview_data; the
+ *       product-delete routes alone import it, never runs.ts; no workflow and
+ *       no script outside the migration rehearsal names the function.
  *   (f) planted sources: the scanner flags what it must.
  *   (g) P2-5 item 5b and item 4 (one person can hold a preview row and a
  *       real row of a course): the listed reads outside the launch page
@@ -569,7 +570,20 @@ console.log("\n(e) step 81: only lib/preview/purge.ts may name purge_preview_dat
   const wf = path.join(root, ".github/workflows");
   const yml = fs.existsSync(wf) ? fs.readdirSync(wf).filter((f) => /\.ya?ml$/.test(f) && fs.readFileSync(path.join(wf, f), "utf8").includes("purge_preview_data")) : [];
   eq("no workflow names it (nothing deletes Preview data on a schedule)", yml, []);
-  eq("today no application file names it at all (lib/preview/ comes in phase P)", naming, []);
+  eq("lib/preview/purge.ts names it", naming, ["lib/preview/purge.ts"]);
+  const inScripts = (dir: string): string[] => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((d) => {
+    const f = `${dir}/${d.name}`;
+    if (d.isDirectory()) return f === "scripts/migration-rehearsal" ? [] : inScripts(f);
+    return fs.readFileSync(path.join(root, f), "utf8").includes("purge_preview_data") ? [f] : [];
+  });
+  eq("no script outside the migration rehearsal names it", inScripts("scripts"), []);
+  /** The product-delete routes (step 85). The manual delete's route joins them in phase P (step 99). */
+  const PURGE_CALLERS = ["app/api/learning-paths/[id]/route.ts"];
+  const importers = (all: Map<string, string>) => [...all].filter(([file, src]) => /["'`](?:@\/lib\/preview|\.{1,2}(?:\/[\w.-]+)*|\.)\/purge(?:\.ts)?["'`]/.test(code(file, src))).map(([f]) => f).sort();
+  eq("only the product-delete routes import it", importers(sources), PURGE_CALLERS);
+  eq("planted: runs.ts, or a cron route, that imports it is found",
+    importers(new Map([["lib/preview/runs.ts", 'import { purgeBeforeDelete } from "./purge";'], ["app/api/cron/x/route.ts", 'const p = await import("@/lib/preview/purge");'], ["lib/x.ts", "// @/lib/preview/purge\nexport const a = 1;"]])),
+    ["app/api/cron/x/route.ts", "lib/preview/runs.ts"]);
 }
 
 // ---------------------------------------------------------------------------

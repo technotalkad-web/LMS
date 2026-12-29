@@ -140,7 +140,11 @@ test.describe.serial("QR deep links — auth + entitlement journey", () => {
     }
     if (state.pathId) {
       await svc().from("learning_path_assignments").delete().eq("path_id", state.pathId);
-      await svc().from("learning_paths").delete().eq("id", state.pathId);
+      // An attempt with the path's tag refuses its delete (0107): this test's own go first. A path that a
+      // completion names stays until the organisation's own delete (completions are append-only).
+      await svc().from("course_attempts").delete().eq("learning_path_id", state.pathId);
+      const { error } = await svc().from("learning_paths").delete().eq("id", state.pathId);
+      if (error) console.warn("[42-qr-deeplink] path not deleted:", error.message);
     }
     if (state.org) {
       await svc().from("organization_members").delete().eq("organization_id", state.org.id);
