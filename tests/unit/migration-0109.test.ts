@@ -212,7 +212,11 @@
  *   (u) journey_enrollment_state reads the scored attempts of the open day
  *       through a lateral subquery whose three keys stand inside it and that
  *       ends in `offset 0`, so the planner cannot join the whole summary
- *       (ADR 0024 step 9).
+ *       (ADR 0024 step 9);
+ *   (v) ops/0107-reverse.sql asks for exactly the relations and functions
+ *       0109 creates and no earlier file does: the ones ops/0109-reverse.sql
+ *       drops and does not create again; and 0107 refuses, before any other
+ *       check, while v_individual_enrollment_status is present.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -1724,6 +1728,35 @@ console.log("\n(u) the journey state reads one learner's result, not the whole s
 {
   eq("the three keys stand inside the lateral subquery, which ends in offset 0", lateralProblems(mig), []);
   eq("control: offset 0 removed is caught", lateralProblems(mig.replace("     offset 0\n", () => "")).length, 1);
+}
+
+/** (v): the objects the 0109 reverse drops for good, as "name" or "name(args)", sorted. */
+const droppedForGood = (sql: string) => {
+  const stmts = statements(sql).map(collapse);
+  const created = new Set(stmts.map((s) => /^create (?:or replace )?(?:materialized view|view|table|function)(?: if not exists)? public\.(\w+)/i.exec(s)?.[1]).filter(Boolean));
+  return stmts.map((s) => /^drop (?:materialized view|view|table|function) if exists public\.(\w+(?:\([^)]*\))?)$/i.exec(s)?.[1] ?? "")
+    .filter((x) => x && (x.includes("(") ? !(x === "course_feedback_summary(uuid)") : !created.has(x)))
+    .map((x) => x.replace(/, /g, ",")).sort();
+};
+/** (v): the objects ops/0107-reverse.sql takes as a sign of 0109, sorted. */
+const probed = (sql: string) => {
+  const a = sql.indexOf("-- 0109 (ADR 0024 step 21): any object it creates");
+  const b = sql.indexOf("if v_names is not null then", a);
+  return a < 0 || b < 0 ? [] : [...sql.slice(a, b).matchAll(/'public\.([^']+)'/g)].map((m) => m[1].replace(/, /g, ",")).sort();
+};
+console.log("\n(v) 0107 and its reverse know the whole of 0109");
+{
+  const rev107 = read("ops/0107-reverse.sql");
+  eq("ops/0107-reverse.sql asks for every object 0109 adds, and for no other", probed(rev107), droppedForGood(rev));
+  eq("they are nine relations and seven functions",
+    [probed(rev107).filter((x) => !x.includes("(")).length, probed(rev107).filter((x) => x.includes("(")).length], [9, 7]);
+  eq("control: a name left out is seen", JSON.stringify(probed(rev107.replace(", 'public.product_metrics_daily_append_only()'", () => "")))
+    === JSON.stringify(droppedForGood(rev)), false);
+  const sql107 = read("supabase/migrations/0107_learning_contexts.sql");
+  const first = statements(sql107).find((s) => /^do\b/i.test(s)) ?? "";
+  const body = collapse(first.slice(first.search(/\bbegin\b/i)));
+  eq("0107's first check is 0109's absence", body.startsWith(
+    "begin if to_regclass('public.v_individual_enrollment_status') is not null then raise exception '0107 refused: public.v_individual_enrollment_status is present"), true);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
