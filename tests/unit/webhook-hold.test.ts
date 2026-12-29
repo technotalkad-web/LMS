@@ -19,7 +19,8 @@
  *         without 0107 one failed read per run, then today's selection;
  *   (vii) ADR 0024 step 31 on a fake that evaluates every filter and update:
  *         every manifest type, the marker and stamp filters, the F1 bound on
- *         scorm12, the merge of the two reads, and the not_official marker.
+ *         scorm12, the merge of the two reads, the not_official marker, a held
+ *         first attempt overtaken by a completed retake, and a stamped Preview.
  * No DB: the recording fake of failed-uploads.test.ts (with `or` and `gte`
  * recorded too) stands in for supabase-js; fire and classify are injected.
  * Each page is two reads (ADR 0024 note F1): the fake lists the scorm12 one
@@ -931,6 +932,27 @@ async function main() {
       eq("…each of them is skipped, and the official row fires with the writer's number", [w.res.skipped, w.fires], [["n1", "h1", "z1", "i1", "e1"], [["o1", 3]]]);
       const again = await sweepAt(rows, { n1: OFFICIAL(1), h1: OFFICIAL(1) }, LATE);
       eq("the next run: the marked row is gone for good, the unanswered ones are retried", [again.classified, again.res.fired], [["h1", "z1", "i1", "e1"], ["h1"]]);
+    }
+    {
+      // A held first attempt whose learner completed a granted retake before the first message left. The retake's
+      // own message, number 2, went in its request; the writer now calls the first row not official, number 1.
+      const first = at("2026-12-20T08:00:00.000Z", { id: "first" });
+      const retake = at("2026-12-20T09:00:00.000Z", { id: "retake", success_status: "passed", completion_webhook_at: "2026-12-20T09:00:01.000Z" });
+      const rows = [first, retake];
+      const kinds: Record<string, Kind> = { first: { official: false, attemptNumber: 1 }, retake: OFFICIAL(2) };
+      const w = await sweepAt(rows, kinds, LATE);
+      eq("a held first attempt overtaken by a completed retake: nothing is sent for it, and it is marked once",
+        [w.classified, w.fires, w.writes], [["first"], [], [{ patch: { webhook_skip_reason: "not_official" }, hit: ["first"] }]]);
+      eq("…the retake's row, sent in its own request, is left as it was", [retake.webhook_skip_reason, retake.completion_webhook_at], [null, "2026-12-20T09:00:01.000Z"]);
+      const again = await sweepAt(rows, kinds, LATE);
+      eq("…and the next run selects neither", [again.res.scanned, again.classified, again.writes], [0, [], []]);
+    }
+    {
+      // Migration 0107's backfill stamped every complete row, Previews included, and the writer answers "skipped" for
+      // one, so no sweep would ever mark it: without the filter it would keep a place in every page.
+      const stamped = (context_kind: string) => at("2026-12-20T08:00:00.000Z", { id: "p1", context_kind });
+      const page = async (r: A) => (await heldWebhookPage(table([r]).client, { olderThanIso: after(20) })).rows.map((x) => x.id);
+      eq("a stamped Preview row is not selected; the same row of another context is", [await page(stamped("preview")), await page(stamped("individual"))], [[], ["p1"]]);
     }
     {
       // Between the page and the marker another caller sends the message, or marks the row.

@@ -74,7 +74,7 @@ const EMAIL = "learner@example.test";
 const LATCHED = "2026-12-01T10:00:00.000Z";
 const AFTER_SELECT = "completion_status,success_status,score,completed_at,course_version_id";
 // engineVersion null: a third-party AU, so a pass after a fail keeps its one upgrade (ADR 0017 step 3).
-const VERSION_EMBED = { id: "v1", manifest_data: { raw: { auId: AU }, unitCount: 4, engineVersion: null }, package_id: null };
+const VERSION_EMBED = { id: "v1", manifest_data: { raw: { auId: AU }, unitCount: 4, engineVersion: null as string | null }, package_id: null };
 const SERVER_ERROR = { code: "57014", message: "canceling statement due to statement timeout" };
 
 type Call = { method: string; host: string; path: string; table: string; select: string; body: string; query: URLSearchParams };
@@ -514,6 +514,38 @@ async function budget() {
     console.log(`  measured: N = ${n}: ${made[0]} (individual), ${made[1]} (a path under all); before the writer ${BEFORE(n)}`);
     eq(`N = ${n}: 22 and 3 for each statement in both scopes, one above the route before it`, [made, made[0] - BEFORE(n)], [[22 + 3 * n, 22 + 3 * n], 1]);
     eq("…within the target of 40", made.every((m) => m <= 40), true);
+  }
+  await kivoLastBatch();
+}
+
+/**
+ * The last scored batch of a KIVO Release A.1 module. Its shape is what
+ * tests/bot/lifecycle/56-kivo-release-a-cmi5.spec.ts checks on the wire (case
+ * 13 and checkPair): one POST of exactly two statements, the AU's completed
+ * and its outcome; the terminated goes in a POST of its own. The two bodies
+ * are the engine's own statements of alds-fixtures/base.json, bound to this
+ * attempt. No captured request of the real module is in the repository.
+ */
+async function kivoLastBatch() {
+  const base = JSON.parse(fs.readFileSync(path.join(__dirname, "alds-fixtures/base.json"), "utf8")) as { statements: Record<string, Row & { context: Row }> };
+  const own = (name: string, id: number): Row => {
+    const s = base.statements[name];
+    return { ...s, id: uuid(id), object: { objectType: "Activity", id: AU }, context: { ...s.context, registration: BOUND } };
+  };
+  const batchOf = (outcome: string) => [own("completed", 801), own(outcome, 802)];
+  VERSION_EMBED.manifest_data.engineVersion = "2026.11.02.1";
+  try {
+    for (const outcome of ["passed", "failed"]) {
+      reset(attempt());
+      const r = await post(batchOf(outcome));
+      console.log(`  measured: KIVO A.1's last batch, ${outcome}: ${r.made}; before the writer ${BEFORE(2)}`);
+      eq(`KIVO A.1's last batch, ${outcome}: one mail, one message, one call above the route before it`, [mails().length, messages(r).length, r.made], [1, 1, BEFORE(2) + 1]);
+      eq("…within the target of 40", r.made <= 40, true);
+    }
+    const end = await post([own("terminated", 803)]);
+    eq("…its terminated, in the next POST: no second mail and no message", [mails().length, messages(end).length, end.made <= 40], [1, 0, true]);
+  } finally {
+    VERSION_EMBED.manifest_data.engineVersion = null;
   }
 }
 
