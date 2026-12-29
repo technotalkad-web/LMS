@@ -6,17 +6,20 @@
 //   node scripts/refresh-timing/run.mjs                       PGlite, scale 20000
 //   node scripts/refresh-timing/run.mjs --scale 20000 --statements 100000
 //   node scripts/refresh-timing/run.mjs --runs 2              time each function twice
+//   node scripts/refresh-timing/run.mjs --with-0109           0109 too, and a year of daily counts
 //
 // What it does: builds a database at 0107 + 0112 + 0108 on an embedded
 // Postgres (PGlite; the version the migration rehearsal pins), with the
 // rehearsal's Supabase shim: shim.sql and shim-dashboard.sql, every
 // migration from 0001 through 0107 in order, then 0112, then 0108 (the
 // production order of the sitting, without 0109 unless --with-0109 is
-// given); runs seed.sql at the scale asked for; then calls
+// given); runs seed.sql at the scale asked for (and, with --with-0109,
+// seed-0109.sql: a year of daily counts); then calls
 // refresh_report_views() and refresh_gamification_views() and prints, for
 // each entry of their answers, the milliseconds and rows the function
 // measured, every error, and the wall time of each call, with the engine
-// and its version, the scale and the row counts. It writes nothing inside
+// and its version, the scale and the row counts; then the size on disk of
+// each materialized view, its index included. It writes nothing inside
 // the repository; the database lives in memory and goes with the process.
 //
 // PGlite: PGLITE_DIR names a folder where @electric-sql/pglite is installed
@@ -122,6 +125,9 @@ console.log(`schema: ${order.length} migration files (0001-0107, 0112, 0108${WIT
 
 await exec(db, "the scale", `select set_config('refresh_timing.scale', '${SCALE}', false), set_config('refresh_timing.statements', '${STATEMENTS}', false)`);
 const seedMs = await exec(db, "seed.sql", fs.readFileSync(path.join(HERE, "seed.sql"), "utf8"));
+const seed0109Ms = WITH_0109
+  ? await exec(db, "seed-0109.sql", fs.readFileSync(path.join(HERE, "seed-0109.sql"), "utf8"))
+  : 0;
 const count = async (sql) => Number((await db.query(sql)).rows[0].n);
 const counts = {
   organisations: await count("select count(*) as n from public.organizations"),
@@ -132,12 +138,13 @@ const counts = {
   attempts: await count("select count(*) as n from public.course_attempts"),
   statements: await count("select count(*) as n from public.xapi_statements"),
   xp_events: await count("select count(*) as n from public.xp_events"),
+  ...(WITH_0109 ? { daily_rows: await count("select count(*) as n from public.product_metrics_daily") } : {}),
 };
 const mix = (await db.query(`select context_kind, count(*) as n,
     count(*) filter (where is_revision) as revision, count(*) filter (where status = 'abandoned') as abandoned,
     count(*) filter (where completion_status = 'completed') as completed
   from public.course_attempts group by 1 order by 1`)).rows;
-console.log(`scale: ${SCALE} attempts asked; seeded in ${(seedMs / 1000).toFixed(1)} s: ` +
+console.log(`scale: ${SCALE} attempts asked; seeded in ${((seedMs + seed0109Ms) / 1000).toFixed(1)} s: ` +
   Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(", "));
 for (const r of mix) {
   console.log(`  ${String(r.context_kind).padEnd(10)} ${String(r.n).padStart(9)} rows: revision ${r.revision}, abandoned ${r.abandoned}, completed ${r.completed}`);
@@ -165,6 +172,10 @@ for (let run = 1; run <= RUNS; run += 1) {
     }
   }
 }
+const sizes = (await db.query(`select c.relname, pg_total_relation_size(c.oid) as bytes
+  from pg_class c where c.relkind = 'm' and c.relnamespace = 'public'::regnamespace order by 2 desc, 1`)).rows;
+console.log("\nmaterialized views on disk, indexes included (kB): " +
+  sizes.map((s) => `${s.relname} ${Math.round(Number(s.bytes) / 1024)}`).join(", "));
 await db.close();
 console.log(`\nRESULT: ${errors === 0 ? "every error null" : `${errors} error(s)`} (${LABEL})`);
 process.exitCode = errors === 0 ? 0 : 1;
