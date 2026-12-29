@@ -13,6 +13,10 @@
  *     from the dry run and from the real call alike; the product stays.
  *   - A database without 0107 answers 503 and nothing is deleted.
  *   - The page's dialog never takes a summary for a delete.
+ *   - The course's delete stays on the caller's session, and a caller who is
+ *     no administrator reaches no count and no purge call.
+ *   - A language's delete purges nothing: it names what the language holds and
+ *     refuses, or deletes a language that holds no attempt at all.
  *
  * The journey program's delete has the same rule and is not built yet. The
  * database side (what a purge selects, the guards) is the migration
@@ -38,9 +42,13 @@ const SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r",
 const ORG = "22222222-2222-4222-8222-222222222222";
 const OTHER_ORG = "33333333-3333-4333-8333-333333333333";
 const PATH = "44444444-4444-4444-8444-444444444444";
+const COURSE = "55555555-5555-4555-8555-555555555555";
+const LANGUAGE = "66666666-6666-4666-8666-666666666666";
+const VERSION = "77777777-7777-4777-8777-777777777777";
 const SHOWN = "a".repeat(64); // the hash of the summary the admin saw
 const FRESH = "b".repeat(64); // the hash of a dry run made later
 const MISSING_KIND = { code: "42703", message: "column course_attempts.preview_kind does not exist" };
+const MISSING_CONTEXT = { code: "42703", message: "column course_attempts.context_kind does not exist" };
 const NO_FUNCTION = { code: "PGRST202", message: "Could not find the function public.purge_preview_data in the schema cache" };
 
 /* ---------------- the world behind the stub ---------------- */
@@ -49,14 +57,18 @@ const UNREADABLE = ["no counts", "no excluded", "excluded as text", "no hash", "
 type World = {
   who: Who;
   /** Attempts of the product by kind; `later`: what the second count of one request finds. */
-  attempts: { learner: number; byRole: number };
+  attempts: { learner: number; byRole: number; previews?: number };
   later?: { learner: number; byRole: number };
   countError?: boolean;
   no0107?: boolean;
   dry: Purge;
   real: Purge;
   /** What the product's own delete answers. */
-  removal: "row" | "none" | "23503" | "other";
+  removal: "row" | "none" | "23503" | "other" | "learner history";
+  /** The course's own read, or the language's versions read, fails. */
+  readError?: boolean;
+  /** The by-role count alone fails. */
+  kindError?: boolean;
   requests: number;
   completions: number;
   recordsError?: boolean;
@@ -115,6 +127,16 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     const kept = q.get("preview_kind") === "eq.legacy_role";
     const again = steps.includes("delete");
     counts.push([...q].filter(([k]) => !["select", "limit", "order", "offset"].includes(k)).map(([k, v]) => `${k}=${v}`).sort().join("&"));
+    const byVersion = q.has("course_version_id") || q.has("course_versions.course_id") || q.has("course_versions.package_id");
+    if (byVersion) {
+      const all = world.attempts.learner + world.attempts.byRole + (world.attempts.previews ?? 0);
+      const split = q.has("context_kind");
+      if (!kept && !(split && world.no0107)) steps.push(client === "service" ? "count" : "count on the session");
+      if (world.countError || (kept && world.kindError)) return json({ code: "57014", message: "canceling statement due to statement timeout" }, 500);
+      if (world.no0107 && (kept || split)) return json(kept ? MISSING_KIND : MISSING_CONTEXT, 400);
+      const n = kept ? world.attempts.byRole : split ? world.attempts.learner : all;
+      return json(ids(q.get("limit") === "1" ? Math.min(n, 1) : n), 200, { "content-range": n ? `0-0/${n}` : "*/0" });
+    }
     if (!kept) steps.push(client === "service" ? "count" : "count on the session");
     if (world.countError) return json({ code: "57014", message: "canceling statement due to statement timeout" }, 500);
     if (kept && world.no0107) return json(MISSING_KIND, 400);
@@ -129,6 +151,27 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     if (world.removal === "23503") return json({ code: "23503", message: "violates foreign key constraint" }, 409);
     if (world.removal === "other") return json({ code: "42501", message: "refused" }, 403);
     return json(mine && world.removal === "row" ? [{ id: PATH }] : []);
+  }
+  if (table === "courses" || table === "course_packages") {
+    const own = table === "courses" ? COURSE : LANGUAGE;
+    const org = q.get("organization_id");
+    const mine = (q.get("id") === `eq.${own}` || q.get("course_id") === `eq.${COURSE}`) && (!org || org === `eq.${world.org}`);
+    if (method === "GET") {
+      if (world.readError && client === "session") return json({ code: "57014", message: "timeout" }, 500);
+      if (q.get("id") === "eq.not-a-uuid") return json({ code: "22P02", message: "invalid input syntax for type uuid" }, 400);
+      return json(mine ? [table === "courses" ? { id: COURSE, organization_id: world.org, default_package_id: null } : { id: LANGUAGE, course_id: COURSE, is_active: true }] : []);
+    }
+    if (method === "PATCH") return json([]);
+    steps.push(client === "session" ? "delete" : `delete (${client})`);
+    if (world.removal === "learner history") return json({ code: "P0001", message: "learner_history_exists" }, 400);
+    if (world.removal === "other") return json({ code: "42501", message: "refused" }, 403);
+    // Row-level security: a caller who is no administrator deletes no row.
+    const may = world.who === "admin" || world.who === "super_owner";
+    return json(mine && may && world.removal === "row" ? [{ id: own }] : []);
+  }
+  if (table === "course_versions") {
+    if (world.readError) return json({ code: "57014", message: "timeout" }, 500);
+    return json([{ id: VERSION, package_id: LANGUAGE, course_id: COURSE }]);
   }
   if (table === "attempt_requests" || table === "learning_path_completions") {
     steps.push(`read ${table}`);
@@ -258,6 +301,78 @@ async function pathDelete() {
   eq("…the reason cannot be read: 503, no second delete", ((r) => [r[0], (r[2] as string[]).filter((s) => s === "delete").length])(await again({ recordsError: true })), [503, 1]);
 }
 
+async function courseDelete() {
+  const mod = (await import("../../app/api/courses/[courseId]/route")) as unknown as { DELETE: Handler };
+  const send = async (w: Partial<World>, body?: unknown, courseId = COURSE): Promise<Answer> => {
+    world = { ...base, ...w };
+    steps = [];
+    purges = [];
+    counts = [];
+    const res = await mod.DELETE(
+      new Request(`http://lms.test/api/courses/${courseId}`, { method: "DELETE", ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }),
+      { params: Promise.resolve({ courseId } as never) }
+    );
+    return { status: res.status, body: (await res.json()) as Row, steps, purges };
+  };
+  await order({ name: "the course delete", run: send, scope: { course_id: COURSE }, learner: "learner attempts exist on this course" });
+
+  await send({}, CONFIRMED);
+  eq("the counts: the course's real attempts, then its earlier staff ones", counts, [`context_kind=neq.preview&course_version_id=in.(${VERSION})`, `course_versions.course_id=eq.${COURSE}&preview_kind=eq.legacy_role`]);
+  for (const body of [undefined, null, CONFIRMED]) {
+    const r = await send({ attempts: { learner: 3, byRole: 0 } }, body);
+    eq(`a learner's attempts, ${body === undefined ? "no body" : body ? "confirmed" : "a null body"}: today's 409 and its count`, [r.status, r.body], [409, { error: "Cannot delete: 3 learner attempts exist on this course. Deactivate instead (PATCH { is_active: false }) to preserve history.", attempt_count: 3 }]);
+  }
+  eq("no body and no attempt: the summary, nothing deleted", ((r) => [r.status, r.body.deleted, r.steps])(await send({}, undefined)), [200, false, ["count", "dry run"]]);
+  eq("earlier staff attempts that cannot be counted: 503, no purge call", ((r) => [r.status, r.steps])(await send({ kindError: true }, CONFIRMED)), [503, ["count"]]);
+
+  console.log("\nthe course delete: who may ask");
+  for (const who of ["anonymous", "learner", "data_analyst"] as const) {
+    const r = await send({ who }, CONFIRMED);
+    eq(`${who}: no count and no purge call; the delete runs on the session, which removes no row`, [r.status, r.body, r.steps], [200, { ok: true }, ["delete"]]);
+  }
+  eq("a super owner deletes as an admin does", ((r) => [r.status, r.steps])(await send({ who: "super_owner" }, CONFIRMED)), [200, ["count", "dry run", "purge", "delete"]]);
+  eq("a course that cannot be read: 503, nothing deleted", ((r) => [r.status, r.steps])(await send({ readError: true }, CONFIRMED)), [503, []]);
+  for (const id of [OTHER_ORG, "not-a-uuid"]) eq(`an unknown course (${id === OTHER_ORG ? "a uuid" : id}): no count and no purge call`, (await send({}, CONFIRMED, id)).steps, ["delete"]);
+
+  console.log("\nthe course delete: the delete itself");
+  const late = await send({ removal: "learner history" }, CONFIRMED);
+  eq("the learner-history guard refuses: 409, no second delete", [late.status, late.body.attempt_count, late.steps], [409, null, ["count", "dry run", "purge", "delete"]]);
+  eq("another refusal of the database: 400", (await send({ removal: "other" }, CONFIRMED)).status, 400);
+  eq("no row came back: 404, never \"deleted\"", ((r) => [r.status, r.body.deleted ?? false])(await send({ removal: "none" }, CONFIRMED)), [404, false]);
+}
+
+async function languageDelete() {
+  console.log("\nthe language delete");
+  const mod = (await import("../../app/api/courses/[courseId]/packages/[packageId]/route")) as unknown as { DELETE: Handler };
+  const send = async (w: Partial<World>): Promise<Answer> => {
+    world = { ...base, ...w };
+    steps = [];
+    purges = [];
+    counts = [];
+    const res = await mod.DELETE(new Request(`http://lms.test/api/courses/${COURSE}/packages/${LANGUAGE}?orgSlug=acme`, { method: "DELETE" }), { params: Promise.resolve({ courseId: COURSE, packageId: LANGUAGE } as never) });
+    return { status: res.status, body: (await res.json()) as Row, steps, purges };
+  };
+  const LEARNER = (n: number) => ({ error: `Cannot delete: ${n} learner attempts exist on this language. Deactivate instead (PATCH { is_active: false }) to preserve history.`, attempt_count: n });
+  const answer = async (attempts: World["attempts"], w: Partial<World> = {}) => ((r) => [r.status, r.body, r.steps.some((s) => /delete|purge|dry/.test(s))])(await send({ attempts, ...w }));
+  eq("a learner's attempts: today's 409", await answer({ learner: 2, byRole: 0 }), [409, LEARNER(2), false]);
+  eq("…beside every other kind: the same, and it counts the learner's alone", await answer({ learner: 2, byRole: 1, previews: 4 }), [409, LEARNER(2), false]);
+  const STAFF = { error: "Earlier staff attempts are kept on this language. Deactivate it instead", attempt_count: 1 };
+  eq("earlier staff attempts: the \"kept\" 409", await answer({ learner: 0, byRole: 1 }), [409, STAFF, false]);
+  eq("…beside previews: the same", await answer({ learner: 0, byRole: 1, previews: 4 }), [409, STAFF, false]);
+  eq("previews only: the 409 that names Preview Reports; nothing is purged", await answer({ learner: 0, byRole: 0, previews: 4 }),
+    [409, { error: "Only preview data exists on this language. Delete this course's preview data in Preview Reports, then delete the language", attempt_count: 4 }, false]);
+  eq("the counts are the language's own", counts, [`context_kind=neq.preview&course_version_id=in.(${VERSION})`, `course_versions.package_id=eq.${LANGUAGE}&preview_kind=eq.legacy_role`, `course_versions.package_id=eq.${LANGUAGE}`]);
+  const clean = await send({});
+  eq("no attempt: deleted, on the session, with no purge call", [clean.status, clean.body, clean.purges.length, clean.steps.filter((s) => /delete/.test(s))], [200, { ok: true }, 0, ["delete"]]);
+  for (const [name, w] of [["the versions", { readError: true }], ["the attempts", { countError: true }], ["the earlier staff attempts", { kindError: true }]] as const) {
+    const r = await send(w);
+    eq(`${name} cannot be read: 503, nothing deleted`, [r.status, r.steps.includes("delete")], [503, false]);
+  }
+  eq("a database without 0107, with attempts: every one counts, today's 409", await answer({ learner: 2, byRole: 1 }, { no0107: true }), [409, LEARNER(3), false]);
+  eq("…without: deleted, as today", ((r) => [r.status, r.body, r.steps.filter((s) => /delete/.test(s))])(await send({ no0107: true })), [200, { ok: true }, ["delete"]]);
+  eq("a learner: 403, no count and no delete", ((r) => [r.status, r.steps])(await send({ who: "learner" })), [403, []]);
+}
+
 async function dialog() {
   console.log("\nthe path dialog");
   const NONE = { attempts: 0, test_runs: 0, total: 0 }, SOME = { attempts: 2, test_runs: 1, total: 7 };
@@ -299,6 +414,8 @@ async function main() {
   console.warn = () => {};
   try {
     await pathDelete();
+    await courseDelete();
+    await languageDelete();
     await dialog();
   } finally {
     globalThis.fetch = realFetch;

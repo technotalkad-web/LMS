@@ -12,6 +12,7 @@
  * failed read throws: a delete never goes on over a count that was not read.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { countLearnerAttempts } from "@/lib/courses/learner-history";
 import { isMissingColumn, type PgError } from "@/lib/scoring/attempt-kind";
 
 type CountAnswer = { count: number | null; error: PgError };
@@ -46,4 +47,39 @@ export async function countPathAttempts(svc: SupabaseClient, pathId: string): Pr
     await svc.from("course_attempts").select("id", { count: "exact" }).eq("learning_path_id", pathId).eq("preview_kind", "legacy_role").limit(1)
   );
   return { tagged, byRole };
+}
+
+/** A course, or one language of it, through its versions. */
+type VersionScope = { column: "course_id" | "package_id"; id: string };
+
+/** Every attempt on the scope's versions, whatever its context. */
+const onVersions = (svc: SupabaseClient, scope: VersionScope) =>
+  svc.from("course_attempts").select("id, course_versions!inner(id)", { count: "exact" }).eq(`course_versions.${scope.column}`, scope.id);
+
+async function countByRole(svc: SupabaseClient, scope: VersionScope): Promise<number> {
+  return kindCount(await onVersions(svc, scope).eq("preview_kind", "legacy_role").limit(1));
+}
+
+/** The by-role rows of a course. They refuse its delete (step 85), as its other attempts do. */
+export function countKeptOnCourse(svc: SupabaseClient, courseId: string): Promise<number> {
+  return countByRole(svc, { column: "course_id", id: courseId });
+}
+
+/** Which attempts refuse a language's delete, and how many; null when it has none. */
+export type LanguageHeld = { by: "learner" | "by-role" | "preview"; count: number } | null;
+
+/**
+ * What a language still holds, in the order the route answers (step 85): real
+ * attempts, then by-role rows, then whatever is left, which is Previews. The
+ * last count names no kind, so no attempt of any kind goes unseen. On a
+ * database without 0107 the first count holds every attempt, as before.
+ */
+export async function languageHeld(svc: SupabaseClient, packageId: string, versionIds: string[]): Promise<LanguageHeld> {
+  const learner = await countLearnerAttempts(svc, versionIds);
+  if (learner > 0) return { by: "learner", count: learner };
+  const scope: VersionScope = { column: "package_id", id: packageId };
+  const byRole = await countByRole(svc, scope);
+  if (byRole > 0) return { by: "by-role", count: byRole };
+  const left = exactCount(await onVersions(svc, scope).limit(1));
+  return left > 0 ? { by: "preview", count: left } : null;
 }

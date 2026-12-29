@@ -53,6 +53,10 @@
  *   (e) step 81: only lib/preview/purge.ts names purge_preview_data; the
  *       product-delete routes alone import it, never runs.ts; no workflow and
  *       no script outside the migration rehearsal names the function.
+ *   (e2) step 85: the course's and the language's own delete run on the
+ *       caller's session (the learner-history guard lets the service role
+ *       through), and the course route counts and purges inside its admin
+ *       branch alone.
  *   (f) planted sources: the scanner flags what it must.
  *   (g) P2-5 item 5b and item 4 (one person can hold a preview row and a
  *       real row of a course): the listed reads outside the launch page
@@ -578,12 +582,56 @@ console.log("\n(e) step 81: only lib/preview/purge.ts may name purge_preview_dat
   });
   eq("no script outside the migration rehearsal names it", inScripts("scripts"), []);
   /** The product-delete routes (step 85). The manual delete's route joins them in phase P (step 99). */
-  const PURGE_CALLERS = ["app/api/learning-paths/[id]/route.ts"];
+  const PURGE_CALLERS = ["app/api/courses/[courseId]/route.ts", "app/api/learning-paths/[id]/route.ts"];
   const importers = (all: Map<string, string>) => [...all].filter(([file, src]) => /["'`](?:@\/lib\/preview|\.{1,2}(?:\/[\w.-]+)*|\.)\/purge(?:\.ts)?["'`]/.test(code(file, src))).map(([f]) => f).sort();
   eq("only the product-delete routes import it", importers(sources), PURGE_CALLERS);
   eq("planted: runs.ts, or a cron route, that imports it is found",
     importers(new Map([["lib/preview/runs.ts", 'import { purgeBeforeDelete } from "./purge";'], ["app/api/cron/x/route.ts", 'const p = await import("@/lib/preview/purge");'], ["lib/x.ts", "// @/lib/preview/purge\nexport const a = 1;"]])),
     ["app/api/cron/x/route.ts", "lib/preview/runs.ts"]);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\n(e2) step 85: the course and language deletes stay on the caller's session; the course's purge sits behind the admin check");
+{
+  const all = <T,>(sf: ts.Node, pick: (n: ts.Node) => T | null): T[] => {
+    const out: T[] = [];
+    const visit = (n: ts.Node) => { const x = pick(n); if (x !== null) out.push(x); ts.forEachChild(n, visit); };
+    visit(sf);
+    return out;
+  };
+  /** What the client of each `X.from(table)….delete()` in the file is: "session" (`X = await createClient()` in the same function, by the session helper), or its text. */
+  const deleters = (file: string, src: string, table: string): string[] => {
+    const sf = parse(file, src);
+    const helper = /import \{ createClient \} from "@\/lib\/supabase\/server"/.test(src);
+    return all(sf, (n) => {
+      if (!ts.isCallExpression(n) || calleeName(n) !== "from" || !isStr(n.arguments[0]) || n.arguments[0].text !== table || !chainMethods(chainOf(n)).includes("delete")) return null;
+      const client = (n.expression as ts.PropertyAccessExpression).expression;
+      let fn: ts.Node | undefined = n.parent;
+      while (fn && !isFn(fn)) fn = fn.parent;
+      const made = all(fn ?? sf, (d) => (ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.name.text === client.getText() && d.initializer ? d.initializer.getText() : null));
+      return helper && made.length === 1 && made[0] === "await createClient()" ? "session" : client.getText();
+    });
+  };
+  const COURSE = "app/api/courses/[courseId]/route.ts", LANGUAGE = "app/api/courses/[courseId]/packages/[packageId]/route.ts";
+  eq("the course route deletes the course once, on the session", deleters(COURSE, read(COURSE), "courses"), ["session"]);
+  eq("the language route deletes the language once, on the session", deleters(LANGUAGE, read(LANGUAGE), "course_packages"), ["session"]);
+  const planted = (init: string) => `import { createClient } from "@/lib/supabase/server";\nexport async function DELETE() { const db = ${init}; await db.from("courses").delete().eq("id", "x"); }`;
+  eq("planted: a session delete, and one on a service client", [deleters("a.ts", planted("await createClient()"), "courses"), deleters("a.ts", planted("createServiceClient(url, key)"), "courses")], [["session"], ["db"]]);
+
+  /** The guarded calls of a file, each with whether it sits in the `then` side of an `if (admin)`. */
+  const GUARDED = new Set(["purgeBeforeDelete", "countKeptOnCourse", "countLearnerAttemptsOnCourse"]);
+  const guarded = (file: string, src: string) => all(parse(file, src), (n) => {
+    if (!ts.isCallExpression(n) || !GUARDED.has(calleeName(n) ?? "")) return null;
+    for (let p: ts.Node | undefined = n.parent; p && !isFn(p); p = p.parent) {
+      if (ts.isIfStatement(p) && ts.isIdentifier(p.expression) && p.expression.text === "admin" && within(n, p.thenStatement)) return `${calleeName(n)}: admin`;
+    }
+    return `${calleeName(n)}: anyone`;
+  });
+  eq("the course route counts and purges inside its admin branch alone", guarded(COURSE, read(COURSE)), ["countLearnerAttemptsOnCourse: admin", "countKeptOnCourse: admin", "purgeBeforeDelete: admin"]);
+  eq("…admin is the caller's role, read by isOrgAdminCaller", /const admin = await isOrgAdminCaller\(supabase, orgId, user\.id\);\s*if \(admin === null\)[^\n]*503[^\n]*\n\s*if \(admin\) \{/.test(read(COURSE).slice(read(COURSE).indexOf("export async function DELETE("))), true);
+  eq("planted: a purge call after the branch, or in its else, is found",
+    guarded("a.ts", "async function f() { if (admin) { await purgeBeforeDelete(a); } else { await purgeBeforeDelete(b); } await purgeBeforeDelete(c); }"),
+    ["purgeBeforeDelete: admin", "purgeBeforeDelete: anyone", "purgeBeforeDelete: anyone"]);
 }
 
 // ---------------------------------------------------------------------------
