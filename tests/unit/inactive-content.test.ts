@@ -261,14 +261,27 @@ async function main() {
         inProgress: cards.filter((c) => bucketOf(c.status) === "in_progress").map((c) => c.course_id),
         pathName: cards.find((c) => c.course_id === C1)?.pathName ?? null,
         named: [html.includes("Alpha Module"), html.includes("Onboarding Path")],
+        empty: html.includes("No courses yet"),
+        notice: html.includes("learning-unreadable"),
+        statuses: cards.map((c) => c.status),
+        text: html,
       };
     };
+    {
+      const held = { direct: [direct(LEARNER.id)], attempts: [attempt("a1", LEARNER.id, C1, "passed", false)] };
+      for (const t of ["course_attempts", "course_versions", "attempt_requests"]) {
+        const r = await openCourses({ ...held, failing: [t] });
+        eq(`${t} unreadable: the card names no status and is in no filter, the page says so`, [r.statuses, r.completed, r.inProgress, r.notice], [["unreadable"], [], [], true]);
+      }
+      const none = await openCourses({ ...held, failing: ["course_assignments"] });
+      eq("the assignments unreadable: never \"No courses yet\"", [none.empty, none.notice], [false, true]);
+    }
     for (const [who, outcome] of [["a completed learner", "passed"], ["an in-progress learner", "open"]] as Array<[string, "passed" | "open"]>) {
       const bucket = outcome === "passed" ? "completed" : "inProgress";
       const held = { direct: [direct(LEARNER.id), direct(LEARNER.id, C2)], attempts: [attempt("a1", LEARNER.id, C1, outcome, false)] };
       const viaPath = { direct: [direct(LEARNER.id, C2)], onPath: [onPath(LEARNER.id)], attempts: [attempt("a1", LEARNER.id, C1, outcome, true)] };
       const on = [await openCourses(held), await openCourses(viaPath)];
-      eq(`${who}, all active: the course is listed, in its filter, held directly or through the path`, on.map((r) => [r.all, r[bucket]]), [[[C1, C2], [C1]], [[C1, C2], [C1]]]);
+      eq(`${who}, all active: the course is listed, in its filter, when held directly; held only through the path it has no card of its own`, on.map((r) => [r.all, r[bucket]]), [[[C1, C2], [C1]], [[C2], []]]);
       const courseOff = [await openCourses({ ...held, courseActive: false }), await openCourses({ ...viaPath, courseActive: false })];
       eq(`${who}, the course inactive: no card in any filter, no name on the page`, courseOff.map((r) => [r.all, r.completed, r.inProgress, r.named[0]]), [[[C2], [], [], false], [[C2], [], [], false]]);
       const pathOff = await openCourses({ ...viaPath, pathActive: false });
@@ -277,6 +290,13 @@ async function main() {
       const named = await openCourses(both);
       const unnamed = await openCourses({ ...both, pathActive: false });
       eq("…held directly as well: the card stays in its filter and loses the path's name", [[named[bucket], named.pathName], [unnamed[bucket], unnamed.pathName, unnamed.named[1]]], [[[C1], "Onboarding Path"], [[C1], null, false]]);
+      const mixed = { direct: [direct(LEARNER.id), direct(LEARNER.id, C2)], onPath: [onPath(LEARNER.id)], attempts: [attempt("a1", LEARNER.id, C1, outcome, true)] };
+      const pathResult = [await openCourses(mixed), await openCourses({ ...mixed, pathActive: false })];
+      eq("…started only inside the path, held directly as well: listed, and in neither filter (Not started), the path active or inactive", pathResult.map((r) => [r.all, r.completed, r.inProgress]), [[[C1, C2], [], []], [[C1, C2], [], []]]);
+      const undivided = await openCourses({ ...mixed, attempts: mixed.attempts.map(without0107) });
+      eq("…a database without 0107 does not divide the rows: in its filter, as today", undivided[bucket], [C1]);
+      const only = await openCourses({ onPath: [onPath(LEARNER.id)], attempts: mixed.attempts });
+      eq("…with path courses only: the empty page, which does not promise them here", [only.all, only.empty, only.text.includes("learning path")], [[], true, false]);
     }
 
     console.log("\n(c) the reminders job");

@@ -199,12 +199,14 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     // The pages are taken in id order, so they are disjoint.
     feeds: [...columnsFeeds(), pagedFeed(/readPagedWithOptionalColumn<unknown>\(\s*"is_revision",[\s\S]{0,600}?\.order\("id"\)\s*\.range\(f, t\)[\s\S]{0,200}?ATTEMPT_COLUMNS,\s*\{ maxPages: 500 \}\s*\)/)],
   },
+  // ADR 0024 phase 6: both score through individualResultOf (contextResult),
+  // from the rows they read whole.
   "app/[org]/(learner)/courses/page.tsx": {
-    calls: ["computeScoring(my)", "hasLiveGrantedRetake(my)"],
+    calls: [],
     feeds: [STAR_FEED],
   },
   "app/[org]/(learner)/dashboard/page.tsx": {
-    calls: ["computeScoring(list)", "computeScoring(my)", "hasLiveGrantedRetake(my)"],
+    calls: [],
     feeds: [STAR_FEED],
   },
   // ADR 0024 P2-7: the path page reads the path's rows through
@@ -360,8 +362,9 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
   // The floor is the count of SCOPED files that still call a helper: 22
   // before ADR 0024 P2-7, 19 since it moved the continue page, the path
   // page and the status route onto readContextResult and pathProgress (each
-  // stays listed with calls: []).
-  eq("non-vacuous: the scan finds the listed callers (19 since P2-7)", callers.filter((f) => f in SCOPED).length >= 19, true);
+  // stays listed with calls: []), 17 since phase 6 moved the dashboard's and
+  // the Library's cards onto individualResultOf.
+  eq("non-vacuous: the scan finds the listed callers (17 since phase 6's cards)", callers.filter((f) => f in SCOPED).length >= 17, true);
   // The paged fallback's callers are listed too (the eight paged
   // attempts reads and attempt-kind.ts's paged grant reader), each in SCOPED
   // with its pagedFeed, so a new paged read cannot slip in unlisted.
@@ -576,11 +579,9 @@ const PENDING_0024: string[] = [
   // The launch page left in P2-6: it reads through readContextResult. The
   // continue page, the path page and the status route left in P2-7 (the
   // continue page and the status route read through readContextResult, the
-  // path page through pathProgress); the dashboard stays for its course
-  // cards until phase 6.
+  // path page through pathProgress). The dashboard and the Library left in
+  // phase 6 (individualResultOf).
   "app/[org]/(learner)/courses/[courseId]/page.tsx",
-  "app/[org]/(learner)/courses/page.tsx",
-  "app/[org]/(learner)/dashboard/page.tsx",
   "app/api/attempt-requests/[id]/route.ts",
   "app/api/attempt-requests/bulk/route.ts",
   "app/api/attempt-requests/route.ts",
@@ -608,10 +609,11 @@ console.log("\n(vii) ADR 0024 step 41: computeScoring is called by contextResult
   // The bound is the list's length after the last slice that removed a file
   // (20 on 2026-11-14; 19 since P2-6 took the launch page off on
   // 2026-11-15; 16 since P2-7 took the continue page, the path page and the
-  // status route off). Each later slice that removes a file lowers it to the
+  // status route off; 14 since phase 6 took the dashboard and the Library
+  // off). Each later slice that removes a file lowers it to the
   // new length in the same pull request, so a new direct caller cannot take
   // a removed file's place on the list.
-  eq("PENDING_0024 never grows: at most its 16 files since P2-7", PENDING_0024.length <= 16, true);
+  eq("PENDING_0024 never grows: at most its 14 files since phase 6's cards", PENDING_0024.length <= 14, true);
 
   // H3 (the ADR's note of 2026-11-14): the forms that call computeScoring
   // under another name, which the scan by name above cannot see, are refused

@@ -145,10 +145,9 @@ console.log("\n(b) every engagement fold and open-row pick under app/ and lib/ s
       { kind: "fold", guard: /for \(const a of attempts\) \{\s*if \(isRevisionAttempt\(a\)\) continue;[\s\S]{0,1600}const act = a\.completed_at \?\? a\.started_at \?\? null;/ }),
 
     // ---- the open / in-progress row picks and counts ----
-    S("app/[org]/(learner)/dashboard/page.tsx", 'a.completion_status === "in_progress" &&',
-      { kind: "pick", guard: /function progressForCourse\([\s\S]{0,300}a\.completion_status === "in_progress" &&\s*a\.status !== "abandoned" &&\s*!isRevisionAttempt\(a\)/ }),
-    S("app/[org]/(learner)/courses/page.tsx", 'a.completion_status === "in_progress" &&',
-      { kind: "pick", guard: /const open = attempts\s*\.filter\(\(a\) => \{[\s\S]{0,200}a\.completion_status === "in_progress" &&\s*a\.status !== "abandoned" &&\s*!isRevisionAttempt\(a\)/ }),
+    // The dashboard's and the Library's cards share one pick (ADR 0024 phase 6).
+    S("lib/scoring/context-read.ts", 'const open = status === "in_progress" ? officialRows.filter((a) => a.completion_status === "in_progress").at(-1) : undefined;',
+      { kind: "pick", guard: /const \{[^}]*\bofficialRows\b[^}]*\} = r\.result;[\s\S]{0,500}const open = status === "in_progress" \? officialRows\.filter\(/ }),
     S("lib/integrations/progress.ts", 'if (!abandoned && a.completion_status === "in_progress" && (a.started_at ?? "") >= row.progressAt) {',
       { kind: "pick", guard: /if \(isRevisionAttempt\(a\)\) continue;[\s\S]{0,400}if \(!abandoned && a\.completion_status === "in_progress"/ }),
     S("app/api/integrations/learner-summary/route.ts", 'if (!abandoned && a.completion_status === "in_progress" && (a.started_at ?? "") >= row.progressAt) {',

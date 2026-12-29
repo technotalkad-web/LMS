@@ -41,7 +41,8 @@
  * individualResultOf() makes no read: it scores rows a page already holds by
  * the Individual context's rule (ADR 0024 step 42), with the same undivided
  * reading on a database without 0107
- * (tests/unit/individual-result.test.ts).
+ * (tests/unit/individual-result.test.ts); individualCardOf() maps that answer
+ * to what a course card says.
  *
  * Server-side by use, but free of next/* and Supabase runtime imports (the
  * shape of lib/scoring/attempt-kind.ts), so every branch is unit-tested with
@@ -55,7 +56,7 @@ import {
   type OptionalFilterState,
   type PgError,
 } from "@/lib/scoring/attempt-kind";
-import { DEFAULT_POLICY } from "@/lib/scoring/policy";
+import { DEFAULT_POLICY, type CourseStatus } from "@/lib/scoring/policy";
 import {
   ContextKeyError,
   contextKindOfKey,
@@ -410,6 +411,42 @@ export function individualResultOf<A extends HeldAttempt, G extends HeldGrant>(i
     // A row the rule refuses (ContextKeyError), or one that is not a row.
     return { ok: false, reason: "rule" };
   }
+}
+
+/** What a course card says about the learner's Individual result. */
+export type IndividualCard = {
+  /** `unreadable`: the result could not be read, so the card names no status. */
+  status: CourseStatus | "upcoming" | "unreadable";
+  /** The official score (0..1); null when there is none. */
+  bestScore: number | null;
+  /** The open official attempt's progress, while the card reads in progress; null when the package sends none. */
+  progressPct: number | null;
+  /** The attempt in progress is a granted retake. */
+  retakeRunning: boolean;
+  /** An unused extra attempt waits beside a stored result. */
+  attemptGranted: boolean;
+};
+
+/**
+ * A course card's state from the Individual result (ADR 0024 step 42), one
+ * mapping for the dashboard and the Library. `releaseAt` is the Individual
+ * release date when it is still ahead (individualReleaseAt), else null: a
+ * completed or passed course never goes back to "Coming soon".
+ */
+export function individualCardOf(r: IndividualResult<HeldAttempt & { progress_pct?: number | null }>, releaseAt: string | null): IndividualCard {
+  if (!r.ok) return { status: "unreadable", bestScore: null, progressPct: null, retakeRunning: false, attemptGranted: false };
+  const { status, scoring, liveRetake, stored, unusedGrant, officialRows } = r.result;
+  const upcoming = releaseAt !== null && status !== "completed" && status !== "passed";
+  // The rows are in started_at order; a revision visit's row is not official
+  // and never supplies progress (ADR 0014 step 12).
+  const open = status === "in_progress" ? officialRows.filter((a) => a.completion_status === "in_progress").at(-1) : undefined;
+  return {
+    status: upcoming ? "upcoming" : status,
+    bestScore: scoring.officialScore,
+    progressPct: typeof open?.progress_pct === "number" ? open.progress_pct : null,
+    retakeRunning: liveRetake,
+    attemptGranted: stored && !upcoming && unusedGrant !== null,
+  };
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);

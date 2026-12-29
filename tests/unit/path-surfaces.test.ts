@@ -21,6 +21,10 @@
  *       course and then the path inactive, for a completed and an
  *       in-progress learner; a path with no shown step is left off; the
  *       ?locked= notice names nothing when only a hidden step is in the way;
+ *   (c2) phase 6, step 42: a course card is the course on its own. A course
+ *       held only inside a path has none; one held both ways reads its own
+ *       result, grants, deadline and release date; an "Everyone" course keeps
+ *       its card; a result that cannot be read names no status;
  *   (d) a failed read shows a notice (the path page) or leaves the tile out
  *       (the dashboard), never a step locked or not done on a guess; a
  *       database without 0107 reads the facts as none, and the completion
@@ -96,11 +100,15 @@ type World = {
   failing: string[];
   /** Active language packages per course (1 when not named). */
   languages: Record<string, number>;
+  /** The learner's own direct course assignments. */
+  direct: Array<{ course: string; releaseAt?: string | null; dueAt?: string | null }>;
+  /** "Everyone" (org_public) courses. */
+  everyone: string[];
 };
 const STEPS: StepCfg[] = [{ course: C1, n: 1 }, { course: C2, n: 2 }, { course: C3, n: 3 }];
 const fresh = (): World => ({
   pathActive: true, sequence: "strict", steps: STEPS, attempts: [], grants: [], facts: [], completion: null, terms: null,
-  assignmentDue: null, no0107: false, failing: [], languages: {},
+  assignmentDue: null, no0107: false, failing: [], languages: {}, direct: [], everyone: [],
 });
 let world: World = fresh();
 let requests: Req[] = [];
@@ -154,7 +162,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     case "/rest/v1/course_versions":
       return json(world.steps.map((s) => ({ id: `v-${s.course}`, course_id: s.course, version_number: 1, manifest_type: "cmi5" })));
     case "/rest/v1/courses": {
-      if (q.has("visibility")) return json([]);
+      if (q.has("visibility")) return json(world.everyone.map((id) => ({ id })));
       const ids = inList(q, "id");
       const cfg = world.steps.filter((s) => ids.includes(s.course));
       if (q.get("pass_required") === "eq.true") return json(cfg.filter((s) => s.courseRule === true).map((s) => ({ id: s.course, pass_required: true })));
@@ -178,15 +186,14 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       return world.no0107 ? missingRelation("learning_path_completions") : json(world.completion ? [world.completion] : []);
     case "/rest/v1/v_path_enrollment_terms":
       return world.no0107 ? missingRelation("v_path_enrollment_terms") : json(world.terms ? [world.terms] : []);
-    case "/rest/v1/rpc/effective_attempt_policies":
-      return json([]);
+    case "/rest/v1/course_assignments":
+      return json(world.direct.map((d, i) => ({ id: `d${i}`, course_id: d.course, assignee_type: "user", user_id: USER.id, team_id: null, group_id: null, due_at: d.dueAt ?? null, release_at: d.releaseAt ?? null, assigned_at: "2026-01-01T00:00:00Z" })));
     case "/rest/v1/rpc/get_my_gamification":
       return json(null);
     case "/rest/v1/gamification_settings":
     case "/rest/v1/journey_enrollments":
     case "/rest/v1/team_members":
     case "/rest/v1/org_announcements":
-    case "/rest/v1/course_assignments":
     case "/rest/v1/dashboard_backgrounds":
       return json([]);
   }
@@ -266,6 +273,10 @@ async function main() {
       return {
         tile: cards.find((c) => c.kind === "path") ?? null,
         courseCards: cards.filter((c) => c.kind !== "path").map((c) => c.course_id),
+        card: (id: string) => cards.find((c) => c.kind !== "path" && c.course_id === id) ?? null,
+        notice: elements(tree).some((el) => typeof el.type === "function" && (el.type as { name?: string }).name === "UnreadableNotice"),
+        empty: elements(tree).some((el) => typeof el.type === "function" && (el.type as { name?: string }).name === "EmptyDashboard"),
+        avg: elements(tree).find((el) => typeof el.type === "function" && (el.type as { name?: string }).name === "MotivationStrip")?.props.avgScore ?? null,
         text: texts(tree).join(" "),
         all: requests.length,
         events: logs.filter((l) => l.startsWith("{")).map((l) => (JSON.parse(l) as Row).event),
@@ -375,6 +386,51 @@ async function main() {
         [lockedShown.text.includes("Finish the earlier steps first."), lockedShown.text.includes("That course is not open yet.")], [true, false]);
     }
 
+    console.log("\n(c2) the dashboard's course cards: the course on its own only (ADR 0024 step 42)");
+    {
+      const own = (id: string, course: string, outcome: "passed" | "failed" | "completed" | "open", day: number, o: Row = {}) =>
+        row(id, course, outcome, day, { context_kind: "individual", context_key: "individual", learning_path_id: null, ...o });
+      const states = (d: Awaited<ReturnType<typeof openDashboard>>, id: string) => [d.card(id)?.status ?? "no card", d.card(id)?.bestScore ?? null];
+      const pathOnly = await openDashboard({ attempts: COMPLETED });
+      eq("held only inside the path: the path's tile and no course card", [pathOnly.tile?.progressDone, pathOnly.courseCards, pathOnly.notice], [3, [], false]);
+      const both = await openDashboard({ attempts: COMPLETED, direct: [{ course: C1 }] });
+      eq("passed in the path and held on its own too: the own card reads \"Not started\", with the path's name", [both.courseCards, states(both, C1), both.card(C1)?.pathName], [[C1], ["not_started", null], "Onboarding Path"]);
+      eq("…and the average score takes no path score", both.avg, null);
+      const reverse = await openDashboard({ attempts: [own("i1", C1, "passed", 5)], direct: [{ course: C1 }] });
+      eq("passed on its own: the card reads passed with its score, the path's tile 0 of 3", [states(reverse, C1), reverse.tile?.progressDone, reverse.avg], [["passed", 0.9], 0, 0.9]);
+      for (const [who, rows, completion] of [["completed", COMPLETED, COMPLETION], ["in progress", IN_PROGRESS, null]] as Array<[string, Row[], Row | null]>) {
+        const off = await openDashboard({ pathActive: false, attempts: rows, completion, direct: [{ course: C1 }] });
+        eq(`${who} only inside a path that is now inactive, held on its own too: no tile, and the card reads "Not started"`, [off.tile, off.courseCards, states(off, C1)], [null, [C1], ["not_started", null]]);
+      }
+      const undivided = await openDashboard({ no0107: true, pathActive: false, attempts: COMPLETED, direct: [{ course: C1 }] });
+      eq("…without 0107 the rows are not divided: the card reads passed, as today", states(undivided, C1), ["passed", 0.9]);
+      const everyone = await openDashboard({ everyone: [C1], attempts: COMPLETED, steps: [{ course: C1, n: 1, releaseAt: "2999-01-01T00:00:00Z" }, { course: C2, n: 2 }] });
+      eq("an \"Everyone\" course in the path: its own card (every member holds it), Individual status, not held back by the step's date",
+        [everyone.courseCards, states(everyone, C1), everyone.card(C1)?.releaseAt], [[C1], ["not_started", null], null]);
+      const grant = { id: "g1", course_id: C1, used_attempt_id: null, used_at: null, expires_at: null, created_at: "2026-02-02T08:00:00Z" };
+      const granted = await openDashboard({ attempts: [own("i1", C1, "failed", 1)], direct: [{ course: C1 }], grants: [{ ...grant, context_key: "individual" }] });
+      const pathGrant = await openDashboard({ attempts: [own("i1", C1, "failed", 1)], direct: [{ course: C1 }], grants: [{ ...grant, context_key: PKEY }] });
+      eq("an extra attempt granted for the course shows on the card; one granted inside the path does not", [granted.card(C1)?.attemptGranted, pathGrant.card(C1)?.attemptGranted], [true, false]);
+      const retake = await openDashboard({
+        attempts: [own("i1", C1, "passed", 1), own("i2", C1, "open", 3, { progress_pct: 40 })], direct: [{ course: C1 }],
+        grants: [{ ...grant, used_attempt_id: "i2", used_at: "2026-02-03T08:00:00Z", context_key: "individual" }],
+      });
+      eq("while a granted retake runs the card reads in progress with the retake's percent, never review only",
+        [retake.card(C1)?.status, retake.card(C1)?.progressPct, retake.card(C1)?.retakeRunning, retake.card(C1)?.attemptGranted], ["in_progress", 40, true, false]);
+      const late = { course: C1, dueAt: "2026-01-05T00:00:00Z" };
+      const overdue = await openDashboard({ attempts: COMPLETED, direct: [late] });
+      const ontime = await openDashboard({ attempts: [own("i1", C1, "passed", 1)], direct: [late] });
+      eq("a direct deadline is met by the course's own result, not by the path's", [overdue.text.includes("Urgent: Course Overdue"), ontime.text.includes("Urgent: Course Overdue")], [true, false]);
+      const FUTURE = "2999-05-01T00:00:00Z";
+      const held = await openDashboard({ everyone: [C1], direct: [{ course: C1, releaseAt: FUTURE }] }, { upcoming: C1 });
+      eq("P2-Q2: the learner's own future date holds an \"Everyone\" course back, and the notice can name it", [held.card(C1)?.status, held.card(C1)?.releaseAt, held.text.includes("it unlocks")], ["upcoming", FUTURE, true]);
+      for (const t of ["course_attempts", "course_versions", "attempt_requests"]) {
+        const f = await openDashboard({ attempts: [own("i1", C1, "passed", 1)], direct: [late], failing: [t] });
+        eq(`${t} unreadable: the card names no status, nothing is called late, the page says so`,
+          [f.card(C1)?.status, f.text.includes("Urgent"), f.notice, f.events.includes("course_results_unreadable")], ["unreadable", false, true, true]);
+      }
+    }
+
     console.log("\n(d) failed reads and a database without 0107");
     {
       for (const t of ["learning_path_step_completions", "learning_path_completions", "v_path_enrollment_terms", "attempt_requests", "learning_path_courses"]) {
@@ -386,9 +442,15 @@ async function main() {
       eq("…the path rows unreadable: the notice", rowsFail.html.includes("path-progress-unreadable"), true);
       for (const t of ["learning_path_step_completions", "learning_path_completions", "v_path_enrollment_terms", "attempt_requests"]) {
         const d = await openDashboard({ attempts: IN_PROGRESS, failing: [t] });
-        eq(`the dashboard, ${t} unreadable: the tile left out, the path's course cards kept, one log line`,
-          [d.tile, d.courseCards.sort(), d.events], [null, [C1, C2, C3].sort(), ["path_progress_unreadable"]]);
+        eq(`the dashboard, ${t} unreadable: the tile left out, the page says something is missing, the path logged`,
+          [d.tile, d.courseCards, d.notice, d.empty, d.events.filter((e) => e === "path_progress_unreadable").length], [null, [], true, false, 1]);
       }
+      for (const t of ["learning_path_courses", "learning_path_assignments", "learning_paths", "course_assignments", "courses"]) {
+        const d = await openDashboard({ attempts: IN_PROGRESS, failing: [t] });
+        eq(`the dashboard, ${t} unreadable: never "nothing assigned"`, [d.notice, d.empty], [true, false]);
+      }
+      const nothing = await openDashboard({ steps: [] });
+      eq("…every read good and nothing held: the empty page, no notice", [nothing.notice, nothing.empty], [false, true]);
       const old = await openPath({ no0107: true, attempts: COMPLETED, assignmentDue: "2099-12-01T00:00:00Z" }, { end: "1" });
       eq("the path page without 0107: today's path-tagged rows read every step done; the completion and the terms read as none (never completed, no due date)",
         [old.html.includes("100% completed"), old.html.includes(CELEBRATION), old.html.includes("continue-end-banner"), old.html.includes("Due "), old.html.includes("path-progress-unreadable")],
@@ -410,11 +472,12 @@ async function main() {
       const none = await openPath({ attempts: COMPLETED, completion: COMPLETION });
       eq("…a path with no step to launch makes no packages read: 14", [none.all, requests.filter((r) => r.path === "/rest/v1/course_packages").length], [14, 0]);
       const dash = await openDashboard({ attempts: IN_PROGRESS });
+      // Phase 6: the scoring-rule call is gone (one rule for every course since ADR 0014 step 9).
       // P2-7 adds the facts, the completion and the terms reads (3); the grants read replaces the course
       // cards' fail-soft one and the path rows come from the attempts the page already reads (0 more).
-      eq("the dashboard with one path: 26 with 0107 (23 before P2-7, measured on 8e9c966 with this stub)", dash.all, 26);
+      eq("the dashboard with one path: 25 with 0107 (26 before phase 6, 23 before P2-7, measured on 8e9c966 with this stub)", dash.all, 25);
       const dashOld = await openDashboard({ no0107: true, attempts: IN_PROGRESS });
-      eq("…without 0107: 28 (the step read and the grants read fall back once each)", dashOld.all, 28);
+      eq("…without 0107: 27 (the step read and the grants read fall back once each)", dashOld.all, 27);
     }
     console.log("\n(f) P2-9: \"Change language\" on a step the learner can launch, in the path's context");
     {

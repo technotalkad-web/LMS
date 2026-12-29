@@ -560,23 +560,24 @@ console.log("\norg Reports' Recent attempts: a revision row is a \"Review visit\
   eq("its score cell reads \"-\" (never scored), ahead of both renderings", /\{revision \? \(\s*"-"\s*\) : detailHref \? \(/.test(src), true);
 }
 
-console.log("\nstep 10 on the dashboard and course cards: no \"revision only\" while a granted retake runs (source check)");
+console.log("\nstep 10 on the dashboard and course cards: one mapping, and the retired words are gone (source check)");
 {
+  // The states themselves are held by tests/unit/individual-cards.test.ts.
+  const RETIRED = /\b(practiceMode|scoredLeft)\b|"Revise"|Resume revision|Try again|official attempts? left|official attempt\$\{|revision only|Completed · Failed|label: "Failed"/;
   for (const file of ["app/[org]/(learner)/dashboard/page.tsx", "app/[org]/(learner)/courses/page.tsx"]) {
     const src = codeOf(file);
-    eq(`${file}: scoringForCourse guards practiceMode with !hasLiveGrantedRetake(my, scoring.retakeIds)`,
-      /function scoringForCourse\(courseId: string\) \{[\s\S]*?const scoring = computeScoring\(my, policy, extraByCourse\.get\(courseId\) \?\? \[\]\);[\s\S]*?practiceMode: scoring\.practiceMode && !hasLiveGrantedRetake\(my, scoring\.retakeIds\),\s*\};\s*\}/.test(src), true);
-    eq(`${file}: the card's practiceMode is that guarded value (s.practiceMode), once`, (src.match(/practiceMode: s\.practiceMode,/g) ?? []).length, 1);
-    eq(`${file}: no unguarded scoring.practiceMode reaches a card`, (src.match(/practiceMode: scoring\.practiceMode(?! && !hasLiveGrantedRetake\(my, scoring\.retakeIds\))/g) ?? []).length, 0);
+    eq(`${file}: every card's status, score and progress come from individualCardOf(own, releaseAt), at one push`,
+      [(src.match(/\.\.\.individualCardOf\(own, releaseAt\),/g) ?? []).length, (src.match(/cards\.push\(/g) ?? []).length], [1, 1]);
   }
-  // The guarded value on the same helpers: a pass, then a granted retake running.
+  for (const file of ["app/[org]/(learner)/dashboard/page.tsx", "app/[org]/(learner)/courses/page.tsx", "app/[org]/(learner)/dashboard/dashboard-grid.tsx"]) {
+    eq(`${file}: none of the retired card words or props`, codeOf(file).match(RETIRED)?.[0] ?? null, null);
+  }
+  eq("planted: a retired word is found", RETIRED.test('practiceMode ? "Revise" : "Try again"'), true);
+  // The case the guard was for, on the same helpers: a pass, then a granted retake running.
   const off = { ...at("a1", "2026-10-01T09:00Z", "2026-10-01T09:30Z", "completed", "passed", 0.85), status: "passed" };
   const live = { ...at("r1", "2026-10-05T09:00Z", null, "in_progress", "unknown", null), status: "in_progress" };
   const s = computeScoring([off, live], P, new Set(["r1"]));
-  eq("non-vacuous: the window is used (practiceMode true) while the retake runs; the guard reads false",
-    [s.practiceMode, s.practiceMode && !hasLiveGrantedRetake([off, live], s.retakeIds)], [true, false]);
-  const sDone = computeScoring([off], P, new Set<string>());
-  eq("…and with no retake the card's practiceMode is the window's", sDone.practiceMode && !hasLiveGrantedRetake([off], sDone.retakeIds), true);
+  eq("a granted retake running reads in progress, not the standing pass", [courseStatus(s, [off, live]), hasLiveGrantedRetake([off, live], s.retakeIds)], ["in_progress", true]);
 }
 
 /* ---------------- classifyAttempt against a recording fake ---------------- */

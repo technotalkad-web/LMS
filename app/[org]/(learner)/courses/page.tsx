@@ -2,26 +2,20 @@ import Link from "next/link";
 import { BookOpen, ArrowRight } from "lucide-react";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
 import { createClient } from "@/lib/supabase/server";
-import { DashboardGrid, type GridCard } from "../dashboard/dashboard-grid";
-import { isReleased, laterOf } from "@/lib/learner/release";
+import { DashboardGrid, UnreadableNotice, type GridCard } from "../dashboard/dashboard-grid";
+import { individualReleaseAt } from "@/lib/learner/release";
 import { myGroupIdsServer } from "@/lib/org/groups";
-import {
-  DEFAULT_POLICY,
-  computeScoring,
-  courseStatus,
-  hasLiveGrantedRetake,
-  isRevisionAttempt,
-} from "@/lib/scoring/policy";
-import { resolvePolicies } from "@/lib/scoring/resolve";
-import { fetchGrantRetakeIds } from "@/lib/scoring/attempt-kind";
+import { individualCardOf, individualResultOf } from "@/lib/scoring/context-read";
+import { readGrantRows } from "@/lib/paths/facts-read";
 
 /**
  * /{org}/courses — All my enrolled courses.
  *
- * Lists every course the learner is enrolled in (direct, team, org-wide,
- * AND courses pulled in via a learning path they're on), with status
- * filtering (All / In progress / Not started / Completed) via the
- * shared DashboardGrid component.
+ * Lists every course the learner holds on its own (direct, team, group,
+ * org-wide, and every "Everyone" course), with status filtering (All / In
+ * progress / Not started / Completed) via the shared DashboardGrid component.
+ * A course held only inside a Learning Path has no card here (ADR 0024 step
+ * 42): it is opened from its path, and a card would show no true status.
  *
  * History:
  *   - #142 stubbed this as a redirect to /dashboard while the listing
@@ -109,12 +103,12 @@ export default async function CoursesIndexPage({
     .map((r) => r.team_id);
 
   // ---- Direct course assignments (select * = 0069 deploy safety) ----
-  const { data: assignmentRows } = await supabase
+  const { data: assignmentRows, error: assignmentsErr } = await supabase
     .from("course_assignments")
     .select("*")
     .eq("organization_id", org.id);
   const assignments = (assignmentRows ?? []) as Assignment[];
-  // ---- Path assignments → pull in those paths' steps ----
+  // ---- Path assignments → the path names for the cards' badge ----
   const { data: pathAssignRows } = await supabase
     .from("learning_path_assignments")
     .select("*")
@@ -169,13 +163,12 @@ export default async function CoursesIndexPage({
   const { data: stepRows } = myPathIds.length
     ? await supabase
         .from("learning_path_courses")
-        .select("path_id, course_id, release_at, learning_paths!inner(name, is_active)")
+        .select("path_id, course_id, learning_paths!inner(name, is_active)")
         .in("path_id", myPathIds)
     : { data: [] };
   type StepRaw = {
     path_id: string;
     course_id: string;
-    release_at: string | null;
     learning_paths:
       | { name: string; is_active: boolean }
       | Array<{ name: string; is_active: boolean }>;
@@ -194,14 +187,13 @@ export default async function CoursesIndexPage({
       : s.learning_paths;
     if (p?.name) pathNameByCourseId.set(s.course_id, p.name);
   }
-  const pathCourseIds = Array.from(pathNameByCourseId.keys());
 
   // ---- Org-public courses (#visibility) ----
   // Every member of the org sees these regardless of assignment. We pull
-  // them separately and union with the assigned/path-based set. Cards
+  // them separately and union with the assigned set. Cards
   // sourced only via org_public are tagged source='org' so the existing
   // UI affordances ("Org-wide") describe them correctly.
-  const { data: orgPublicCourseRows } = await supabase
+  const { data: orgPublicCourseRows, error: orgPublicCoursesErr } = await supabase
     .from("courses")
     .select("id")
     .eq("organization_id", org.id)
@@ -212,16 +204,18 @@ export default async function CoursesIndexPage({
   }>).map((r) => r.id);
 
   const allCourseIds = Array.from(
-    new Set([...directCourseIds, ...pathCourseIds, ...orgPublicCourseIds])
+    new Set([...directCourseIds, ...orgPublicCourseIds])
   );
 
   // ---- Empty state ----
+  // A failed read is never "no courses".
+  const holdingsUnreadable = !!(assignmentsErr || orgPublicCoursesErr);
   if (allCourseIds.length === 0) {
-    return <EmptyCourses orgSlug={orgSlug} />;
+    return holdingsUnreadable ? <UnreadableNotice /> : <EmptyCourses orgSlug={orgSlug} />;
   }
 
   // ---- Courses (active only) ----
-  const { data: courseRows } = await supabase
+  const { data: courseRows, error: coursesErr } = await supabase
     .from("courses")
     .select(
       "id, title, description, current_version_id, updated_at, thumbnail_url, thumbnail_fit, thumbnail_pos_x, thumbnail_pos_y, visibility"
@@ -232,7 +226,7 @@ export default async function CoursesIndexPage({
   const courseById = new Map(courses.map((c) => [c.id, c]));
 
   // ---- Versions ----
-  const { data: versionRows } = await supabase
+  const { data: versionRows, error: versionsErr } = await supabase
     .from("course_versions")
     .select("id, course_id, version_number")
     .in("course_id", allCourseIds);
@@ -241,199 +235,87 @@ export default async function CoursesIndexPage({
 
   // ---- Attempts ----
   const versionIds = versions.map((v) => v.id);
-  const { data: attemptRows } = versionIds.length
+  const { data: attemptRows, error: attemptsErr } = versionIds.length
     ? await supabase
         .from("course_attempts")
-        // select("*") for 0075 deploy safety (progress_pct).
+        // select("*") for 0075 deploy safety (progress_pct), and for 0107's
+        // context columns where they exist (individualResultOf).
         .select("*")
         .eq("user_id", user.id)
         .in("course_version_id", versionIds)
-    : { data: [] as Attempt[] };
+    : { data: [] as Attempt[], error: null };
   const attempts = (attemptRows ?? []) as Attempt[];
-  // 0073 scoring rules per course (one RPC; fail-soft → defaults) — same
-  // official score / attempts-left semantics as the dashboard.
-  const policies = await resolvePolicies(supabase, [
+  // The learner's approved grants with their context (a granted retake is
+  // official); a failed read leaves the cards without a status.
+  const grantsRead = await readGrantRows(supabase, user.id, [
     ...new Set(versions.map((v) => v.course_id)),
   ]);
-  // Consumed extra-attempt grants (Phase 2) widen the official window.
-  const extraByCourse = await fetchGrantRetakeIds(supabase, user.id, [
-    ...new Set(versions.map((v) => v.course_id)),
-  ]);
-
-  function attemptStatusForCourse(courseId: string): GridCard["status"] {
-    const courseAttempts = attempts.filter((a) => {
-      const v = versionById.get(a.course_version_id);
-      return v?.course_id === courseId;
-    });
-    if (courseAttempts.length === 0) return "not_started";
-    // 0081 revision rule: the card follows the OFFICIAL attempt only (sticky;
-    // a revision run never drags it back or turns a failed module green).
-    return courseStatus(scoringForCourse(courseId).scoring, courseAttempts);
+  const attemptsByCourse = new Map<string, Attempt[]>();
+  for (const a of attempts) {
+    const cid = versionById.get(a.course_version_id)?.course_id;
+    if (cid) attemptsByCourse.set(cid, [...(attemptsByCourse.get(cid) ?? []), a]);
   }
-  // Official score under the course's rule (was: raw best of all attempts,
-  // which ignored practice attempts and the first/best/latest setting).
-  // ADR 0014: no block rule (step 9) and no revision line (step 7); while a
-  // granted retake runs the card reads "in progress" (step 10), so it is not
-  // also labelled "revision only" (the same rule as the dashboard).
-  function scoringForCourse(courseId: string) {
-    const my = attempts.filter((a) => {
-      const v = versionById.get(a.course_version_id);
-      return v?.course_id === courseId;
-    });
-    const policy = policies.get(courseId) ?? DEFAULT_POLICY;
-    const scoring = computeScoring(my, policy, extraByCourse.get(courseId) ?? []);
-    return {
-      scoring,
-      scoredLeft: Math.max(0, policy.max_scored_attempts + scoring.extraAttempts - scoring.scoredAttempts),
-      practiceMode: scoring.practiceMode && !hasLiveGrantedRetake(my, scoring.retakeIds),
-    };
-  }
-  function bestScoreForCourse(courseId: string): number | null {
-    return scoringForCourse(courseId).scoring.officialScore;
-  }
-  function cardExtras(courseId: string) {
-    const s = scoringForCourse(courseId);
-    // The latest open row; a revision visit's row never supplies progress
-    // (ADR 0014 step 12).
-    const open = attempts
-      .filter((a) => {
-        const v = versionById.get(a.course_version_id);
-        return (
-          v?.course_id === courseId &&
-          a.completion_status === "in_progress" &&
-          a.status !== "abandoned" &&
-          !isRevisionAttempt(a)
-        );
-      })
-      .sort((x, y) => (x.started_at < y.started_at ? 1 : -1))[0] as
-      | (Attempt & { progress_pct?: number | null })
-      | undefined;
-    return {
-      scoredLeft: s.scoredLeft,
-      practiceMode: s.practiceMode,
-      progressPct: typeof open?.progress_pct === "number" ? open.progress_pct : null,
-    };
+  // Each course's Individual result (ADR 0024 step 42), as on the dashboard:
+  // the OFFICIAL attempt of the course on its own (0081), never a path's rows.
+  // The card shows the status and the score only, which do not depend on the
+  // course's pass rule.
+  const individualOf = new Map(
+    allCourseIds.map((cid) => [
+      cid,
+      individualResultOf({
+        attempts: versionsErr || attemptsErr ? null : attemptsByCourse.get(cid) ?? [],
+        grants: grantsRead.ok ? grantsRead.grants.filter((g) => g.course_id === cid) : null,
+        passRequired: false,
+      }),
+    ])
+  );
+  const resultsUnreadable = [...individualOf.values()].some((r) => !r.ok);
+  if (resultsUnreadable) {
+    console.warn(JSON.stringify({ event: "course_results_unreadable", where: "library", user_id: user.id }));
   }
 
-  // ---- Scheduled-release gates (mirrors dashboard/page.tsx) ----
   const nowMs = Date.now();
-  const assignmentGateByCourse = new Map<string, string | null>(); // null = open
-  for (const a of [...mine, ...mineTeams, ...mineGroups, ...orgWide]) {
-    const prev = assignmentGateByCourse.get(a.course_id);
-    if (prev === null) continue;
-    if (isReleased(a.release_at, nowMs)) {
-      assignmentGateByCourse.set(a.course_id, null);
-    } else if (
-      prev === undefined ||
-      new Date(a.release_at!).getTime() < new Date(prev).getTime()
-    ) {
-      assignmentGateByCourse.set(a.course_id, a.release_at);
-    }
-  }
-  for (const cid of orgPublicCourseIds) assignmentGateByCourse.set(cid, null);
-  const pathGateByCourse = new Map<string, string>();
-  for (const s of activePathSteps) {
-    if (!s.release_at || isReleased(s.release_at, nowMs)) continue;
-    const prev = pathGateByCourse.get(s.course_id);
-    if (!prev || new Date(s.release_at).getTime() > new Date(prev).getTime()) {
-      pathGateByCourse.set(s.course_id, s.release_at);
-    }
-  }
-  function effectiveReleaseFor(courseId: string): string | null {
-    return laterOf(
-      assignmentGateByCourse.get(courseId) ?? null,
-      pathGateByCourse.get(courseId) ?? null
-    );
-  }
-  function statusWithRelease(
-    courseId: string
-  ): { status: GridCard["status"]; releaseAt: string | null } {
-    let status = attemptStatusForCourse(courseId);
-    const releaseAt = effectiveReleaseFor(courseId);
-    if (releaseAt && status !== "completed" && status !== "passed") {
-      status = "upcoming";
-    }
-    return { status, releaseAt };
-  }
+  const reachingRows = [...mine, ...mineTeams, ...mineGroups, ...orgWide];
 
   // ---- Build cards. User > team > org precedence. ----
   const cards: GridCard[] = [];
   const seen = new Set<string>();
-  function pushCard(a: Assignment, source: "user" | "team" | "org") {
-    if (seen.has(a.course_id)) return;
-    const course = courseById.get(a.course_id);
-    if (!course) return;
+  function pushCard(courseId: string, source: "user" | "team" | "org", dueAt: string | null) {
+    if (seen.has(courseId)) return;
+    const course = courseById.get(courseId);
+    const own = individualOf.get(courseId);
+    if (!course || !own) return;
+    const releaseAt = individualReleaseAt(
+      reachingRows.filter((a) => a.course_id === courseId),
+      orgPublicCourseIds.includes(courseId),
+      nowMs
+    );
     cards.push({
       course_id: course.id,
       title: course.title,
       description: course.description,
       source,
-      ...statusWithRelease(course.id),
+      ...individualCardOf(own, releaseAt),
+      releaseAt,
       isRevised: false,
-      dueAt: a.due_at,
-      bestScore: bestScoreForCourse(course.id),
-      ...cardExtras(course.id),
+      dueAt,
       pathName: pathNameByCourseId.get(course.id) ?? null,
       thumbnail_url: course.thumbnail_url,
       thumbnail_fit: course.thumbnail_fit,
       thumbnail_pos_x: course.thumbnail_pos_x,
       thumbnail_pos_y: course.thumbnail_pos_y,
     });
-    seen.add(a.course_id);
+    seen.add(courseId);
   }
-  for (const a of mine) pushCard(a, "user");
-  for (const a of mineTeams) pushCard(a, "team");
+  for (const a of mine) pushCard(a.course_id, "user", a.due_at);
+  for (const a of mineTeams) pushCard(a.course_id, "team", a.due_at);
   // Group assignments render like team assignments (matches dashboard).
-  for (const a of mineGroups) pushCard(a, "team");
-  for (const a of orgWide) pushCard(a, "org");
-  // Path-only courses (enrolled via a path, no direct course assignment)
-  for (const [cid, pathName] of pathNameByCourseId) {
-    if (seen.has(cid)) continue;
-    const course = courseById.get(cid);
-    if (!course) continue;
-    cards.push({
-      course_id: course.id,
-      title: course.title,
-      description: course.description,
-      source: "user",
-      ...statusWithRelease(cid),
-      isRevised: false,
-      dueAt: null,
-      bestScore: bestScoreForCourse(cid),
-      ...cardExtras(cid),
-      pathName,
-      thumbnail_url: course.thumbnail_url,
-      thumbnail_fit: course.thumbnail_fit,
-      thumbnail_pos_x: course.thumbnail_pos_x,
-      thumbnail_pos_y: course.thumbnail_pos_y,
-    });
-    seen.add(cid);
-  }
-  // Org-public courses not already pulled in via assignment or path.
-  // These show up to every member of the org. Tag source='org' so the
-  // existing pill UI labels them as org-wide.
-  for (const cid of orgPublicCourseIds) {
-    if (seen.has(cid)) continue;
-    const course = courseById.get(cid);
-    if (!course) continue;
-    cards.push({
-      course_id: course.id,
-      title: course.title,
-      description: course.description,
-      source: "org",
-      ...statusWithRelease(cid),
-      isRevised: false,
-      dueAt: null,
-      bestScore: bestScoreForCourse(cid),
-      ...cardExtras(cid),
-      pathName: null,
-      thumbnail_url: course.thumbnail_url,
-      thumbnail_fit: course.thumbnail_fit,
-      thumbnail_pos_x: course.thumbnail_pos_x,
-      thumbnail_pos_y: course.thumbnail_pos_y,
-    });
-    seen.add(cid);
-  }
+  for (const a of mineGroups) pushCard(a.course_id, "team", a.due_at);
+  for (const a of orgWide) pushCard(a.course_id, "org", a.due_at);
+  // Org-public courses not already pulled in via an assignment. These show up
+  // to every member of the org. Tag source='org' so the existing pill UI
+  // labels them as org-wide.
+  for (const cid of orgPublicCourseIds) pushCard(cid, "org", null);
 
   // Sort: in-progress first (with due dates), then not_started, then completed.
   // Within each bucket, due-soon courses bubble up.
@@ -444,6 +326,7 @@ export default async function CoursesIndexPage({
     failed: 3,
     completed: 4,
     passed: 5,
+    unreadable: 6,
   };
   cards.sort((a, b) => {
     const r = statusRank[a.status] - statusRank[b.status];
@@ -483,6 +366,8 @@ export default async function CoursesIndexPage({
         </Link>
       </header>
 
+      {(holdingsUnreadable || !!coursesErr || resultsUnreadable) && <UnreadableNotice />}
+
       <DashboardGrid cards={cards} orgSlug={orgSlug} />
     </div>
   );
@@ -497,8 +382,7 @@ function EmptyCourses({ orgSlug }: { orgSlug: string }) {
       <h1 className="serif text-3xl mb-2">No courses yet</h1>
       <p className="text-muted text-sm mb-6">
         You don&apos;t have any courses assigned right now. When your admin
-        assigns one directly, via your team, or as part of a learning
-        path, it&apos;ll show up here.
+        assigns one directly or via your team, it&apos;ll show up here.
       </p>
       <Link
         href={`/${orgSlug}/dashboard`}
