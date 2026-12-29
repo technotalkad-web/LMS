@@ -67,7 +67,12 @@ type Half = {
 };
 
 const LEARNER = "app/[org]/(learner)/", ADMIN = "app/[org]/(admin)/";
-const NEEDS_PROGRAM = "needs a program row, and only the closed program route makes one";
+/**
+ * The app makes a program only through the closed route. The database still
+ * lets an administrator's own session insert one (0058's policies), which no
+ * switch closes: the release's count of programs watches for it.
+ */
+const NEEDS_PROGRAM = "needs a program row, and the app makes one only through the closed program route";
 const JOURNEYS: Half = {
   switch: "journeysEnabled",
   module: "lib/journey/flag",
