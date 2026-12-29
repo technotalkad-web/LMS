@@ -3065,18 +3065,17 @@ async function connect(orgId: string, hookUrl: string) {
 
 /** After a block: nothing of its organisation is left waiting to be sent, by any app on this database. */
 async function disconnect(orgId: string | undefined, hooks: Hooks | undefined) {
-  if (orgId) {
-    const writes = [
-      await svc().from("org_integration_settings").update({ webhook_url: null }).eq("organization_id", orgId),
-      await svc()
-        .from("mail_outbox")
-        .update({ status: "cancelled", to_address: null, payload: null, error_code: "spec_68_cleanup", finished_at: new Date().toISOString() })
-        .eq("organization_id", orgId)
-        .eq("status", "pending"),
-    ];
-    expect(writes.map((w) => w.error?.code ?? null), "the clean-up's two writes").toEqual([null, null]);
-  }
   await hooks?.close();
+  if (!orgId) return;
+  const writes = [
+    await svc().from("org_integration_settings").update({ webhook_url: null }).eq("organization_id", orgId),
+    await svc()
+      .from("mail_outbox")
+      .update({ status: "cancelled", to_address: null, payload: null, error_code: "spec_68_cleanup", finished_at: new Date().toISOString() })
+      .eq("organization_id", orgId)
+      .eq("status", "pending"),
+  ];
+  expect(writes.map((w) => w.error?.code ?? null), "the clean-up's two writes").toEqual([null, null]);
 }
 
 /** One learner's messages so far, in the order they came, without what identifies the person. */
@@ -3426,12 +3425,26 @@ test.describe.serial("ADR 0024 phase 3 — what the scheduled sweep repairs, sen
     test.setTimeout(1_200_000);
     // A writer call cannot be made to fail from outside, so the case starts
     // from the state such a call leaves (the unit files prove that a failed
-    // call sends nothing). An earlier attempt, whose message was sent, makes
-    // the number to expect 2.
+    // call sends nothing). It is a granted retake, after an attempt whose
+    // message was sent, so the number to expect is 2; without its grant the
+    // first attempt would stay the official one.
     const u = s.u!;
     const held = new Date(Date.now() - HELD_LONG_ENOUGH_MS).toISOString();
     const earlier = await unwritten({ course: s.x!, userId: u.id, outcome: "failed", completedAt: hoursAgo(2), sentAt: hoursAgo(2) });
     const att = await unwritten({ course: s.x!, userId: u.id, outcome: "passed", completedAt: held });
+    const { error: ge } = await svc().from("attempt_requests").insert({
+      organization_id: s.w!.org.id,
+      course_id: s.x!.id,
+      user_id: u.id,
+      status: "approved",
+      source: "bulk",
+      decided_by: s.w!.admin.id,
+      decided_at: hoursAgo(1),
+      context_kind: "individual",
+      used_at: hoursAgo(1),
+      used_attempt_id: att,
+    });
+    expect(ge, `the retake's used grant: ${ge?.message}`).toBeNull();
     const step = await unwritten({ course: s.y!, userId: u.id, outcome: "passed", completedAt: held, pathId: s.py });
     const nothing = { stamped: false, latch: null, marker: null };
     expect([await effectsOn(att), await effectsOn(step)], "neither row was written or sent").toEqual([nothing, nothing]);
