@@ -211,7 +211,7 @@
 --       done column (step 21 fixes its ten columns), and every case is due
 --       in the past, so done is read as not overdue and checked against
 --       completed_at. A control case with done and status flipped must
---       report exactly those two fields. 25 cases (pinned), and nothing left
+--       report exactly those two fields. 27 cases (pinned), and nothing left
 --       behind.
 --   (6) the path report matviews count by the path's own rule (ADR 0024
 --       step 21): fixture paths PX, PY (two steps each) and PW (no step),
@@ -2569,7 +2569,7 @@ create function pg_temp.p109_defaults(p_table text, r jsonb) returns jsonb langu
     when 'course_versions' then jsonb_build_object(
       'version_number', 1, 'manifest_type', 'scorm12', 'launch_url', 'index.html',
       'storage_prefix', 'parity/' || (r ->> 'id') || '/', 'manifest_data', '{}'::jsonb,
-      'package_id', md5((r ->> 'id') || 'pkg')::uuid)
+      'package_id', md5((r ->> 'course_id') || 'pkg')::uuid)
     when 'learning_paths' then jsonb_build_object('name', 'parity', 'slug', 'parity-' || (r ->> 'id'))
     when 'journey_programs' then jsonb_build_object('name', 'parity-' || (r ->> 'id'))
     when 'journey_versions' then jsonb_build_object('name', 'parity', 'completion_title', 'parity',
@@ -2605,8 +2605,9 @@ begin
     return;
   end if;
   if p_table = 'course_versions' then
+    -- one package a course: a second version of the course is of the same one
     insert into public.course_packages (id, course_id)
-    values (md5((r ->> 'id') || 'pkg')::uuid, (r ->> 'course_id')::uuid)
+    values (md5((r ->> 'course_id') || 'pkg')::uuid, (r ->> 'course_id')::uuid)
     on conflict (id) do nothing;
   end if;
   v_row := pg_temp.p109_defaults(p_table, r);
@@ -2832,8 +2833,8 @@ begin
   -- every case the file gives the SQL side ran, once; pinned (H1)
   select count(*) into n_ran from jsonb_array_elements(res) as x where left(x ->> 'name', 1) <> '(';
   select count(*) into n_file from jsonb_array_elements(d -> 'cases') as x where x -> 'sides' ? 'sql';
-  if n_ran <> n_file or n_ran <> 25 then
-    raise exception 'assert-0109: (5) % cases ran on the SQL side; the file gives % (pinned: 25, parity-cases.mjs BOTH_SIDED.individual)',
+  if n_ran <> n_file or n_ran <> 27 then
+    raise exception 'assert-0109: (5) % cases ran on the SQL side; the file gives % (pinned: 27, parity-cases.mjs BOTH_SIDED.individual)',
       n_ran, n_file;
   end if;
   -- nothing left behind

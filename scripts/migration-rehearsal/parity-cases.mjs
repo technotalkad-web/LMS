@@ -165,9 +165,11 @@ export const ONE_SIDED = {
 // ruling A1 and H5 changed the launch pair, and raised the same day by the
 // eight launch cases of the owner's O5 answer (28 to 36), then by ADR 0024
 // P2-6's ruling A3 case (36 to 37),
-// and on 2026-12-01 by ADR 0024 phase 7's Individual status pair (individual 25);
+// on 2026-12-01 by ADR 0024 phase 7's Individual status pair (individual 25),
+// and on 2026-12-29 by an earlier Preview and a second version of the course,
+// each in the official and the Individual pair (17 to 19, 25 to 27);
 // a case added on both sides raises the number here in the same change.
-export const BOTH_SIDED = { official: 17, path: 27, journey: 17, launch: 37, individual: 25 };
+export const BOTH_SIDED = { official: 19, path: 27, journey: 17, launch: 37, individual: 27 };
 
 const UUID_LOWER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The resolver's reading of a launch parameter: trimmed, an empty one absent.
