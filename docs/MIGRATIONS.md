@@ -153,13 +153,15 @@ Each file's header is the full rule; this is the cross-file summary.
   (`.github/workflows/report-timing.yml`, started by hand; the limits are in
   `scripts/refresh-timing/README.md`); its figures go into the file's header.
   The reader code goes first, then this file (its header, ORDER). It needs
-  0106, 0107, 0112, 0122 and 0108 and refuses without any of them; it is the
-  last file of the sitting. The numbers move at the paste: the header says
+  0106, 0107, 0112, 0122 and 0108 and refuses without any of them, and while
+  `gamification_settings` holds a time zone name the database does not know
+  (its header's BEFORE read lists the rows); from then on a write of such a
+  name is refused. It is the last file of the sitting. The numbers move at the paste: the header says
   which, and lists the reads to record before and after.
   After it 0031, 0035, 0049, 0053, 0056, 0059, 0073, 0087, 0090, 0099, 0106,
   0107 and 0112 are never pasted again: 0107 and 0112 refuse, 0106 fails, the
-  others would put earlier objects back. `ops/0122-reverse.sql` is not
-  pasted while 0109 is there; it does not refuse by itself.
+  others would put earlier objects back. `ops/0122-reverse.sql` refuses
+  while 0109 is there: `ops/0109-reverse.sql` goes first.
   Reverse: `ops/0109-reverse.sql`, staging only (it restores 0112's refresh
   bodies and every earlier view; it refuses while 0122 is missing); only
   then do `ops/0112-reverse.sql` and `ops/0107-reverse.sql` run. Record the

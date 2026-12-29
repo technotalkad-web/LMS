@@ -119,8 +119,8 @@ async function applyMigration(db, f) {
 
 // A whole file in one exec, as the owner pastes it (a migration, or a script
 // of the repository's ops/ folder); on an error the session is rolled back.
-async function applyFile(db, file, keep) {
-  const sql = fs.readFileSync(file, "utf8");
+async function applyFile(db, file, keep, edit = (text) => text) {
+  const sql = edit(fs.readFileSync(file, "utf8"));
   const t0 = performance.now();
   try {
     await db.exec(sql);
@@ -235,7 +235,9 @@ async function stepApply(db, s) {
 // that must stop with that code and message, then a file of this folder
 // (the owner's reset), then the pastes; `times: 0` with `refuseFirst` = the
 // refusal and the reset only, so a later step can run between the reset and
-// the pastes.
+// the pastes. `edit` (added for 0109) = a text of the file, found exactly
+// once, that is taken out before the pastes: the way to a state the script
+// itself refuses to make, so that another file's refusal can be shown on it.
 async function stepScript(db, s) {
   const file = path.join(ROOT, s.file);
   if (!fs.existsSync(file)) {
@@ -255,8 +257,14 @@ async function stepScript(db, s) {
     if (refuse.then && !(await runSqlFile(db, refuse.then))) return "stop";
     if (s.times === 0) return allOk ? "next" : "stop";
   }
+  let edit;
+  if (s.edit) {
+    const n = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").split(s.edit.cut).length - 1;
+    if (!check(n === 1, `${s.label}: the text to take out occurs once (${s.edit.why}): ${n}`)) return "stop";
+    edit = (text) => text.replace(/\r\n/g, "\n").replace(s.edit.cut, "");
+  }
   const results = [];
-  for (let i = 0; i < Math.max(1, s.times ?? 1); i += 1) results.push(await applyFile(db, file, 1000));
+  for (let i = 0; i < Math.max(1, s.times ?? 1); i += 1) results.push(await applyFile(db, file, 1000, edit));
   const words = results.map((r, i) => {
     const verb = i === 0 ? "applied" : "re-applied";
     return r.ok ? verb : `${verb} FAILED (${r.code}: ${r.message})`;

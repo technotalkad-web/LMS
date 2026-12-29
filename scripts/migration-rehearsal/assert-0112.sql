@@ -541,7 +541,9 @@ declare
   res  jsonb;
   v_sw jsonb;
   fn   text;
-  msg  constant text := 'assert-0112 (7): the sweep raised on purpose';
+  -- 0109's functions put the error's code before its message
+  msg  constant text := case when to_regclass('public.report_refresh_log') is null then '' else 'P0001 ' end
+                        || 'assert-0112 (7): the sweep raised on purpose';
 begin
   foreach fn in array array['refresh_report_views', 'refresh_gamification_views'] loop
     execute format('select public.%I()', fn) into res;

@@ -195,7 +195,8 @@
  *       only when both Overview matviews refreshed, and answers its count;
  *       each writes report_refresh_log once, in a block of its own, before
  *       the sweep's entry is added; no body reads the seconds field of an
- *       interval (extract(milliseconds), an error's detail
+ *       interval (extract(milliseconds), a message kept whole (sqlerrm stands
+ *       only in the one expression that cuts it), an error's detail
  *       (pg_exception_detail), or deletes or updates a row; the 15-minute
  *       body names no snapshot. The reverse holds 0112's two statements,
  *       comments and grants byte for byte, before its first drop of part 3;
@@ -204,9 +205,9 @@
  *       security definer with a pinned search_path and the literal revoke
  *       and grant lines; its steps expression is 0107's writer's
  *       (whitespace collapsed) and its two inserts have the writer's column
- *       lists and conflict targets; it reads the step view and the stored
- *       completions only, asks for no stored completion and every step done,
- *       takes the score as v_path_progress does, and names no attempt table, no status, no pass rule and no clock; its
+ *       lists and conflict targets; it reads the step view, the stored
+ *       completions and, for the claim alone, the active membership, asks for no stored completion and every step done,
+ *       takes the score as v_path_progress does, and names no attempt table, no other status, no pass rule and no clock; its
  *       body holds no `--`; no statement of the file calls it; the reverse
  *       drops it once and creates it nowhere;
  *   (u) journey_enrollment_state reads the scored attempts of the open day
@@ -216,7 +217,16 @@
  *   (v) ops/0107-reverse.sql asks for exactly the relations and functions
  *       0109 creates and no earlier file does: the ones ops/0109-reverse.sql
  *       drops and does not create again; and 0107 refuses, before any other
- *       check, while v_individual_enrollment_status is present.
+ *       check, while v_individual_enrollment_status is present;
+ *   (w) one test of a time zone name, the database's own list of full names,
+ *       stands in section 0 (stored rows, count only) and in the guard's
+ *       trigger function, which refuses with 22023, changes no value, names
+ *       none and is granted to nobody; the trigger runs on an insert and on
+ *       an update of timezone only; the reverse drops both;
+ *   (x) the journey state and the overdue count join an enrolment's program on
+ *       its id and on the enrolment's organisation;
+ *   (y) the two question matviews read result.success only when it is a JSON
+ *       boolean.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -1528,7 +1538,9 @@ const RF_VIEWS = {
 const RF_KINDS = ["report", "gamification"] as const;
 const RF_SWEEP = "sweep := public.sweep_completion_side_effects_timed(200, 1500);";
 const RF_SNAPSHOT = "rowcount := public.snapshot_product_metrics();";
-const RF_CATCH = "exception when others then err := sqlerrm; end;";
+/** The one form in which an error is kept: its code and its message up to the first double quote. */
+const RF_ERROR = "sqlstate || ' ' || left(btrim(split_part(sqlerrm, '\"', 1)), 120)";
+const RF_CATCH = `exception when others then err := ${RF_ERROR}; end;`;
 const RF_GUARD = "if (select count(*) from jsonb_array_elements(result) e where e ->> 'view' in "
   + "('mv_product_dashboard', 'mv_product_dashboard_agg') and e ->> 'error' is null) = 2 then begin " + RF_SNAPSHOT + " " + RF_CATCH
   + " else err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh'; end if;";
@@ -1553,6 +1565,8 @@ const refreshProblems = (sql: string) => {
     for (const x of ["returns jsonb", "language plpgsql", "security definer", "set search_path = pg_catalog, public"]) {
       if (!s.includes(x)) out.push(`${name} lacks "${x}"`);
     }
+    const bare = s.split(RF_ERROR).join("").toLowerCase().split("sqlerrm").length - 1;
+    if (bare) out.push(`${name} keeps ${bare} error message(s) as Postgres wrote them`);
     for (const x of RF_NOT) if (s.toLowerCase().includes(x)) out.push(`${name} holds "${x}"`);
     const list = [...(/foreach view_name in array array\[([^\]]*)\]/.exec(s)?.[1] ?? "").matchAll(/'(\w+)'/g)].map((m) => m[1]);
     if (JSON.stringify(list) !== JSON.stringify(RF_VIEWS[kind])) out.push(`${name} refreshes ${JSON.stringify(list)}`);
@@ -1619,7 +1633,7 @@ console.log("\n(s) the two refresh functions");
   const noGuard = plant(mig, "and e ->> 'error' is null) = 2 then", ") > 0 then");
   eq("control: the snapshot run after a failed refresh is caught", refreshProblems(noGuard).includes(
     "refresh_report_views: the guarded snapshot in its own block 0 time(s)"), true);
-  const noBlock = plant(mig, `    begin\n      ${RF_SNAPSHOT}\n    exception when others then\n      err := sqlerrm;\n    end;`, `    ${RF_SNAPSHOT}`);
+  const noBlock = plant(mig, `    begin\n      ${RF_SNAPSHOT}\n    exception when others then\n      err := ${RF_ERROR};\n    end;`, `    ${RF_SNAPSHOT}`);
   eq("control: the snapshot outside a block of its own is caught", refreshProblems(noBlock).includes(
     "refresh_report_views: the guarded snapshot in its own block 0 time(s)"), true);
   const unboxed = plant(mig, RF_SWEEP, "sweep := public.sweep_completion_side_effects(200);");
@@ -1629,7 +1643,9 @@ console.log("\n(s) the two refresh functions");
     "refresh_report_views: the log insert in its own block 0 time(s)"), true);
   const field = plant(mig, "ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);", "ms := extract(milliseconds from (clock_timestamp() - t0));");
   eq("control: the seconds field read as a duration is caught", refreshProblems(field).includes('refresh_report_views holds "extract(milliseconds"'), true);
-  const detail = plant(mig, "      err := sqlerrm;\n    end;\n    ms :=", "      get stacked diagnostics err = pg_exception_detail;\n    end;\n    ms :=");
+  const bareError = plant(mig, `    sweep_err := ${RF_ERROR};`, "    sweep_err := sqlerrm;");
+  eq("control: a message kept whole is caught", refreshProblems(bareError), ["refresh_report_views keeps 1 error message(s) as Postgres wrote them"]);
+  const detail = plant(mig, `      err := ${RF_ERROR};\n    end;\n    ms :=`, "      get stacked diagnostics err = pg_exception_detail;\n    end;\n    ms :=");
   eq("control: an error's detail is caught", refreshProblems(detail).includes('refresh_report_views holds "pg_exception_detail"'), true);
   const removes = plant(mig, "  -- the sweep's entry, last\n", "  delete from public.report_refresh_log;\n");
   eq("control: a delete in the body is caught", refreshProblems(removes), ['refresh_report_views holds "delete from"']);
@@ -1660,7 +1676,8 @@ const DONE_HOLDS = [
 ];
 const DONE_ASKS = ["from public.v_path_step_status st where st.path_id = p_path_id and not exists (select 1 from public.learning_path_completions lc where lc.path_id = st.path_id and lc.user_id = st.user_id)",
   "having count(*) filter (where st.done) = count(*)", SCORE_EXPR,
-  "'path', i.path_id, null, 'path_completion', 'learner' from ins i"];
+  `'path', i.path_id, null, 'path_completion', 'learner' from ins i where exists (select 1 from public.organization_members om `
+  + "where om.organization_id = i.organization_id and om.user_id = i.user_id and om.status = 'active') on conflict"];
 const DONE_NOT = /\b(course_attempts|status|passed_by_rule|passed_ever|pass_required|completion_status|success_status|now\(|clock_timestamp|update|delete)\b/;
 
 /** (t): where the path completion leaves its form. */
@@ -1675,8 +1692,8 @@ const completeProblems = (sql: string) => {
   }
   for (const x of [...DONE_HOLDS, ...DONE_ASKS, STEPS_EXPR]) if (!body.includes(x)) out.push(`the body lacks "${x.slice(0, 60)}"`);
   const views = [...new Set([...body.matchAll(/\b(?:from|join) public\.(\w+)/g)].map((m) => m[1]))].sort();
-  if (JSON.stringify(views) !== JSON.stringify(["learning_path_completions", "v_path_step_status"])) out.push(`the body reads ${JSON.stringify(views)}`);
-  const hit = DONE_NOT.exec(body);
+  if (JSON.stringify(views) !== JSON.stringify(["learning_path_completions", "organization_members", "v_path_step_status"])) out.push(`the body reads ${JSON.stringify(views)}`);
+  const hit = DONE_NOT.exec(body.replace("and om.status = 'active')", ""));
   if (hit) out.push(`the body holds "${hit[1]}"`);
   if (fnBody(st).includes("--")) out.push('the body holds "--"');
   const grants = statements(sql).filter((x) => /^(grant|revoke)\b/i.test(x) && x.includes(FN_DONE)).map(collapse);
@@ -1740,8 +1757,8 @@ console.log("\n(v) 0107 and its reverse know the whole of 0109");
 {
   const rev107 = read("ops/0107-reverse.sql");
   eq("ops/0107-reverse.sql asks for every object 0109 adds, and for no other", probed(rev107), droppedForGood(rev));
-  eq("they are nine relations and seven functions",
-    [probed(rev107).filter((x) => !x.includes("(")).length, probed(rev107).filter((x) => x.includes("(")).length], [9, 7]);
+  eq("they are nine relations and eight functions",
+    [probed(rev107).filter((x) => !x.includes("(")).length, probed(rev107).filter((x) => x.includes("(")).length], [9, 8]);
   eq("control: a name left out is seen", JSON.stringify(probed(rev107.replace(", 'public.product_metrics_daily_append_only()'", () => "")))
     === JSON.stringify(droppedForGood(rev)), false);
   const sql107 = read("supabase/migrations/0107_learning_contexts.sql");
@@ -1749,6 +1766,83 @@ console.log("\n(v) 0107 and its reverse know the whole of 0109");
   const body = collapse(first.slice(first.search(/\bbegin\b/i)));
   eq("0107's first check is 0109's absence", body.startsWith(
     "begin if to_regclass('public.v_individual_enrollment_status') is not null then raise exception '0107 refused: public.v_individual_enrollment_status is present"), true);
+}
+
+/** (w): the one test of a time zone name, in section 0 and in the guard. */
+const zoneTest = (col: string) =>
+  `not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(${col}))`;
+const zoneProblems = (sql: string) => {
+  const out: string[] = [];
+  const stmts = statements(sql).map(collapse);
+  const first = stmts.find((s) => /^do\b/i.test(s)) ?? "";
+  if (!first.includes(zoneTest("gs.timezone"))) out.push("section 0 does not test the stored names");
+  const st = rawStatementAt(sql, /create\s+or\s+replace\s+function\s+public\.gamification_settings_timezone_guard\(/i);
+  const fn = st === null ? "" : collapse(st);
+  if (!fn.includes(`begin if ${zoneTest("new.timezone")} then raise exception`)) out.push("the guard does not test the new name");
+  if (!fn.includes("using errcode = '22023'")) out.push("the guard's refusal is not 22023");
+  if (/new\.timezone\s*:=|%/.test(fn)) out.push("the guard changes the value or names it in its message");
+  if (fn.includes("security definer")) out.push("the guard is security definer");
+  const triggers = stmts.filter((s) => /^create trigger\b/i.test(s) && s.includes("on public.gamification_settings"));
+  if (JSON.stringify(triggers) !== JSON.stringify(["create trigger gamification_settings_timezone_guard before insert or update of timezone "
+    + "on public.gamification_settings for each row execute function public.gamification_settings_timezone_guard()"])) {
+    out.push(`the triggers on the settings read ${JSON.stringify(triggers)}`);
+  }
+  const grants = stmts.filter((s) => /^(grant|revoke)\b/i.test(s) && s.includes("gamification_settings_timezone_guard("));
+  if (JSON.stringify(grants) !== JSON.stringify(["revoke all on function public.gamification_settings_timezone_guard() from public, anon, authenticated, service_role"])) {
+    out.push(`the grants on the guard read ${JSON.stringify(grants)}`);
+  }
+  return out;
+};
+console.log("\n(w) a time zone name the database does not know is refused, never replaced");
+{
+  eq("section 0 and the guard hold the one test, and the guard's form and grants are as written", zoneProblems(mig), []);
+  const plant = (from: string, to: string) => {
+    const p = mig.replace(from, () => to);
+    if (p === mig) throw new Error(`the planted text was not found: ${from}`);
+    return p;
+  };
+  eq("control: a fallback in place of the refusal is caught", zoneProblems(plant(
+    "    raise exception 'gamification_settings.timezone is not a time zone name this database knows'\n      using errcode = '22023';",
+    "    new.timezone := 'Asia/Kolkata';")).length, 3);
+  eq("control: a guard on every update is caught", zoneProblems(plant("insert or update of timezone on", "insert or update on")).length, 1);
+  eq("control: section 0 without its test is caught", zoneProblems(plant("n.name) = lower(gs.timezone));", "n.name) <> lower(gs.timezone));")),
+    ["section 0 does not test the stored names"]);
+  const drops = statements(rev).map(collapse);
+  eq("the reverse drops the trigger, then its function", [
+    drops.indexOf("drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings") >= 0,
+    drops.indexOf("drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings")
+      < drops.indexOf("drop function if exists public.gamification_settings_timezone_guard()")], [true, true]);
+}
+
+/** (x): the program joined on its id and on the enrolment's organisation. */
+const PROGRAM_JOIN = /join public\.journey_programs jp on jp\.id = (en?)\.program_id and jp\.organization_id = \1\.organization_id /g;
+const programJoins = (sql: string) => ["journey_enrollment_state", "attention_overdue_count"].filter((f) => {
+  const st = rawStatementAt(sql, new RegExp(`create\\s+or\\s+replace\\s+function\\s+public\\.${f}\\(`, "i"));
+  return st === null || (collapse(st).match(PROGRAM_JOIN) ?? []).length !== 1;
+});
+console.log("\n(x) an enrolment counts in its program's organisation only");
+{
+  eq("both journey reads join the program on the organisation too", programJoins(mig), []);
+  const cut = (from: string) => mig.replace(from, () => "");
+  eq("control: the key left out of either is caught", [
+    programJoins(cut(" and jp.organization_id = en.organization_id")), programJoins(cut(" and jp.organization_id = e.organization_id"))],
+    [["journey_enrollment_state"], ["attention_overdue_count"]]);
+}
+
+/** (y): result.success, read as a boolean only when it is one. */
+const successReads = (sql: string) => {
+  const guarded = "case when jsonb_typeof(s.raw->'result'->'success') = 'boolean' then (s.raw->'result'->>'success')::boolean end";
+  return ["mv_course_interaction_breakdown", "mv_course_interaction_top_wrong"].filter((v) => {
+    const st = collapse(rawStatementAt(sql, new RegExp(`create\\s+materialized\\s+view\\s+public\\.${v}\\b`, "i")) ?? "");
+    return st.split(guarded).length !== 2 || st.split(guarded).join("").includes("'success'");
+  });
+};
+console.log("\n(y) result.success is read only when it is a JSON boolean");
+{
+  eq("both question matviews test the type first", successReads(mig), []);
+  const bare = mig.replace("case when jsonb_typeof(s.raw->'result'->'success') = 'boolean'\n         then (s.raw->'result'->>'success')::boolean end",
+    () => "(s.raw->'result'->>'success')::boolean");
+  eq("control: a bare cast is caught", successReads(bare), ["mv_course_interaction_breakdown"]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

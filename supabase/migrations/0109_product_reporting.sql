@@ -11,13 +11,13 @@
 -- WHAT THE FILE HOLDS (one transaction; the numbers are this list's, not the
 -- sections'):
 --   0. Prerequisites: 0107 whole, 0112, 0122's one-pass
---      scoring views, 0108's end state and 0106's feedback objects. One
---      block collects every reason and raises once, so a refused paste
---      changes nothing.
+--      scoring views, 0108's end state, 0106's feedback objects, and no
+--      stored time zone name the database does not know. One block collects
+--      every reason and raises once, so a refused paste changes nothing.
 --   1. public.report_refresh_log, new: one row per refreshed view per run
---      (name, time, duration, row count, error text), no learner data: the
---      refresh functions (section 10) write only the error's main
---      message (SQLERRM), never its detail text. Row level security on with
+--      (name, time, duration, row count, error), no learner data: of an error
+--      the refresh functions (section 10) write its code and the start of
+--      its message up to the first double quote. Row level security on with
 --      one deny-all policy; service_role reads it; no API role writes it
 --      (only the two refresh functions do, as security definer).
 --   2. public.v_individual_enrollment_status, new, security_invoker: one row
@@ -78,7 +78,7 @@
 --      (v_individual_enrollment_status.overdue), a learning path enrolment
 --      (v_path_progress.overdue), or an active journey enrolment past its
 --      program's live deadline (decision D17), read in the organisation's
---      timezone; latest_due is the latest due moment among them. It reads
+--      timezone, when the program is the organisation's own; latest_due is the latest due moment among them. It reads
 --      no attempt row itself. The same signature, columns, attributes and
 --      grants as 0087 (execute for service_role only).
 --   8. public.v_course_feedback_responses, last defined in 0106 (ADR 0021),
@@ -116,7 +116,8 @@
 --      uuid): the learners credited per day of a program's current version,
 --      by day id, one row more for credits on days no longer in it, reset
 --      enrolments left out. Select or execute for service_role only on all
---      four.
+--      four. An enrolment whose organisation is not its program's has no
+--      state and no row: no organisation's report counts it.
 --  10. The Overview objects (steps 21, 49 and 52), new.
 --      public.v_product_enrollments, security_invoker: one row per enrolment
 --      of the three products, an Individual course enrolment
@@ -180,19 +181,31 @@
 --      steps, at least one, all read done (v_path_step_status). One statement
 --      inserts one row per such learner into learning_path_completions, with
 --      the steps as the completion writer stores them, and claims one
---      completion notice for each row it inserted; it returns the claims it
---      made. Both inserts are on conflict do nothing, so a second call
+--      completion notice for each row it inserted whose learner is an active
+--      member (a person who left gets the completion and no mail); it returns
+--      the claims it made. Both inserts are on conflict do nothing, so a second call
 --      returns nothing. The step editor's delete route calls it after it
 --      removed a step; nothing in this file calls it, and the paste
 --      completes no path. Execute for service_role only.
---  13. After-checks, in this file (section 12): they read the catalog only
---      and compare no row. They cover sixteen relations and eleven functions:
+--  13. A guard on public.gamification_settings (0053), new: a trigger before
+--      an insert or an update of timezone refuses (22023) a value that is not
+--      a full zone name the database knows, in any case of letters. Short
+--      forms (IST) and offsets (+05:30) are refused too: the database and the
+--      app read them differently or not at all. The message does not hold the
+--      value. The list of names is read once per write of a settings row that
+--      names the column and never per enrolment. Its function,
+--      gamification_settings_timezone_guard(), can be called by no API role.
+--      This changes what may be written to a table of 0053; no stored row is
+--      changed.
+--  14. After-checks, in this file (section 13): they read the catalog only
+--      and compare no row. They cover sixteen relations and twelve functions:
 --      attention_overdue_count(uuid), the two forms of
 --      course_feedback_summary, journey_enrollment_state(uuid),
 --      journey_day_funnel_svc(uuid, uuid), overview_unique_learners(uuid),
 --      snapshot_product_metrics(), product_metrics_daily_append_only(),
---      refresh_report_views(), refresh_gamification_views() and
---      learning_path_complete_finished(uuid).
+--      refresh_report_views(), refresh_gamification_views(),
+--      learning_path_complete_finished(uuid) and
+--      gamification_settings_timezone_guard(), with its trigger.
 --      The relations: report_refresh_log, v_individual_enrollment_status,
 --      mv_path_enrollment_status, mv_path_performance,
 --      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
@@ -202,7 +215,7 @@
 --      v_product_enrollments, mv_product_dashboard and
 --      mv_product_dashboard_agg. They also check that journey_day_funnel(uuid)
 --      is still present. The last one
---      reads the privileges of all twenty-seven in one matrix. They raise on any failure, which rolls the whole
+--      reads the privileges of all twenty-eight in one matrix. They raise on any failure, which rolls the whole
 --      file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
@@ -240,7 +253,9 @@
 -- a completion the sweep has not reached), are completed by the next step
 -- removed from that path. completed_at is the time of the call, so such a
 -- learner gets that day's date and one late mail, and a learner past the due
--- date reads as finished late. Its claims carry origin 'learner' and no
+-- date reads as finished late. A learner whose membership is not active,
+-- or is gone, is completed like the others when still enrolled, and gets no
+-- claim and so no mail. Its claims carry origin 'learner' and no
 -- attempt: 0107 describes that word as the learner's own completion, and this
 -- is its second use. It does not run for a step that goes in another way: a
 -- course deleted (its steps go by cascade), a step row deleted directly, or
@@ -276,16 +291,18 @@
 --   two question matviews are why the order is strict: a reader from before
 --   phase 7 lists each question once per product kind and once more for the
 --   roll-up. The feedback view is the second reason the order is strict.
---   Production (recommended; the owner's answer pending): in the owner's
---   sitting of step 74, where 0106 is pasted already: 0105, 0107, 0112, 0122,
---   the release tag, 0108, THIS FILE.
+--   Production: in the owner's sitting of step 74, this file last, after the
+--   release tag and 0108. Planned list: 0105, 0107, 0112, 0122, the release
+--   tag, 0108, this file; 0106 is pasted already. 0112's place and the
+--   production paste of 0122 still await the owner's yes. Every paste is
+--   owner-run.
 --
 -- REQUIRES 0107 whole, 0112, 0122, and 0108's end state (and 0106's feedback
 -- view and function). The DO block of section 0 refuses without any of them.
 -- 0122 changes no row: it is required for the time. Without it every read of
 -- one learner's result in one context scores every attempt of the database,
 -- and the journey SQL of this file makes two such reads per enrolment. So
--- ops/0122-reverse.sql is never pasted while this file is applied.
+-- ops/0122-reverse.sql refuses while this file is applied.
 --
 -- THE SQL EDITOR may warn before it runs the file that a new table is created
 -- without row level security. It reads the text only: report_refresh_log and
@@ -355,6 +372,10 @@
 -- run that began before the commit ends on the earlier body. From then on
 -- the nightly run refreshes four matviews more and writes two tables.
 -- Section 11 creates one function and locks no table.
+-- Section 12 creates one function and one trigger. The trigger takes SHARE
+-- ROW EXCLUSIVE on public.gamification_settings until the commit, under the
+-- 5 s lock_timeout: a read of the settings does not wait, a write to them
+-- does. It comes late in the file so that the lock is short.
 -- Paste in the window with no nightly, no e2e job and no harness.
 -- lock_timeout 5 s: if a lock is not granted the whole file rolls back and
 -- can simply be pasted again.
@@ -399,7 +420,9 @@
 -- service_role, 0112's statements restated.
 -- learning_path_complete_finished(uuid): every privilege revoked from public,
 -- anon, authenticated and service_role, then execute granted to
--- service_role.
+-- service_role. gamification_settings_timezone_guard(): every privilege
+-- revoked from public, anon, authenticated and service_role and nothing
+-- granted (a trigger's function needs no privilege of the writer).
 --
 -- RETENTION: report_refresh_log grows by about 200 rows a day (two for each
 -- 15-minute run, eleven for the nightly one). Its rows are kept 90 days. The
@@ -447,8 +470,17 @@
 --   select 'individual summary' as arm, count(*) as duplicates from (select course_id, user_id from public.v_course_attempt_summary group by 1, 2 having count(*) > 1) d union all select 'individual terms', count(*) from (select course_id, user_id from public.v_course_enrollment_terms group by 1, 2 having count(*) > 1) d union all select 'path', count(*) from (select path_id, user_id from public.v_path_progress group by 1, 2 having count(*) > 1) d;
 --   (expected: 0 on each of the three rows; a duplicate makes the paste fail
 --   at the dashboard's unique index and changes nothing)
+--   select gs.organization_id, gs.timezone from public.gamification_settings gs where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone)) order by 1;
+--   (expected: no row; section 0 refuses the paste while there is one, with
+--   the count only. Correct the value first, for example to Asia/Kolkata,
+--   with the organisation's agreement: it moves the organisation's day)
+--   select count(*) from public.xapi_statements s where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered') and s.raw->'result'->'success' is not null and jsonb_typeof(s.raw->'result'->'success') <> 'boolean';
+--   (record the number with the paste; it does not refuse it. A text "true"
+--   counted as correct before and counts as neither after)
+--   select count(*) from public.journey_enrollments e join public.journey_programs p on p.id = e.program_id where p.organization_id <> e.organization_id;
+--   (expected: 0; such an enrolment is in no report after the paste)
 --
--- AFTER the apply: the after-checks of section 12 run inside this file. To read the result by hand:
+-- AFTER the apply: the after-checks of section 13 run inside this file. To read the result by hand:
 --   select r.rol, p.priv, has_table_privilege(r.rol, 'public.report_refresh_log', p.priv) as on_log,
 --          has_table_privilege(r.rol, 'public.v_individual_enrollment_status', p.priv) as on_view,
 --          has_table_privilege(r.rol, 'public.mv_path_enrollment_status', p.priv) as on_path_status,
@@ -539,7 +571,8 @@
 --   select r.rol, has_table_privilege(r.rol, 'public.v_course_feedback_responses', 'select') as on_view, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid)', 'execute') as on_one, has_function_privilege(r.rol, 'public.course_feedback_summary(uuid, text, uuid)', 'execute') as on_three from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
 --   select count(*) from public.v_journey_progress;
---   (equals counted, before the apply)
+--   (equals counted, before the apply, less the enrolments whose program is
+--   another organisation's, the last read before the apply)
 --   select status, count(*), count(*) filter (where overdue) as overdue from public.v_journey_progress group by 1 order by 1;
 --   select * from public.mv_journey_enrollment_status order by program_id, version_id;
 --   select coalesce(sum(total_enrolled), 0) from public.mv_journey_enrollment_status;
@@ -587,6 +620,9 @@
 --    where report is distinct from by_context;
 --   (expected: no row)
 --
+--   select t.tgname, t.tgenabled, pg_get_triggerdef(t.oid) from pg_trigger t where t.tgrelid = 'public.gamification_settings'::regclass and not t.tgisinternal;
+--   (one row more than before: gamification_settings_timezone_guard, enabled)
+--
 -- REVERSE: ops/0109-reverse.sql, staging only. It
 -- restores mv_path_enrollment_status (0099), mv_path_performance (0090),
 -- mv_course_interaction_breakdown (0031), mv_course_interaction_top_wrong
@@ -600,7 +636,8 @@
 -- drops course_feedback_summary(uuid, text, uuid). It restores
 -- refresh_report_views() and refresh_gamification_views() from 0112, each
 -- statement, comment and grant copied without a change, before the matviews
--- and the function they name are dropped. It drops
+-- and the function they name are dropped. It drops the time zone guard's
+-- trigger and function (every stored value stays as it is),
 -- learning_path_complete_finished(uuid) (the completions and claims it wrote
 -- stay: a path completion is never undone), snapshot_product_metrics(), overview_unique_learners(uuid),
 -- mv_product_dashboard_agg, mv_product_dashboard, v_product_enrollments,
@@ -619,16 +656,21 @@ begin;
 set local lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
--- 0. Prerequisites: 0107 whole, 0112, 0122, 0108's end state, 0106
+-- 0. Prerequisites: 0107 whole, 0112, 0122, 0108's end state, 0106, and the
+-- stored time zone names
 -- ---------------------------------------------------------------------------
--- Every test reads the catalog only, by to_regclass, to_regprocedure and
+-- Every test but the last reads the catalog only, by to_regclass, to_regprocedure and
 -- pg_attribute, pg_trigger and pg_proc rows, and is null-safe: a missing
--- object reads as missing, never as a null that passes.
+-- object reads as missing, never as a null that passes. The last reads
+-- gamification_settings and answers with a count only: section 8 fills
+-- matviews that read each organisation's day, and one unknown name stops them
+-- for every organisation. The rows are listed by the header's BEFORE read.
 do $$
 declare
   v_refused text[] := '{}';
   v_missing text[];
   v_name    text;
+  v_count   bigint;
 begin
   -- (a) 0107 whole
   v_missing := '{}';
@@ -711,6 +753,15 @@ begin
     v_refused := v_refused || format('0106 is not applied (missing: %s)', array_to_string(v_missing, ', '));
   end if;
 
+  -- (f) every stored time zone is a name the database knows, by the test of
+  -- section 12
+  select count(*) into v_count
+    from public.gamification_settings gs
+   where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone));
+  if v_count > 0 then
+    v_refused := v_refused || format('%s row(s) of gamification_settings hold a time zone name the database does not know', v_count);
+  end if;
+
   if cardinality(v_refused) > 0 then
     raise exception '0109 refused: %. Nothing changed.', array_to_string(v_refused, '; ')
       using hint = 'ADR 0024 step 21: 0109 goes after 0107, 0112, 0122 and 0108.';
@@ -734,7 +785,7 @@ create index if not exists report_refresh_log_view_time_idx
   on public.report_refresh_log (view_name, refreshed_at desc);
 
 comment on table public.report_refresh_log is
-  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error text, null when it refreshed. No learner data: the refresh functions write only the error''s main message (SQLERRM), never its detail text. Written only by the refresh functions; service_role reads it.';
+  'One row per refreshed view per run of a refresh function (ADR 0024 step 21): the view''s name, the time, the duration in ms, the row count and the error, null when it refreshed. No learner data: of an error the refresh functions write its code and the start of its message up to the first double quote, where a stored value could follow, and never its detail. Written only by the refresh functions; service_role reads it.';
 
 alter table public.report_refresh_log enable row level security;
 drop policy if exists "no direct access to report_refresh_log" on public.report_refresh_log;
@@ -1009,7 +1060,9 @@ grant select on public.mv_path_performance to service_role;
 -- and created again; nothing depends on either. The refresh functions name
 -- both in dynamic SQL, which needs only the name and the unique index for
 -- its concurrent refresh. The attempt's kind is aliased "kind" so that each
--- group by names an input column only.
+-- group by names an input column only. result.success is stored as the course
+-- sent it, so it is read only when it is a JSON boolean: any other value reads
+-- as neither correct nor incorrect, and one such statement stops no refresh.
 drop materialized view if exists public.mv_course_interaction_breakdown;
 create materialized view public.mv_course_interaction_breakdown as
 with answered as (
@@ -1019,7 +1072,8 @@ with answered as (
     s.raw->'object'->>'id' as interaction_id,
     s.raw->'object'->'definition'->'name'->>'en-US' as interaction_label,
     ca.user_id,
-    (s.raw->'result'->>'success')::boolean as success
+    case when jsonb_typeof(s.raw->'result'->'success') = 'boolean'
+         then (s.raw->'result'->>'success')::boolean end as success
   from public.xapi_statements s
   join public.course_attempts ca on ca.id = s.attempt_id
   join public.course_versions cv on cv.id = ca.course_version_id
@@ -1071,7 +1125,8 @@ with wrong_responses as (
     'answered'
   )
     and s.raw->'object'->>'id' is not null
-    and (s.raw->'result'->>'success')::boolean is false
+    and (case when jsonb_typeof(s.raw->'result'->'success') = 'boolean'
+              then (s.raw->'result'->>'success')::boolean end) is false
     and s.raw->'result'->>'response' is not null
     and length(s.raw->'result'->>'response') > 0
     and not ca.is_revision
@@ -1375,7 +1430,7 @@ as $$
     select e.organization_id, e.user_id,
            ((d.deadline + 1)::timestamp at time zone z.tz) as due_at
       from public.journey_enrollments e
-      join public.journey_programs jp on jp.id = e.program_id
+      join public.journey_programs jp on jp.id = e.program_id and jp.organization_id = e.organization_id
       join public.journey_versions jv on jv.id = e.version_id
       cross join z
       cross join lateral (
@@ -1681,7 +1736,10 @@ grant execute on function public.course_feedback_summary(uuid) to service_role;
 -- All four are for service_role only. journey_day_funnel(uuid) of 0059 is not
 -- touched. A sql body is checked when it is created, so the state function
 -- comes first, then the view, the matview and the funnel. The bodies hold no
--- comment (the catalog keeps the body's text).
+-- comment (the catalog keeps the body's text). The program is joined on its id
+-- and on the enrolment's organisation, here and in section 6: no constraint
+-- ties the two, and one mismatched row would file a program under another
+-- organisation or give the matview's key two rows.
 create or replace function public.journey_enrollment_state(p_enrollment_id uuid)
 returns table (
   enrollment_id uuid, status text, started_at timestamptz, days_total integer, required_days integer,
@@ -1703,7 +1761,7 @@ as $$
            coalesce(gs.timezone, 'Asia/Kolkata') as tz
       from public.journey_enrollments en
       join public.journey_versions jv on jv.id = en.version_id
-      join public.journey_programs jp on jp.id = en.program_id
+      join public.journey_programs jp on jp.id = en.program_id and jp.organization_id = en.organization_id
       left join public.gamification_settings gs on gs.organization_id = en.organization_id
      where en.id = p_enrollment_id
   ),
@@ -2242,8 +2300,11 @@ grant execute on function public.snapshot_product_metrics() to service_role;
 -- What is new: the four matviews at the end of the nightly list; the daily
 -- snapshot; one row per entry in report_refresh_log; the durations, which are
 -- whole elapsed times (extract(milliseconds ...) reads the seconds field only,
--- so 75 seconds read as 15). Only sqlerrm is kept from an error: its detail
--- text can hold a row's values.
+-- so 75 seconds read as 15). An error is kept as its code and the first 120
+-- characters of its message up to the first double quote, one expression in
+-- every handler: Postgres quotes a stored value there, and the log and the
+-- answer hold no learner data. The detail is never read. For the whole text,
+-- run that one refresh by hand in the SQL editor.
 create or replace function public.refresh_report_views()
 returns jsonb
 language plpgsql
@@ -2266,7 +2327,7 @@ begin
   begin
     sweep := public.sweep_completion_side_effects_timed(200, 1500);
   exception when others then
-    sweep_err := sqlerrm;
+    sweep_err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
   end;
   sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
 
@@ -2291,7 +2352,7 @@ begin
       execute format('refresh materialized view concurrently public.%I', view_name);
       execute format('select count(*) from public.%I', view_name) into rowcount;
     exception when others then
-      err := sqlerrm;
+      err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
     end;
     ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
     result := result || jsonb_build_object(
@@ -2313,7 +2374,7 @@ begin
     begin
       rowcount := public.snapshot_product_metrics();
     exception when others then
-      err := sqlerrm;
+      err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
     end;
   else
     err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh';
@@ -2337,7 +2398,7 @@ begin
       'view', 'report_refresh_log',
       'ms', round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3),
       'rows', null,
-      'error', sqlerrm
+      'error', sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120)
     );
   end;
 
@@ -2378,7 +2439,7 @@ begin
   begin
     sweep := public.sweep_completion_side_effects_timed(200, 1500);
   exception when others then
-    sweep_err := sqlerrm;
+    sweep_err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
   end;
   sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
 
@@ -2389,7 +2450,7 @@ begin
       execute format('refresh materialized view concurrently public.%I', view_name);
       execute format('select count(*) from public.%I', view_name) into rowcount;
     exception when others then
-      err := sqlerrm;
+      err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
     end;
     ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
     result := result || jsonb_build_object('view', view_name, 'ms', ms, 'rows', rowcount, 'error', err);
@@ -2406,7 +2467,7 @@ begin
       'view', 'report_refresh_log',
       'ms', round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3),
       'rows', null,
-      'error', sqlerrm
+      'error', sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120)
     );
   end;
 
@@ -2437,7 +2498,9 @@ grant execute on function public.refresh_gamification_views() to service_role;
 -- the same rows; that view is not read, because it scores the database a
 -- second time for its status. steps is built as the writer builds it, from
 -- the same view and in the same order. A claim is made only
--- for a completion this call inserted; where a claim exists already the
+-- for a completion this call inserted and for an active member: a person who
+-- left the organisation is completed when still enrolled and gets no mail.
+-- Where a claim exists already the
 -- completion is stored and no notice is returned, so no second mail follows.
 create or replace function public.learning_path_complete_finished(p_path_id uuid)
 returns table (
@@ -2476,6 +2539,8 @@ as $$
       (organization_id, user_id, product_kind, instance_id, attempt_id, event_type, origin)
     select i.organization_id, i.user_id, 'path', i.path_id, null, 'path_completion', 'learner'
       from ins i
+     where exists (select 1 from public.organization_members om
+                    where om.organization_id = i.organization_id and om.user_id = i.user_id and om.status = 'active')
     on conflict (user_id, product_kind, instance_id) do nothing
     returning id, user_id
   )
@@ -2486,13 +2551,45 @@ as $$
 $$;
 
 comment on function public.learning_path_complete_finished(uuid) is
-  'Completes a learning path for every enrolled learner with no stored completion whose steps, at least one, all read done (ADR 0024 step 14; the owner''s answer to P2-Q3): one learning_path_completions row and one completion_notices claim each, on conflict do nothing; returns the claims this call made. Called by the step editor''s delete route after a step was removed. Service role only.';
+  'Completes a learning path for every enrolled learner with no stored completion whose steps, at least one, all read done (ADR 0024 step 14; the owner''s answer to P2-Q3): one learning_path_completions row each and, for an active member only, one completion_notices claim, on conflict do nothing; returns the claims this call made. Called by the step editor''s delete route after a step was removed. Service role only.';
 
 revoke all on function public.learning_path_complete_finished(uuid) from public, anon, authenticated, service_role;
 grant execute on function public.learning_path_complete_finished(uuid) to service_role;
 
 -- ---------------------------------------------------------------------------
--- 12. After-checks (from the catalog; the paste handles no row)
+-- 12. The time zone names of public.gamification_settings (0053)
+-- ---------------------------------------------------------------------------
+-- The journey SQL and the overdue count read an organisation's day in its
+-- stored time zone, and the app's journey code throws on a name it does not
+-- know. The column takes any text and an admin's own session may write it. The
+-- trigger runs before an insert and before an update that names timezone, not
+-- before an update of the other columns, and refuses a value that is not in
+-- the database's list of full zone names, compared without regard to the case
+-- of the letters. The function reads as the writer: every role may read that
+-- list.
+create or replace function public.gamification_settings_timezone_guard()
+returns trigger
+language plpgsql
+set search_path = pg_catalog, public
+as $$
+begin
+  if not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(new.timezone)) then
+    raise exception 'gamification_settings.timezone is not a time zone name this database knows'
+      using errcode = '22023';
+  end if;
+  return new;
+end
+$$;
+comment on function public.gamification_settings_timezone_guard() is
+  'Refuses (22023) a gamification_settings row whose timezone is not a full zone name of pg_timezone_names, in any case of letters (ADR 0024 step 21). Called by its trigger only; no API role may call it.';
+revoke all on function public.gamification_settings_timezone_guard() from public, anon, authenticated, service_role;
+drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings;
+create trigger gamification_settings_timezone_guard
+  before insert or update of timezone on public.gamification_settings
+  for each row execute function public.gamification_settings_timezone_guard();
+
+-- ---------------------------------------------------------------------------
+-- 13. After-checks (from the catalog; the paste handles no row)
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -3547,9 +3644,9 @@ begin
   -- the path completion (section 11): one function of that name, with its
   -- argument, result, language, volatility, security definer, set-returning,
   -- no argument default and its search_path; its body reads the step view,
-  -- writes the two tables on conflict do nothing and names no attempt row, no
-  -- status and no pass rule; execute for service_role only,
-  -- from the matrix and from the ACL. No call: a call would write rows.
+  -- writes the two tables on conflict do nothing, claims a notice for an
+  -- active member only and names no attempt row, no other status and no pass
+  -- rule; execute for service_role only, from the matrix and from the ACL. No call: a call would write rows.
   select count(*) into n from pg_proc p
    where p.pronamespace = 'public'::regnamespace and p.proname = 'learning_path_complete_finished';
   if n <> 1 or to_regprocedure('public.learning_path_complete_finished(uuid)') is null then
@@ -3572,8 +3669,9 @@ begin
             and v ~ 'insert into public\.learning_path_completions\M' and v ~ 'insert into public\.completion_notices\M'
             and v ~ 'having count\(\*\) filter \(where st\.done\) = count\(\*\)'
             and v ~ 'on conflict \(path_id, user_id\) do nothing'
-            and v ~ 'on conflict \(user_id, product_kind, instance_id\) do nothing')
-       or v ~ '\m(course_attempts|pass_required|success_status|completion_status|status|do update|delete)\M' then
+            and v ~ 'on conflict \(user_id, product_kind, instance_id\) do nothing'
+            and position('and om.status = ''active'')' in v) > 0)
+       or replace(v, 'and om.status = ''active'')', '') ~ '\m(course_attempts|pass_required|success_status|completion_status|status|do update|delete)\M' then
       bad := bad || 'public.learning_path_complete_finished(uuid) does not read the step view and write the two tables once, or reads a rule of its own'::text;
     end if;
     for q in
@@ -3589,11 +3687,36 @@ begin
     end if;
   end if;
 
+  -- the time zone guard (section 12): one function of that name with its
+  -- form, and one trigger that calls it: before insert or update, for each
+  -- row, enabled, on the one column timezone. No row is read.
+  select string_agg(concat_ws('|', pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname,
+                              p.prosecdef::text,
+                              ('search_path=pg_catalog, public' = any(coalesce(p.proconfig, '{}')))::text), '; ')
+    into v
+    from pg_proc p
+    join pg_language l on l.oid = p.prolang
+   where p.pronamespace = 'public'::regnamespace and p.proname = 'gamification_settings_timezone_guard';
+  if v is distinct from '|trigger|plpgsql|false|true' then
+    bad := bad || format('public.gamification_settings_timezone_guard reads %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(concat_ws('|', t.tgname, t.tgtype, t.tgenabled,
+                              (select string_agg(a.attname, ',') from pg_attribute a
+                                where a.attrelid = t.tgrelid and a.attnum = any(t.tgattr::int2[]))), '; ')
+    into v
+    from pg_trigger t
+   where t.tgrelid = to_regclass('public.gamification_settings') and not t.tgisinternal
+     and t.tgfoid = to_regprocedure('public.gamification_settings_timezone_guard()');
+  if v is distinct from 'gamification_settings_timezone_guard|23|O|timezone' then
+    bad := bad || format('public.gamification_settings: the time zone guard''s trigger reads %s', coalesce(v, 'none'));
+  end if;
+
   -- the whole of the file in one matrix, from the ACL alone (every privilege
   -- of the server's version, maintain included): each of the sixteen
   -- relations gives SELECT to service_role, v_individual_enrollment_status to
-  -- authenticated as well, each of the eleven functions EXECUTE to
-  -- service_role, and PUBLIC and anon hold nothing. The two refresh functions,
+  -- authenticated as well, each of twelve functions EXECUTE to service_role
+  -- but the time zone guard, which nobody holds, and PUBLIC and anon hold
+  -- nothing. The two refresh functions,
   -- the overdue count and the one-argument feedback summary are judged as 0112,
   -- 0087 and 0106 left them. A missing object is a fault of its own
   for m in
@@ -3608,7 +3731,8 @@ begin
         'attention_overdue_count(uuid)', 'course_feedback_summary(uuid,text,uuid)', 'course_feedback_summary(uuid)',
         'journey_enrollment_state(uuid)', 'journey_day_funnel_svc(uuid,uuid)', 'product_metrics_daily_append_only()',
         'overview_unique_learners(uuid)', 'snapshot_product_metrics()', 'refresh_report_views()',
-        'refresh_gamification_views()', 'learning_path_complete_finished(uuid)']) x
+        'refresh_gamification_views()', 'learning_path_complete_finished(uuid)',
+        'gamification_settings_timezone_guard()']) x
     ),
     a as (
       select o.obj, o.kind,
@@ -3626,6 +3750,7 @@ begin
                where g.who in ('PUBLIC', 'anon', 'authenticated', 'service_role')), 'nothing') end as got,
            case when a.obj = 'public.v_individual_enrollment_status' then 'authenticated SELECT, service_role SELECT'
                 when a.kind = 'r' then 'service_role SELECT'
+                when a.obj = 'public.gamification_settings_timezone_guard()' then 'nothing'
                 else 'service_role EXECUTE' end as want
       from a
   loop

@@ -20,8 +20,9 @@
  *   (g) the reverse holds 0107's two statements and the same lines,
  *       character for character;
  *   (h) 0107's header, 0122's header and docs/MIGRATIONS.md carry the
- *       re-paste rule: 0107, then 0112, then 0122.
- * Rules (d) and (e) have a control: 0107's text, or a planted fault, fails.
+ *       re-paste rule: 0107, then 0112, then 0122;
+ *   (i) the reverse refuses, before it writes anything, while 0109 is applied.
+ * Rules (d), (e) and (i) have a control: 0107's text, or a planted fault, fails.
  *
  * Run: npx tsx tests/unit/migration-0122.test.ts
  */
@@ -117,6 +118,17 @@ const header = (sql: string) => between(sql, "", "\nbegin;").replace(/\n-- ?/g, 
 eq("0107's header", header(old).split("After 0122, any paste of this file is followed by 0112 and then by 0122.").length, 2);
 eq("0122's header", header(now).includes("After ANY later paste of 0107 (possible on staging until 0109), paste 0112 and then this file"), true);
 eq("docs/MIGRATIONS.md", read("docs/MIGRATIONS.md").replace(/\s+/g, " ").includes("After 0122, every later paste of 0107 is followed by 0112 and then by 0122"), true);
+
+console.log("\n(i) the reverse after 0109");
+const refuses = (sql: string) => {
+  const code = words(sql);
+  const at = code.indexOf("if to_regclass('public.report_refresh_log') is not null then v_refused := v_refused || "
+    + "'public.report_refresh_log is present, so 0109 is applied: paste ops/0109-reverse.sql first'::text;");
+  const raised = code.indexOf("raise exception '0122 reverse refused: %. Nothing changed.'");
+  return at > 0 && raised > at && raised < code.indexOf("create temporary table");
+};
+eq("it refuses before it writes anything", refuses(reverse), true);
+eq("control: without the test it is seen", refuses(reverse.replace("if to_regclass('public.report_refresh_log') is not null", "if false")), false);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

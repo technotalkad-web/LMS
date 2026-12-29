@@ -399,6 +399,12 @@
 --       organisation and a path with no step left are untouched; a second
 --       call, and the writer's calls afterwards, add nothing; attempts, step
 --       facts, grants, points and journey rows are the same by count and md5
+--   (16) the time zone guard of gamification_settings (ADR 0024 step 21): on
+--       a new organisation's default row and on Org A's, three known names
+--       and five others, each as an update and as an insert with on conflict
+--       do update, as postgres, service_role and an admin's session; the
+--       refusal is 22023 with a message that holds no value; every stored
+--       row passes; an update of another column does not run the guard
 -- The fixture rows have ids whose last group starts 000109; (5)'s and (12)'s
 -- rows are the parity files', ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -5618,7 +5624,7 @@ as $$
     select e.organization_id, e.user_id, e.id as enrollment_id,
            ((d.deadline + 1)::timestamp at time zone z.tz) as due_at
       from public.journey_enrollments e
-      join public.journey_programs jp on jp.id = e.program_id
+      join public.journey_programs jp on jp.id = e.program_id and jp.organization_id = e.organization_id
       join public.journey_versions jv on jv.id = e.version_id
       cross join z
       cross join lateral (
@@ -7088,8 +7094,8 @@ begin
     begin
       execute format('drop index public.%I', c.name || '_idx');
       select * into r from pg_temp.run_0109('refresh_report_views');
-      want := format('%s - cannot refresh materialized view "public.%s" concurrently | product_metrics_snapshot - not run: '
-                     || 'mv_product_dashboard or mv_product_dashboard_agg did not refresh', c.name, c.name);
+      want := format('%s - 55000 cannot refresh materialized view | product_metrics_snapshot - not run: '
+                     || 'mv_product_dashboard or mv_product_dashboard_agg did not refresh', c.name);
       if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names)
          or pg_temp.errors_0109(r.entries) is distinct from want or r.added <> 11 then
         bad := bad || format('%s cannot refresh: the errors read %s (expected %s); %s log rows (expected 11); faults: %s',
@@ -7111,7 +7117,7 @@ begin
     select * into r from pg_temp.run_0109('refresh_report_views');
     got := pg_temp.errors_0109(r.entries);
     if r.faults is not null or r.added <> 11
-       or got is distinct from 'mv_product_leaderboard - cannot refresh materialized view "public.mv_product_leaderboard" concurrently'
+       or got is distinct from 'mv_product_leaderboard - 55000 cannot refresh materialized view'
        or (select count(*) from public.product_metrics_daily) <> (select count(*) from public.mv_product_dashboard_agg) then
       bad := bad || format('mv_product_leaderboard cannot refresh: the errors read %s, %s daily rows; faults: %s', got,
                            (select count(*) from public.product_metrics_daily), coalesce(r.faults, 'none'));
@@ -7127,13 +7133,14 @@ end
 $$;
 rollback to savepoint s14b;
 
--- the snapshot raises: its entry carries the error, every matview stays
--- refreshed and the log is written
+-- the snapshot raises: its entry carries the code and the message up to its
+-- first double quote, every matview stays refreshed and the log is written
 savepoint s14c;
 create or replace function public.snapshot_product_metrics() returns integer
 language plpgsql volatile security definer set search_path = pg_catalog, public as $$
 begin
-  raise exception 'assert-0109 (14): the snapshot raised on purpose' using detail = 'a detail no answer may carry';
+  raise exception 'assert-0109 (14): the snapshot raised on purpose "Marker_0109" %', repeat('x', 200)
+    using detail = 'a detail no answer may carry, Marker_0109';
 end
 $$;
 do $$
@@ -7142,7 +7149,7 @@ declare
 begin
   select * into r from pg_temp.run_0109('refresh_report_views');
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names) or r.added <> 11
-     or pg_temp.errors_0109(r.entries) <> 'product_metrics_snapshot - assert-0109 (14): the snapshot raised on purpose'
+     or pg_temp.errors_0109(r.entries) <> 'product_metrics_snapshot - P0001 assert-0109 (14): the snapshot raised on purpose'
      or pg_temp.ov14() is distinct from 8 or (select count(*) from public.product_metrics_daily) <> 0 then
     raise exception 'assert-0109: (14) the snapshot raises: the answer is %; % log rows (expected 11); the aggregate reads % (expected 8); faults: %',
       r.entries, r.added, pg_temp.ov14(), coalesce(r.faults, 'none');
@@ -7152,8 +7159,8 @@ $$;
 rollback to savepoint s14c;
 
 -- the log cannot be written (one of its rows breaks a check): no log row, one
--- more entry with the error's message and not its detail, which holds the
--- row's values; every matview stays refreshed and the day is stored
+-- more entry with the start of the error's message and not its detail, which
+-- holds the row's values; every matview stays refreshed and the day is stored
 savepoint s14d;
 alter table public.report_refresh_log add constraint report_refresh_log_plant_0109
   check (view_name not in ('mv_product_dashboard_agg', 'mv_learner_metrics'));
@@ -7161,7 +7168,7 @@ do $$
 declare
   bad  text[] := '{}';
   r    record;
-  want constant text := 'report_refresh_log - new row for relation "report_refresh_log" violates check constraint "report_refresh_log_plant_0109"';
+  want constant text := 'report_refresh_log - 23514 new row for relation';
 begin
   select * into r from pg_temp.run_0109('refresh_gamification_views');
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select quarter_hour || ',report_refresh_log' from t14_names)
@@ -7182,13 +7189,153 @@ end
 $$;
 rollback to savepoint s14d;
 
+-- a stored value that stops a refresh is in neither the answer nor the log:
+-- an unknown time zone, which Postgres quotes in its message, written with
+-- the guard of section 12 switched off. The journey matview and the dashboard
+-- fail, every other matview is refreshed, and the error names no value
+savepoint s14e;
+alter table public.gamification_settings disable trigger gamification_settings_timezone_guard;
+update public.gamification_settings set timezone = 'Marker/Zone' where organization_id = pg_temp.id_0109('000109600001');
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  got text;
+begin
+  -- the control: the message itself holds the value
+  begin
+    perform now() at time zone 'Marker/Zone';
+    got := 'no error';
+  exception when others then
+    got := sqlstate || ' ' || sqlerrm;
+  end;
+  if got !~* '^22023 .*"marker/zone"' then
+    bad := bad || format('control: the engine says %s', got);
+  end if;
+  select * into r from pg_temp.run_0109('refresh_report_views');
+  if r.faults is not null or r.added <> 11
+     or pg_temp.errors_0109(r.entries) is distinct from 'mv_journey_enrollment_status - 22023 time zone | '
+        || 'mv_product_dashboard - 22023 time zone | product_metrics_snapshot - not run: mv_product_dashboard or '
+        || 'mv_product_dashboard_agg did not refresh' then
+    bad := bad || format('the errors read %s; %s log rows (expected 11); faults: %s', pg_temp.errors_0109(r.entries), r.added,
+                         coalesce(r.faults, 'none'));
+  end if;
+  if r.entries ~* 'marker' or exists (select 1 from public.report_refresh_log l where l::text ~* 'marker') then
+    bad := bad || 'the stored value is in the answer or in the log'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) a stored value in an error: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14e;
+
+-- an answered statement whose result.success is no JSON boolean (a text the
+-- learner typed, the text "true", a number): both question matviews refresh,
+-- the answer is counted, and it is neither correct nor incorrect
+savepoint s14f;
+do $$
+declare
+  bad    text[] := '{}';
+  r      record;
+  before text;
+  got    text;
+begin
+  perform pg_temp.run_0109('refresh_report_views');
+  select format('%s %s %s, wrong %s', b.total_responses, b.correct_count, b.incorrect_count,
+                (select count(*) from public.mv_course_interaction_top_wrong w where w.course_id = b.course_id))
+    into before
+    from public.mv_course_interaction_breakdown b
+   where b.interaction_id = 'urn:0109:q1' and b.context_kind = 'individual';
+  insert into public.xapi_statements (attempt_id, statement_id, verb, raw)
+  select '00000000-0000-0000-0000-000107070001', gen_random_uuid(), 'http://adlnet.gov/expapi/verbs/answered',
+         jsonb_build_object('object', jsonb_build_object('id', 'urn:0109:q1'),
+                            'result', jsonb_build_object('success', v.x, 'response', 'Marker_0109'))
+    from (values ('"Marker_0109 typed"'::jsonb), ('"true"'::jsonb), ('1'::jsonb)) as v(x);
+  select * into r from pg_temp.run_0109('refresh_report_views');
+  select format('%s %s %s, wrong %s', b.total_responses - 3, b.correct_count, b.incorrect_count,
+                (select count(*) from public.mv_course_interaction_top_wrong w where w.course_id = b.course_id))
+    into got
+    from public.mv_course_interaction_breakdown b
+   where b.interaction_id = 'urn:0109:q1' and b.context_kind = 'individual';
+  if r.faults is not null or pg_temp.errors_0109(r.entries) <> 'none' or before is null or got is distinct from before then
+    bad := bad || format('the errors read %s, the question reads %s (three answers less; before: %s); faults: %s',
+                         pg_temp.errors_0109(r.entries), coalesce(got, 'nothing'), coalesce(before, 'nothing'), coalesce(r.faults, 'none'));
+  end if;
+  if exists (select 1 from public.mv_course_interaction_top_wrong w where w.response = 'Marker_0109')
+     or exists (select 1 from public.report_refresh_log l where l::text ~ 'Marker_0109') then
+    bad := bad || 'the typed text is a wrong response or in the log'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) a result.success that is no boolean: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14f;
+
+-- an enrolment whose organisation is not its program's (nothing in the
+-- database forbids it): a new active member of OI on program GA of OS, past
+-- its deadline. Both journey reads leave it out, for both organisations
+savepoint s14g;
+do $$
+declare
+  bad  text[] := '{}';
+  r    record;
+  was  text;
+  got  text;
+  enr  constant uuid := pg_temp.id_0109('0001099e0001');
+  usr  constant uuid := pg_temp.id_0109('0001099e0002');
+  oi   constant uuid := pg_temp.id_0109('000109300001');
+  os   constant uuid := pg_temp.id_0109('000109600001');
+  c_read constant text := $q$
+    select concat_ws(' | ',
+      (select string_agg((to_jsonb(m) - 'refreshed_at')::text, ',' order by m.program_id, m.version_id) from public.mv_journey_enrollment_status m),
+      (select string_agg((to_jsonb(a) - 'refreshed_at')::text, ',' order by a.organization_id, a.product_kind, a.instance_id)
+         from public.mv_product_dashboard_agg a where a.product_kind in ('journey', 'all')),
+      (select a::text from public.attention_overdue_count($1) a), (select a::text from public.attention_overdue_count($2) a))
+  $q$;
+begin
+  insert into auth.users (id, email) values (usr, 'learner-mismatch-0109');
+  insert into public.organization_members (organization_id, user_id, role, status) values (oi, usr, 'user', 'active');
+  perform pg_temp.run_0109('refresh_report_views');
+  execute c_read into was using oi, os;
+  perform pg_temp.p109_put('journey_enrollments', jsonb_build_object(
+    'id', enr, 'program_id', pg_temp.id_0109('000109680001'), 'version_id', pg_temp.id_0109('000109700001'),
+    'organization_id', oi, 'user_id', usr, 'start_date', '2000-01-01', 'status', 'active'));
+  select * into r from pg_temp.run_0109('refresh_report_views');
+  if r.faults is not null or pg_temp.errors_0109(r.entries) <> 'none' then
+    bad := bad || format('the errors read %s; faults: %s', pg_temp.errors_0109(r.entries), coalesce(r.faults, 'none'));
+  end if;
+  execute c_read into got using oi, os;
+  if was is null or got is distinct from was then
+    bad := bad || format('a journey count moved: %s, before %s', got, was);
+  end if;
+  if exists (select 1 from public.journey_enrollment_state(enr)) or exists (select 1 from public.v_journey_progress v where v.enrollment_id = enr) then
+    bad := bad || 'the enrolment has a state'::text;
+  end if;
+  -- the control: the same enrolment with its program's organisation counts
+  update public.journey_enrollments set organization_id = os where id = enr;
+  insert into public.organization_members (organization_id, user_id, role, status) values (os, usr, 'user', 'active');
+  if not exists (select 1 from public.v_journey_progress v where v.enrollment_id = enr and v.overdue)
+     or (select a.overdue_count from public.attention_overdue_count(os) a) is not distinct from
+        (select (regexp_match(was, '\| \((\d+),[^|]*$'))[1]::int) then
+    bad := bad || 'control: in its program''s organisation the enrolment does not count as overdue'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) an enrolment of another organisation''s program: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14g;
+
 -- ---------------------------------------------------------------------------
 -- (15) a path whose last open step was removed (step 14; the owner's answer
 -- to P2-Q3)
 -- ---------------------------------------------------------------------------
 -- learning_path_complete_finished(uuid) on two fixture organisations, OF =
--- ...000109a00001 with learners G1 to G9 (...000109a101nn, G8 inactive) and
--- OG = ...000109a00002 with G10. Courses A (a pass required), B and C (none)
+-- ...000109a00001 with learners G1 to G9 and G11 (...000109a101nn, G8
+-- inactive, G11 removed: the membership row is gone and the path assignment
+-- is still there) and OG = ...000109a00002 with G10. Courses A (a pass required), B and C (none)
 -- of OF. Path X holds A, B and C; path Y holds A; path W holds C alone; path
 -- V of OG holds its own course D. Before C leaves X nobody has started it.
 --   G1  A passed 0.9, B passed 0.7: completes. G1 is also on Y (A passed
@@ -7202,7 +7349,8 @@ rollback to savepoint s14d;
 --   G6  as G1, then the retake of A a grant names, open: completes
 --   G7  as G1, with a claim of 2000 and no completion: completes, no notice
 --   G8  as G1, inactive: completes, as the writer completes an inactive
---       member
+--       member, with no claim and no notice
+--   G11 as G1, removed: completes, with no claim and no notice
 --   G9  A failed, B passed: not done
 --   G10 D passed on V, no completion: another organisation, untouched
 create function pg_temp.f_0109(p_tail text) returns uuid language sql immutable as $$
@@ -7241,7 +7389,7 @@ declare
   i  int;
 begin
   insert into public.organizations (id, name, slug) values (oo, 'OF (0109)', 'of-0109'), (og, 'OG (0109)', 'og-0109');
-  for i in 1..10 loop
+  for i in 1..11 loop
     insert into auth.users (id, email)
     values (pg_temp.f_0109('10' || lpad(i::text, 3, '0')), format('learner-g%s-0109', i));
     insert into public.organization_members (organization_id, user_id, role, status)
@@ -7273,14 +7421,16 @@ begin
   select pg_temp.f_0109('41' || lpad(row_number() over ()::text, 3, '0')), pg_temp.f_0109('30' || lpad(t.p::text, 3, '0')),
          case when t.p = 4 then og else oo end, 'user', pg_temp.f_0109('10' || lpad(t.u::text, 3, '0')),
          '2999-01-01 00:00:00+00'
-    from (values (1, 1), (1, 2), (1, 3), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9), (2, 1), (3, 1), (4, 10)) as t(p, u);
+    from (values (1, 1), (1, 2), (1, 3), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9), (1, 11), (2, 1), (3, 1), (4, 10)) as t(p, u);
 
   perform pg_temp.att_0109f(10 * u + 1, 1, u, 1, case when u = 9 then 'failed' else 'passed' end, 600, 0.9)
-    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9]) u;
+    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9, 11]) u;
   perform pg_temp.att_0109f(10 * u + 2, 2, u, 1,
                             case u when 2 then 'in_progress' when 5 then 'failed' else 'passed' end, 500,
                             case when u = 2 then null else 0.7 end)
-    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9]) u;
+    from unnest(array[1, 2, 3, 4, 5, 6, 7, 8, 9, 11]) u;
+  -- G11 leaves the organisation: the membership row goes, nothing else
+  delete from public.organization_members where user_id = pg_temp.f_0109('10011');
   perform pg_temp.att_0109f(63, 1, 6, 1, 'in_progress', 300, null, 1);
   perform pg_temp.att_0109f(14, 1, 1, 2, 'passed', 400, 0.9);
   perform pg_temp.att_0109f(101, 4, 10, 4, 'passed', 400, 0.8);
@@ -7355,17 +7505,16 @@ declare
   r      record;
   x      constant uuid := pg_temp.f_0109('30001');
   start  constant text := 'done 1/03 0.1000 2000; claims 1/07 path_completion learner 2000 no attempt sent';
-  after1 constant text := 'done 1/01 0.8000 now, 1/03 0.1000 2000, 1/05 0.8000 now, 1/06 0.8000 now, 1/07 0.8000 now, 1/08 0.8000 now; '
+  after1 constant text := 'done 1/01 0.8000 now, 1/03 0.1000 2000, 1/05 0.8000 now, 1/06 0.8000 now, 1/07 0.8000 now, 1/08 0.8000 now, 1/11 0.8000 now; '
     || 'claims 1/01 path_completion learner now no attempt, 1/05 path_completion learner now no attempt, '
-    || '1/06 path_completion learner now no attempt, 1/07 path_completion learner 2000 no attempt sent, '
-    || '1/08 path_completion learner now no attempt';
+    || '1/06 path_completion learner now no attempt, 1/07 path_completion learner 2000 no attempt sent';
 begin
   -- the fixtures read as written, C still in X
   select string_agg(format('%s/%s %s of %s %s', right(p.path_id::text, 1), right(p.user_id::text, 2), p.steps_done,
                            p.steps_total, p.completed), ', ' order by p.path_id, p.user_id)
     into got from public.v_path_progress p where p.path_id::text like '%000109a30%';
   if got is distinct from '1/01 2 of 3 f, 1/02 1 of 3 f, 1/03 2 of 3 t, 1/05 2 of 3 f, 1/06 2 of 3 f, 1/07 2 of 3 f, '
-                          || '1/08 2 of 3 f, 1/09 1 of 3 f, 2/01 1 of 1 f, 3/01 0 of 1 f, 4/10 1 of 1 f' then
+                          || '1/08 2 of 3 f, 1/09 1 of 3 f, 1/11 2 of 3 f, 2/01 1 of 1 f, 3/01 0 of 1 f, 4/10 1 of 1 f' then
     bad := bad || format('the fixtures read %s', got);
   end if;
   if not exists (select 1 from public.v_path_step_status s
@@ -7395,10 +7544,11 @@ begin
     bad := bad || format('the delete alone leaves %s', pg_temp.done_0109f());
   end if;
 
-  -- the call: G1, G5, G6 and G8 with a notice, G7 without one
+  -- the call: G1, G5 and G6 with a notice; G7 (a claim of before), G8
+  -- (inactive) and G11 (removed) without one
   before := pg_temp.rest_0109f();
   got := pg_temp.call_0109f(1);
-  if got is distinct from '01 0.8000 true, 05 0.8000 true, 06 0.8000 true, 08 0.8000 true' then
+  if got is distinct from '01 0.8000 true, 05 0.8000 true, 06 0.8000 true' then
     bad := bad || format('the call returns %s', got);
   end if;
   if pg_temp.done_0109f() is distinct from after1 then
@@ -7473,5 +7623,110 @@ begin
   end if;
 end
 $$;
+
+-- ---------------------------------------------------------------------------
+-- (16) the time zone guard of gamification_settings (step 21)
+-- ---------------------------------------------------------------------------
+-- One organisation, OT = ...000109b00001. Its settings row is the default one
+-- its creation makes. Accepted and refused names, each as an update and as an
+-- insert with on conflict do update (the settings route's form), as postgres,
+-- as service_role and as an admin on their own session (S of Org A, on Org
+-- A's row); the refusal is 22023 and its message holds no value; every stored
+-- row passes the test; an update of another column does not run the guard,
+-- even on a row that holds an unknown name.
+create temporary table r0109_zone (who text, how text, zone text, got text);
+grant select, insert on pg_temp.r0109_zone to authenticated, service_role;
+create function pg_temp.zone_0109(p_who text, p_org uuid) returns void language plpgsql as $$
+declare
+  z   text;
+  got text;
+  how text;
+  n   bigint;
+begin
+  foreach z in array array['Asia/Kolkata', 'asia/kolkata', 'UTC', 'India', 'IST', '+05:30', 'UTC+5', ''] loop
+    foreach how in array array['update', 'insert'] loop
+      begin
+        if how = 'update' then
+          update public.gamification_settings set timezone = z where organization_id = p_org;
+        else
+          insert into public.gamification_settings (organization_id, timezone) values (p_org, z)
+          on conflict (organization_id) do update set timezone = excluded.timezone;
+        end if;
+        get diagnostics n = row_count;
+        got := format('%s row', n);
+      exception when others then
+        got := sqlstate || case when sqlerrm = 'gamification_settings.timezone is not a time zone name this database knows'
+                                then '' else ' ' || sqlerrm end;
+      end;
+      insert into pg_temp.r0109_zone values (p_who, how, z, got);
+    end loop;
+  end loop;
+end
+$$;
+insert into public.organizations (id, name, slug) values (pg_temp.id_0109('000109b00001'), 'OT (0109)', 'ot-0109');
+savepoint s16;
+grant usage on schema public to authenticated, service_role;
+grant execute on all functions in schema pg_temp to authenticated, service_role;
+grant select, insert, update on public.gamification_settings to authenticated, service_role;
+do $$
+begin
+  if (select g.timezone from public.gamification_settings g where g.organization_id = pg_temp.id_0109('000109b00001'))
+     is distinct from 'Asia/Kolkata' then
+    raise exception 'assert-0109: (16) a new organisation has no default settings row';
+  end if;
+  perform pg_temp.zone_0109('postgres', pg_temp.id_0109('000109b00001'));
+end
+$$;
+set local role service_role;
+select pg_temp.zone_0109('service_role', pg_temp.id_0109('000109b00001'));
+reset role;
+select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-000107010006", "role": "authenticated"}', true);
+set local role authenticated;
+select pg_temp.zone_0109('an admin', '00000000-0000-0000-0000-00000000000a');
+reset role;
+select set_config('request.jwt.claims', '', true);
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  n   bigint;
+begin
+  select string_agg(format('%s %s %s: %s', r.who, r.how, r.zone, r.got), ', ') into got
+    from pg_temp.r0109_zone r
+   where r.got is distinct from case when r.zone in ('Asia/Kolkata', 'asia/kolkata', 'UTC') then '1 row' else '22023' end;
+  select count(*) into n from pg_temp.r0109_zone;
+  if got is not null or n <> 48 then
+    bad := bad || format('%s of 48 cases ran; not as expected: %s', n, coalesce(got, 'none'));
+  end if;
+  -- every stored row passes, the default among them
+  select count(*) into n from public.gamification_settings g
+   where not exists (select 1 from pg_catalog.pg_timezone_names t where lower(t.name) = lower(g.timezone));
+  if n <> 0 or not exists (select 1 from public.gamification_settings g where g.timezone = 'Asia/Kolkata') then
+    bad := bad || format('%s stored row(s) hold an unknown name, or none holds the default', n);
+  end if;
+  -- an update of another column does not run the guard; one that names
+  -- timezone does (the control)
+  alter table public.gamification_settings disable trigger gamification_settings_timezone_guard;
+  update public.gamification_settings set timezone = 'India' where organization_id = pg_temp.id_0109('000109b00001');
+  alter table public.gamification_settings enable trigger gamification_settings_timezone_guard;
+  got := pg_temp.as_owner_state('update public.gamification_settings set enabled = not enabled, updated_at = now() '
+                                || 'where timezone = ''India''')
+      || ' / ' || pg_temp.as_owner_state('update public.gamification_settings set timezone = timezone where timezone = ''India''');
+  if got <> 'no error, 1 row(s) / 22023' then
+    bad := bad || format('on a row that holds an unknown name, another column and then the zone itself: %s', got);
+  end if;
+  -- no API role may call the function
+  select string_agg(ro.rol, ',') into got
+    from (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
+   where has_function_privilege(ro.rol, 'public.gamification_settings_timezone_guard()', 'execute');
+  if got is not null then
+    bad := bad || format('%s may call the guard''s function', got);
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (16) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s16;
 
 rollback;

@@ -60,7 +60,9 @@
 --       0109 recreates ends with the definition it had on a database at
 --       0107 + 0112 + 0108.
 --   (3) Drops every object 0109 creates, each `if exists`, none with
---       cascade: first learning_path_complete_finished(uuid) (the path
+--       cascade: first the time zone guard of gamification_settings, its
+--       trigger and then its function (every stored value stays), and
+--       learning_path_complete_finished(uuid) (the path
 --       completions and claims it wrote stay, as ADR 0024 step 14 never
 --       undoes a completion); then the Overview objects, in the order their dependants
 --       require (snapshot_product_metrics(), overview_unique_learners(uuid),
@@ -89,6 +91,8 @@
 -- Row writes: none but the rows of report_refresh_log and of
 -- product_metrics_daily, which go with their tables (save them first,
 -- above); the six restored matviews are filled at the paste (derived rows).
+-- Dropping the time zone guard's trigger takes ACCESS EXCLUSIVE on
+-- public.gamification_settings until the commit: a read of the settings waits.
 -- Dropping product_metrics_daily removes its foreign key, which takes
 -- ACCESS EXCLUSIVE on public.organizations until the commit: every read of
 -- an organisation, and so nearly every page, waits until then, and a read
@@ -172,7 +176,8 @@ begin
                       'public.mv_product_dashboard', 'public.mv_product_dashboard_agg',
                       'public.overview_unique_learners(uuid)', 'public.snapshot_product_metrics()',
                       'public.product_metrics_daily_append_only()',
-                      'public.learning_path_complete_finished(uuid)']) r
+                      'public.learning_path_complete_finished(uuid)',
+                      'public.gamification_settings_timezone_guard()']) r
    where case when r like '%(%' then to_regprocedure(r) is not null else to_regclass(r) is not null end;
   -- the daily counts go with the table: say how many (dynamic SQL, so the
   -- block also runs once the table is gone)
@@ -913,7 +918,10 @@ grant execute on function public.refresh_gamification_views() to service_role;
 -- v_individual_enrollment_status, dropped below. The table's drop takes its
 -- trigger, its access rule, its constraints and its index; its trigger
 -- function goes after it. learning_path_complete_finished is read by nothing;
--- the completions and claims it wrote stay.
+-- the completions and claims it wrote stay. The time zone guard's trigger goes
+-- before its function.
+drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings;
+drop function if exists public.gamification_settings_timezone_guard();
 drop function if exists public.learning_path_complete_finished(uuid);
 drop function if exists public.snapshot_product_metrics();
 drop function if exists public.overview_unique_learners(uuid);
@@ -949,6 +957,9 @@ begin
 
   if to_regprocedure('public.learning_path_complete_finished(uuid)') is not null then
     bad := bad || 'public.learning_path_complete_finished(uuid) of 0109 is still present'::text;
+  end if;
+  if to_regprocedure('public.gamification_settings_timezone_guard()') is not null then
+    bad := bad || 'public.gamification_settings_timezone_guard() of 0109 is still present'::text;
   end if;
 
   -- the journey SQL's four objects are absent; journey_day_funnel(uuid) of
