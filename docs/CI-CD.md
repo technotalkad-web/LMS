@@ -47,8 +47,9 @@ the same CI settings (retries 2, workers 2, `forbidOnly`).
   Note 2026-12-29: `CRM_INTEGRATION=on` is set in the same places. For local
   development set both names to `on` in your own untracked env file: a name
   that is absent reads off, as on production, whose settings carry neither.
-  `CRM_INTEGRATION` closes nothing yet: its entry points (ADR 0033 step 3)
-  follow.
+  With `PRODUCT_JOURNEYS` off the journey menu items, pages, routes and the
+  dashboard banner are closed (ADR 0033 step 2). `CRM_INTEGRATION` closes
+  nothing yet: its entry points (step 3) follow.
   `IMPERSONATION_SECRET` and `CRON_SECRET` are fresh random values per run,
   masked in the log; no deployed secret is added to GitHub. The
   `STAGING_NEXT_PUBLIC_SITE_URL` secret is no longer used by this job.

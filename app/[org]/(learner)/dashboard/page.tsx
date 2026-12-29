@@ -38,6 +38,7 @@ import {
   DEFAULT_JOURNEY_TZ,
 } from "@/lib/journey/journey";
 import { readJourneyCredits } from "@/lib/journey/credits-read";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { DashboardBackground } from "@/components/dashboard/dashboard-background";
 import {
   normalizeBackground,
@@ -181,7 +182,8 @@ export default async function DashboardPage({
     .maybeSingle();
 
   // 0.15) Yoddha journey banner data (0058) — fail-soft: pre-migration the
-  // select errors, journey stays null, banner hidden.
+  // select errors, journey stays null, banner hidden. With Journeys switched
+  // off (ADR 0033) nothing is read: no banner and no focus mode.
   let journey: {
     id: string;
     day: number;
@@ -195,7 +197,7 @@ export default async function DashboardPage({
   // collapses the rest (collapse, never hide — deadlines stay reachable).
   let focusActive = false;
   const focusPinnedIds = new Set<string>();
-  {
+  if (journeysEnabled()) {
     const { data: jRows } = await supabase
       .from("journey_enrollments")
       .select(

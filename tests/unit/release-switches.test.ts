@@ -41,9 +41,19 @@ const SWITCHES = [
     name: "PRODUCT_JOURNEYS",
     module: "lib/journey/flag",
     load: async (): Promise<[string, Reader]> => { const m = await import("../../lib/journey/flag"); return [m.PRODUCT_JOURNEYS_ENV, m.journeysEnabled]; },
-    // The build of the other entry points (ADR 0033 step 2's other rows)
-    // widens this list in its own pull request.
-    readers: ["app/api/cron/journey-nudges/route.ts"],
+    // The closed list of release-switch-sites.test.ts, which holds how each reads it.
+    readers: [
+      "app/[org]/(admin)/journey-admin/page.tsx",
+      "app/[org]/(admin)/layout.tsx",
+      "app/[org]/(learner)/dashboard/page.tsx",
+      "app/[org]/(learner)/journey/certificate/page.tsx",
+      "app/[org]/(learner)/journey/page.tsx",
+      "app/[org]/(learner)/layout.tsx",
+      "app/api/cron/journey-nudges/route.ts",
+      "app/api/journey/enrollments/route.ts",
+      "app/api/journey/program/route.ts",
+      "app/api/manager/remind/route.ts",
+    ],
   },
   {
     name: "CRM_INTEGRATION",

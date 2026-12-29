@@ -13,6 +13,7 @@ import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { resolveLearnerTheme } from "@/lib/theme/learner-themes";
 import { resolveManyGroups } from "@/lib/org/groups";
 import { isNamedManager } from "@/lib/manager/access";
+import { journeysEnabled } from "@/lib/journey/flag";
 import {
   PopupAnnouncement,
   type PopupData,
@@ -106,15 +107,18 @@ export default async function LearnerLayout({
       // while the program is active — deactivating the journey in the admin
       // Settings hides it from learners entirely (dashboard banner applies
       // the same rule). Fail-soft — pre-migration this select errors and
-      // the nav item stays hidden.
-      supabase
-        .from("journey_enrollments")
-        .select("id, journey_programs!inner(is_active)")
-        .eq("organization_id", org.id)
-        .eq("user_id", user.id)
-        .in("status", ["active", "completed"])
-        .eq("journey_programs.is_active", true)
-        .limit(1),
+      // the nav item stays hidden. With Journeys switched off (ADR 0033 step
+      // 2) nothing is read and the item stays hidden.
+      journeysEnabled()
+        ? supabase
+            .from("journey_enrollments")
+            .select("id, journey_programs!inner(is_active)")
+            .eq("organization_id", org.id)
+            .eq("user_id", user.id)
+            .in("status", ["active", "completed"])
+            .eq("journey_programs.is_active", true)
+            .limit(1)
+        : { data: null },
       supabase
         .from("organizations")
         .select("learner_theme, learner_theme_custom")

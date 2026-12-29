@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { CHECK_FAILED } from "@/lib/auth/api-admin";
 import { resolveOrgMembership } from "@/lib/auth/org-membership";
+import { journeysEnabled } from "@/lib/journey/flag";
 
 /**
  *   POST  /api/journey/enrollments { orgSlug, program_id, user_ids, start_date }
@@ -9,6 +10,9 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
  *
  * Admin-only (enrollment is admin-driven by design). RLS on
  * journey_enrollments (admins manage) is the final authority.
+ * With Journeys switched off (ADR 0033 step 2) every method answers an admin
+ * 404 { error: "journeys_off" } and writes nothing; anybody else is refused
+ * as before.
  */
 
 async function ctx(orgSlug: string | undefined) {
@@ -39,6 +43,7 @@ export async function POST(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   const userIds = Array.isArray(body.user_ids) ? body.user_ids.filter(Boolean) : [];
   if (!body.program_id || userIds.length === 0) {
     return NextResponse.json({ error: "program_id and user_ids required" }, { status: 400 });
@@ -112,6 +117,7 @@ export async function PATCH(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!journeysEnabled()) return NextResponse.json({ error: "journeys_off" }, { status: 404 });
   if (!body.enrollment_id || body.action !== "reset") {
     return NextResponse.json({ error: "enrollment_id and action=reset required" }, { status: 400 });
   }

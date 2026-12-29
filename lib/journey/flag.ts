@@ -8,8 +8,11 @@
  * scripts/lifecycle-nightly.sh and scripts/run-unit-tests.mjs.
  * [env.production.vars] carries no line until a later record turns Journeys
  * on there (tests/unit/release-switches.test.ts holds both).
- * It closes entry points only; ADR 0033 step 5 lists the files that never
- * read it. Read today by app/api/cron/journey-nudges/route.ts.
+ * It closes entry points only: the ones on the closed list of
+ * tests/unit/release-switch-sites.test.ts. Each page and route reads it after
+ * its own sign-in and role check and before any journey read or write, so
+ * nobody's access answer changes; the hourly job reads it after its alert
+ * step. ADR 0033 step 5 lists the files that never read it.
  */
 export const PRODUCT_JOURNEYS_ENV = "PRODUCT_JOURNEYS" as const;
 /** True only when PRODUCT_JOURNEYS is "on", "1" or "true" (trimmed, any case). */

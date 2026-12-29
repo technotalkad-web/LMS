@@ -3,6 +3,7 @@ import { ScrollTabs } from "@/components/ui/scroll-tabs";
 import { redirect } from "next/navigation";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
 import { adminHome, canManage, canViewReports, roleLabel } from "@/lib/auth/permissions";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { ThemePill } from "./_components/theme-pill";
 import { NavItem } from "./_components/nav-item";
 import { Breadcrumbs } from "./_components/breadcrumbs";
@@ -170,7 +171,7 @@ export default async function AdminLayout({
             {manage && <NavItem href={`/${org.slug}/learning-paths`} label="Learning paths" />}
 
             {manage && <NavGroup label="Engagement" />}
-            {manage && <NavItem href={`/${org.slug}/journey-admin`} label="Yoddha Journey" />}
+            {manage && journeysEnabled() && <NavItem href={`/${org.slug}/journey-admin`} label="Yoddha Journey" />}
             {manage && <NavItem href={`/${org.slug}/gamification`} label="Gamification" />}
             {manage && <NavItem href={`/${org.slug}/announcements`} label="Announcements" />}
             {manage && <NavItem href={`/${org.slug}/tickets`} label="Tickets" />}
