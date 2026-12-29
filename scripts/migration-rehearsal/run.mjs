@@ -21,6 +21,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadCases } from "./parity-cases.mjs";
+import { hashRows, runOracle } from "./one-pass-oracle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
@@ -555,6 +556,58 @@ async function stepRefresh(db, s) {
   return "next";
 }
 
+// The rows of the scoring, summary and path views, hashed (added for 0122,
+// ADR 0024 step 9): `take` stores the hashes under a label, `equals` compares
+// them, view by view, with a stored set. Every view must hold a row.
+async function stepRows(db, s, prints) {
+  let now;
+  try {
+    now = await hashRows(db);
+  } catch (e) {
+    check(false, `rows failed: ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
+    return "stop";
+  }
+  const list = Object.entries(now).map(([v, x]) => `${v} ${x.n}`).join(", ");
+  if (s.take) {
+    prints.set(`rows:${s.take}`, now);
+    check(Object.values(now).every((x) => x.n > 0), `rows "${s.take}" taken, every view holding some (${list})`);
+    return "next";
+  }
+  const was = prints.get(`rows:${s.equals}`);
+  const bad = Object.keys(now).filter((v) => !was || was[v].h !== now[v].h || was[v].n !== now[v].n);
+  check(bad.length === 0, `${s.label}: the rows equal "${s.equals}" (${list})${bad.length ? `: DIFFER ${bad.join(", ")}` : ""}`);
+  return "next";
+}
+
+// A migration pasted with a fault planted in it (added for 0122: its guard
+// compares the views' rows before and after the replace): `from` must occur
+// `count` times and becomes `to`; the paste must stop with the code and the
+// text. A fingerprint step after it shows that nothing changed.
+async function stepPlant(db, s) {
+  const [n] = expand([s.file]);
+  const f = byNum.get(n);
+  let sql;
+  try {
+    const parts = fs.readFileSync(path.join(MIG, f), "utf8").replace(/\r\n/g, "\n").split(s.from);
+    if (parts.length !== s.count + 1) throw new Error(`"${s.from}" occurs ${parts.length - 1} times in ${f}, not ${s.count}`);
+    sql = parts.join(s.to);
+  } catch (e) {
+    check(false, `plant: ${e.message}`);
+    return "stop";
+  }
+  let err = null;
+  try {
+    await db.exec(sql);
+  } catch (e) {
+    err = e;
+    await db.exec("rollback").catch(() => {});
+  }
+  check(err !== null && err.code === s.code && String(err.message).includes(s.contains),
+    `${f} with a planted fault (${s.why}) is refused (expected ${s.code} "${s.contains}…")${err ? "" : ": it APPLIED"}`);
+  if (err) info(`refusal: ${err.code} ${String(err.message).split("\n")[0].slice(0, 300)}`);
+  return "next";
+}
+
 // What the audit must leave untouched, in public/auth/storage: every relation
 // with its kind and storage file (relfilenode: a rewrite, truncate, reindex or
 // non-concurrent refresh changes it), every row of every table and
@@ -771,7 +824,12 @@ for (const sc of scenarios) {
       else if (kind === "cases") next = await stepCases(db, s);
       else if (kind === "fails") next = await stepFails(db, s);
       else if (kind === "query") next = await stepQuery(db, s);
-      else setupError(`unknown step "${kind}" in scenario ${sc.name}`);
+      else if (kind === "rows") next = await stepRows(db, s, prints);
+      else if (kind === "plant") next = await stepPlant(db, s);
+      else if (kind === "oracle") {
+        await runOracle(db, s, { migrations: MIG, check, info });
+        next = "next";
+      } else setupError(`unknown step "${kind}" in scenario ${sc.name}`);
       if (next === "stop") {
         info(`${sc.name}: stopped here`);
         break;

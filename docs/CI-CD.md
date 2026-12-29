@@ -48,8 +48,10 @@ the same CI settings (retries 2, workers 2, `forbidOnly`).
   development set both names to `on` in your own untracked env file: a name
   that is absent reads off, as on production, whose settings carry neither.
   With `PRODUCT_JOURNEYS` off the journey menu items, pages, routes and the
-  dashboard banner are closed (ADR 0033 step 2). `CRM_INTEGRATION` closes
-  nothing yet: its entry points (step 3) follow.
+  dashboard banner are closed (ADR 0033 step 2). With `CRM_INTEGRATION` off
+  no key works or is made, the embedded entry is closed and no webhook
+  address is saved (step 3); the completion webhook itself does not read the
+  name yet.
   `IMPERSONATION_SECRET` and `CRON_SECRET` are fresh random values per run,
   masked in the log; no deployed secret is added to GitHub. The
   `STAGING_NEXT_PUBLIC_SITE_URL` secret is no longer used by this job.

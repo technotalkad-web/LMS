@@ -3,6 +3,7 @@ import { createClient } from "@/lib/supabase/server";
 import { CHECK_FAILED } from "@/lib/auth/api-admin";
 import { resolveOrgMembership } from "@/lib/auth/org-membership";
 import { generateApiKey } from "@/lib/integrations/auth";
+import { crmEnabled } from "@/lib/integrations/flag";
 
 /**
  * Org API keys for the CRM integration (0071). SUPER OWNER only — a key can
@@ -14,6 +15,9 @@ import { generateApiKey } from "@/lib/integrations/auth";
  *
  * RLS ("super owners manage api keys") is the write authority; the role
  * check here just gives honest status codes.
+ *
+ * With the CRM switched off (ADR 0033 step 3) no key is made: POST answers 409
+ * crm_off after the role check. List and revoke keep working.
  */
 
 async function ctx(orgSlug: string | undefined) {
@@ -54,6 +58,7 @@ export async function POST(request: Request) {
   };
   const c = await ctx(body.orgSlug);
   if ("error" in c) return NextResponse.json({ error: c.error }, { status: c.status });
+  if (!crmEnabled()) return NextResponse.json({ error: "crm_off" }, { status: 409 });
   const name = (body.name ?? "").trim();
   if (!name || name.length > 60) {
     return NextResponse.json({ error: "A key name is required (max 60 chars)" }, { status: 400 });
