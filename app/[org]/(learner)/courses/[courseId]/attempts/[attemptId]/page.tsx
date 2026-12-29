@@ -190,18 +190,31 @@ export default async function AttemptDetailPage({
       ? "Completed"
       : "In progress";
 
+  // A learner's own attempt of a path goes back to the path, whose page links
+  // here; everyone else to the course. The course's name, which is the link's
+  // text otherwise, then stands with the other facts.
+  const toPath = a.user_id === user.id && !!a.learning_path_id;
+  const back = toPath
+    ? { href: `/${orgSlug}/paths/${a.learning_path_id}`, label: "Back to path" }
+    : { href: `/${orgSlug}/courses/${c.id}`, label: c.title };
+
   return (
     <div className="max-w-5xl">
       <Link
-        href={`/${orgSlug}/courses/${c.id}`}
+        href={back.href}
         className="text-muted text-sm hover:text-ink transition-colors"
       >
-        {c.title}
+        {back.label}
       </Link>
 
       <div className="mt-2 mb-8">
         <h1 className="serif text-4xl mb-2">Attempt detail</h1>
         <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted">
+          {toPath && (
+            <span>
+              Course: <span className="text-ink">{c.title}</span>
+            </span>
+          )}
           <span>
             Learner:{" "}
             <span className="text-ink">{learnerEmail ?? a.user_id.slice(0, 8)}</span>

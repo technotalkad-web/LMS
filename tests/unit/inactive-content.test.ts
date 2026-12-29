@@ -209,9 +209,9 @@ async function main() {
       try {
         const tree = await attemptPage({ params: Promise.resolve({ org: "org", courseId: i.course ?? C1, attemptId: id }) });
         const html = renderToStaticMarkup(tree as ReactElement);
-        return { shown: html.includes("Attempt detail") && html.includes("Alpha Module"), to: null as string | null, statements: read("xapi_statements"), paths: read("learning_paths"), all: requests.length };
+        return { shown: html.includes("Attempt detail") && html.includes("Alpha Module"), to: null as string | null, statements: read("xapi_statements"), paths: read("learning_paths"), all: requests.length, back: /<a [^>]*href="([^"]+)"[^>]*>([^<]*)<\/a>/.exec(html)?.slice(1) ?? null };
       } catch (e) {
-        return { shown: false, to: redirectOf(e), statements: read("xapi_statements"), paths: read("learning_paths"), all: requests.length };
+        return { shown: false, to: redirectOf(e), statements: read("xapi_statements"), paths: read("learning_paths"), all: requests.length, back: null };
       } finally {
         viewer = LEARNER;
       }
@@ -227,12 +227,14 @@ async function main() {
       eq(`${who}, the course inactive: to the dashboard, no answers read, both attempts`, courseOff.map((r) => [r.shown, r.to, r.statements]), [[false, DASHBOARD, 0], [false, DASHBOARD, 0]]);
       const pathOff = await openAttempt({ pathActive: false, attempts: inPath });
       eq(`${who}, the path inactive: the path's attempt closed, no answers read`, [pathOff.shown, pathOff.to, pathOff.statements], [false, DASHBOARD, 0]);
+      eq("…back to the path from the path's attempt, to the course from the Individual one", [active[1].back, active[0].back], [[`/org/paths/${PATH}`, "Back to path"], [`/org/courses/${C1}`, "Alpha Module"]]);
       const other = await openAttempt({ pathActive: false, attempts: individual });
       eq("…the Individual attempt on the same course stays open", [other.shown, other.to], [true, null]);
       const old = [await openAttempt({ pathActive: true, attempts: inPath.map(without0107) }), await openAttempt({ pathActive: false, attempts: inPath.map(without0107) })];
       eq("…a database without 0107 reads the path from the same tag", old.map((r) => [r.shown, r.to]), [[true, null], [false, DASHBOARD]]);
       const admin = [await openAttempt({ courseActive: false, attempts: inPath }, { as: ADMIN }), await openAttempt({ pathActive: false, attempts: inPath }, { as: ADMIN })];
       eq("…an admin still opens the record of either, with no path read", admin.map((r) => [r.shown, r.to, r.paths]), [[true, null, 0], [true, null, 0]]);
+      eq("…and goes back to the course, not to a path that is not theirs", admin.map((r) => r.back?.[0]), [`/org/courses/${C1}`, `/org/courses/${C1}`]);
     }
     {
       const inPath = [attempt("a1", LEARNER.id, C1, "passed", true)];
@@ -296,7 +298,7 @@ async function main() {
       const undivided = await openCourses({ ...mixed, attempts: mixed.attempts.map(without0107) });
       eq("…a database without 0107 does not divide the rows: in its filter, as today", undivided[bucket], [C1]);
       const only = await openCourses({ onPath: [onPath(LEARNER.id)], attempts: mixed.attempts });
-      eq("…with path courses only: the empty page, which does not promise them here", [only.all, only.empty, only.text.includes("learning path")], [[], true, false]);
+      eq("…with path courses only: the empty page, which says where they open", [only.all, only.empty, only.text.includes("Courses in a learning path open from the path.")], [[], true, true]);
     }
 
     console.log("\n(c) the reminders job");

@@ -37,6 +37,11 @@
  *       ?switch=choose); no other step does; one packages read, only when a
  *       step can be launched; a failed read shows no link and nothing else
  *       changes.
+ *   (g) phase 6, step 42: "View your answers" under a step with a stored
+ *       official result, to that attempt's own page: a done step and one not
+ *       passed; never for an open attempt alone, another context's or a
+ *       revision visit's row, a step done by its fact only, a course that
+ *       hides its attempts, or an unreadable page. No read more: (e).
  *
  * No database, no network.
  *
@@ -83,7 +88,7 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
   return load.call(this, request, ...rest);
 };
 
-type StepCfg = { course: string; n: number; active?: boolean; stepRule?: boolean | null; courseRule?: boolean; releaseAt?: string | null };
+type StepCfg = { course: string; n: number; active?: boolean; stepRule?: boolean | null; courseRule?: boolean; hidesAttempts?: boolean; releaseAt?: string | null };
 type World = {
   pathActive: boolean;
   sequence: "strict" | "random";
@@ -153,7 +158,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
         course_id: s.course,
         step_number: s.n,
         release_at: s.releaseAt ?? null,
-        courses: { id: s.course, title: TITLES[s.course], description: null, current_version_id: `v-${s.course}`, is_active: s.active !== false, pass_required: s.courseRule === true },
+        courses: { id: s.course, title: TITLES[s.course], description: null, current_version_id: `v-${s.course}`, is_active: s.active !== false, pass_required: s.courseRule === true, ...(/courses\([^)]*\bshow_attempts_history\b/.test(select) ? { show_attempts_history: s.hidesAttempts !== true } : {}) },
         ...(stepRule ? { pass_required: s.stepRule ?? null } : {}),
       })));
     }
@@ -329,6 +334,40 @@ async function main() {
         requests.filter((q) => q.path.startsWith("/rest/v1/") && !["/rest/v1/v_path_enrollment_terms", "/rest/v1/profiles"].includes(q.path) && q.apikey === SERVICE_KEY).map((q) => q.path), []);
       const random = await openPath({ sequence: "random" });
       eq("a random path: no step locked", [random.html.includes("Locked"), (random.html.match(/>Launch</g) ?? []).length], [false, 3]);
+    }
+
+    console.log("\n(g) \"View your answers\"");
+    {
+      const answers = (html: string) => [...html.matchAll(/<a [^>]*data-testid="step-answers"[^>]*>.*?<\/a>/g)].map(([a]) => [/href="([^"]+)"/.exec(a)?.[1], a.replace(/<[^>]+>/g, "").trim()]);
+      const link = (course: string, id: string) => [`/acme/courses/${course}/attempts/${id}`, "View your answers"];
+      const mustPass: StepCfg[] = [{ course: C1, n: 1 }, { course: C2, n: 2, courseRule: true }, { course: C3, n: 3 }];
+      const failedStep = [row("a1", C1, "passed", 1), row("a2", C2, "failed", 2)];
+      for (const no0107 of [false, true]) {
+        const r = await openPath({ steps: mustPass, attempts: failedStep, no0107 });
+        eq(`a done step and a must-pass step not passed: each its own attempt; none for the step not started${no0107 ? ", without 0107 too" : ""}`, answers(r.html), [link(C1, "a1"), link(C2, "a2")]);
+      }
+      const open = await openPath({ attempts: IN_PROGRESS });
+      eq("a step in progress only: none", answers(open.html), [link(C1, "a1")]);
+      const others = await openPath({ attempts: [
+        row("a1", C1, "passed", 2), row("r1", C1, "completed", 4, { is_revision: true }),
+        row("i1", C1, "passed", 1, { context_kind: "individual", context_key: "individual", learning_path_id: null }),
+        row("i2", C2, "passed", 3, { context_kind: "individual", context_key: "individual", learning_path_id: null }),
+      ] });
+      eq("the attempt the path's result stands on, never a revision visit's or the Individual one", answers(others.html), [link(C1, "a1")]);
+      const retake = await openPath({
+        steps: mustPass, attempts: [...failedStep, row("a4", C2, "open", 5)],
+        grants: [{ id: "g1", course_id: C2, used_attempt_id: "a4", used_at: "2026-02-04T10:00:00Z", expires_at: null, created_at: "2026-02-04T08:00:00Z", context_key: PKEY }],
+      });
+      eq("a granted retake running: still the finished one", answers(retake.html), [link(C1, "a1"), link(C2, "a2")]);
+      const factOnly = await openPath({ facts: [{ path_id: PATH, course_id: C1, done_at: "2026-02-01T10:00:00Z", rule_pass_required: false }] });
+      eq("a step done by its stored fact with no attempt: none", [factOnly.html.includes("33% completed"), answers(factOnly.html)], [true, []]);
+      const hidden = await openPath({ steps: [{ ...mustPass[0], hidesAttempts: true }, mustPass[1], mustPass[2]], attempts: failedStep });
+      eq("a course that hides its attempts: none on its step", answers(hidden.html), [link(C2, "a2")]);
+      const unread = await openPath({ attempts: failedStep, failing: ["course_attempts"] });
+      eq("an unreadable page: none", [unread.html.includes("path-progress-unreadable"), answers(unread.html)], [true, []]);
+      const banner = await openPath({ steps: mustPass, attempts: failedStep }, { failed: "1" });
+      eq("the banner after a step not passed names who can help, not the course page",
+        [banner.html.includes("This module needs a pass to complete this step. To try again, contact your administrator."), banner.html.includes("from the course page")], [true, false]);
     }
 
     console.log("\n(b) O5-d and P2-Q1 on the path page");

@@ -383,6 +383,7 @@ function EmptyCourses({ orgSlug }: { orgSlug: string }) {
       <p className="text-muted text-sm mb-6">
         You don&apos;t have any courses assigned right now. When your admin
         assigns one directly or via your team, it&apos;ll show up here.
+        Courses in a learning path open from the path.
       </p>
       <Link
         href={`/${orgSlug}/dashboard`}

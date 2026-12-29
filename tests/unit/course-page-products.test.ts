@@ -34,10 +34,12 @@ const SUPABASE = "http://stub.supabase.test";
 const SERVICE_KEY = "stub-service-key";
 const ORG = "0a000000-0000-4000-8000-000000000001";
 const COURSE = "0c000000-0000-4000-8000-000000000001";
+const OTHER = "0c000000-0000-4000-8000-000000000002";
 const P1 = "0d000000-0000-4000-8000-000000000001";
 const P2 = "0d000000-0000-4000-8000-000000000002";
 const ENR = "0e000000-0000-4000-8000-000000000001";
 const DAY = "0f000000-0000-4000-8000-000000000001";
+const DAY1 = "0f000000-0000-4000-8000-000000000002";
 const USER = { id: "02000000-0000-4000-8000-000000000001", aud: "authenticated", role: "authenticated", email: "learner@example.test" };
 const SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r", token_type: "bearer", expires_in: 3600, expires_at: 4102444800, user: USER });
 const FUTURE = "2999-01-01T00:00:00Z";
@@ -62,12 +64,14 @@ type World = {
   attempts: Row[];
   requests: Row[];
   languages: number;
+  /** Held only through a journey day, with a course assignment of a Custom Group the learner is not in. */
+  viaJourney: boolean;
   no0107: boolean;
   failing: string[];
 };
 const fresh = (): World => ({
   role: "user", impersonating: false, visibility: "private", direct: { releaseAt: null }, onPaths: [], days: [], pathNames: { [P1]: "Onboarding", [P2]: "Safety" },
-  hiddenPaths: [], inactiveSteps: [], attempts: [], requests: [], languages: 1, no0107: false, failing: [],
+  hiddenPaths: [], inactiveSteps: [], attempts: [], requests: [], languages: 1, viaJourney: false, no0107: false, failing: [],
 });
 let world = fresh();
 type Req = { method: string; table: string; query: URLSearchParams; body: Row | null; service: boolean };
@@ -126,7 +130,14 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     case "course_packages": return json(Array.from({ length: world.languages }, (_, i) => ({ id: `k${i}`, language: ["en", "hi"][i], display_name: ["English", "Hindi"][i], is_active: true, current_version_id: i === 0 ? "v1" : null })));
     case "course_language_preferences": return json([]);
     case "team_members": return json([]);
+    case "org_groups": return json([{ id: "g1", organization_id: ORG, group_type: "static", rules: {}, is_active: true }, { id: "g2", organization_id: ORG, group_type: "dynamic", rules: { cities: ["Elsewhere"] }, is_active: true }]);
+    case "org_group_members": return json([]);
+    case "gamification_settings": return json([{ timezone: "Asia/Kolkata" }]);
+    case "journey_day_progress": return json([{ enrollment_id: ENR, day_number: 1, course_id: OTHER, day_id: DAY1 }]);
+    // The course's day is not the open one: the learner's started attempt grants it, the last thing the access check asks.
+    case "journey_versions": return json([{ id: "jv1", day_ids: { "1": DAY1, "3": DAY }, days_total: 3, count_sundays: true, unlock_mode: "progress", days: [{ day: 1, course_id: OTHER }, { day: 2, course_id: OTHER }, { day: 3, course_id: COURSE }] }]);
     case "course_assignments":
+      if (world.viaJourney) return json([{ assignee_type: "group", user_id: null, team_id: null, group_id: "g1", release_at: null }]);
       return json(world.direct ? [{ assignee_type: "user", user_id: USER.id, team_id: null, group_id: null, release_at: world.direct.releaseAt }] : []);
     case "learning_path_courses":
       return json(world.onPaths.map((p) => ({ path_id: p.id, step_number: p.step, release_at: p.releaseAt ?? null, learning_paths: { id: p.id, is_active: true, visibility: "private", organization_id: ORG, sequence_mode: "strict" } })));
@@ -138,8 +149,9 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
         learning_path_courses: [1, 2, 3, 4].map((n) => ({ step_number: n, courses: { is_active: !(id === P1 && world.inactiveSteps.includes(n)) } })),
       })));
     }
-    case "journey_enrollments": return json([]);
+    case "journey_enrollments": return json(world.viaJourney ? [{ id: ENR, version_id: "jv1", start_date: "2026-01-05", status: "active", journey_programs: { is_active: true } }] : []);
     case "course_attempts":
+      if (q.has("journey_enrollment_id")) return json(world.viaJourney ? [{ id: "j1" }] : []);
       if (world.no0107 && q.has("context_kind")) return missingColumn("course_attempts.context_kind");
       return json([...(world.no0107 ? world.attempts.map(strip) : world.attempts)].sort((a, b) => (String(a.started_at) < String(b.started_at) ? 1 : -1)));
     case "attempt_requests":
@@ -295,7 +307,7 @@ async function main() {
       const failedNames = await open({ ...onBoth, failing: ["learning_paths"] });
       eq("a name that cannot be read omits its line", [unnamed.lines, failedNames.lines, failedNames.starts.length], [["Also in Learning Path: Safety · Step 1", "Open path"], null, 1]);
       const noNames = await open({ ...onBoth, direct: null, failing: ["learning_paths"] });
-      eq("…and in the chooser its button; with none left, a retry line and still no plain Start", [noNames.chooser, noNames.starts], [["Could not open the course. Please try again."], []]);
+      eq("…and in the chooser its button; with none left, a retry line and still no plain Start", [noNames.chooser, noNames.starts], [["This course could not be shown right now. Refresh the page to try again."], []]);
       const names = (await open(onBoth), requests.filter((r) => r.table === "learning_paths"));
       eq("the names: one read, on the learner's session, in the organisation, active paths only",
         names.map((r) => [r.service, r.query.get("organization_id"), r.query.get("is_active"), r.query.get("id")]), [[false, `eq.${ORG}`, "eq.true", `in.(${P1},${P2})`]]);
@@ -377,6 +389,11 @@ async function main() {
         own: (await open(heavy)).all, ownAndPaths: (await open({ ...heavy, ...onBoth })).all, pathOnly: (await open({ ...heavy, ...onBoth, direct: null })).all,
         everyone: (await open({ ...heavy, visibility: "org_public", direct: null })).all, no0107: (await open({ ...heavy, no0107: true })).all,
       };
+      const byJourney = await open({ ...heavy, direct: null, viaJourney: true, days: [{ enrollment_id: ENR, day_id: DAY, day_number: 3, credited: false }] });
+      const asked = (t: string) => requests.filter((r) => r.table === t).length;
+      eq("a journey-only learner and a Custom Group's assignment row: the group's members are resolved, the journey grants, the Start and the line",
+        [["org_groups", "org_group_members", "journey_versions"].map(asked), byJourney.starts, byJourney.lines?.[0]], [[1, 1, 2], [[START, "Launch course"]], "In your journey: Day 3"]);
+      Object.assign(n, { journeyOnly: byJourney.all });
       console.log(`  budget: ${JSON.stringify(n)}`);
       eq("measured, with two languages and a reset attempt (the most reads the page makes)", n, COUNTS);
       eq("…at most 32 in the page, 40 with the 8 of the layout and the middleware", Math.max(...Object.values(n)) <= 32, true);
@@ -393,7 +410,7 @@ async function main() {
   if (fail > 0) process.exit(1);
 }
 
-const COUNTS = { own: 17, ownAndPaths: 18, pathOnly: 20, everyone: 16, no0107: 18 };
+const COUNTS = { own: 17, ownAndPaths: 18, pathOnly: 20, everyone: 16, no0107: 18, journeyOnly: 28 };
 
 main().catch((e) => {
   console.error(e);

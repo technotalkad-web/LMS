@@ -871,7 +871,7 @@ export default async function CourseDetailPage({
                     </div>
                   </>
                 ) : (
-                  <p className="text-sm text-ink">Could not open the course. Please try again.</p>
+                  <p className="text-sm text-ink">This course could not be shown right now. Refresh the page to try again.</p>
                 )}
               </div>
             ) : current ? (
