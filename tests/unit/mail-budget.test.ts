@@ -606,10 +606,12 @@ async function completingCommitSums() {
     console.log("\na completing commit, run whole: one mail queued, no send, within 40 with the middleware's call");
     const route = await import("../../app/api/scorm/[attemptId]/commit/route");
     const { NextRequest } = await import("next/server");
-    for (const [what, onPath, messages, calls] of [
-      ["a commit that completes a course", false, 1, 21],
-      ["a commit that completes a path's last step, out of the webhook's scope", true, 0, 16],
-    ] as Array<[string, boolean, number, number]>) {
+    for (const [what, onPath, messages, calls, writerCalls] of [
+      ["a commit that completes a course", false, 1, 21, 1],
+      ["the same, its first writer call without a usable answer", false, 1, 22, 2],
+      ["a commit that completes a path's last step, out of the webhook's scope", true, 0, 16, 1],
+    ] as Array<[string, boolean, number, number, 1 | 2]>) {
+      let unusable = writerCalls - 1;
       const notice = onPath
         ? { id: NOTICE, product_kind: "path", instance_id: PATH, event_type: "path_completion" }
         : { id: NOTICE, product_kind: "individual", instance_id: C1, event_type: "asset_completion" };
@@ -643,7 +645,7 @@ async function completingCommitSums() {
           learning_paths: [{ id: PATH, name: "Path K" }],
         },
         rpc: {
-          record_learning_activity: () => ({
+          record_learning_activity: () => unusable-- > 0 ? null : ({
             activity: true, official: true, attempt_number: 1,
             context: { kind: onPath ? "path" : "individual", learning_path_id: onPath ? PATH : null, journey_enrollment_id: null, journey_day: null, journey_day_id: null },
             done: true, passed_ever: onPath ? true : null, passed_by_rule: onPath ? true : null, done_recorded_at: onPath ? "2026-12-01T10:00:00+00:00" : null,
@@ -659,10 +661,10 @@ async function completingCommitSums() {
       const total = MIDDLEWARE_CALLS + authReads + hookPosts + requests.length;
       const mailPart = requests.filter((q) => ["notification_settings", "rpc/tenant_mail_status", "mail_outbox", "notification_templates", "notification_log", "tenant_smtp_state"].includes(q.table) || (q.table === "organizations" && q.query.get("select") === "name,deleted_at"));
       console.log(`  (${what}: ${total} calls with the middleware's, the session's and the webhook's)`);
-      eq(`${what}: 200, one call of the completion writer, ${messages} message, the one mail queued under its notice's key, nothing sent`,
+      eq(`${what}: 200, ${writerCalls} call(s) of the completion writer, ${messages} message, the one mail queued under its notice's key, nothing sent`,
         [res.status, body.completion_status, requests.filter((q) => q.table.startsWith("rpc/") && q.table !== "rpc/tenant_mail_status").map((q) => q.table), hookPosts,
           world.outboxRows.map((r) => [r.event_type, r.dedupe_key]), sends().length, logRows().length],
-        [200, "completed", ["rpc/record_learning_activity"], messages, [[notice.event_type, `notice:${NOTICE}`]], 0, 0]);
+        [200, "completed", Array(writerCalls).fill("rpc/record_learning_activity"), messages, [[notice.event_type, `notice:${NOTICE}`]], 0, 0]);
       eq("…its mail part is the run's opening (three reads) and one insert, and every call, the middleware's included, is within 40",
         [mailPart.map((q) => q.table).sort(), total, total <= CALL_SUM_LIMIT], [["mail_outbox", "notification_settings", "organizations", "rpc/tenant_mail_status"], calls, true]);
     }

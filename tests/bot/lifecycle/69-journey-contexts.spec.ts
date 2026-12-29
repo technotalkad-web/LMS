@@ -124,8 +124,9 @@
  *              the enrolment stays active.
  *
  * Not here yet (each comes with its phase): the CRM days[] (9a), the
- * dashboard card and the "Started earlier" list (6), a failed day blocked, then granted and credited (4; C-fail covers only a
- * failed day that a republish moves), the deadline edit and overdue (7, 8),
+ * dashboard card and the "Started earlier" list (6), a failed day blocked,
+ * then granted and credited (4; C-fail covers only a failed day that a
+ * republish moves), the deadline edit and overdue (7, 8),
  * a credited swapped day's course, code and score on journey admin and the CRM
  * (6, 7, 9a), and a stricter pass rule (the phase 6 day editor).
  *
