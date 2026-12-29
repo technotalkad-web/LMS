@@ -4,7 +4,7 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
 import { ensureEngineVersion, updateAttemptFailSoft } from "@/lib/courses/progress";
 import { outcomeFinalVerdict, type OutcomeFinalVerdict } from "@/lib/courses/engine-version";
 import { attemptAbandonedResponse } from "@/lib/attempts/abandon";
-import { recordLearningActivity } from "@/lib/attempts/learning-activity";
+import { recordLearningActivityInRequest } from "@/lib/attempts/learning-activity";
 import { isCompletedAttempt } from "@/lib/scoring/policy";
 import {
   commitRuntimeRefusal,
@@ -87,9 +87,11 @@ import { decideCompletionWebhook, normalizeSuccess } from "@/lib/integrations/we
  * there. In this order, and none of it can change the answer or the saved row:
  *   1. the writer. A Preview's row, which is written as any learner's is, is
  *      skipped by it and nothing below runs. A call that fails, or an answer
- *      that cannot be read, is never official: no mail and no webhook in this
- *      request. The next commit calls the writer again, and the completion
- *      sweep repairs everything but the mail;
+ *      that cannot be read, is made once more. When that fails too the attempt
+ *      is never official: no mail and no webhook in this request. The next
+ *      commit calls the writer again, and the completion sweep repairs
+ *      everything but the mail and the second message of a pass that this
+ *      commit stored after a message that said not passed;
  *   2. the mail of the notice the writer claimed
  *      (lib/notifications/completion-notices.ts), at most one. It goes before
  *      the webhook because nothing retries a mail, while a message with no
@@ -394,7 +396,7 @@ export async function POST(
 
   // ADR 0024 phase 3 (see the header): the writer, then the mail, then the
   // webhook. A skipped or failed answer ends here: no mail and no webhook.
-  const writer = await recordLearningActivity(svc, attemptId);
+  const writer = await recordLearningActivityInRequest(svc, attemptId);
   if (writer.kind === "answered") {
     if (writer.notices.length > 0) {
       await failSoft(attemptId, "mail", async () => {

@@ -20,7 +20,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { UNREADABLE, WRITER_FAILED_EVENT, WRITER_FUNCTION, parseWriterAnswer, recordLearningActivity, type WriterAnswer } from "../../lib/attempts/learning-activity";
+import { UNREADABLE, WRITER_FAILED_EVENT, WRITER_FUNCTION, parseWriterAnswer, recordLearningActivity, recordLearningActivityInRequest, type WriterAnswer } from "../../lib/attempts/learning-activity";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -229,6 +229,26 @@ async function calling() {
     console.log("\na skip is an ordinary answer");
     const skipped = await call(() => json({ skipped: "preview" }));
     eq("a Preview's save: skipped, nothing logged", [skipped, lines], [{ kind: "skipped", reason: "preview" }, []]);
+
+    console.log("\nthe routes' call: once more when it failed, and only then");
+    const inRequest = async (...replies: Array<() => Response>) => {
+      requests = []; lines = [];
+      reply = () => (replies.length > 1 ? replies.shift()! : replies[0])();
+      return recordLearningActivityInRequest(svc, ATTEMPT);
+    };
+    const bodies = () => requests.map((r) => r.body);
+    const ONE = { p_attempt_id: ATTEMPT };
+    const timeout = () => json({ code: "57014", message: "canceling statement due to statement timeout" }, 500);
+    eq("an answer: one call", [(await inRequest(() => json(individual()))).kind, bodies(), lines], ["answered", [ONE], []]);
+    for (const reason of ["preview", "no_attempt", "revision", "abandoned"]) {
+      eq(`a skip (${reason}): one call, never a second`, [await inRequest(() => json({ skipped: reason }), () => json(individual())), bodies(), lines], [{ kind: "skipped", reason }, [ONE], []]);
+    }
+    eq("one failure, then an answer: the second's answer, in the routes' form both times, and one line",
+      [await inRequest(timeout, () => json(individual())), bodies(), logged()], [parseWriterAnswer(individual()), [ONE, ONE], lineOf("57014")]);
+    eq("a failure, then a skip: the skip stands", [await inRequest(timeout, () => json({ skipped: "abandoned" })), requests.length], [{ kind: "skipped", reason: "abandoned" }, 2]);
+    eq("two failures: failed with the second's code, two lines, and no third call",
+      [await inRequest(timeout, () => { throw new TypeError("fetch failed"); }, () => json(individual())), requests.length, logged()],
+      [{ kind: "failed", code: "unknown" }, 2, [...lineOf("57014"), ...lineOf("unknown")]]);
   } finally {
     globalThis.fetch = realFetch;
     console.warn = realWarn;

@@ -9,6 +9,9 @@ import type { SupabaseClient } from "@supabase/supabase-js";
  *
  *   parseWriterAnswer()       the answer, read strictly. Pure.
  *   recordLearningActivity()  the call and the parse. Never throws.
+ *   recordLearningActivityInRequest()
+ *                             the call of the two routes that store a result:
+ *                             made once more when it failed. Never throws.
  *
  * Fail-closed. Only an `answered` with `official` true makes an attempt
  * official. A call that fails, and an answer that is not exactly the
@@ -26,6 +29,20 @@ import type { SupabaseClient } from "@supabase/supabase-js";
  *     branch only, as the SQL sweep calls it, so a retry never pays a day's
  *     activity.
  *
+ * The second call of a route (never of the sweep). The request that changes a
+ * result is the only one that can send its second webhook message (ADR 0015
+ * step 4) and its result note, so a failed call there would lose both. One
+ * more call, on any `failed` and never on a `skipped`, narrows that. It is
+ * the routes' form again, and it is safe whatever the first one did:
+ *   - it did nothing, or was rolled back: the second does all of it;
+ *   - it did its work and only its answer was lost: the points have their
+ *     keys and the day's streak stands, the row's stamp equals its signature,
+ *     so the completion branch does not run again, and the answer still says
+ *     whether the attempt is official. Its `notices` are then EMPTY: only the
+ *     call that claimed a message returns it. That one completion mail is
+ *     never sent (its claim keeps a null sent_at); the webhook goes.
+ * When both fail, the request ends as it does for any failed call.
+ *
  * `attemptNumber` is the context's completion order, null for a row that is
  * not complete. It exists only in this answer (note N13): the scoring view's
  * official_attempt_number is a policy setting, not this number.
@@ -33,9 +50,10 @@ import type { SupabaseClient } from "@supabase/supabase-js";
  * A database without 0107 answers PGRST202, which is `failed` with that
  * code: nothing is credited there (step 72 allows no fallback).
  *
- * The one log line carries the attempt's id and a code, never the error's
- * text. A `skipped` answer is the writer's ordinary word for a row it does
- * not serve (a Preview's every save is one) and is not logged.
+ * Each failed call writes one log line with the attempt's id and a code, never
+ * the error's text; two lines of one request mean that both calls failed. A
+ * `skipped` answer is the writer's ordinary word for a row it does not serve
+ * (a Preview's every save is one) and is not logged.
  *
  * No next/* import and no runtime Supabase import, so unit tests load this
  * file; the client, a service-role one, is passed in.
@@ -180,4 +198,10 @@ export async function recordLearningActivity(svc: SupabaseClient, attemptId: str
     console.warn(JSON.stringify({ event: WRITER_FAILED_EVENT, attempt_id: attemptId, code: answer.code }));
   }
   return answer;
+}
+
+/** The routes' call: once, and once more when it failed. See the header for what the second one can and cannot bring back. */
+export async function recordLearningActivityInRequest(svc: SupabaseClient, attemptId: string): Promise<WriterAnswer> {
+  const first = await recordLearningActivity(svc, attemptId);
+  return first.kind === "failed" ? recordLearningActivity(svc, attemptId) : first;
 }

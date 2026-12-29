@@ -5,7 +5,7 @@ import { decideResend } from "@/lib/xapi/statement-equality";
 import { attemptAbandonedResponse, isAttemptAbandonedError } from "@/lib/attempts/abandon";
 import { processStatement } from "@/lib/xapi/process-statement";
 import { mirrorToExternalLrs } from "@/lib/lrs/enqueue";
-import { recordLearningActivity } from "@/lib/attempts/learning-activity";
+import { recordLearningActivityInRequest } from "@/lib/attempts/learning-activity";
 import { isCompletedAttempt } from "@/lib/scoring/policy";
 import { originFromRequest } from "@/lib/http/origin";
 import { queueCompletionNotices } from "@/lib/notifications/completion-notices";
@@ -56,10 +56,13 @@ import { buildOfficialResult } from "@/lib/attempts/revision-seed";
  *   - A revision visit's row makes no call and is never official.
  *   - A Preview's row is the writer's own answer (step 60): its statements are
  *     stored and derived as any learner's are, and the request ends there.
- *   - A call that fails, or whose answer cannot be read, is never official: no
- *     mail, no webhook, no LMS.OfficialResult in this request. The statements
- *     and the row stand, and the attempt's next request calls the writer again.
- *     A database without 0107 answers every call that way (step 72).
+ *   - A call that fails, or whose answer cannot be read, is made once more.
+ *     When that fails too the attempt is never official: no mail, no webhook,
+ *     no LMS.OfficialResult in this request. The statements and the row stand,
+ *     and the attempt's next request calls the writer again. What does not come
+ *     back is the message and the result note of a CHANGE this request made
+ *     (a pass after a message that said not passed): the next request finds the
+ *     pass already stored. A database without 0107 fails every call (step 72).
  */
 export async function POST(request: Request) {
   // P4: an abandoned attempt (or its expired token) → 410 before any write.
@@ -326,9 +329,10 @@ export async function POST(request: Request) {
   }
 
   // ADR 0024 step 28: one call of the completion writer for the batch, whatever
-  // it held, because the call also pays the day's activity. Never on a revision
-  // visit's row (ADR 0014 step 4). It never throws and logs its own failure.
-  const answer = isRevision ? null : await recordLearningActivity(svc, session.attemptId);
+  // it held, because the call also pays the day's activity, and one more when
+  // it failed. Never on a revision visit's row (ADR 0014 step 4). It never
+  // throws and logs its own failure.
+  const answer = isRevision ? null : await recordLearningActivityInRequest(svc, session.attemptId);
   // Step 60: a Preview ends here with its statements stored.
   if (answer?.kind === "skipped" && answer.reason === "preview") return NextResponse.json(ids, { status: 200 });
   const written = answer?.kind === "answered" ? answer : null;

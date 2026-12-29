@@ -400,9 +400,9 @@ console.log("\n(ii) a revision visit reaches no side effect: the commit route's 
   const commit = sources.get("app/api/scorm/[attemptId]/commit/route.ts") ?? "";
   const revisionReturn = commit.indexOf("if (decision.revisionOnly) {");
   eq("the SCORM commit calls the completion writer once, after the revision visit's return",
-    [(commit.match(/recordLearningActivity\(svc, attemptId\)/g) ?? []).length, revisionReturn > 0 && revisionReturn < commit.indexOf("recordLearningActivity(svc, attemptId)")], [1, true]);
+    [(commit.match(/recordLearningActivityInRequest\(svc, attemptId\)/g) ?? []).length, revisionReturn > 0 && revisionReturn < commit.indexOf("recordLearningActivityInRequest(svc, attemptId)")], [1, true]);
   eq("the statements route never calls the writer on a revision row, and only its answer makes a run official",
-    [/const answer = isRevision \? null : await recordLearningActivity\(svc, session\.attemptId\);/, /const officialRun = written !== null && \(written\.official \|\| !after\.complete\);/]
+    [/const answer = isRevision \? null : await recordLearningActivityInRequest\(svc, session\.attemptId\);/, /const officialRun = written !== null && \(written\.official \|\| !after\.complete\);/]
       .map((re) => re.test(sources.get("app/api/xapi/statements/route.ts") ?? "")), [true, true]);
   eq("the statements route reads isRevision from the bound row, never from the token",
     /const isRevision = row\.is_revision === true;/.test(sources.get("app/api/xapi/statements/route.ts") ?? ""), true);

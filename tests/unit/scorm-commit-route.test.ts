@@ -302,6 +302,24 @@ async function main() {
     const WRITER = [["record_learning_activity", "a1"]];
     const NO_WEBHOOK = { reads: 0, settings: 0, latch: 0, marker: 0 };
     const refired = { attempt_id: "a1", event: "webhook_refired" };
+    const writerLine = (code: string) => ({ event: "learning_activity_failed", attempt_id: "a1", code });
+    /**
+     * The next writer call fails and the ones after it answer. "undone": the
+     * database did none of it. "lost": it did all of it, its claim included,
+     * and only the answer did not come back.
+     */
+    const failsOnce = (how: "undone" | "lost", notice: Row | null = null) => {
+      let first = true;
+      writer = {
+        notice,
+        says: () => {
+          if (!first) return json(writerAnswer(row));
+          first = false;
+          if (how === "lost") writerAnswer(row);
+          throw new TypeError("fetch failed");
+        },
+      };
+    };
     const sorted = (o: Row) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b)));
 
     console.log("\n(a) final, failed row, a passing commit");
@@ -455,8 +473,8 @@ async function main() {
         writer = { says };
         const r = await run(PASSING, true, openRow(), {});
         eq(`the writer fails (${what}): the same 200 and the same stored row as when it answers`, kept(r), kept(good));
-        eq(`…${what}: one call, no mail, not one webhook request, and one line with the attempt's id and the code`,
-          [r.rpcs, r.mail, r.webhook, r.messages.length, r.lines], [WRITER, 0, NO_WEBHOOK, 0, [{ event: "learning_activity_failed", attempt_id: "a1", code }]]);
+        eq(`…${what}: one call and one more, no mail, not one webhook request, and a line for each with the attempt's id and the code`,
+          [r.rpcs, r.mail, r.webhook, r.messages.length, r.lines], [[...WRITER, ...WRITER], 0, NO_WEBHOOK, 0, [writerLine(code), writerLine(code)]]);
       }
       // The commit after a failed call, on the same row.
       const r = openRow();
@@ -476,6 +494,28 @@ async function main() {
       mailSide = { webhook: true };
       const r = openRow();
       const older = { engineVersion: OLDER };
+      const T9 = "2026-12-01T09:00:00.000Z";
+      for (const [how, mailed] of [["undone", 1], ["lost", 0]] as const) {
+        outbox = "present"; outboxRows = [];
+        mailSide = { settings: true, smtp: SMTP_OK, webhook: true };
+        const sent = { ...openRow(), completion_status: "completed", success_status: "failed", status: "failed", score: 40, completed_at: T9, completion_webhook_at: T9 };
+        failsOnce(how, COURSE_NOTICE);
+        const x = await run(PASSING, true, sent, older);
+        eq(`the writer fails once, ${how}, on the pass after a message that said not passed: called again, and the second message goes`,
+          [x.rpcs.filter(([name]) => name === WRITER[0][0]), x.messages.map((m) => [m.passed, m.score]), x.lines.filter((l) => l.event !== "pass_upgraded"), sent.completion_webhook_at !== T9], [[...WRITER, ...WRITER], [[true, 100]], [writerLine("unknown"), { event: "webhook_refired", attempt_id: "a1" }], true]);
+        eq(`…${how}: ${mailed} mail on the waiting list`, outboxRows.length, mailed);
+      }
+      {
+        // The limit that remains: with both calls failed the change is over, and no later commit sees it.
+        const sent = { ...openRow(), completion_status: "completed", success_status: "failed", status: "failed", score: 40, completed_at: T9, completion_webhook_at: T9 };
+        writer = { says: () => json(null, 500) };
+        const both = await run(PASSING, true, sent, older);
+        writer = {};
+        const after = await run(PASSING, true, sent, older);
+        eq("both calls fail there: no second message, then or on the next commit", [both.rpcs.length, both.webhook, after.rpcs, after.webhook, sent.success_status, sent.completion_webhook_at], [2, NO_WEBHOOK, WRITER, NO_WEBHOOK, "passed", T9]);
+      }
+      outbox = "missing"; outboxRows = []; writer = {};
+      mailSide = { webhook: true };
       const failedOnce = await run(FAILING, true, r, older);
       eq("a commit that completes and fails: one message at once, passed false, with the writer's attempt number and its context",
         [failedOnce.body.success_status, failedOnce.webhook, failedOnce.messages.map((m) => [m.event, m.passed, m.score, m.attempt_number, m.official, (m.context as Row | undefined)?.kind])],
@@ -636,7 +676,7 @@ async function main() {
       eq("no name of the two functions, the unlatched webhook call, the path read, the classification or the old key",
         ["gamification_record_activity", "journey_record_completion", "fireCompletionWebhook(", "finishedPathsOf", "classifyAttempt", "attemptKey", "sendNotification", "learning_path_courses"].filter((x) => src.includes(x)), []);
       eq("…and one call site each of the writer, the notices' mail and the webhook decision",
-        ["recordLearningActivity(svc", "queueCompletionNotices(svc", "decideCompletionWebhook({"].map((x) => src.split(x).length - 1), [1, 1, 1]);
+        ["recordLearningActivityInRequest(svc", "queueCompletionNotices(svc", "decideCompletionWebhook({"].map((x) => src.split(x).length - 1), [1, 1, 1]);
     }
 
     console.log("\nADR 0030: a caller whose membership in the attempt's org does not count writes nothing");

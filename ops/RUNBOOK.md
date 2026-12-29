@@ -631,12 +631,28 @@ address or a text):
 - `learning_activity_failed`: the completion writer (the database function
   `record_learning_activity`, migration 0107) gave no usable answer for a
   stored result. It carries the attempt's id and a code. The learner's
-  result is stored; in that request no points, credit, completion, mail or
-  webhook followed. Nothing is to be done for one line: the attempt's next
-  save calls the writer again, else the completion sweep repairs all of it
-  but the completion mail, which is then never sent, and the webhook goes
-  from its own sweep. The codes: `PGRST202` means the database has no 0107
-  (paste the migration; every completion is affected until then);
+  result is stored. The request that stored it calls the writer once more,
+  so one line alone means that the second call answered: points, credit,
+  completion and webhook followed. Only the completion mail can be missing
+  then: it is not sent when the first call did its work and only its answer
+  was lost. Two lines of one attempt together mean that both calls failed,
+  and in that request nothing followed. The attempt's next save calls the
+  writer again and sends the completion mail; when no save follows, the
+  completion sweep repairs the points, the credit and the completion, and
+  the mail is never sent. The webhook is another matter:
+  - the first message goes later, from the webhook's own sweep, but not for
+    a SCORM course completed before `SCORM_LATCH_FROM`
+    (`lib/integrations/webhook-hold.ts`), which that sweep leaves out;
+  - the second message, of a pass stored after a message that said
+    not passed, is never sent, and the result note (`LMS.OfficialResult`) of
+    that change is not written. The external system then keeps "not passed"
+    for a passed attempt; the LMS itself, and the learner-summary answer it
+    can ask for, are right. If the organisation has a webhook address, send
+    the two lines to the architect.
+  The webhook's sweep (the cron route) calls the writer too, once for a row:
+  its one line means that the row waits for the next run. The codes:
+  `PGRST202` means the database has no 0107 (paste the migration; every
+  completion is affected until then);
   `unreadable` means the answer is not in the shape this build knows, so the
   build and the migration do not match: send it to the architect;
   `unknown` and `thrown` mean the call got no answer; any other is the

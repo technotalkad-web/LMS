@@ -68,7 +68,7 @@ console.log("\nthe route applies the decision (source)");
   eq("one write: updateAttemptFailSoft(svc, attemptId, update, { userId: user.id })",
     (src.match(/updateAttemptFailSoft\(/g) ?? []).length, 1);
   const ret = src.indexOf("if (decision.revisionOnly) {");
-  const at = ["updateAttemptFailSoft(svc", "if (decision.revisionOnly) {", "recordLearningActivity(svc", "queueCompletionNotices(svc", "fireCompletionWebhookForAttempt(attemptId"].map((x) => src.indexOf(x));
+  const at = ["updateAttemptFailSoft(svc", "if (decision.revisionOnly) {", "recordLearningActivityInRequest(svc", "queueCompletionNotices(svc", "fireCompletionWebhookForAttempt(attemptId"].map((x) => src.indexOf(x));
   eq("the revision commit returns after the write, before the writer, the mail and the webhook, in that order",
     [ret > 0, at.every((x, n) => x > 0 && (n === 0 || x > at[n - 1]))], [true, true]);
 }

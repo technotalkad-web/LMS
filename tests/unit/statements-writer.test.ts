@@ -82,6 +82,12 @@ let calls: Call[] = [];
 let row: Row = {};
 /** How the writer's call goes: as the SQL function answers, or one of the failures. */
 let writerMode: "ok" | "error" | "absent" | "throw" | "null" | "officialText" = "ok";
+/**
+ * The next writer call fails, whatever writerMode says, and the ones after it
+ * go by writerMode. "undone": the database did none of it. "lost": it did all
+ * of it, its claim included, and only the answer did not come back.
+ */
+let writerOnce: "undone" | "lost" | null = null;
 let passRequired = false;
 /** The context's official attempt, and the place of the bound one in the completion order. */
 let officialId: string = BOUND;
@@ -138,6 +144,12 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     case "cmi5_launch_tokens":
       return json([{ attempt_id: BOUND, expires_at: "2999-01-01T00:00:00Z", course_attempts: { status: "in_progress" } }]);
     case "rpc/record_learning_activity":
+      if (writerOnce) {
+        const how = writerOnce;
+        writerOnce = null;
+        if (how === "lost") writerCall();
+        throw new TypeError("fetch failed");
+      }
       if (writerMode === "error") return json(SERVER_ERROR, 500);
       if (writerMode === "absent") return json({ code: "PGRST202", message: "Could not find the function in the schema cache" }, 404);
       if (writerMode === "throw") throw new TypeError("fetch failed");
@@ -214,6 +226,7 @@ const reset = (r: Row, over: Partial<World> = {}) => {
   row = r;
   calls = [];
   writerMode = "ok";
+  writerOnce = null;
   passRequired = false;
   officialId = BOUND;
   attemptNumber = 1;
@@ -343,7 +356,42 @@ async function oneCallEach() {
   lrs = true;
   writerMode = "error";
   r = await post(batch);
-  eq("…and when the call fails: no mail, no message, no mirror, no result note", [r.status, afterStore(r), mails()], [200, ["writer"], []]);
+  eq("…and when both calls fail: no mail, no message, no mirror, no result note", [r.status, afterStore(r), mails()], [200, ["writer", "writer"], []]);
+}
+
+const writerLine = (code: string) => ({ event: "learning_activity_failed", attempt_id: BOUND, code });
+/** A completed attempt whose message has gone and said not passed; a pass is then its one second message. */
+const toldNotPassed = () => attempt(FAILED);
+
+async function failsOnce() {
+  console.log("\na writer call that fails once, then answers");
+  for (const [how, mailed] of [["undone", 1], ["lost", 0]] as const) {
+    reset(toldNotPassed());
+    writerOnce = how;
+    let r = await post([passed()]);
+    eq(`${how}, on the pass after a message that said not passed: the second message and the result note go`,
+      [afterStore(r).filter((n) => n !== "mail"), messages(r).map((m) => [m.passed, m.score]), event(r, "webhook_refired").length, notes(r).map((c) => c.status)],
+      [["writer", "writer", "latch", "webhook", "note"], [[true, 93]], 1, ["passed"]]);
+    eq(`…${how}: one claim, ${mailed} mail, one log line`, [claims.length, mails().length, event(r, "learning_activity_failed")], [1, mailed, [writerLine("unknown")]]);
+    r = await post([stmt("terminated")]);
+    eq("…and the next request sends nothing more, no late mail either", [afterStore(r), mails().length], [["writer"], mailed]);
+  }
+  reset(attempt());
+  writerOnce = "lost";
+  let r = await post([stmt("completed"), passed()]);
+  eq("a first completion whose answer was lost: its message goes at once, its mail never", [afterStore(r), messages(r).map((m) => m.passed), claims.length, mails()], [["writer", "writer", "latch", "webhook", "note"], [true], 1, []]);
+  reset(attempt({ context_kind: "preview" }));
+  writerOnce = "undone";
+  r = await post([passed()]);
+  eq("a Preview: the second answer is its skip, and the request ends", afterStore(r), ["writer", "writer"]);
+
+  // The limit that remains: with both calls failed the change is over, and no later request sees it.
+  reset(toldNotPassed());
+  writerMode = "error";
+  r = await post([passed()]);
+  writerMode = "ok";
+  const next = await post([stmt("terminated")]);
+  eq("both calls fail on that pass: no second message and no note, then or later", [afterStore(r), afterStore(next), row.success_status, row.completion_webhook_at], [["writer", "writer"], ["writer", "mail"], "passed", LATCHED]);
 }
 
 async function failedWriter() {
@@ -358,8 +406,8 @@ async function failedWriter() {
     const batch = [stmt("completed"), passed(), stmt("terminated")];
     let r = await post(batch);
     eq(`${name}: 200 with every id and the result saved`, [r.status, r.ids, row.completion_status, row.success_status, row.score], [200, idsOf(batch), "completed", "passed", 0.93]);
-    eq("…no mail, no webhook, no marker, no result note; the mirror still goes", [afterStore(r), mails(), row.completion_webhook_at, row.webhook_skip_reason], [["writer", "mirror"], [], null, null]);
-    eq("…no payload read, and one log line with the code", [r.calls.filter((c) => c.select.startsWith("organization_id,user_id,score")).length, r.events], [0, [{ event: "learning_activity_failed", attempt_id: BOUND, code }]]);
+    eq("…no mail, no webhook, no marker, no result note; the mirror still goes", [afterStore(r), mails(), row.completion_webhook_at, row.webhook_skip_reason], [["writer", "writer", "mirror"], [], null, null]);
+    eq("…no payload read, and one log line for each of the two calls, with the code", [r.calls.filter((c) => c.select.startsWith("organization_id,user_id,score")).length, r.events], [0, [writerLine(code), writerLine(code)]]);
     if (mode === "officialText") continue; // that call claimed its mail: the limit ADR 0024 step 32 records
     writerMode = "ok";
     r = await post([stmt("terminated")]);
@@ -515,6 +563,11 @@ async function budget() {
     eq(`N = ${n}: 22 and 3 for each statement in both scopes, one above the route before it`, [made, made[0] - BEFORE(n)], [[22 + 3 * n, 22 + 3 * n], 1]);
     eq("…within the target of 40", made.every((m) => m <= 40), true);
   }
+  reset(attempt());
+  writerOnce = "undone";
+  const twice = await post([passed()]);
+  console.log(`  measured: N = 1, the writer called twice: ${twice.made}`);
+  eq("a failed writer call costs one call more, and nothing when it answers", [mails().length, messages(twice).length, twice.made], [1, 1, 26]);
   await kivoLastBatch();
 }
 
@@ -553,7 +606,7 @@ function source() {
   console.log("\nthe old rule is gone from the route (source)");
   const src = fs.readFileSync(path.join(__dirname, "../../app/api/xapi/statements/route.ts"), "utf8");
   eq("no classification, no reward or journey call, one call of the writer",
-    [["classifyAttempt", "gamification_record_activity", "journey_record_completion"].filter((x) => src.includes(x)), src.split("recordLearningActivity(").length - 1], [[], 1]);
+    [["classifyAttempt", "gamification_record_activity", "journey_record_completion"].filter((x) => src.includes(x)), src.split("recordLearningActivityInRequest(").length - 1, src.includes("recordLearningActivity(")], [[], 1, false]);
 }
 
 async function main() {
@@ -564,6 +617,7 @@ async function main() {
     await completing();
     await oneCallEach();
     await failedWriter();
+    await failsOnce();
     await twoRequests();
     await notOfficial();
     await marked();

@@ -11,7 +11,7 @@
  * statements-writer.test.ts.
  *
  * The real POST under a stubbed PostgREST fetch, in revision-gate.test.ts's form:
- * the real bindXapi, processStatement, recordLearningActivity,
+ * the real bindXapi, processStatement, recordLearningActivityInRequest,
  * decideCompletionWebhook and fireCompletionWebhookForAttempt. No database, no network.
  *
  * Run:  npx tsx tests/unit/statements-preview-check.test.ts   (or npm run test:unit)
@@ -158,13 +158,13 @@ async function main() {
     console.log("\na database without 0107: no context_kind key on the row, and no writer");
     const old = await run(attemptRow(), batch);
     eq("200 with every id and the row's own result; the mirror; nothing credited, sent or noted (step 72 allows no fallback)",
-      [old.status, old.ids, row.completion_status, old.rpcs, old.mirror, old.webhook, old.officialResult], [200, ids, "completed", WRITER, true, false, false]);
+      [old.status, old.ids, row.completion_status, old.rpcs, old.mirror, old.webhook, old.officialResult], [200, ids, "completed", [...WRITER, ...WRITER], true, false, false]);
 
     console.log("\nthe Preview's end in the route (source)");
     const src = fs.readFileSync(path.join(__dirname, "../../app/api/xapi/statements/route.ts"), "utf8");
     const at = src.indexOf('if (answer?.kind === "skipped" && answer.reason === "preview") return NextResponse.json(ids, { status: 200 });');
     eq("the writer's own word, after its call and before the after read, the mail, the webhook, the mirror and LMS.OfficialResult", [
-      at > src.indexOf("await recordLearningActivity(svc, session.attemptId)"),
+      at > src.indexOf("await recordLearningActivityInRequest(svc, session.attemptId)"),
       ["const after = await afterStatus()", "queueCompletionNotices(svc", "decideCompletionWebhook(", "mirrorToExternalLrs(session", "LMS_OFFICIAL_RESULT_STATE_ID,"].every((s) => src.indexOf(s) > at),
       src.includes("context_kind"),
     ], [true, true, false]);
