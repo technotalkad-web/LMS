@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { originFromRequest } from "@/lib/http/origin";
 import { safeNextPath } from "@/lib/auth/safe-next";
+import { crmEnabled } from "@/lib/integrations/flag";
 
 /**
  * Embedded-mode entry (0071). The sso-link target routes through here when
@@ -8,8 +9,12 @@ import { safeNextPath } from "@/lib/auth/safe-next";
  * hides LMS chrome and shows "Back to CRM"), then forwards to the real
  * in-app destination. Cookies are session-scoped, path=/ so the whole
  * learner surface stays in embedded mode until /api/integrations/exit.
+ *
+ * With the CRM switched off (ADR 0033 step 3): 404 crm_off, no cookie, no
+ * redirect.
  */
 export async function GET(request: Request) {
+  if (!crmEnabled()) return NextResponse.json({ error: "crm_off" }, { status: 404 });
   const url = new URL(request.url);
   // Public origin from the live Host / x-forwarded-proto headers: behind a
   // proxy (Cloud Run) request.url is the listening address (https://0.0.0.0:8080).
