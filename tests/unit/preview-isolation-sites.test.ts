@@ -462,7 +462,8 @@ const EXEMPT: Array<[string, string]> = [
   eq("no listed reader reads without a filter", READERS.filter(([k]) => k.endsWith(":: none")).map(([k]) => k), []);
   eq("non-vacuous: the scan found the plan's item 1 and 1c readers and P2-5's held selection", raw.filter((s) => s.filter === "preview").length, 16);
   const writes = allSites.filter((s) => s.kind === "write" && RAW_SCOPE(s.file)).map((s) => `${s.file} :: ${s.fn}`);
-  eq("the only writes in scope are the webhook latch and the out_of_scope marker of ADR 0024 step 31 (not reads)", writes, [
+  eq("the only writes in scope are the webhook latch and the two terminal markers of ADR 0024 step 31 (not reads)", writes, [
+    "lib/integrations/webhook-hold.ts :: markNotOfficial",
     "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
     "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
   ]);
@@ -597,7 +598,9 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   eq("every listed read is found, filtered", FIVE_B.map(([k]) => k).filter((k) => !found.includes(k)), []);
   // The files' other reads, none in item 5b's list: the commit route's bound
   // row and its completion-email row (both by the attempt's id), the status
-  // route's own attempt, classifyAttempt's own row, the restart's selection
+  // route's own attempt, classifyAttempt's own row and
+  // classifyAttemptInContext's (which answers "not official" for a preview by
+  // the row's own context_kind), the restart's selection
   // (fetchAll by version: every open row is restarted, and the listed read
   // splits the classes), and officialFailedAttemptId, the attempt page's
   // ignored-pass remedy line (a learner's list on the course, read for an
@@ -612,6 +615,7 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
     "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
     "lib/attempts/force-restart.ts :: readSelection :: none",
     "lib/attempts/force-restart.ts :: rereadShortfall :: none",
+    "lib/scoring/attempt-kind.ts :: classifyAttemptInContext :: none",
     "lib/scoring/attempt-kind.ts :: officialFailedAttemptId :: none",
     "lib/scoring/attempt-kind.ts :: readAttempt :: none",
   ]);

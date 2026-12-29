@@ -15,6 +15,10 @@ import { readWithContextFilter, withoutPreviews, type ContextFilterState } from 
  *                         official attempts only. A revision visit's row
  *                         (is_revision, 0103) is never official. The list
  *                         it scores drops Previews (ADR 0024 P2-5 item 5b).
+ *   classifyAttemptInContext() — the read-only form of the official rule of
+ *                         ADR 0024 step 9: is THIS attempt the official one
+ *                         of its own context? For a caller that must never
+ *                         write (the Attention Center). It has no number.
  *   grantSnapshotFor()  — the learner's approved grants on a course, read
  *                         once and STRICTLY (ADR 0014 step 3): the launch
  *                         page and the forced restart decide from it, so a
@@ -252,9 +256,9 @@ const KIND_LIST_COLUMNS = "id, score, started_at, completed_at, completion_statu
  * P2-5 item 5b): the list drops `context_kind = 'preview'` rows, so a Preview
  * beside the learner's real attempts never takes a place in the ordinal that
  * decides `official`; on a database without 0107 the filter's missing-column
- * error reads today's list once (readWithContextFilter). A sweep passes one
- * decision for its whole run (lib/integrations/webhook-hold.ts); a route's
- * single call takes a fresh one. Phase 3's writer replaces this read.
+ * error reads today's list once (readWithContextFilter). A route's single
+ * call takes a fresh decision. The two learner routes are its only callers;
+ * phase 3's writer replaces this read.
  */
 export async function classifyAttempt(
   svc: AnyClient,
@@ -332,6 +336,50 @@ export async function classifyAttempt(
         (n === null && !scoring.limitReached)),
     scoring,
   };
+}
+
+/**
+ * Is this attempt the official one of its own context (ADR 0024 steps 9 and
+ * 28)? Two reads and no write: the attempt, then official_attempt_in_context
+ * (0107). It answers as record_learning_activity does without running it: a
+ * preview, a revision visit, an abandoned or an incomplete row is not
+ * official; any other is when the context's official attempt is this one.
+ * Null on any error, a missing row, and a database without 0107, so a caller
+ * never takes a failed read for an answer. It carries no attempt number: only
+ * the writer holds it (note N13). Never throws.
+ */
+export async function classifyAttemptInContext(svc: AnyClient, attemptId: string): Promise<{ official: boolean } | null> {
+  try {
+    const { data, error } = await svc
+      .from("course_attempts")
+      .select("user_id, is_revision, status, context_kind, context_key, completion_status, success_status, course_versions!inner(course_id)")
+      .eq("id", attemptId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const a = data as {
+      user_id: string;
+      is_revision: boolean;
+      status: string;
+      context_kind: string;
+      context_key: string;
+      completion_status: string;
+      success_status: string;
+      course_versions: { course_id: string } | Array<{ course_id: string }>;
+    };
+    const courseId = (Array.isArray(a.course_versions) ? a.course_versions[0] : a.course_versions)?.course_id;
+    if (!courseId) return null;
+    const complete = a.completion_status === "completed" || a.success_status === "passed";
+    if (a.context_kind === "preview" || a.is_revision || a.status === "abandoned" || !complete) return { official: false };
+    const { data: officialId, error: rpcError } = await svc.rpc("official_attempt_in_context", {
+      p_user: a.user_id,
+      p_course: courseId,
+      p_context_key: a.context_key,
+    });
+    if (rpcError) return null;
+    return { official: officialId === attemptId };
+  } catch {
+    return null;
+  }
 }
 
 /** One approved grant of the snapshot (0083 columns; `reissued_from` from 0103). */

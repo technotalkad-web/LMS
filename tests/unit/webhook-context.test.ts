@@ -35,7 +35,7 @@ const HOOK = "http://127.0.0.1:1/hook";
 const T0 = "2026-12-20T08:00:00.000Z";
 const T1 = "2026-12-20T09:00:00.000Z";
 const TIMEOUT: Failure = { code: "57014", message: "canceling statement due to statement timeout" };
-const noColumn = (table: string, column: string): Failure => ({ code: "42703", message: `column ${table}.${column} does not exist` });
+const noColumn = (name: string): Failure => ({ code: "42703", message: `column ${name} does not exist` });
 const CONTEXT_COLUMNS = ["context_kind", "learning_path_id", "journey_enrollment_id", "journey_day_id", "journey_day", "webhook_skip_reason"];
 
 let row: Row;
@@ -249,19 +249,19 @@ async function main() {
     console.log("\n(vi) a database without 0107");
     for (const column of ["context_kind", "journey_day_id", "webhook_skip_reason"]) {
       reset(PATH);
-      failing = { row: noColumn("course_attempts", column) };
+      failing = { row: noColumn(`course_attempts.${column}`) };
       eq(`the row select naming ${column} as missing: read once more as today, and it fires`, [await fireCompletionWebhookForAttempt("a1", 2), names().slice(0, 3)], [true, ["row", "row, today's select", "settings, today's select"]]);
       eq("…today's payload, byte for byte", calls.find((c) => c.name === "POST")?.body, JSON.stringify(TODAY));
       eq("…no marker is ever written there", [count("marker"), row.webhook_skip_reason], [0, null]);
     }
     reset(PATH, "all");
-    failing = { settings: noColumn("org_integration_settings", "webhook_contexts") };
+    failing = { settings: noColumn("org_integration_settings.webhook_contexts") };
     eq("the settings column alone missing: read once more, and the scope is individual", [await fireCompletionWebhookForAttempt("a1", 1), names(), row.webhook_skip_reason], [false, ["row", "settings", "settings, today's select", "marker"], "out_of_scope"]);
     reset();
     failing = { row: TIMEOUT };
     eq("any other error on the row is not a missing column: false, never read again", [await fireCompletionWebhookForAttempt("a1", 1), names()], [false, ["row"]]);
     reset();
-    failing = { row: noColumn("course_attempts", "score") };
+    failing = { row: noColumn("course_attempts.score") };
     eq("…nor is a missing column of an earlier migration", [await fireCompletionWebhookForAttempt("a1", 1), names()], [false, ["row"]]);
     reset();
     await fireCompletionWebhook("o1", { ...TODAY, event: "course_completed" });
@@ -281,7 +281,7 @@ async function main() {
       journey: await cost(JOURNEY, "all"),
       outOfScope: await cost(PATH, "individual"),
       marked: await cost(PATH, "all", { webhook_skip_reason: "out_of_scope" }),
-      without0107: await cost(INDIVIDUAL, "individual", {}, () => { failing = { row: noColumn("course_attempts", "context_kind") }; }),
+      without0107: await cost(INDIVIDUAL, "individual", {}, () => { failing = { row: noColumn("course_attempts.context_kind") }; }),
     };
     console.log(`  measured: ${JSON.stringify(measured)}`);
     eq("Individual 8, path and journey 9, out of scope 3, marked 1, without 0107 9", measured, { individual: 8, path: 9, journey: 9, outOfScope: 3, marked: 1, without0107: 9 });

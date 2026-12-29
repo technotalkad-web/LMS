@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { recordHeartbeat } from "@/lib/ops/heartbeat";
 import { fireCompletionWebhookForAttempt } from "@/lib/integrations/webhook";
-import { sweepHeldWebhooks, type SweepResult } from "@/lib/integrations/webhook-hold";
-import { classifyAttempt } from "@/lib/scoring/attempt-kind";
+import { sweepHeldWebhooks, sweepKindOf, type SweepResult } from "@/lib/integrations/webhook-hold";
+import { recordLearningActivity } from "@/lib/attempts/learning-activity";
 import {
   GAMIFICATION_DRAIN_MAX_CALLS,
   completionSweepFailure,
@@ -32,8 +32,13 @@ import {
  *
  * Step 2 (ADR 0015 step 5): after the refresh, whatever its outcome,
  * sweepHeldWebhooks fires the CRM course_completed message for held official
- * cmi5/xAPI completions older than 15 minutes, up to the per-run caps of
- * lib/integrations/webhook-hold.ts. It is fail-isolated: its outcome goes into
+ * completions older than 15 minutes, up to the per-run caps of
+ * lib/integrations/webhook-hold.ts. Official or not, and the attempt number,
+ * are the completion writer's answer in its retry form (ADR 0024 step 28 and
+ * note N13): on a row the writer has already handled that call only reads; on
+ * one whose result changed since, it repairs the row as the drain of step 0
+ * does, and a completion message it claims is not sent, because messages are
+ * never swept (step 32). It is fail-isolated: its outcome goes into
  * the response and the heartbeat as `webhook_sweep` (attempt ids and counts)
  * and never changes `ok`; `total_ms` stays the refresh's time.
  *
@@ -84,7 +89,7 @@ async function run() {
   try {
     webhook_sweep = await sweepHeldWebhooks(svc, {
       fire: fireCompletionWebhookForAttempt,
-      classify: classifyAttempt,
+      classify: async (client, attemptId) => sweepKindOf(await recordLearningActivity(client, attemptId, { retry: true })),
     });
   } catch (e) {
     webhook_sweep = {
