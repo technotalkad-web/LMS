@@ -403,6 +403,41 @@ What this note does not change. The six answers of 2026-11-25. No migration, tab
 - **The five counts of section 6** were read on production on 2026-12-21, read-only: each 0. They were read for the interim tag. They are not the gate's reading and not a weekly pilot check; both are read again when due.
 - **ADR 0034's name check** on production gave no rows the same day. It is no longer a line owed to this record's sitting runbook (ADR 0034, note of 2026-12-21).
 
+**Note 2026-12-29 (the owner's answers of that date: no card for a course held only inside a path; the words on the cards; a sixth reading for outside destinations of learning data).** Three questions were put to the owner on 2026-12-29, in chat, each with a recommended answer. The owner answered "all as recommended", with one remark on the third, recorded in point 3. No earlier text of this record is edited; where this note differs from it, this note is the current text. Three more answers of the same message are in ADR 0024's note of 2026-12-29 on migration 0122, a file planned for the sitting; that note is the separate record section 4 asks for.
+
+1. **A course the learner holds only inside a Learning Path has no card of its own: yes.** The dashboard and the Library show a card only for a course the learner holds individually (ADR 0024 step 42: the cards read the Individual context only). A course reached only through a path is shown in its path: the path tile and the path page. Under the Individual-only rule its own card would read "Not started" for ever. Today the dashboard still builds such a card in at least one case, a course reached only through an "Everyone" path (`app/[org]/(learner)/dashboard/page.tsx:962-1001`); every such card goes with the build of phase 6's cards. The course page is not closed by this answer: it keeps step 42's line for each path that holds the course.
+
+2. **The words on the course card and the course page: accepted as proposed.** The question put to the owner named the cards and four of the phrases: "Not started", "Passed · official", "Not passed · official" and "Review". The recommendation it stood for is the whole table below, the course page's column included. The rows the question did not name follow the same pattern and stay open to the owner's correction.
+
+   | State | Card (dashboard, Library) | Course page |
+   |---|---|---|
+   | Not started | "Not started", Start | "Launch course" |
+   | In progress | "N% complete", Resume | "Resume course" |
+   | Passed | "Passed · official", the score, "Review" | The official score, "Review course", "Review only. Your result does not change." |
+   | Completed, no pass mark | "Completed · official", "Review" | The same, with "Completed" |
+   | Not passed | "Not passed · official", the score, "Review" | "Not passed", "Request another attempt" |
+   | Revision visit open | The result is not changed; "Review" | "Revisited N times", as today |
+   | Extra attempt granted | "Another attempt granted" | "Start granted attempt", the "Official retake" pill, the use-before date |
+   | Granted retake running | "In progress · N%", Resume | "Official retake in progress"; the earlier result stays in the history |
+   | Not released | "Coming soon · Unlocks", with the date | "Not released to you yet", with the date; no Start |
+
+   On the card they replace "Revise", "Resume revision", "Try again", "N official attempts left" and "Completed · Failed" (`app/[org]/(learner)/dashboard/dashboard-grid.tsx:424-437`, `:565`). They change no rule of section 7. "Official" on a card is the Individual result only. The path page's and the path tile's words are built and stay.
+
+3. **A sixth reading beside the five counts of section 6: yes.** It is read with them: before the gate opens and at each weekly pilot check, read-only, by the owner in the SQL editor on production.
+   - **Why.** The tenant LRS feed sends learners' statements to an address that an organisation's administrator sets. Neither switch of part 2 closes it, and risk 13's sentence covers the CRM only. The owner chose a reading, not a third switch. It finds a feed; it does not prevent one: a feed switched on by mistake sends until the next weekly check.
+   - **What is counted.** `public.tenant_lrs_config` holds one row per organisation (`organization_id` is its key, migration 0044). A row is an active destination when `enabled` is true and `endpoint` is set. Those are the two conditions under which the code queues and sends a statement (`lib/lrs/enqueue.ts:87`, `app/api/cron/lrs-forward/route.ts:223`). A row with only one of the two sends nothing and is not counted. The "test connection" probe sends no statement and is not counted.
+
+     ```sql
+     select count(*) from public.tenant_lrs_config where enabled and coalesce(endpoint, '') <> '';
+     ```
+
+   - **The comparison.** The reading is the number of active destinations that are not on the approved list. The list is empty for the pilot, so the count must read 0, like the other five, and section 6's rule holds: a count above 0 goes to the owner before anything is changed, and nothing is repaired by hand. When it is above 0, one more read-only query lists `organization_id` alone.
+   - **Never printed or selected by the check:** `endpoint`, `auth_key`, `auth_secret`, `webhook_url`, `webhook_secret`, or any key. Organisation ids and counts only.
+   - **The approved list.** A destination goes on it only by the owner's yes, written as a dated line under this record: the date, the kind (tenant LRS feed, or CRM webhook) and the number of organisations. This record is public, so the line carries no organisation id and no address. Once the list is not empty, every check lists the `organization_id` of each active destination and the owner compares the ids with the approved ones; a count alone would let one destination take another's place unseen. An approved destination is not flagged; every other one is.
+   - **The owner's remark.** Once the CRM's completion sync is turned on by intent, the weekly check flags only destinations that are unexpected or not approved. So from that decision on, count 5 (`org_integration_settings` where `webhook_url is not null`) is read by this comparison and no longer as "must read 0". That decision is a record of its own, because part 1 keeps the CRM off for the pilot; it also says how count 4, the active keys, is read. Until then counts 4 and 5 stand as written: each 0.
+   - **Limits, and what is open.** Ids and counts cannot show that an approved organisation's address was changed to another one. How that is caught, and where the ids of approved organisations are kept outside this record, is settled with the first approval, before the list stops being empty.
+   - **What this note does not change.** No migration, table, policy, grant or switch. No production action is approved by it. Step 13's weekly check and the runbook lines of step 9 gain the sixth reading.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).
