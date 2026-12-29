@@ -27,7 +27,7 @@ create function pg_temp.daily() returns text language sql stable as $$
   select format('%s rows, %s organisations, kinds %s, sum %s, %s of another day, %s of another instance', count(*),
                 count(distinct p.organization_id), coalesce(string_agg(distinct p.product_kind, ',' order by p.product_kind), '-'),
                 coalesce(sum(p.enrolled + p.not_started + p.in_progress + p.completed + p.failed + p.overdue + p.behind
-                             + p.unique_learners), 0),
+                             + p.unique_learners + p.not_active), 0),
                 count(*) filter (where p.snapshot_date is distinct from
                                    (select max((a.refreshed_at at time zone 'UTC')::date) from public.mv_product_dashboard_agg a)),
                 count(*) filter (where p.instance_id <> '00000000-0000-0000-0000-000000000000'))

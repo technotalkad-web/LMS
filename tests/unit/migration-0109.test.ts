@@ -157,14 +157,18 @@
  *       migration's arm from "select e.organization_id, e.user_id," to "and
  *       jp.deadline_days is not null" (whitespace collapsed; the control:
  *       least( removed from the copy is reported);
- *   (r) the Overview objects count enrolments with no rule of their own
- *       (ADR 0024 steps 21, 49 and 52): the create statement of
- *       v_product_enrollments reads exactly the three product views, holds
- *       "union all" twice, no join and no where, and names no attempt, no
- *       completion or success column, no official result, no pass rule, no
- *       membership and no is_active; mv_product_dashboard reads only the
- *       view; mv_product_dashboard_agg reads only mv_product_dashboard and
- *       organizations, counts `count(distinct d.user_id)` and holds no sum;
+ *   (r) the Overview objects count enrolments with one rule of their own,
+ *       who is an active member (ADR 0024 steps 21, 49 and 52): the create
+ *       statement of v_product_enrollments holds the one membership test, as
+ *       member_active, once; the rest of it reads exactly the three product
+ *       views, holds "union all" twice, no join and no where, and names no
+ *       attempt, no completion or success column, no official result, no pass
+ *       rule, no membership and no is_active; mv_product_dashboard reads only
+ *       the view; the aggregate and overview_unique_learners hold the same
+ *       predicate, OV_COUNTED (the one line to change here if the rule in the
+ *       two readers changes), each count of the aggregate is under it, and
+ *       not_active is not; mv_product_dashboard_agg reads only mv_product_dashboard and
+ *       organizations, counts `count(distinct d.user_id)` under the predicate and holds no sum;
  *       overview_unique_learners counts distinct learners of `p_org`, is
  *       stable, not security definer, and holds no sum;
  *       snapshot_product_metrics is security definer with a pinned
@@ -179,8 +183,8 @@
  *       column, organization_id cascades on delete, the split check is
  *       there, and its one trigger is before update or delete for each row;
  *       the three functions and four relations carry exactly the literal
- *       revoke and grant lines; no statement of the section names the
- *       membership table or auth.uid; the reverse drops the seven in the
+ *       revoke and grant lines; no other statement of the section names the
+ *       membership table, and none auth.uid; the reverse drops the seven in the
  *       order their dependants require, before the drops of
  *       mv_journey_enrollment_status, v_journey_progress and
  *       v_individual_enrollment_status, and creates none of them;
@@ -1347,6 +1351,15 @@ const OV_SNAPSHOT_CREATE = /create\s+or\s+replace\s+function\s+public\.snapshot_
 const OV_TABLE_CREATE = /create\s+table\s+if\s+not\s+exists\s+public\.product_metrics_daily\s/i;
 const OV_VIEW_NOT = ["course_attempts", "completion_status", "success_status", "official_", "pass_required",
   "organization_members", "is_active"];
+/** (r): the one membership test, in the view. */
+const OV_MEMBER = "exists (select 1 from public.organization_members m where m.organization_id = x.organization_id "
+  + "and m.user_id = x.user_id and m.status = 'active') as member_active";
+/** (r): who the Overview counts: the one predicate of its two readers. */
+const OV_COUNTED = "(d.member_active)";
+const OV_COUNTS = ["count(*) filter (where d.is_counted) as enrolled",
+  ...["not_started", "in_progress", "completed", "failed"].map((x) => `count(*) filter (where d.is_counted and d.status = '${x}') as ${x}`),
+  "count(*) filter (where d.is_counted and d.overdue) as overdue", "count(*) filter (where d.is_counted and d.behind) as behind",
+  "count(distinct d.user_id) filter (where d.is_counted) as unique_learners", "count(*) filter (where not d.member_active) as not_active"];
 const OV_CLOCK = ["now(", "current_date", "current_timestamp", "clock_timestamp"];
 /** (r) and (s): the only statements that insert into a public table, each with the tables it writes (the after-checks' DO block only names the text). */
 const OV_INSERTS = ["snapshot_product_metrics > product_metrics_daily", "refresh_report_views > report_refresh_log",
@@ -1378,14 +1391,16 @@ const OV_SECTION_TO = "-- 10. The two refresh functions";
 const readsOf = (st: string, self: string) =>
   [...new Set([...st.matchAll(/\bpublic\.(\w+)/gi)].map((m) => m[1].toLowerCase()))].filter((x) => x !== self).sort();
 
-/** (r): where the Overview objects of the migration leave counting enrolments with no rule of their own. */
+/** (r): where the Overview objects of the migration leave counting the enrolments of active members, with no other rule of their own. */
 const overviewProblems = (sql: string) => {
   const out: string[] = [];
   const stmts = statements(sql);
   const vw = rawStatementAt(sql, OV_VIEW_CREATE);
   if (vw === null) out.push("no create statement of v_product_enrollments");
   else {
-    const s = collapse(vw);
+    const parts = collapse(vw).split(OV_MEMBER);
+    if (parts.length !== 2) out.push(`the view holds its membership test ${parts.length - 1} time(s)`);
+    const s = parts.join("");
     const reads = readsOf(s, "v_product_enrollments");
     if (JSON.stringify(reads) !== JSON.stringify(["v_individual_enrollment_status", "v_journey_progress", "v_path_progress"])) {
       out.push(`the view reads ${JSON.stringify(reads)}`);
@@ -1411,6 +1426,10 @@ const overviewProblems = (sql: string) => {
     }
     if (!s.includes("count(distinct d.user_id)")) out.push('the aggregate lacks "count(distinct d.user_id)"');
     if (s.includes("sum(")) out.push('the aggregate holds "sum("');
+    const by = /\(select d\.\*, (\(.*?\)) as is_counted from public\.mv_product_dashboard d\) d /.exec(s)?.[1];
+    if (by !== OV_COUNTED) out.push(`the aggregate counts by ${by}`);
+    const counts = (/ as instance_id, (count\(.*?) from \(select d\.\*/.exec(s)?.[1] ?? "").split(/, (?=count\()/);
+    if (JSON.stringify(counts) !== JSON.stringify(OV_COUNTS)) out.push(`the aggregate's counts read ${JSON.stringify(counts)}`);
   }
   const ul = rawStatementAt(sql, OV_LEARNERS_CREATE);
   if (ul === null) out.push("no create statement of overview_unique_learners");
@@ -1419,6 +1438,8 @@ const overviewProblems = (sql: string) => {
     for (const x of ["count(distinct", "where d.organization_id = p_org", " stable "]) {
       if (!s.includes(x)) out.push(`overview_unique_learners lacks "${x.trim()}"`);
     }
+    const by = /where d\.organization_id = p_org(?: and (\(.*?\)))?;/.exec(s)?.[1];
+    if (by !== OV_COUNTED) out.push(`overview_unique_learners counts by ${by}`);
     if (s.includes("security definer")) out.push('overview_unique_learners holds "security definer"');
     if (s.includes("sum(")) out.push('overview_unique_learners holds "sum("');
     if (fnBody(ul).includes("--")) out.push('the body of overview_unique_learners holds "--"');
@@ -1467,7 +1488,8 @@ const overviewProblems = (sql: string) => {
   const b = a < 0 ? -1 : sql.indexOf(OV_SECTION_TO, a);
   if (b < 0) out.push("the section of the Overview objects is not found");
   else {
-    for (const st of statements(sql.slice(a, b))) {
+    for (const raw of statements(sql.slice(a, b))) {
+      const st = collapse(raw).replace(OV_MEMBER, "");
       for (const x of ["organization_members", "auth.uid"]) if (st.includes(x)) out.push(`a statement of the section holds "${x}": ${short(st)}`);
     }
   }
@@ -1489,7 +1511,7 @@ const reverseOverviewProblems = (sql: string) => {
   return out;
 };
 
-console.log("\n(r) the Overview objects count enrolments with no rule of their own");
+console.log("\n(r) the Overview objects count the enrolments of active members, with no other rule of their own");
 {
   eq("the view, the two matviews, the two functions and the table keep their form, and the grants are the literal two lines",
     overviewProblems(mig), []);
@@ -1500,14 +1522,27 @@ console.log("\n(r) the Overview objects count enrolments with no rule of their o
   eq("control: sum(unique_learners) planted in the aggregate is caught", overviewProblems(p1), ['the aggregate holds "sum("']);
   const p2 = mig.replace("(a.refreshed_at at time zone 'UTC')::date, a.product_kind", "(now() at time zone 'UTC')::date, a.product_kind");
   eq("control: now() planted in the snapshot is caught", overviewProblems(p2), ['the snapshot holds "now("']);
-  const p3 = mig.replace("from public.v_journey_progress j;",
-    "from public.v_journey_progress j\njoin public.organization_members m on m.user_id = j.user_id;");
+  const p3 = mig.replace("from public.v_journey_progress j\n) x;",
+    () => "from public.v_journey_progress j\n  join public.organization_members m on m.user_id = j.user_id\n) x;");
   eq("control: a membership join planted in the view is caught", overviewProblems(p3), [
     `the view reads ${JSON.stringify(["organization_members", "v_individual_enrollment_status", "v_journey_progress", "v_path_progress"])}`,
     'the view holds "join"', 'the view holds "organization_members"',
     'a statement of the section holds "organization_members": '
       + short("create or replace view public.v_product_enrollments with (security_invoker = on) as select s.organization_id,"),
   ]);
+  const without = (from: string, to: string) => {
+    const p = mig.replace(from, () => to);
+    if (p === mig) throw new Error(`the planted text was not found: ${from}`);
+    return overviewProblems(p);
+  };
+  eq("control: the predicate changed in the aggregate alone is caught",
+    without("(d.member_active) as is_counted", "(true) as is_counted"), ["the aggregate counts by (true)"]);
+  eq("control: the predicate cut from overview_unique_learners alone is caught",
+    without("\n     and (d.member_active);", ";"), ["overview_unique_learners counts by undefined"]);
+  eq("control: a count of the aggregate outside the predicate is caught",
+    without("filter (where d.is_counted and d.overdue)", "filter (where d.overdue)").length, 1);
+  eq("control: a membership test of any status in the view is caught",
+    without("and m.status = 'active') as member_active", ") as member_active").includes("the view holds its membership test 0 time(s)"), true);
   const p4 = mig + "\ngrant select on public.product_metrics_daily to authenticated;";
   eq("control: a grant to authenticated planted on the table is caught", overviewProblems(p4), [
     `the grants on public.product_metrics_daily read ${JSON.stringify([

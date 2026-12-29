@@ -127,19 +127,23 @@
 --      path or the journey program), enrollment_id (the journey enrolment;
 --      the zero uuid for the other two), the status in four words, overdue,
 --      behind (journeys only), due_at, started_at and completed_at. It is a
---      union of the three views with no rule of its own.
+--      union of the three views with one column of its own, member_active:
+--      whether the learner has an active membership of that organisation. It
+--      drops no row.
 --      public.mv_product_dashboard: the view as of its refresh, one row per
 --      enrolment, unique on (organization_id, product_kind, instance_id,
 --      user_id, enrollment_id), for the Overview's counts and its drill-down.
 --      public.mv_product_dashboard_agg: per organisation, product kind and
---      instance, the enrolments of mv_product_dashboard split once by status,
---      with overdue, behind and unique_learners; each organisation also has
+--      instance, the enrolments of active members in mv_product_dashboard
+--      split once by status, with overdue, behind and unique_learners, and
+--      in not_active the enrolments of everyone else, which are in no other
+--      count; each organisation also has
 --      four roll-up rows (individual, path, journey and all, the zero uuid as
 --      instance_id), present even when empty. It counts enrolments;
 --      unique_learners counts each learner once within its row and is never
 --      summed. Its refreshed_at is the time the dashboard was filled.
---      public.overview_unique_learners(uuid): the organisation's learners
---      with an enrolment in any product, each counted once, read from
+--      public.overview_unique_learners(uuid): the organisation's active
+--      members with an enrolment in any product, each counted once, read from
 --      mv_product_dashboard. public.product_metrics_daily: one row per
 --      organisation, day, product kind and instance, counts only, kept for
 --      the Overview's trends; append-only (its trigger calls
@@ -264,10 +268,23 @@
 --
 -- journey_day_funnel(uuid) of 0059 is not touched.
 --
--- The Overview's overdue counts enrolments and makes no membership test: an
--- overdue enrolment of an inactive member counts there. The Attention
--- Center's count (section 6) counts active members, each once, so the two
--- numbers differ. The Overview's completed path is v_path_progress's status
+-- Who the Overview counts: the enrolments of active members. When a person
+-- leaves (the membership row is removed, or set to inactive) their courses,
+-- paths and journeys, completed ones too, leave every count and the unique
+-- learners from the next nightly run and stand in not_active, so enrolled
+-- plus not_active is every enrolment; they count again if the person returns.
+-- A stored day keeps the counts of its day. STILL TO BE SETTLED: whether a
+-- person who left is no longer counted is the owner's answer, and it has not
+-- been given. It must be before the production paste of this file, because a
+-- stored day is never corrected. The rule is one predicate in two readers,
+-- "(d.member_active)" in mv_product_dashboard_agg and in
+-- overview_unique_learners (section 9). For the other answer both become
+-- "(true)" and the prose about active members changes with them: every
+-- enrolment then counts and not_active is still filled.
+--
+-- The Overview's overdue counts enrolments and the Attention Center's count
+-- (section 6) counts learners, each once, both of active members only, so the
+-- two numbers still differ. The Overview's completed path is v_path_progress's status
 -- (a stored completion, with no live granted retake), not the "every current
 -- step done" of mv_path_enrollment_status.
 --
@@ -581,9 +598,9 @@
 --   (true only for service_role)
 --   select (select count(*) from public.v_individual_enrollment_status) as individual, (select count(*) from public.v_path_progress) as path, (select count(*) from public.v_journey_progress) as journey, (select count(*) from public.mv_product_dashboard) as dashboard;
 --   (dashboard equals the sum of the other three, right after the paste)
---   select product_kind, sum(enrolled) as enrolled, sum(overdue) as overdue from public.mv_product_dashboard_agg where instance_id = '00000000-0000-0000-0000-000000000000' group by 1 order by 1;
---   (the all row's enrolled equals the dashboard's count and the sum of the
---   other three kinds)
+--   select product_kind, sum(enrolled) as enrolled, sum(overdue) as overdue, sum(not_active) as not_active from public.mv_product_dashboard_agg where instance_id = '00000000-0000-0000-0000-000000000000' group by 1 order by 1;
+--   (enrolled plus not_active of the all row equals the dashboard's count; the
+--   all row equals the sum of the other three kinds in each column)
 --   select count(*) from public.product_metrics_daily;
 --   (expected: 0 after the first paste; the paste writes no row)
 --   select r.rol, has_function_privilege(r.rol, 'public.refresh_report_views()', 'execute') as on_nightly, has_function_privilege(r.rol, 'public.refresh_gamification_views()', 'execute') as on_quarter_hour from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
@@ -2058,7 +2075,8 @@ grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_r
 -- the union of v_individual_enrollment_status (a course enrolment of the
 -- Individual product), v_path_progress (a learning path enrolment) and
 -- v_journey_progress (a journey enrolment that is not reset). The union
--- holds no rule of its own: status, overdue, due_at, started_at and
+-- drops no row and holds one rule of its own, member_active: an active
+-- membership row of that learner in that organisation. For the rest, status, overdue, due_at, started_at and
 -- completed_at are each view's; behind is the journey matview's test (an
 -- active, unfinished enrolment behind the calendar) and false for the other
 -- two products; a journey's due_at is its live deadline. instance_id is the
@@ -2070,12 +2088,15 @@ grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_r
 -- the product views run once per refresh; the dashboard is refreshed before
 -- the aggregate, whose refreshed_at is the dashboard's fill time (now() when
 -- the dashboard is empty). Every count is of enrolments; unique_learners
--- counts each learner once within its row and is never a sum of rows. Every
+-- counts each learner once within its row and is never a sum of rows. The
+-- counts and unique_learners read active members only, by the one predicate
+-- (d.member_active); not_active counts the enrolments of everyone else, so a
+-- course whose learners all left keeps its row, with enrolled 0. Every
 -- organisation has its four roll-up rows (the zero uuid as instance_id),
 -- zeros when empty, so a day with no enrolment differs from a missing day.
--- public.overview_unique_learners(uuid): the learners of one organisation
--- with an enrolment in any product, from the dashboard, so it agrees with
--- the aggregate's all row.
+-- public.overview_unique_learners(uuid): the active members of one
+-- organisation with an enrolment in any product, from the dashboard and by
+-- the same predicate, so it agrees with the aggregate's all row.
 -- public.product_metrics_daily: the aggregate's counts per day, counts only,
 -- append-only (a trigger refuses every update and delete, except one made by
 -- a cascade, such as the delete of an organisation), with a check that the
@@ -2119,6 +2140,7 @@ create table if not exists public.product_metrics_daily (
   overdue         bigint not null,
   behind          bigint not null,
   unique_learners bigint not null,
+  not_active      bigint not null,
   refreshed_at    timestamptz not null,
   created_at      timestamptz not null default now(),
   constraint product_metrics_daily_pkey
@@ -2127,7 +2149,7 @@ create table if not exists public.product_metrics_daily (
     check (not_started + in_progress + completed + failed = enrolled)
 );
 comment on table public.product_metrics_daily is
-  'One row per organisation, day, product kind and instance (ADR 0024 steps 21 and 52): the counts of mv_product_dashboard_agg as they stood at that day''s refresh, kept for the Overview''s trends. snapshot_date is the UTC date of refreshed_at. An organisation''s four roll-up rows carry the zero uuid as instance_id; a journey instance is the program. Counts only, no learner. Append-only; written only by snapshot_product_metrics(). Service role reads it.';
+  'One row per organisation, day, product kind and instance (ADR 0024 steps 21 and 52): the counts of mv_product_dashboard_agg as they stood at that day''s refresh, kept for the Overview''s trends. snapshot_date is the UTC date of refreshed_at. An organisation''s four roll-up rows carry the zero uuid as instance_id; a journey instance is the program. not_active counts the enrolments of people who were not active members that day; they are in no other count. Counts only, no learner. Append-only; written only by snapshot_product_metrics(). Service role reads it.';
 drop trigger if exists product_metrics_daily_no_mutation on public.product_metrics_daily;
 create trigger product_metrics_daily_no_mutation
   before update or delete on public.product_metrics_daily
@@ -2141,34 +2163,44 @@ grant select on public.product_metrics_daily to service_role;
 
 create or replace view public.v_product_enrollments with (security_invoker = on) as
 select
-  s.organization_id,
-  'individual'::text as product_kind,
-  s.course_id as instance_id,
-  s.user_id,
-  '00000000-0000-0000-0000-000000000000'::uuid as enrollment_id,
-  s.status,
-  s.overdue,
-  false as behind,
-  s.due_at,
-  s.started_at,
-  s.completed_at
-from public.v_individual_enrollment_status s
-union all
-select
-  p.organization_id, 'path'::text, p.path_id, p.user_id,
-  '00000000-0000-0000-0000-000000000000'::uuid,
-  p.status, p.overdue, false, p.due_at, p.started_at, p.completed_at
-from public.v_path_progress p
-union all
-select
-  j.organization_id, 'journey'::text, j.program_id, j.user_id, j.enrollment_id,
-  j.status, j.overdue,
-  (j.enrollment_status = 'active' and not j.finished and j.behind_days > 0),
-  j.deadline_at, j.started_at, j.completed_at
-from public.v_journey_progress j;
+  x.organization_id, x.product_kind, x.instance_id, x.user_id, x.enrollment_id,
+  x.status, x.overdue, x.behind, x.due_at, x.started_at, x.completed_at,
+  exists (select 1
+            from public.organization_members m
+           where m.organization_id = x.organization_id
+             and m.user_id = x.user_id
+             and m.status = 'active') as member_active
+from (
+  select
+    s.organization_id,
+    'individual'::text as product_kind,
+    s.course_id as instance_id,
+    s.user_id,
+    '00000000-0000-0000-0000-000000000000'::uuid as enrollment_id,
+    s.status,
+    s.overdue,
+    false as behind,
+    s.due_at,
+    s.started_at,
+    s.completed_at
+  from public.v_individual_enrollment_status s
+  union all
+  select
+    p.organization_id, 'path'::text, p.path_id, p.user_id,
+    '00000000-0000-0000-0000-000000000000'::uuid,
+    p.status, p.overdue, false, p.due_at, p.started_at, p.completed_at
+  from public.v_path_progress p
+  union all
+  select
+    j.organization_id, 'journey'::text, j.program_id, j.user_id, j.enrollment_id,
+    j.status, j.overdue,
+    (j.enrollment_status = 'active' and not j.finished and j.behind_days > 0),
+    j.deadline_at, j.started_at, j.completed_at
+  from public.v_journey_progress j
+) x;
 alter view public.v_product_enrollments set (security_invoker = on);
 comment on view public.v_product_enrollments is
-  'One row per enrolment of the three products (ADR 0024 steps 21 and 52): an Individual course enrolment (v_individual_enrollment_status), a learning path enrolment (v_path_progress) and a journey enrolment that is not reset (v_journey_progress), with product_kind, instance_id (the course, the path or the journey program), status in four words, overdue, behind (journeys only), due_at, started_at and completed_at. enrollment_id is the journey enrolment and the zero uuid for the other two. It holds no rule of its own. Service role only.';
+  'One row per enrolment of the three products (ADR 0024 steps 21 and 52): an Individual course enrolment (v_individual_enrollment_status), a learning path enrolment (v_path_progress) and a journey enrolment that is not reset (v_journey_progress), with product_kind, instance_id (the course, the path or the journey program), status in four words, overdue, behind (journeys only), due_at, started_at and completed_at. enrollment_id is the journey enrolment and the zero uuid for the other two. member_active says whether the learner has an active membership of the organisation; the enrolment of a person who left stays, with false. It holds no other rule of its own. Service role only.';
 revoke all on public.v_product_enrollments from public, anon, authenticated, service_role;
 grant select on public.v_product_enrollments to service_role;
 
@@ -2178,12 +2210,12 @@ create materialized view public.mv_product_dashboard as
 select
   e.organization_id, e.product_kind, e.instance_id, e.user_id, e.enrollment_id,
   e.status, e.overdue, e.behind, e.due_at, e.started_at, e.completed_at,
-  now() as refreshed_at
+  e.member_active, now() as refreshed_at
 from public.v_product_enrollments e;
 create unique index mv_product_dashboard_idx
   on public.mv_product_dashboard (organization_id, product_kind, instance_id, user_id, enrollment_id);
 comment on materialized view public.mv_product_dashboard is
-  'v_product_enrollments as of refreshed_at (ADR 0024 step 21): one row per enrolment, for the Overview''s counts and its paged drill-down. Service role only; every reader names organization_id.';
+  'v_product_enrollments as of refreshed_at (ADR 0024 step 21): one row per enrolment, for the Overview''s counts and its paged drill-down. A reader that lists or counts learners tests member_active as mv_product_dashboard_agg does. Service role only; every reader names organization_id.';
 revoke all on public.mv_product_dashboard from public, anon, authenticated, service_role;
 grant select on public.mv_product_dashboard to service_role;
 
@@ -2196,15 +2228,16 @@ counted as (
     d.organization_id,
     case when grouping(d.product_kind) = 1 then 'all' else d.product_kind end as product_kind,
     case when grouping(d.instance_id) = 1 then '00000000-0000-0000-0000-000000000000'::uuid else d.instance_id end as instance_id,
-    count(*) as enrolled,
-    count(*) filter (where d.status = 'not_started') as not_started,
-    count(*) filter (where d.status = 'in_progress') as in_progress,
-    count(*) filter (where d.status = 'completed') as completed,
-    count(*) filter (where d.status = 'failed') as failed,
-    count(*) filter (where d.overdue) as overdue,
-    count(*) filter (where d.behind) as behind,
-    count(distinct d.user_id) as unique_learners
-  from public.mv_product_dashboard d
+    count(*) filter (where d.is_counted) as enrolled,
+    count(*) filter (where d.is_counted and d.status = 'not_started') as not_started,
+    count(*) filter (where d.is_counted and d.status = 'in_progress') as in_progress,
+    count(*) filter (where d.is_counted and d.status = 'completed') as completed,
+    count(*) filter (where d.is_counted and d.status = 'failed') as failed,
+    count(*) filter (where d.is_counted and d.overdue) as overdue,
+    count(*) filter (where d.is_counted and d.behind) as behind,
+    count(distinct d.user_id) filter (where d.is_counted) as unique_learners,
+    count(*) filter (where not d.member_active) as not_active
+  from (select d.*, (d.member_active) as is_counted from public.mv_product_dashboard d) d
   group by grouping sets (
     (d.organization_id, d.product_kind, d.instance_id),
     (d.organization_id, d.product_kind),
@@ -2228,6 +2261,7 @@ select
   coalesce(c.overdue, 0)::bigint as overdue,
   coalesce(c.behind, 0)::bigint as behind,
   coalesce(c.unique_learners, 0)::bigint as unique_learners,
+  coalesce(c.not_active, 0)::bigint as not_active,
   s.refreshed_at
 from counted c
 full join frame f
@@ -2238,7 +2272,7 @@ cross join stamp s;
 create unique index mv_product_dashboard_agg_idx
   on public.mv_product_dashboard_agg (organization_id, product_kind, instance_id);
 comment on materialized view public.mv_product_dashboard_agg is
-  'Per organisation, product kind and instance (ADR 0024 steps 21, 49 and 52): the enrolments of mv_product_dashboard split once by status, with overdue, behind and unique_learners. Each organisation also has one roll-up row per product kind and one row with product_kind ''all'', all four with the zero uuid as instance_id and present even when empty. Every count is of enrolments except unique_learners, which counts each learner once within its row and is never a sum of other rows. refreshed_at is the time mv_product_dashboard was filled. Service role only.';
+  'Per organisation, product kind and instance (ADR 0024 steps 21, 49 and 52): the enrolments of active members in mv_product_dashboard split once by status, with overdue, behind and unique_learners; not_active counts the enrolments of people who are not active members, which are in no other count. Each organisation also has one roll-up row per product kind and one row with product_kind ''all'', all four with the zero uuid as instance_id and present even when empty. Every count is of enrolments except unique_learners, which counts each learner once within its row and is never a sum of other rows. refreshed_at is the time mv_product_dashboard was filled. Service role only.';
 revoke all on public.mv_product_dashboard_agg from public, anon, authenticated, service_role;
 grant select on public.mv_product_dashboard_agg to service_role;
 
@@ -2251,10 +2285,11 @@ set search_path = pg_catalog, public
 as $$
   select count(distinct d.user_id)::integer
     from public.mv_product_dashboard d
-   where d.organization_id = p_org;
+   where d.organization_id = p_org
+     and (d.member_active);
 $$;
 comment on function public.overview_unique_learners(uuid) is
-  'The organisation''s learners with at least one enrolment in any of the three products, each counted once (ADR 0024 steps 21 and 49), read from mv_product_dashboard. 0 for an organisation with none. Service role only.';
+  'The organisation''s active members with at least one enrolment in any of the three products, each counted once (ADR 0024 steps 21 and 49), read from mv_product_dashboard. 0 for an organisation with none. Service role only.';
 revoke all on function public.overview_unique_learners(uuid) from public, anon, authenticated, service_role;
 grant execute on function public.overview_unique_learners(uuid) to service_role;
 
@@ -2268,11 +2303,12 @@ as $$
   with ins as (
     insert into public.product_metrics_daily (
       organization_id, snapshot_date, product_kind, instance_id,
-      enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, refreshed_at)
+      enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, not_active,
+      refreshed_at)
     select
       a.organization_id, (a.refreshed_at at time zone 'UTC')::date, a.product_kind, a.instance_id,
       a.enrolled, a.not_started, a.in_progress, a.completed, a.failed, a.overdue, a.behind, a.unique_learners,
-      a.refreshed_at
+      a.not_active, a.refreshed_at
     from public.mv_product_dashboard_agg a
     join public.organizations o on o.id = a.organization_id
     where not exists (
@@ -3355,7 +3391,7 @@ begin
   end if;
 
   -- the Overview's daily table (section 9): one relation of that name, an
-  -- ordinary table; its fourteen columns with their types, not null and
+  -- ordinary table; its fifteen columns with their types, not null and
   -- defaults (instance_id the zero uuid); its primary key on
   -- (organization_id, snapshot_date, product_kind, instance_id), its two
   -- checks and its foreign key to organizations with delete cascade, and no
@@ -3381,7 +3417,7 @@ begin
                           || 'instance_id uuid not null default ''00000000-0000-0000-0000-000000000000''::uuid, '
                           || 'enrolled bigint not null, not_started bigint not null, in_progress bigint not null, '
                           || 'completed bigint not null, failed bigint not null, overdue bigint not null, '
-                          || 'behind bigint not null, unique_learners bigint not null, '
+                          || 'behind bigint not null, unique_learners bigint not null, not_active bigint not null, '
                           || 'refreshed_at timestamp with time zone not null, '
                           || 'created_at timestamp with time zone not null default now()' then
       bad := bad || format('public.product_metrics_daily has the columns %s', coalesce(v, 'none'));
@@ -3440,8 +3476,9 @@ begin
   end if;
 
   -- the Overview's view (section 9): one relation of that name, a view,
-  -- security_invoker; its eleven columns in order with their types; of the
-  -- relations it reads exactly the three product views. Its privileges are
+  -- security_invoker; its twelve columns in order with their types; of the
+  -- relations it reads exactly the three product views and
+  -- organization_members (for member_active). Its privileges are
   -- judged with the relations above. No row is read.
   select count(*) into n from pg_class c
    where c.relnamespace = 'public'::regnamespace and c.relname = 'v_product_enrollments';
@@ -3459,7 +3496,8 @@ begin
      where a.attrelid = to_regclass('public.v_product_enrollments') and a.attnum > 0 and not a.attisdropped;
     if v is distinct from 'organization_id uuid, product_kind text, instance_id uuid, user_id uuid, enrollment_id uuid, '
                           || 'status text, overdue boolean, behind boolean, due_at timestamp with time zone, '
-                          || 'started_at timestamp with time zone, completed_at timestamp with time zone' then
+                          || 'started_at timestamp with time zone, completed_at timestamp with time zone, '
+                          || 'member_active boolean' then
       bad := bad || format('public.v_product_enrollments has the columns %s', coalesce(v, 'none'));
     end if;
     select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
@@ -3468,13 +3506,13 @@ begin
                       and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
       join pg_class rc on rc.oid = d.refobjid
      where w.ev_class = to_regclass('public.v_product_enrollments');
-    if reads is distinct from array['v_individual_enrollment_status', 'v_journey_progress', 'v_path_progress'] then
-      bad := bad || format('public.v_product_enrollments reads %s, not exactly the three product views', array_to_string(reads, ', '));
+    if reads is distinct from array['organization_members', 'v_individual_enrollment_status', 'v_journey_progress', 'v_path_progress'] then
+      bad := bad || format('public.v_product_enrollments reads %s, not exactly the three product views and organization_members', array_to_string(reads, ', '));
     end if;
   end if;
 
   -- the two Overview matviews (section 9): one of each name, a filled
-  -- materialized view; its twelve columns and types; exactly one index,
+  -- materialized view; its thirteen columns and types; exactly one index,
   -- unique, valid, on plain columns, whose key columns are the ones listed;
   -- of the relations it reads exactly the ones listed (the dashboard the
   -- view, the aggregate the dashboard and organizations). Their privileges
@@ -3484,13 +3522,13 @@ begin
       ('mv_product_dashboard',
        'organization_id uuid, product_kind text, instance_id uuid, user_id uuid, enrollment_id uuid, status text, '
        || 'overdue boolean, behind boolean, due_at timestamp with time zone, started_at timestamp with time zone, '
-       || 'completed_at timestamp with time zone, refreshed_at timestamp with time zone',
+       || 'completed_at timestamp with time zone, member_active boolean, refreshed_at timestamp with time zone',
        'organization_id,product_kind,instance_id,user_id,enrollment_id',
        array['v_product_enrollments']),
       ('mv_product_dashboard_agg',
        'organization_id uuid, product_kind text, instance_id uuid, enrolled bigint, not_started bigint, '
        || 'in_progress bigint, completed bigint, failed bigint, overdue bigint, behind bigint, unique_learners bigint, '
-       || 'refreshed_at timestamp with time zone',
+       || 'not_active bigint, refreshed_at timestamp with time zone',
        'organization_id,product_kind,instance_id',
        array['mv_product_dashboard', 'organizations'])
     ) as t(name, cols, key, reads_exactly)

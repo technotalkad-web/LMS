@@ -10,9 +10,9 @@ refresh materialized view public.mv_product_dashboard_agg;
 
 insert into public.product_metrics_daily (
   organization_id, snapshot_date, product_kind, instance_id,
-  enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, refreshed_at)
+  enrolled, not_started, in_progress, completed, failed, overdue, behind, unique_learners, not_active, refreshed_at)
 select a.organization_id, d.day::date, a.product_kind, a.instance_id,
-       a.enrolled, a.not_started, a.in_progress, a.completed, a.failed, a.overdue, a.behind, a.unique_learners,
+       a.enrolled, a.not_started, a.in_progress, a.completed, a.failed, a.overdue, a.behind, a.unique_learners, a.not_active,
        d.day at time zone 'UTC'
   from public.mv_product_dashboard_agg a
   cross join generate_series((now() at time zone 'UTC')::date - 365, (now() at time zone 'UTC')::date - 1, interval '1 day') as d(day);
