@@ -144,7 +144,9 @@ Each file's header is the full rule; this is the cross-file summary.
   each product's own results, the overdue count, learner feedback per
   product, the journey SQL, the Overview's counts with one stored day per
   night, both refresh functions, and the function that completes a path after
-  an admin removed its last open step): written and rehearsed
+  an admin removed its last open step; it also replaces `v_path_step_status`
+  of 0107 in place, same rows, for the time of its readers, and refuses when a
+  row differs): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-0112-0108-then-0109`,
   `0109-refused-without-0108-or-0112`, `0109-production-order-empty` and
   the end of `0121-then-0105-0107-0112-0122-0108`). **Not pasted on staging

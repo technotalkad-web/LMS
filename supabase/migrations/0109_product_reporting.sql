@@ -25,6 +25,11 @@
 --      Individual status in four words (not_started, in_progress, completed,
 --      failed; step 52), passed, the official score, started_at,
 --      completed_at, due_at and overdue.
+--  2b. public.v_path_step_status, last defined in 0107 (section 4f), replaced
+--      in place: the same columns, rows, option, comment and grants, with the
+--      summary read one learner at a time (TIME, below). The file compares
+--      every row of it and of v_path_progress before and after, and refuses
+--      on a difference.
 --   3. public.mv_path_enrollment_status and public.mv_path_performance,
 --      dropped and created again on the path's own rule (step 21): since
 --      0107 they counted Individual results for path learners (step 59).
@@ -257,7 +262,9 @@
 -- again for each one it met, about a second at 1,000 attempts and ten at
 -- 4,000, with fresh statistics too. In attention_overdue_count (section 6) the
 -- list of overdue enrolments is materialized, so it is made once and not once
--- per member.
+-- per member. v_path_step_status (section 2b) reads the context summary in the
+-- same form: the path arm of that count, the nightly run and the function of
+-- section 11 read the steps of a whole organisation or path.
 --
 -- learning_path_complete_finished(uuid) completes every enrolled learner of
 -- the path whose steps all read done, not only those the removed step held
@@ -357,7 +364,11 @@
 -- rows).
 --
 -- Locks: sections 1 and 2 create one table, its index and one view; creating the view takes ACCESS SHARE on the relations it reads
--- until commit, which conflicts only with an ACCESS EXCLUSIVE lock. A second
+-- until commit, which conflicts only with an ACCESS EXCLUSIVE lock. Section
+-- 2b takes ACCESS EXCLUSIVE on v_path_step_status until the commit and reads
+-- it and v_path_progress twice: a launch inside a learning path, a result
+-- that arrives and a change of a step's or a course's pass rule read this
+-- view and wait until the paste ends. A second
 -- paste also takes ACCESS EXCLUSIVE briefly on report_refresh_log (row level
 -- security, the policy's drop and create) and on the view (create or replace
 -- view), both covered by the 5 s lock_timeout. Section 3 drops and creates two
@@ -523,6 +534,9 @@
 --   on_product_leaderboard true only for service_role select; on_view true
 --   only for select by authenticated and service_role)
 --   select status, count(*) from public.v_individual_enrollment_status group by 1 order by 1;
+--   select pg_get_viewdef('public.v_path_step_status'::regclass) ~* 'offset 0' as steps_are_0109s, c.reloptions, c.relacl from pg_class c where c.oid = 'public.v_path_step_status'::regclass;
+--   (true after this file, false before it and after its reverse; security_invoker=on;
+--   select for authenticated and service_role)
 --   select c.relname, c.relacl from pg_class c where c.relnamespace = 'public'::regnamespace and c.relname in ('mv_path_enrollment_status', 'mv_path_performance');
 --   select * from public.mv_path_enrollment_status order by path_id;
 --   select * from public.mv_path_performance order by path_id;
@@ -655,7 +669,8 @@
 -- (0035), mv_leaderboard and mv_learner_metrics (0073) statement for
 -- statement, with select for service_role only, and
 -- attention_overdue_count(uuid) (0087) statement for statement, with
--- execute for service_role only and its comment removed. It also drops
+-- execute for service_role only and its comment removed, and
+-- v_path_step_status (0107), with its option, comment and grants. It also drops
 -- v_course_feedback_responses and creates it from 0106 (a view cannot lose
 -- columns), restores course_feedback_summary(uuid) from 0106 statement for
 -- statement, with its comment and with execute for service_role only, and
@@ -940,6 +955,121 @@ comment on view public.v_individual_enrollment_status is
 
 revoke all on public.v_individual_enrollment_status from public, anon, authenticated, service_role;
 grant select on public.v_individual_enrollment_status to authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
+-- 2b. public.v_path_step_status (0107, section 4f): read one learner at a time
+-- ---------------------------------------------------------------------------
+-- The view of 0107 with one join changed: the summary of the path's context
+-- is read through a lateral subquery that ends in offset 0, for the reason
+-- given for section 2 (TIME, in the header). The columns, their order and
+-- types and every row stay as they are; the option, the comment and the
+-- grants are 0107's, restated. It stands before section 3 because the two
+-- path matviews, and the Overview's later, are filled through this view.
+--
+-- The guard: the count and an md5 of every row of v_path_step_status and of
+-- v_path_progress, which reads it, are taken before and after the replace,
+-- and any difference raises and rolls the whole file back. Both blocks stand
+-- in this transaction, so now() is the same in both. An attempt or an
+-- enrolment that another session commits between the two readings is a
+-- difference too: nothing is wrong then, and the file is pasted again at a
+-- quiet moment.
+do $$
+begin
+  perform set_config('lms_0109.path_steps', (select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.v_path_step_status x), true);
+  perform set_config('lms_0109.path_progress', (select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.v_path_progress x), true);
+end
+$$;
+
+create or replace view public.v_path_step_status with (security_invoker = on) as
+select
+  pe.path_id,
+  pe.user_id,
+  lpc.course_id,
+  lp.organization_id,
+  lpc.step_number,
+  lpc.release_at,
+  r.pass_required,
+  (r.passed_by_rule or f.done_at is not null) as passed_ever,
+  r.passed_by_rule,
+  f.done_at as done_recorded_at,
+  s.official_status as latest_result,
+  s.official_score as latest_score,
+  (r.passed_by_rule or f.done_at is not null) as done,
+  s.official_attempt_id,
+  coalesce(a.retake_live, false) as retake_live,
+  (not (r.passed_by_rule or f.done_at is not null)
+   and coalesce(s.official_status = 'failed', false)
+   and not coalesce(a.retake_live, false)) as failed,
+  coalesce(a.open_attempt, false) as open_attempt,
+  coalesce(s.passed_in_window, false) as passed_in_window
+from public.v_path_enrollments_expanded pe
+join public.learning_paths lp on lp.id = pe.path_id
+join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+join public.courses c on c.id = lpc.course_id
+left join lateral (
+  select v.official_status, v.official_score, v.official_attempt_id, v.passed_in_window, v.scored_attempts
+    from public.v_context_attempt_summary v
+   where v.course_id = lpc.course_id and v.user_id = pe.user_id
+     and v.context_key = 'path:' || pe.path_id::text
+  offset 0
+) s on true
+left join public.learning_path_step_completions f
+  on f.path_id = pe.path_id
+ and f.user_id = pe.user_id
+ and f.course_id = lpc.course_id
+cross join lateral (
+  select
+    coalesce(lpc.pass_required, c.pass_required) as pass_required,
+    case when coalesce(lpc.pass_required, c.pass_required)
+         then coalesce(s.passed_in_window, false)
+         else coalesce(s.scored_attempts, 0) > 0
+    end as passed_by_rule
+) r
+cross join lateral (
+  select
+    bool_or(ca.completion_status is distinct from 'completed'
+            and ca.success_status is distinct from 'passed'
+            and exists (
+              select 1 from public.attempt_requests ar
+               where ar.used_attempt_id = ca.id
+                 and ar.status = 'approved'
+            )) as retake_live,
+    bool_or(true) as open_attempt
+  from public.course_attempts ca
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where ca.user_id = pe.user_id
+    and cv.course_id = lpc.course_id
+    and ca.context_key = 'path:' || pe.path_id::text
+    and ca.status = 'in_progress'
+    and not ca.is_revision
+) a;
+
+alter view public.v_path_step_status set (security_invoker = on);
+
+comment on view public.v_path_step_status is
+  'One row per (path, enrolled learner, step) (ADR 0024 steps 9 and 44; build notes N10, N12, O1-d): the step''s resolved pass rule and its done (passed_ever = passed_by_rule or a stored step fact), with the standing official result in path:P, a live granted retake, failed and an open attempt; passed_in_window last (note of 2026-11-14, O4-b): some row of the scored window passed, whatever the rule.';
+
+revoke all on public.v_path_step_status from public, anon, authenticated, service_role;
+grant select on public.v_path_step_status to authenticated, service_role;
+
+do $$
+declare
+  v_changed text[] := '{}';
+begin
+  if (select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.v_path_step_status x)
+     is distinct from current_setting('lms_0109.path_steps', true) then
+    v_changed := v_changed || 'v_path_step_status'::text;
+  end if;
+  if (select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.v_path_progress x)
+     is distinct from current_setting('lms_0109.path_progress', true) then
+    v_changed := v_changed || 'v_path_progress'::text;
+  end if;
+  if cardinality(v_changed) > 0 then
+    raise exception '0109 refused: the rows of % changed when v_path_step_status was replaced. Nothing changed.', array_to_string(v_changed, ' and ')
+      using hint = 'A learner may have been active at that moment: paste the file again at a quiet moment. A second refusal is a defect of this file.';
+  end if;
+end
+$$;
 
 -- ---------------------------------------------------------------------------
 -- 3. The two path report matviews, on the path's own rule (step 21)

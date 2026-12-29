@@ -4441,6 +4441,8 @@
         {"sql": "before-0109.sql"},
         {"static": {"file": "0109", "generatedStored": 0, "mustNotContain": ["purge_preview_data", "delete from public.course_attempts", "delete from public.preview_runs", "pg_policies", "instance_pass_required("]}},
         {"fingerprint": {"take": "before-0109"}},
+        {"script": {"label": "0109-guard-refuses-a-changed-row: 0109 with the context's key taken out of its path steps view (a planted fault)", "file": "supabase/migrations/0109_product_reporting.sql", "edit": {"why": "the key of the path's context in section 2b", "cut": "\n     and v.context_key = 'path:' || pe.path_id::text\n  offset 0", "refused": {"code": "P0001", "contains": "0109 refused: the rows of v_path_step_status and v_path_progress changed when v_path_step_status was replaced. Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-guard-refuses-a-changed-row: the refused paste changed nothing", "equals": "before-0109"}},
         {"apply": {"label": "0109 first paste (ADR 0024 step 21; after 0107, 0112, 0122 and 0108 in the order docs/MIGRATIONS.md gives)", "files": ["0109"], "times": 1}},
         {"fingerprint": {"take": "after-0109"}},
         {"apply": {"label": "0109 pasted again (idempotent)", "files": ["0109"], "times": 1}},

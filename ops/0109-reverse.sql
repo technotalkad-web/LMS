@@ -29,7 +29,9 @@
 --       holds (0109's when it reads v_context_attempt_summary, else the
 --       earlier one), which definition attention_overdue_count(uuid)
 --       holds (0109's when its body reads v_individual_enrollment_status,
---       else the earlier one), which definition v_course_feedback_responses
+--       else the earlier one), which definition v_path_step_status holds
+--       (0109's when its text holds offset 0, else the earlier one), which
+--       definition v_course_feedback_responses
 --       holds (0109's when it has a column context_kind, else the earlier
 --       one), which definition each refresh function holds (0109's when its
 --       body writes report_refresh_log, else the earlier one), and whether
@@ -49,7 +51,9 @@
 --       without a change, with its unique index; and
 --       attention_overdue_count(uuid) from 0087, the statement and its two
 --       grants copied without a change, with its comment set back to null,
---       before part (3) drops the view the 0109 body reads. It drops
+--       before part (3) drops the view the 0109 body reads. It restores
+--       v_path_step_status from 0107 (section 4f), the statement, option,
+--       comment and grants copied without a change. It drops
 --       v_course_feedback_responses and creates it from 0106, and restores
 --       course_feedback_summary(uuid) from 0106, each statement, comment and
 --       grant copied without a change. It restores
@@ -82,7 +86,8 @@
 -- RE-PASTE. Idempotent: a second paste drops and creates the same six
 -- matviews again and finds nothing else to drop. It replaces
 -- attention_overdue_count(uuid) again with the same statement, grants and
--- null comment. It drops and creates v_course_feedback_responses again and
+-- null comment, and v_path_step_status again with 0107's. It drops and
+-- creates v_course_feedback_responses again and
 -- replaces course_feedback_summary(uuid) again with the same statements,
 -- comments and grants. It replaces the two refresh functions again with the
 -- same statements, comments and grants. The seven Overview drops and the
@@ -107,7 +112,9 @@
 -- the Verticals board and the dashboard strip, whose get_my_gamification
 -- reads mv_leaderboard on every dashboard load): a read waits until the
 -- commit, and a 15-minute refresh that holds one makes the paste wait up to
--- 5 s and roll back. ACCESS EXCLUSIVE on v_course_feedback_responses from
+-- 5 s and roll back. ACCESS EXCLUSIVE on v_path_step_status from its restore
+-- to the commit: a launch inside a learning path and a result that arrives
+-- wait. ACCESS EXCLUSIVE on v_course_feedback_responses from
 -- its drop to the commit; a read of the Learner feedback section waits.
 -- Dropping the journey SQL takes ACCESS EXCLUSIVE on its view and matview
 -- until commit; no page reads them. Dropping the Overview objects takes
@@ -135,6 +142,8 @@
 -- is not given back; the service role only reads them.
 -- attention_overdue_count(uuid) ends with execute for service_role and
 -- nothing for public, anon or authenticated, which is what 0087 states.
+-- v_path_step_status ends with select for authenticated and service_role and
+-- nothing for public or anon, which is what 0107 states.
 -- v_course_feedback_responses ends with select for service_role and
 -- course_feedback_summary(uuid) with execute for service_role, and nothing
 -- for public, anon or authenticated on either, which is what 0106 states.
@@ -238,6 +247,15 @@ begin
                                     else 'the earlier definition'
                                   end)
     into v_defs;
+  select v_defs || '; ' || format('v_path_step_status holds %s',
+                                  case
+                                    when to_regclass('public.v_path_step_status') is null
+                                      then 'no definition (absent)'
+                                    when pg_get_viewdef(to_regclass('public.v_path_step_status')) ~* 'offset 0'
+                                      then '0109''s definition'
+                                    else 'the earlier definition'
+                                  end)
+    into v_defs;
   select v_defs || '; ' || format('v_course_feedback_responses holds %s',
                                   case
                                     when to_regclass('public.v_course_feedback_responses') is null
@@ -269,9 +287,9 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 2. Restores: the two path report matviews, from 0099 and 0090, the two
 -- question matviews, from 0031 and 0035, the two leaderboard matviews, from
--- 0073, the Attention Center's overdue count, from 0087, the Learner
--- feedback view and its summary, from 0106, and the two refresh functions,
--- from 0112
+-- 0073, the Attention Center's overdue count, from 0087, the path steps
+-- view, from 0107, the Learner feedback view and its summary, from 0106, and
+-- the two refresh functions, from 0112
 -- ---------------------------------------------------------------------------
 -- mv_path_enrollment_status: the 0099 statement (section 3b), copied without
 -- a change.
@@ -642,6 +660,79 @@ revoke all on function public.attention_overdue_count(uuid) from public, anon, a
 grant execute on function public.attention_overdue_count(uuid) to service_role;
 comment on function public.attention_overdue_count(uuid) is null;
 
+-- v_path_step_status: 0107's statement (section 4f), its option, comment,
+-- revoke and grant, copied without a change. 0109 replaced it in place with
+-- the same columns and rows, so a create or replace takes it back and the
+-- views and functions that read it stay.
+create or replace view public.v_path_step_status with (security_invoker = on) as
+select
+  pe.path_id,
+  pe.user_id,
+  lpc.course_id,
+  lp.organization_id,
+  lpc.step_number,
+  lpc.release_at,
+  r.pass_required,
+  (r.passed_by_rule or f.done_at is not null) as passed_ever,
+  r.passed_by_rule,
+  f.done_at as done_recorded_at,
+  s.official_status as latest_result,
+  s.official_score as latest_score,
+  (r.passed_by_rule or f.done_at is not null) as done,
+  s.official_attempt_id,
+  coalesce(a.retake_live, false) as retake_live,
+  (not (r.passed_by_rule or f.done_at is not null)
+   and coalesce(s.official_status = 'failed', false)
+   and not coalesce(a.retake_live, false)) as failed,
+  coalesce(a.open_attempt, false) as open_attempt,
+  coalesce(s.passed_in_window, false) as passed_in_window
+from public.v_path_enrollments_expanded pe
+join public.learning_paths lp on lp.id = pe.path_id
+join public.learning_path_courses lpc on lpc.path_id = pe.path_id
+join public.courses c on c.id = lpc.course_id
+left join public.v_context_attempt_summary s
+  on s.course_id = lpc.course_id
+ and s.user_id = pe.user_id
+ and s.context_key = 'path:' || pe.path_id::text
+left join public.learning_path_step_completions f
+  on f.path_id = pe.path_id
+ and f.user_id = pe.user_id
+ and f.course_id = lpc.course_id
+cross join lateral (
+  select
+    coalesce(lpc.pass_required, c.pass_required) as pass_required,
+    case when coalesce(lpc.pass_required, c.pass_required)
+         then coalesce(s.passed_in_window, false)
+         else coalesce(s.scored_attempts, 0) > 0
+    end as passed_by_rule
+) r
+cross join lateral (
+  select
+    bool_or(ca.completion_status is distinct from 'completed'
+            and ca.success_status is distinct from 'passed'
+            and exists (
+              select 1 from public.attempt_requests ar
+               where ar.used_attempt_id = ca.id
+                 and ar.status = 'approved'
+            )) as retake_live,
+    bool_or(true) as open_attempt
+  from public.course_attempts ca
+  join public.course_versions cv on cv.id = ca.course_version_id
+  where ca.user_id = pe.user_id
+    and cv.course_id = lpc.course_id
+    and ca.context_key = 'path:' || pe.path_id::text
+    and ca.status = 'in_progress'
+    and not ca.is_revision
+) a;
+
+alter view public.v_path_step_status set (security_invoker = on);
+
+comment on view public.v_path_step_status is
+  'One row per (path, enrolled learner, step) (ADR 0024 steps 9 and 44; build notes N10, N12, O1-d): the step''s resolved pass rule and its done (passed_ever = passed_by_rule or a stored step fact), with the standing official result in path:P, a live granted retake, failed and an open attempt; passed_in_window last (note of 2026-11-14, O4-b): some row of the scored window passed, whatever the rule.';
+
+revoke all on public.v_path_step_status from public, anon, authenticated, service_role;
+grant select on public.v_path_step_status to authenticated, service_role;
+
 -- v_course_feedback_responses and course_feedback_summary(uuid): 0106's
 -- statements, comments and grants, copied without a change (the round trip
 -- compares the view's definition and the function's stored body, so the
@@ -983,6 +1074,11 @@ begin
      or to_regprocedure('public.snapshot_product_metrics()') is not null
      or to_regprocedure('public.product_metrics_daily_append_only()') is not null then
     bad := bad || 'an Overview object of 0109 is still present'::text;
+  end if;
+
+  -- v_path_step_status is 0107's again
+  if coalesce(pg_get_viewdef(to_regclass('public.v_path_step_status')) ~* 'offset 0', true) then
+    bad := bad || 'public.v_path_step_status is missing or does not hold 0107''s definition'::text;
   end if;
 
   -- each path matview exists, is filled and holds the earlier definition (it

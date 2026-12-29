@@ -218,7 +218,8 @@
  *       through a lateral subquery whose three keys stand inside it and that
  *       ends in `offset 0`, so the planner cannot join the whole summary
  *       (ADR 0024 step 9); v_individual_enrollment_status reads the course
- *       summary in that form, once, and keeps an enrolment without a result;
+ *       summary in that form, once, and keeps an enrolment without a result,
+ *       and v_path_step_status the context summary, with its three keys;
  *       and the overdue count makes its list of overdue enrolments once
  *       (materialized);
  *   (v) ops/0107-reverse.sql asks for exactly the relations and functions
@@ -233,7 +234,13 @@
  *   (x) the journey state and the overdue count join an enrolment's program on
  *       its id and on the enrolment's organisation;
  *   (y) the two question matviews read result.success only when it is a JSON
- *       boolean.
+ *       boolean;
+ *   (z) v_path_step_status is 0107's statement with one join changed, its
+ *       option, comment, revoke and grant 0107's word for word; a guard
+ *       compares every row of it and of v_path_progress before and after the
+ *       replace, before the first matview is made, and raises on a
+ *       difference; the reverse holds 0107's five statements without a
+ *       change.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -421,8 +428,8 @@ console.log("\n(d) policy statements");
 console.log("\n(e) literal grants");
 {
   eq("every created table or view has a grant after it", ungranted(migStmts), []);
-  eq("the six relations are seen",
-    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 6);
+  eq("the seven relations are seen (v_path_step_status among them, replaced in place)",
+    migStmts.filter((s) => /^create\s+(or\s+replace\s+)?(table|view)\b/i.test(s)).length, 7);
   const plantedD = statements(mig.replace(/^grant select on public\.product_metrics_daily to [^;]*;$/m, ""));
   eq("control: product_metrics_daily without its grant is caught", ungranted(plantedD), ["product_metrics_daily"]);
   const plantedV = statements(mig.replace(/^grant select on public\.v_product_enrollments to [^;]*;$/m, ""));
@@ -1778,6 +1785,11 @@ const VIEW_LATERALS: Record<string, { summary: string; join: string }> = {
     join: "left join lateral ( select v.official_status, v.official_score, v.official_attempt_id, v.live_attempt_count from public.v_course_attempt_summary v "
       + "where v.course_id = e.course_id and v.user_id = e.user_id offset 0 ) s on true",
   },
+  v_path_step_status: {
+    summary: "v_context_attempt_summary",
+    join: "left join lateral ( select v.official_status, v.official_score, v.official_attempt_id, v.passed_in_window, v.scored_attempts from public.v_context_attempt_summary v "
+      + "where v.course_id = lpc.course_id and v.user_id = pe.user_id and v.context_key = 'path:' || pe.path_id::text offset 0 ) s on true",
+  },
 };
 const viewLateralProblems = (sql: string, view: string) => {
   const st = rawStatementAt(sql, new RegExp(`create\\s+or\\s+replace\\s+view\\s+public\\.${view}\\s`, "i"));
@@ -1920,6 +1932,43 @@ console.log("\n(y) result.success is read only when it is a JSON boolean");
   const bare = mig.replace("case when jsonb_typeof(s.raw->'result'->'success') = 'boolean'\n         then (s.raw->'result'->>'success')::boolean end",
     () => "(s.raw->'result'->>'success')::boolean");
   eq("control: a bare cast is caught", successReads(bare), ["mv_course_interaction_breakdown"]);
+}
+
+/** (z): the five statements of v_path_step_status in a file: the create, the option, the comment, the revoke and the grant. */
+const stepsStatements = (sql: string) => statements(sql).map(collapse).filter((s) =>
+  /^(create or replace view|alter view|comment on view|revoke all on|grant select on) public\.v_path_step_status\b/i.test(s));
+const JOIN_0107 = "left join public.v_context_attempt_summary s on s.course_id = lpc.course_id and s.user_id = pe.user_id and s.context_key = 'path:' || pe.path_id::text";
+const STEPS_0107 = stepsStatements(read("supabase/migrations/0107_learning_contexts.sql"));
+const stepsProblems = (sql: string) => {
+  const want = STEPS_0107.map((s) => s.replace(JOIN_0107, () => VIEW_LATERALS.v_path_step_status.join));
+  const out = JSON.stringify(stepsStatements(sql)) === JSON.stringify(want) ? [] : ["its statements are not 0107's with the one join changed"];
+  // the guard: both views read, before and after, and all before the first matview
+  const flat = statements(sql).map(collapse);
+  const at = flat.findIndex((s) => /^create or replace view public\.v_path_step_status\b/i.test(s));
+  const first = flat.findIndex((s) => /^create materialized view\b/i.test(s));
+  const digest = (v: string) => `(select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.${v} x)`;
+  const reads = (s: string) => ["v_path_step_status", "v_path_progress"].every((v) => s.includes(digest(v)));
+  if (!flat.slice(0, at).some((s) => /^do\b/i.test(s) && reads(s) && s.split("set_config('lms_0109.").length === 3)) out.push("the rows are not taken before the replace");
+  if (!flat.slice(at, first).some((s) => /^do\b/i.test(s) && reads(s) && s.split("is distinct from current_setting('lms_0109.").length === 3
+    && s.includes("raise exception '0109 refused: the rows of %"))) out.push("the rows are not compared after the replace and before the first matview");
+  return out;
+};
+console.log("\n(z) the path steps view keeps 0107's rows, and its reverse gives 0107's text back");
+{
+  eq("0107 holds the five statements, and the join once", [STEPS_0107.length, STEPS_0107.filter((s) => s.includes(JOIN_0107)).length], [5, 1]);
+  eq("0109 changes the one join and checks the rows", stepsProblems(mig), []);
+  eq("the reverse holds 0107's five statements", stepsStatements(rev), STEPS_0107);
+  const plant = (from: string, to: string) => {
+    const p = mig.replace(from, () => to);
+    if (p === mig) throw new Error(`the planted text was not found: ${from}`);
+    return p;
+  };
+  eq("control: another column is caught", stepsProblems(plant("  coalesce(a.open_attempt, false) as open_attempt,\n", "  false as open_attempt,\n")).length, 1);
+  eq("control: another grant is caught", stepsProblems(`${mig}\ngrant select on public.v_path_step_status to anon;`).length, 1);
+  eq("control: a guard that reads one view only is caught", stepsProblems(plant("from public.v_path_progress x)\n     is distinct", "from public.v_path_step_status x)\n     is distinct")).length, 1);
+  eq("control: a guard without its first reading is caught", stepsProblems(plant("  perform set_config('lms_0109.path_progress'", "  -- perform set_config('lms_0109.path_progress'")).length, 1);
+  eq("control: a reverse with 0109's join is caught",
+    JSON.stringify(stepsStatements(rev.replace("left join public.v_context_attempt_summary s\n  on s.course_id = lpc.course_id", () => "left join public.v_context_attempt_summary s\n  on s.course_id = c.id"))) === JSON.stringify(STEPS_0107), false);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
