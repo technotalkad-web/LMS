@@ -176,8 +176,9 @@ fi
 export IMPERSONATION_SECRET
 # A fresh cron secret for each run, never a deployed value, as
 # scripts/e2e-in-runner.sh sets it: spec 78 (ADR 0024 note of 2026-11-16,
-# S6) POSTs the two refresh routes of the app this script starts. The app
-# reads CRON_SECRET; the spec reads LIFECYCLE_CRON_SECRET, because the
+# S6) and spec 68 (phase 3's sweep cases) POST the refresh routes of the app
+# this script starts. The app reads CRON_SECRET; the specs read
+# LIFECYCLE_CRON_SECRET, because the
 # lifecycle config loads the env files with override: true and a
 # CRON_SECRET of theirs would replace this one. Only the secret is new here:
 # the script runs no drain of the completion sweep (the note's S6).

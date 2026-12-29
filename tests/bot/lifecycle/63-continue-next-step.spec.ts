@@ -30,9 +30,10 @@
  *        parent's own passed commit through window.API (the commit gets 60 s;
  *        the bar's one status check follows its answer within 3 s, none
  *        before), then the end banner and the celebration, which since ADR
- *        0024 P2-7 come from the stored path completion only (P2-Q1): until
- *        phase 3 calls the completion writer in the request, the case calls
- *        it as the service role, as the nightly sweep would;
+ *        0024 P2-7 come from the stored path completion only (P2-Q1). The
+ *        commit's own request writes that completion (ADR 0024 phase 3): the
+ *        case makes no call of the completion writer, so it fails when the
+ *        route does not;
  *   (g)  a revision visit: Continue is ready (href to the continue address)
  *        and moves on at once; the badge and Continue show together;
  *   (h)  refusals: from not a step, lp not a uuid, another organisation's path;
@@ -129,12 +130,6 @@ const statusUrl = (attemptId: string) => `/api/attempts/${attemptId}/result-stor
  */
 const PASSED_EARLIER = "Passed Earlier";
 const UNDER_EARLIER_RULE = "Completed Under the Earlier Rule";
-
-/** The path completion writer of ADR 0024 step 12, completion branch only (as the sweep calls it), until phase 3 calls it in the request. */
-async function recordCompletion(attemptId: string) {
-  const { error } = await svc().rpc("record_learning_activity", { p_attempt_id: attemptId, p_activity: false });
-  expect(error, `record_learning_activity: ${error?.code} ${error?.message}`).toBeNull();
-}
 
 /**
  * An approved, unused grant of one retake in a path's context (spec 68's pathGrant); its id.
@@ -546,11 +541,10 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     // The parent's own window.API (installed at hydration; the content never
     // loads here): its LMSFinish commit is answered with a terminal status,
     // and the bar's one status check turns Continue ready.
-    // Timing. The commit answers only after it classifies the attempt and
-    // awaits its side effects: the XP and journey RPCs (the journey one does
-    // nothing here), the CRM webhook lookup, the course email, the
-    // path-completion scan and, because step 3 closes the path, the path
-    // email. On Cloud Run staging 0.9 s from the commit to the path email
+    // Timing. The commit answers only after its side effects: the completion
+    // writer and, because step 3 closes the path, the path's email and the CRM
+    // webhook's reads (ADR 0024 phase 3). The figures are of the route before
+    // that, which made more calls. On Cloud Run staging 0.9 s from the commit to the path email
     // (2026-11-11); from a GitHub runner to the staging database 8.2 s in
     // both lifecycle-nightly runs of 2026-11-12, and the commit's answer took
     // 9.8 s in a local run with 270 ms added to every database call. A single
@@ -591,18 +585,11 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     const r = await noFollow(breq, continueUrl(s.c3!));
     expectPrompt(r);
     expect(redirectedExactly(r, pathUrl("?end=1")), describe(r)).toBe(true);
-    // The end banner and the celebration come from the stored completion
-    // only (ADR 0024 P2-Q1): before it is written the page shows neither.
-    const before = await getOk(s.bCtx!, pathUrl("?end=1"));
-    const { data: done0 } = await svc().from("learning_path_completions").select("id").eq("path_id", s.pathId!).eq("user_id", s.b!.id);
-    if ((done0 ?? []).length === 0) {
-      expect(before, "no completion row yet: no end banner").not.toContain('data-testid="continue-end-banner"');
-      expect(before, "no completion row yet: no celebration").not.toContain("You finished this path");
-    }
-    // Until phase 3 the routes do not call the writer, so the path
-    // completion is written by the nightly sweep; the case calls the writer
-    // as the service role, as the sweep would.
-    await recordCompletion(b3After.id);
+    // The end banner and the celebration come from the stored completion only
+    // (ADR 0024 P2-Q1), which the commit's own request wrote (phase 3).
+    const { data: done, error: doneErr } = await svc().from("learning_path_completions").select("id").eq("path_id", s.pathId!).eq("user_id", s.b!.id);
+    expect(doneErr, `path completion read: ${doneErr?.message}`).toBeNull();
+    expect((done ?? []).length, "the commit's request wrote the path completion").toBe(1);
     const path = await getOk(s.bCtx!, pathUrl("?end=1"));
     expect(path).toContain('data-testid="continue-end-banner"');
     expect(path).toContain("You finished this path");

@@ -6,14 +6,13 @@
  * block only. Every journey here is built and published through the app's
  * routes or the journey editor (day_ids_source 'editor'), every learner is
  * fresh per run and every day is launched and completed through the app
- * (the launch page and the SCORM commit route, which credits the day through
- * journey_record_completion). Until phase 3 that route classifies an attempt
- * across the whole course (N21), so a learner's completion of a course in a
- * second context is credited by the nightly sweep, not in the request; for
- * those attempts only ((b), (c) and (d)) the spec makes the sweep's own call
- * after the commit (recordCompletion). No journey course is assigned to a
- * learner directly: the journey is the entitlement under test. count_sundays
- * and unlock_mode 'progress' open each day as the one before it is done.
+ * (the launch page and the SCORM commit route). The commit's own request
+ * credits the day through the completion writer (ADR 0024 phase 3), also when
+ * the learner already completed the course in another context (N21; (b), (c)
+ * and (d)): the spec never calls the writer, so a case fails when the route
+ * does not. No journey course is assigned to a learner directly: the journey
+ * is the entitlement under test. count_sundays and unlock_mode 'progress' open
+ * each day as the one before it is done.
  *
  *   Block "launch" (A):
  *   (a)   one course on two days: two official attempts, contexts
@@ -33,7 +32,11 @@
  *         publish never serves another day's attempt: the old number now
  *         names the inserted day, so the link of the started day's course is
  *         refused (?denied=1) and writes nothing, while the day's id link and
- *         its new number resume the started attempt.
+ *         its new number resume the started attempt;
+ *   (f)   the two last days completed at the same moment: day 1 is started,
+ *         a publish puts a new day before it, the new day is started too, and
+ *         the two passed commits go in parallel. Both days are credited, and
+ *         the journey completes once: one badge, one claim (origin learner).
  *
  *   Block "editor" (B, in the browser):
  *   (b1)  two saves in one page session, the second after "Insert a day
@@ -111,13 +114,13 @@
  *              day's context, as the launch serves it); no grant exists and
  *              the enrolment stays active.
  *
- * Not in phase 2 (each comes with its phase): every email (phase 3), the CRM
+ * Not here yet (each comes with its phase): the journey's completion mail
+ * (after the phase 3 merge; the comment in (f) says what is owed), the CRM
  * days[] (9a), the dashboard card and the "Started earlier" list (6), a
  * failed day blocked, then granted and credited (4; C-fail covers only a
  * failed day that a republish moves), the deadline edit and overdue (7, 8),
- * two concurrent completions (phase 3's writer), a credited swapped day's
- * course, code and score on journey admin and the CRM (6, 7, 9a), and a
- * stricter pass rule (the phase 6 day editor).
+ * a credited swapped day's course, code and score on journey admin and the CRM
+ * (6, 7, 9a), and a stricter pass rule (the phase 6 day editor).
  *
  * Needs 0107 on the target database: every seed fails without it. By hand on
  * staging after the code is deployed, never while another lifecycle run or
@@ -420,40 +423,10 @@ async function startDay(req: APIRequestContext, u: User, slug: string, course: s
   return fresh[0].id;
 }
 
-/**
- * The completion branch of the side-effect writer (ADR 0024 step 12), as the
- * nightly sweep calls it, for one completed attempt. Used only for a
- * course's completion in a second context (another day or another enrolment
- * holding a course this learner already completed): until phase 3 the
- * commit route classifies an attempt across the whole course
- * (classifyAttempt, with one scored attempt per course), so such a
- * completion is credited by the sweep, not in the request (N21; the P2-6
- * note's "Left open"). Spec 63 makes the same call. From phase 3 the request
- * credits it and this call finds nothing left to do.
- */
-async function recordCompletion(attemptId: string) {
-  const { error } = await svc().rpc("record_learning_activity", { p_attempt_id: attemptId, p_activity: false });
-  expect(error, `record_learning_activity: ${error?.code} ${error?.message}`).toBeNull();
-}
-
-/**
- * A day completed through the app (launch, then a passed SCORM commit): the
- * day's credit names the attempt. `secondContext`: the learner already
- * completed this course in another context, so the sweep's call follows the
- * commit (recordCompletion).
- */
-async function passDay(
-  req: APIRequestContext,
-  u: User,
-  slug: string,
-  course: string,
-  enr: string,
-  dayId: string,
-  opts: { secondContext?: boolean } = {}
-): Promise<string> {
+/** A day completed through the app (launch, then a passed SCORM commit): the commit's request credits the day with the attempt. */
+async function passDay(req: APIRequestContext, u: User, slug: string, course: string, enr: string, dayId: string): Promise<string> {
   const id = await startDay(req, u, slug, course, enr, dayId);
   await scormCommit(req, id, PASSED, true);
-  if (opts.secondContext) await recordCompletion(id);
   const mine = (await creditsOf([enr])).filter((c) => c.day_id === dayId);
   expect(mine.map((c) => c.attempt_id), "the day is credited with this attempt").toEqual([id]);
   return id;
@@ -698,8 +671,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
     const after = (await attemptsOf(u.id)).filter((r) => r.journey_enrollment_id === s.ea);
     const keep = (rows: JAtt[]) => rows.map((r) => [r.id, r.status, r.context_key, r.journey_enrollment_id, r.journey_day_id]);
     expect(keep(after), "the old attempts keep their enrolment and context").toEqual(keep(old));
-    await scormCommit(req, fresh, PASSED, true);
-    await recordCompletion(fresh); // X's second completion by this learner (N21)
+    await scormCommit(req, fresh, PASSED, true); // X's second completion by this learner (N21)
     expect((await creditsOf([s.ea2])).map((c) => [c.day_id, c.attempt_id]), "the new enrolment's day 1, by the new attempt").toEqual([[s.pa!.days[1], fresh]]);
   });
 
@@ -719,7 +691,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
       expect(html, `${what}: the revision visit's badge`).toContain('data-testid="practice-badge"');
     };
     await review(d1, "a credited day of an active enrolment");
-    await passDay(req, u, slug(), s.x!, s.ea2!, d2, { secondContext: true });
+    await passDay(req, u, slug(), s.x!, s.ea2!, d2);
     const done = await enrolment(s.ea2!);
     expect([done.status, typeof done.completed_at], "the journey completed").toEqual(["completed", "string"]);
     expect((await badgesOf([s.ea2!])).length, "one badge").toBe(1);
@@ -752,8 +724,7 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
         [t1, e1, ctxKey(e1, p1.days[1])],
         [t2, e2, ctxKey(e2, p2.days[1])],
       ]);
-      await scormCommit(req, t2, PASSED, true);
-      await recordCompletion(t2); // Y's second completion by this learner (N21)
+      await scormCommit(req, t2, PASSED, true); // Y's second completion by this learner (N21)
       const byEnrolment = (pairs: string[][]) => [...pairs].sort((a, b) => a[0].localeCompare(b[0]));
       expect(byEnrolment((await creditsOf([e1, e2])).map((c) => [c.enrollment_id, c.attempt_id ?? ""])), "each credit names its own enrolment's attempt")
         .toEqual(byEnrolment([[e1, t1], [e2, t2]]));
@@ -800,6 +771,47 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
       await expectResume(req, u, launchUrl(slug(), s.y!, e, 3), started, bookmark, "the started day by its new number");
       const opened = await startDay(req, u, slug(), s.w!, e, inserted);
       expect(opened, "the inserted day opens its own attempt").not.toBe(started);
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  });
+
+  test("(f) the two last days completed at the same moment: both credited, and the journey completes once", async ({ browser, baseURL }) => {
+    test.setTimeout(400_000);
+    const areq = s.adminCtx!.request;
+    // unlock_mode 'progress' opens one day at a time, so two open days come
+    // from a publish: the started day 1 is kept when a new day goes before it.
+    const pf = await buildJourney(areq, slug(), `Contexts PF ${rand(4)}`, [s.y!, null]);
+    const u = await newUser(s.org!.id, "user", "LF");
+    const e = await enrol(areq, slug(), pf.programId, u.id);
+    const ctx = await authedContext(browser, baseURL!, u.email, u.password);
+    try {
+      const req = ctx.request;
+      const kept = await startDay(req, u, slug(), s.y!, e, pf.days[1]);
+      const put = await areq.put(PROGRAM_API, {
+        data: { orgSlug: slug(), program_id: pf.programId, days: [entry(1, null, s.w!), entry(2, pf.days[1], s.y!), entry(3, pf.days[2], null)] },
+      });
+      expect(put.status(), await put.text()).toBe(200);
+      const pub = await areq.post(PROGRAM_API, { data: { orgSlug: slug(), action: "publish", program_id: pf.programId, apply_to: "all" } });
+      expect(pub.status(), await pub.text()).toBe(200);
+      expect(countsOf((await pub.json()) as Row), "re-pinned, the started day kept; the open day is still number 1").toEqual({ ...ZERO, repinned: 1, started_days_kept: 1 });
+      const inserted = (await activeDays(pf.programId)).find((r) => r.day_number === 1)!.id;
+      const opened = await startDay(req, u, slug(), s.w!, e, inserted);
+      expect((await creditsOf([e])).length, "two days open, none credited").toBe(0);
+
+      await Promise.all([scormCommit(req, opened, PASSED, true), scormCommit(req, kept, PASSED, true)]);
+
+      const byDay = (pairs: Array<[string, string]>) => [...pairs].sort((a, b) => a[0].localeCompare(b[0]));
+      expect(byDay((await creditsOf([e])).map((c) => [c.day_id ?? "", c.attempt_id ?? ""])), "each day credited once, by its own attempt")
+        .toEqual(byDay([[inserted, opened], [pf.days[1], kept]]));
+      const done = await enrolment(e);
+      expect([done.status, typeof done.completed_at], "the journey completed").toEqual(["completed", "string"]);
+      expect((await badgesOf([e])).length, "one badge").toBe(1);
+      expect((await claimsOf([e])).map((c) => c.origin), "one claim, origin learner").toEqual(["learner"]);
+      // THE JOURNEY'S COMPLETION MAIL GOES HERE, with its template (it comes
+      // after the phase 3 merge): one journey_completion mail on the waiting
+      // list under the claim's notice: key for a learner's completion (this
+      // case, and (c)), and none for one a publish makes (C-pub).
     } finally {
       await ctx.close().catch(() => {});
     }
