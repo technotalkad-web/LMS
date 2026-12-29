@@ -475,21 +475,21 @@ console.log("\n(b) each one is a link that says Preview; on a learner page, only
   {
     const at = (s: string) => coursePage.indexOf(s);
     const order = [
-      at("if (previewOnly && !canPreview) {"),
+      at("if (previewOnly && !canPreview && !notReleased) {"),
       at('.from("course_versions")'),
       at('.from("course_packages")'),
       at("const noActiveLanguage ="),
       at("if (previewOnly) {"),
     ];
-    eq("…a role that may not preview is sent away before the version and language reads; the card comes after them",
+    eq("…a role that may not preview is sent away before the version and language reads (a course not released yet excepted: the card says so to every role); the card comes after them",
       order.every((x, i) => x > -1 && (i === 0 || x > order[i - 1])), true);
   }
   eq("the course page: an impersonation has its own line on the card, never \"not enrolled\"",
     [/data-testid=\{impersonation \? "impersonation-preview-only" : "not-enrolled"\}/.test(coursePage),
-      /\{impersonation\s*\?\s*"You're impersonating, so this course opens as a preview only\."\s*:\s*access\.upcomingAt\s*\?\s*"This course is not released to you yet\."\s*:\s*"You're not enrolled in this course\."\s*\}/.test(coursePage)],
+      /\{impersonation\s*\?\s*"You're impersonating, so this course opens as a preview only\."\s*:\s*access\.upcomingAt\s*\?\s*"Not released to you yet\."\s*:\s*"You're not enrolled in this course\."\s*\}/.test(coursePage)],
     [true, true]);
   eq("…and the card without a version or an active language says why, with no link",
-    /\) : \(\s*<p className="text-sm text-muted" data-testid="preview-unavailable">\s*\{current\s*\?\s*"Not available right now: every language of this course is hidden\."\s*:\s*"This course doesn't have a version yet\."\s*\}\s*<\/p>\s*\)\}/.test(coursePage), true);
+    /\) : canPreview \? \(\s*<p className="text-sm text-muted" data-testid="preview-unavailable">\s*\{current\s*\?\s*"Not available right now: every language of this course is hidden\."\s*:\s*"This course doesn't have a version yet\."\s*\}\s*<\/p>\s*\) : null\}/.test(coursePage), true);
   const pathPage = sources.get("app/[org]/(learner)/paths/[pathId]/page.tsx") ?? "";
   eq("the path page hands canPreview to every StepCard", /<StepCard[\s\S]{0,400}?canPreview=\{canPreview\}[\s\S]{0,40}?\/>/.test(pathPage), true);
   eq("the path page's step Preview sits outside the Start/Locked/Coming soon choice (every step)",

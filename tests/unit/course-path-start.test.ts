@@ -364,6 +364,8 @@ function coursePageProblems(src: string): string[] {
       if (/[?&]lp=|startPathId/.test(h)) problems.push(`a Preview link carries lp: ${h}`);
       return;
     }
+    // The chooser's buttons name a holder launch_context answered (course-page-products.test.ts).
+    if (h.includes("holderQuery(holder)")) return;
     starts++;
     if (!/access\.startPathId\s*\?\s*`\?lp=\$\{encodeURIComponent\(access\.startPathId\)\}`\s*:\s*""/.test(h)) problems.push(`a Start without access.startPathId's ?lp=: ${h}`);
   });

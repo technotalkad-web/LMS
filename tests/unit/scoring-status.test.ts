@@ -295,7 +295,7 @@ console.log("\nthe learner course page's two ADR 0014 notices (source check; no 
     return s > 0 && e > s ? src.slice(s, e) : "";
   })();
   const cta = src.slice(src.indexOf("{/* Launch CTA */}"));
-  eq("searchParams carries retry", /searchParams: Promise<\{ switch\?: string; retry\?: string \}>/.test(src) && /retry: retryParam/.test(src), true);
+  eq("searchParams carries retry", /searchParams: Promise<\{ switch\?: string; retry\?: string; choose\?: string \}>/.test(src) && /retry: retryParam/.test(src), true);
   eq("the retry notice sits in the notices block, gated by ?retry", /\{retryParam && \([\s\S]*?Could not open the course\. Please try again\./.test(notices), true);
   eq("the reset-retake notice text sits in the notices block, above the CTA row with the request button",
     notices.includes("Your retake was reset when the module was updated. Request another attempt to continue.") &&
@@ -324,12 +324,12 @@ console.log("\nthe learner course page (source check; no React rig)");
     return s === -1 || e === -1 ? "" : src.slice(s, e);
   };
   // (1) the strict grant read, used two ways
-  eq("(1) grantSnapshotFor(supabase, user.id, c.id) sits inside a try whose catch sets historyUnavailable",
-    /try \{\s*snapshot = await grantSnapshotFor\(supabase, user\.id, c\.id\);\s*\} catch \{\s*historyUnavailable = true;\s*\}/.test(src), true);
+  eq("(1) grantSnapshotFor(supabase, user.id, c.id, …) sits inside a try whose catch sets historyUnavailable, and asks for the context unless 0107 is known to be absent",
+    /try \{\s*snapshot = await grantSnapshotFor\(supabase, user\.id, c\.id, undefined, undefined, previews\.applies !== false\);\s*\} catch \{\s*historyUnavailable = true;\s*\}/.test(src), true);
   eq("…the only grantSnapshotFor( call is that one, and the fail-soft grantRetakeIdsFor is gone",
     [(src.match(/grantSnapshotFor\(/g) ?? []).length, /\bgrantRetakeIdsFor\b/.test(src)], [1, false]);
-  eq("…retakeIds are the snapshot's, or empty for the one-render fallback",
-    /const retakeIds: Set<string> = snapshot\?\.retakeIds \?\? new Set<string>\(\);\s*const scoring = computeScoring\(attempts, policy, retakeIds\);/.test(src), true);
+  eq("…the result reads the snapshot's grants, or none for the one-render fallback, and the retake ids are the result's",
+    /grants: snapshot\?\.rows \?\? \[\],/.test(src) && /const \{ scoring, retakeIds, unusedGrant \} = individual\.result;/.test(src), true);
   eq("…the chain is officialHistory(attempts, snapshot?.rows ?? []) and officialRetakeState(history)",
     /const history = officialHistory\(attempts, snapshot\?\.rows \?\? \[\]\);\s*const retakeState = officialRetakeState\(history\);/.test(src), true);
   // (5) step 11 (1): one rule for the page and the route
@@ -347,15 +347,12 @@ console.log("\nthe learner course page (source check; no React rig)");
   eq("(4) \"Attempt limit reached\", launchBlocked, hasInProgressOfficialRetake and scoring.blocked are gone",
     [/Attempt limit reached/.test(src), /\blaunchBlocked\b/.test(src), /\bhasInProgressOfficialRetake\b/.test(src), /scoring\.blocked/.test(src)], [false, false, false, false]);
   eq("…the pending notice has no blocked clause", /\{attemptRequestState === "pending" && \(/.test(src), true);
-  eq("…the pill reads \"Revision\", never \"Review only\"", [/>\s*Revision\s*</.test(src), /Review only/.test(src)], [true, false]);
+  eq("…the \"Revision\" pill and \"Relaunch\" are gone (the owner's words of 2026-12-29)", [/>\s*Revision\s*</.test(src), /Relaunch/.test(src)], [false, false]);
   // (2) step 10 on the page
-  eq("(2) liveRetake = hasLiveGrantedRetake(attempts, scoring.retakeIds)",
-    /const liveRetake = hasLiveGrantedRetake\(attempts, scoring\.retakeIds\);/.test(src), true);
-  eq("…the Revision pill is guarded by !liveRetake",
-    /!hasUnusedGrant && !liveRetake && scoring\.practiceMode && \(\s*<span[^>]*>\s*Revision\s*<\/span>/.test(src), true);
-  eq("…the practiceMode notice is guarded by !liveRetake",
-    /\{!hasUnusedGrant && !liveRetake && scoring\.practiceMode && \(\s*<p[^>]*>\s*You&apos;ve completed this course\./.test(src), true);
-  eq("…the CTA reads \"Resume course\" while the retake runs", /\{liveRetake\s*\?\s*"Resume course"/.test(src), true);
+  eq("(2) liveRetake is the Individual result's", /const liveRetake = individual\.result\.liveRetake;/.test(src), true);
+  eq("…\"Review only\" shows for a standing result alone: no unused grant, no running retake, and a Start that opens the course on its own",
+    /\{plainStart && !hasUnusedGrant && !liveRetake && isComplete && \(\s*<p[^>]*>\s*Review only\. Your result does not change\./.test(src), true);
+  eq("…the CTA reads \"Resume course\" while the retake runs", /:\s*liveRetake\s*\?\s*"Resume course"/.test(src), true);
   eq("…isInProgress and the language menu's in-progress list skip revision rows",
     /attempts\.some\(\(a\) => a\.status === "in_progress" && !isRevisionAttempt\(a\) && resumable\(a\)\)/.test(src) &&
       /\.filter\(\(a\) => a\.status === "in_progress" && !isRevisionAttempt\(a\)\)/.test(src), true);
@@ -366,8 +363,8 @@ console.log("\nthe learner course page (source check; no React rig)");
   eq("(6) My attempts lists only non-revision rows and numbers that list",
     /const attemptRows = attempts\.filter\(\(a\) => !isRevisionAttempt\(a\)\);/.test(src) &&
       /attemptRows\.map\(\(a, i\) => \(\s*<AttemptRow[\s\S]*?number=\{attemptRows\.length - i\}/.test(src), true);
-  eq("…fetchMyRevisits(svc, user.id, c.id), the service client's only use",
-    [/const revisits = await fetchMyRevisits\(svc, user\.id, c\.id\);/.test(src), (src.match(/\bsvc\b/g) ?? []).length], [true, 2]);
+  eq("…fetchMyRevisits(svc, user.id, c.id) and launch_context, the service client's only uses",
+    [/fetchMyRevisits\(svc, user\.id, c\.id\),/.test(src), /svc\s*\.rpc\("launch_context", \{\s*p_user: user\.id,\s*p_org: org\.id,\s*p_course: c\.id,/.test(src), (src.match(/\bsvc\b/g) ?? []).length], [true, true, 3]);
   eq("…\"Revisited 1 time\" / \"Revisited N times\", hidden on 0 and on a failed read",
     /\{!revisits\.failed && revisits\.count > 0 && \(/.test(src) && src.includes('revisits.count === 1 ? "Revisited 1 time" : `Revisited ${revisits.count} times`'), true);
   eq("…the row markers come from the chain, none when the history is unavailable",
@@ -382,7 +379,7 @@ console.log("\nthe learner course page (source check; no React rig)");
     [pill.includes("Closed — not counted"), pill.includes('title="This attempt was closed before it finished and does not count"'), pill.includes("Reset — module updated")], [true, true, false]);
   // (7) the "Official result history" block
   const block = between("{showHistoryBlock && (", "{retryParam && (");
-  const sectionAt = src.indexOf("{showAttemptsSection && (");
+  const sectionAt = src.indexOf("{showAttemptsSection && ownListShown && (");
   eq("(7) the history block renders before, and outside, the showAttemptsSection branch",
     block.length > 0 && src.indexOf("{showHistoryBlock && (") < sectionAt && src.indexOf('data-testid="official-result-history"') < sectionAt, true);
   eq("…it contains no <Link (text, not links)", /<Link\b/.test(block), false);
@@ -727,6 +724,14 @@ async function snapshotCases() {
       selectOf(q).includes("reissued_from") ? { data: null, error: { code: "42703", message: "column attempt_requests.reissued_from does not exist" } } : { data: rows.map(({ reissued_from: _r, ...x }) => (void _r, x)) }
     );
     const snap = await grantSnapshotFor(client, "u1", "c1", NOW);
+    const lacks = (column: string) => recordingClient((q) =>
+      selectOf(q).includes(column) ? { data: null, error: { code: "42703", message: `column attempt_requests.${column} does not exist` } } : { data: rows });
+    const [has0107, no0107] = [recordingClient(() => ({ data: rows })), lacks("context_key")];
+    await grantSnapshotFor(has0107.client, "u1", "c1", NOW, undefined, true);
+    const undivided = await grantSnapshotFor(no0107.client, "u1", "c1", NOW, undefined, true);
+    const asked = (qs: Query[]) => qs.map((q) => ["reissued_from", "context_key"].map((c) => selectOf(q).includes(c)));
+    eq("withContext: one read that also asks for context_key; without 0107 one re-read, reissued_from kept, the grants still found",
+      [asked(has0107.queries), asked(no0107.queries), [...undivided.retakeIds], undivided.unusedGrant?.id], [[[true, true]], [[true, true], [true, false]], ["r1"], "older"]);
     eq("a database without 0103: re-read without reissued_from (never 'no grants')", [queries.map((q) => selectOf(q).includes("reissued_from")), [...snap.retakeIds], snap.unusedGrant?.id], [[true, false], ["r1"], "older"]);
   }
   {

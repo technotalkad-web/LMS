@@ -164,10 +164,12 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "app/[org]/(learner)/courses/[courseId]/page.tsx": {
-    calls: ["computeScoring(attempts)", "hasLiveGrantedRetake(attempts)", "latestResetRetake(attempts)", "officialHistory(attempts)", "officialRetakeState(history)"],
+    // ADR 0024 phase 6: the result comes from individualResultOf; the chain and
+    // the notices read the Individual rows it answers.
+    calls: ["latestResetRetake(attempts)", "officialHistory(attempts)", "officialRetakeState(history)"],
     feeds: [
       ["attempts are read with select(\"*\")", /\.from\("course_attempts"\)\s*\.select\("\*"\)\s*\.eq\("user_id", user\.id\)/],
-      ["…into `attempts`", /const attempts = \(attemptsResp\.data \?\? \[\]\) as Attempt\[\];/],
+      ["…and `attempts` is the Individual rows of them", /const allAttempts = attemptsResp\.data as Attempt\[\] \| null;[\s\S]*?attempts: versionsErr \|\| attemptsResp\.error \? null : allAttempts,[\s\S]*?const ownIds = new Set\(individual\.result\.rows\.map\(\(r\) => r\.id\)\);\s*const attempts = \(allAttempts \?\? \[\]\)\.filter\(\(a\) => ownIds\.has\(a\.id\)\);/],
     ],
   },
   // Touched by PR 1a, no scoring call: listed so a new one must be checked here.
@@ -579,9 +581,8 @@ const PENDING_0024: string[] = [
   // The launch page left in P2-6: it reads through readContextResult. The
   // continue page, the path page and the status route left in P2-7 (the
   // continue page and the status route read through readContextResult, the
-  // path page through pathProgress). The dashboard and the Library left in
-  // phase 6 (individualResultOf).
-  "app/[org]/(learner)/courses/[courseId]/page.tsx",
+  // path page through pathProgress). The dashboard, the Library and the course
+  // page left in phase 6 (individualResultOf).
   "app/api/attempt-requests/[id]/route.ts",
   "app/api/attempt-requests/bulk/route.ts",
   "app/api/attempt-requests/route.ts",
@@ -609,11 +610,11 @@ console.log("\n(vii) ADR 0024 step 41: computeScoring is called by contextResult
   // The bound is the list's length after the last slice that removed a file
   // (20 on 2026-11-14; 19 since P2-6 took the launch page off on
   // 2026-11-15; 16 since P2-7 took the continue page, the path page and the
-  // status route off; 14 since phase 6 took the dashboard and the Library
-  // off). Each later slice that removes a file lowers it to the
+  // status route off; 13 since phase 6 took the dashboard, the Library
+  // and the course page off). Each later slice that removes a file lowers it to the
   // new length in the same pull request, so a new direct caller cannot take
   // a removed file's place on the list.
-  eq("PENDING_0024 never grows: at most its 14 files since phase 6's cards", PENDING_0024.length <= 14, true);
+  eq("PENDING_0024 never grows: at most its 13 files since phase 6", PENDING_0024.length <= 13, true);
 
   // H3 (the ADR's note of 2026-11-14): the forms that call computeScoring
   // under another name, which the scan by name above cannot see, are refused

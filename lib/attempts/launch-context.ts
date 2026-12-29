@@ -426,6 +426,64 @@ export function resolveLaunchContext(i: ResolveInput): LaunchDecision {
   return refused("not_enrolled");
 }
 
+/** A Learning Path or a journey day in which the learner holds the course (launch_context's holders). */
+export type CourseHolder =
+  | { kind: "path"; pathId: string; stepNumber: number }
+  | { kind: "journey"; enrollmentId: string; dayId: string | null; dayNumber: number };
+
+export type CourseEntry = {
+  /** The learner holds the course on its own: the resolver's Individual rows. */
+  own: boolean;
+  /**
+   * What the course page offers: the plain Start; one button per holder,
+   * because a plain Start could not tell which; or nothing yet.
+   */
+  start: "start" | "choose" | "upcoming";
+  /** The date that holds the course on its own back, when that is the case. */
+  upcomingAt: string | null;
+  holders: CourseHolder[];
+};
+
+/**
+ * What the course page offers a learner (ADR 0024 step 42 and note D4), by the
+ * resolver's own answer to a plain Start, so the page and the launch never
+ * disagree about who holds the course where. Pure.
+ *
+ * `choose` is the page's `?choose=1`. It is an address anybody can type, so it
+ * adds no holder and changes nothing for a learner who holds the course on its
+ * own or nowhere: it can only turn the Start into the one holder's button.
+ *
+ * `ownReleaseAt` is the learner's own future date on an "Everyone" course
+ * (learnerCanAccessCourse; P2-Q2, own direct date wins). The resolver leaves
+ * that case to the self-enrolment, so it is applied here; a released
+ * enrolment of any kind overrides it.
+ */
+export function courseEntryOf(i: {
+  courseId: string;
+  role: OrgRole;
+  facts: LaunchContextFacts;
+  now: string;
+  choose: boolean;
+  ownReleaseAt: string | null;
+}): CourseEntry {
+  const d = resolveLaunchContext({ courseId: i.courseId, role: i.role, params: { lp: null, journey: null, day: null, mode: null, run: null }, facts: i.facts, now: i.now });
+  const course = i.facts.course;
+  if (!course.found || (d.kind === "refused" && d.reason !== "not_enrolled")) return { own: false, start: "start", upcomingAt: null, holders: [] };
+  const holders: CourseHolder[] = [
+    ...i.facts.holders.paths.map((h): CourseHolder => ({ kind: "path", pathId: h.path_id.toLowerCase(), stepNumber: h.step_number })),
+    ...i.facts.holders.journey_days.map(
+      (h): CourseHolder => ({ kind: "journey", enrollmentId: h.enrollment_id.toLowerCase(), dayId: h.day_id?.toLowerCase() ?? null, dayNumber: h.day_number })
+    ),
+  ];
+  const own = d.kind === "launch";
+  const upcomingAt = own
+    ? course.individual.enrolled ? null : i.ownReleaseAt
+    : d.kind === "redirect" && d.to === "upcoming" ? course.individual.upcoming_at : null;
+  if (upcomingAt !== null) return { own, start: holders.length > 0 ? "choose" : "upcoming", upcomingAt, holders };
+  const choose = !own && (holders.length > 1 || (i.choose && holders.length === 1));
+  return { own, start: choose ? "choose" : "start", upcomingAt: null, holders };
+}
+
 /** A path or journey context a request names (the journey day by its id; ids lower case). */
 export type NamedContext = { kind: "path"; pathId: string } | { kind: "journey"; enrollmentId: string; dayId: string };
 

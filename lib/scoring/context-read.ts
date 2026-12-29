@@ -339,8 +339,9 @@ export async function readContextResult(
 export type HeldAttempt = { id: string; course_version_id: string };
 /**
  * An approved grant as a page holds it, with its context_key: readGrantRows
- * answers it. grantSnapshotFor does not select it, so on a database with 0107
- * its rows are refused beside attempts, and alone they read as undivided.
+ * answers it, and grantSnapshotFor when it is asked to (`withContext`). Rows
+ * without it, on a database with 0107, are refused beside attempts, and alone
+ * they read as undivided.
  */
 export type HeldGrant = { id: string };
 

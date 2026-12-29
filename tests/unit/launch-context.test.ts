@@ -45,6 +45,8 @@
  *       otherwise answers close_then_refuse: the page lets its close run
  *       (the row on the deactivated slot is abandoned), then refuses with
  *       journey_resume_row_abandoned.
+ *   (l) courseEntryOf (step 42, note D4): ?choose=1 adds no holder and never
+ *       takes the Start away from a learner without one.
  *   Ruling A3 is in (d): an "Everyone" path learner with no enrolment row
  *   launching a later step is told "enrol first", not locked.
  *
@@ -54,6 +56,7 @@
  */
 import {
   afterSelfEnrol,
+  courseEntryOf,
   journeyOpenDayIsOpen,
   refusalWithoutFacts,
   resolveLaunchContext,
@@ -521,6 +524,17 @@ console.log("\n(k) resumeAfterSlotRouting: a journey resume whose open rows slot
   eq("a credited day: close_then_refuse (no new official attempt on it)", ask({ dayCredited: true }), "close_then_refuse");
   eq("no day number (a removed day), or not a day number: refuse (a journey row needs it)", [ask({ dayNumber: null }), ask({ dayNumber: 0 })], ["close_then_refuse", "close_then_refuse"]);
   eq("a used window (at_row) or a grant: refuse (not a first attempt)", [ask({ candidate: "at_row" }), ask({ candidate: "grant" })], ["close_then_refuse", "close_then_refuse"]);
+}
+
+console.log("\n(l) courseEntryOf: ?choose=1 on the course page");
+{
+  const holder = { path_id: PATH, step_number: 2 };
+  const entry = (paths: (typeof holder)[], choose: boolean) => {
+    const e = courseEntryOf({ courseId: COURSE, role: "user", facts: facts({ holders: { paths, journey_days: [] } }), now: NOW, choose, ownReleaseAt: null });
+    return [e.own, e.start, e.holders.length];
+  };
+  eq("no holder and not held on its own: no chooser without a button in it", [entry([], false), entry([], true)], [[false, "start", 0], [false, "start", 0]]);
+  eq("one holder: the plain Start, or its button when asked", [entry([holder], false), entry([holder], true)], [[false, "start", 1], [false, "choose", 1]]);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
