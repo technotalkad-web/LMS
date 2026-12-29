@@ -217,7 +217,10 @@
  *   (u) journey_enrollment_state reads the scored attempts of the open day
  *       through a lateral subquery whose three keys stand inside it and that
  *       ends in `offset 0`, so the planner cannot join the whole summary
- *       (ADR 0024 step 9);
+ *       (ADR 0024 step 9); v_individual_enrollment_status reads the course
+ *       summary in that form, once, and keeps an enrolment without a result;
+ *       and the overdue count makes its list of overdue enrolments once
+ *       (materialized);
  *   (v) ops/0107-reverse.sql asks for exactly the relations and functions
  *       0109 creates and no earlier file does: the ones ops/0109-reverse.sql
  *       drops and does not create again; and 0107 refuses, before any other
@@ -1760,7 +1763,7 @@ console.log("\n(t) a path whose last open step was removed");
   eq("control: a grant to authenticated is caught", completeProblems(`${mig}\ngrant execute on function ${FN_DONE} to authenticated;`).length, 1);
 }
 
-/** (u): the keys of the lateral read, inside the subquery. */
+/** (u): the keys of the lateral reads, inside the subquery. */
 const LATERAL = "cross join lateral ( select v.official_attempt_id, v.official_status from public.v_context_attempt_summary v "
   + "where v.course_id = od.course_id and v.user_id = e.user_id and v.context_key = od.context_key offset 0 ) s";
 const lateralProblems = (sql: string) => {
@@ -1768,10 +1771,49 @@ const lateralProblems = (sql: string) => {
   if (st === null) return ["no create statement of the function"];
   return collapse(fnBody(st)).includes(LATERAL) ? [] : ["the open day's result is not read through the lateral subquery"];
 };
-console.log("\n(u) the journey state reads one learner's result, not the whole summary");
+/** (u): a view that reads a summary for one learner: the lateral join, whole, and no other read of that summary. */
+const VIEW_LATERALS: Record<string, { summary: string; join: string }> = {
+  v_individual_enrollment_status: {
+    summary: "v_course_attempt_summary",
+    join: "left join lateral ( select v.official_status, v.official_score, v.official_attempt_id, v.live_attempt_count from public.v_course_attempt_summary v "
+      + "where v.course_id = e.course_id and v.user_id = e.user_id offset 0 ) s on true",
+  },
+};
+const viewLateralProblems = (sql: string, view: string) => {
+  const st = rawStatementAt(sql, new RegExp(`create\\s+or\\s+replace\\s+view\\s+public\\.${view}\\s`, "i"));
+  if (st === null) return [`no create statement of ${view}`];
+  const s = collapse(st);
+  const { summary, join } = VIEW_LATERALS[view];
+  const out = s.includes(join) ? [] : [`${view} does not read ${summary} through its lateral subquery`];
+  if (s.split(`public.${summary}`).length !== 2) out.push(`${view} reads ${summary} ${s.split(`public.${summary}`).length - 1} times`);
+  return out;
+};
+/** (u): the list of overdue enrolments is made once, not once per member. */
+const overdueOnceProblems = (sql: string) => {
+  const st = rawStatementAt(sql, /create\s+or\s+replace\s+function\s+public\.attention_overdue_count\(/i);
+  if (st === null) return ["no create statement of the count"];
+  return /\boverdue as materialized \(/.test(collapse(fnBody(st))) ? [] : ["the overdue list is not materialized"];
+};
+console.log("\n(u) the journey state and the status views read one learner's result, not the whole summary");
 {
   eq("the three keys stand inside the lateral subquery, which ends in offset 0", lateralProblems(mig), []);
   eq("control: offset 0 removed is caught", lateralProblems(mig.replace("     offset 0\n", () => "")).length, 1);
+  const at = (view: string, from: string, to: string) => {
+    const i = mig.indexOf(`create or replace view public.${view} `);
+    const j = mig.indexOf(from, i);
+    if (i < 0 || j < 0) throw new Error(`the planted text was not found: ${from}`);
+    return mig.slice(0, j) + to + mig.slice(j + from.length);
+  };
+  for (const [view, { summary }] of Object.entries(VIEW_LATERALS)) {
+    eq(`${view}: the keys stand inside the lateral subquery, which ends in offset 0`, viewLateralProblems(mig, view), []);
+    eq(`control: ${view} without offset 0 is caught`, viewLateralProblems(at(view, "  offset 0\n", ""), view).length, 1);
+    eq(`control: ${view} without the learner's key is caught`, viewLateralProblems(at(view, " and v.user_id = ", " and v.user_id <> "), view).length, 1);
+    eq(`control: ${view} that drops an enrolment without a result is caught`, viewLateralProblems(at(view, "left join lateral (", "cross join lateral ("), view).length, 1);
+    eq(`control: ${view} with a second read of ${summary} is caught`,
+      viewLateralProblems(at(view, ") s on true\n", `) s on true\nleft join public.${summary} s2 on s2.user_id = s.user_id\n`), view).length, 1);
+  }
+  eq("the overdue list is made once", overdueOnceProblems(mig), []);
+  eq("control: the list without materialized is caught", overdueOnceProblems(mig.replace("overdue as materialized (", () => "overdue as (")).length, 1);
 }
 
 /** (v): the objects the 0109 reverse drops for good, as "name" or "name(args)", sorted. */

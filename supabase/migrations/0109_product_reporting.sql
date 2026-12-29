@@ -251,6 +251,13 @@
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the
 -- two matviews that read v_journey_progress took minutes at 20,000 attempts.
+-- v_individual_enrollment_status (section 2) reads the course summary in the
+-- same form, for the same reason: with a filter on the organisation and on
+-- overdue the planner expected one enrolment and scored the whole database
+-- again for each one it met, about a second at 1,000 attempts and ten at
+-- 4,000, with fresh statistics too. In attention_overdue_count (section 6) the
+-- list of overdue enrolments is materialized, so it is made once and not once
+-- per member.
 --
 -- learning_path_complete_finished(uuid) completes every enrolled learner of
 -- the path whose steps all read done, not only those the removed step held
@@ -854,6 +861,9 @@ grant select on public.report_refresh_log to service_role;
 -- overdue is a past due date on an enrolment that is not done.
 -- A reader that splits every enrolment once reads status; no reader takes
 -- done from status.
+-- The official result is read one learner and course at a time, by a lateral
+-- subquery that ends in offset 0 (TIME, in the header). An enrolment with no
+-- attempt keeps its row.
 create or replace view public.v_individual_enrollment_status with (security_invoker = on) as
 select
   e.course_id,
@@ -868,8 +878,12 @@ select
   (t.due_at is not null and t.due_at < now() and not d.done) as overdue
 from public.v_course_enrollments_expanded e
 join public.courses c on c.id = e.course_id
-left join public.v_course_attempt_summary s
-  on s.course_id = e.course_id and s.user_id = e.user_id
+left join lateral (
+  select v.official_status, v.official_score, v.official_attempt_id, v.live_attempt_count
+    from public.v_course_attempt_summary v
+   where v.course_id = e.course_id and v.user_id = e.user_id
+  offset 0
+) s on true
 left join public.v_course_enrollment_terms t
   on t.course_id = e.course_id and t.user_id = e.user_id
 left join public.course_attempts oa
@@ -1435,7 +1449,7 @@ as $$
                        from public.gamification_settings gs
                       where gs.organization_id = p_org), 'Asia/Kolkata') as tz
   ),
-  overdue as (
+  overdue as materialized (
     select s.organization_id, s.user_id, s.due_at
       from public.v_individual_enrollment_status s
      where s.organization_id = p_org
