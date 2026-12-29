@@ -4,9 +4,8 @@ import { resolveOrgMembership } from "@/lib/auth/org-membership";
 import { ensureEngineVersion, updateAttemptFailSoft } from "@/lib/courses/progress";
 import { outcomeFinalVerdict, type OutcomeFinalVerdict } from "@/lib/courses/engine-version";
 import { attemptAbandonedResponse } from "@/lib/attempts/abandon";
-import { fetchReferenceCodes } from "@/lib/reference-codes";
-import { classifyAttempt } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import { recordLearningActivity } from "@/lib/attempts/learning-activity";
+import { isCompletedAttempt } from "@/lib/scoring/policy";
 import {
   commitRuntimeRefusal,
   deriveAttemptStatus,
@@ -18,12 +17,11 @@ import {
 } from "@/lib/scorm/types";
 import { commitDecision } from "@/lib/scorm/commit-decision";
 import { appliedCommitRecord, frozenCommit } from "@/lib/scorm/commit-decision";
-import { logNotQueued, sendNotification, type SendArgs } from "@/lib/notifications/send";
-import { openRun } from "@/lib/notifications/smtp-state";
-import { attemptKey, queueMail, type OutboxMail } from "@/lib/notifications/outbox";
-import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
+import { queueCompletionNotices } from "@/lib/notifications/completion-notices";
+import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { originFromRequest } from "@/lib/http/origin";
-import { fireCompletionWebhook } from "@/lib/integrations/webhook";
+import { fireCompletionWebhookForAttempt } from "@/lib/integrations/webhook";
+import { decideCompletionWebhook, normalizeSuccess } from "@/lib/integrations/webhook-hold";
 
 /**
  *   POST /api/scorm/{attemptId}/commit
@@ -75,34 +73,35 @@ import { fireCompletionWebhook } from "@/lib/integrations/webhook";
  * engine verdict is read before the decision. Under `final` the row freezes at the
  * official fail: every later commit writes `last_activity_at` and, when it carries
  * a pass or another score, the `ignored_pass` record, and nothing else, `cmi_data`
- * included. The answer carries the row's values, so no webhook and no email fire;
- * classification and both RPCs run as for any commit. Under any other verdict the
- * one-time upgrade stays, logged, and on `unknown` or `unreadable` also recorded.
- * The `is_revision` branch comes first.
+ * included. The answer carries the row's values, so the commit changes no result
+ * and fires no webhook; the completion writer is called as for any commit. Under
+ * any other verdict the one-time upgrade stays, logged, and on `unknown` or
+ * `unreadable` also recorded. The `is_revision` branch comes first.
  *
- * ADR 0024 step 60 (phase 2, P2-5 item 5): a Preview's row (`context_kind =
- * 'preview'`) is written as any learner's row is, and is never official: the
- * commit ends after the write, before classification, so no RPC (points, streak,
- * journey credit), no completion email, no CRM webhook and no path completion is
- * made for it. The row comes from the select("*") above, so on a database
- * without 0107 the key is absent and every row reads as today's. Phase 3's
- * writer replaces the check with its own answer, which says the same.
- *
- * Completion mail (migration 0118, the tenant mail waiting list): the course's
- * mail and one for each learning path this commit finished are put on the
- * waiting list in one insert, after the attempt, the points, the journey
- * credit, the webhook and the path reads, and nothing here waits for a send;
- * the list's drain sends them. Each mail's key is
- * `attempt:<attempt id>:<event>:<course or path id>`, so a second commit of
- * the same attempt queues nothing more. One run of the organisation's mail is
- * opened for them (its three reads). A mail the run's own gate refuses (no
- * SMTP set up, a pause, settings that could not be read) is not queued: it
- * goes through the run as it did before the list, which records it and sends
- * nothing. On a database without the list the mail is sent here, last, as
- * before it. Any other failed insert sends nothing, logs the attempt's id
- * and a code, never an address, and writes one failed notification_log row
- * for each mail it did not take (queue_unwritable), in one insert, while the
- * run can still make a call.
+ * ADR 0024 phase 3 (steps 28, 30 and 32): once the row is written, every side
+ * effect comes from ONE call of the SQL completion writer
+ * (lib/attempts/learning-activity.ts). It pays the points and the streak,
+ * credits the journey day, completes the path, claims the completion message,
+ * and says whether the attempt is official. It is called on every commit but a
+ * revision visit's, a frozen row's included, because the day's points are paid
+ * there. In this order, and none of it can change the answer or the saved row:
+ *   1. the writer. A Preview's row, which is written as any learner's is, is
+ *      skipped by it and nothing below runs. A call that fails, or an answer
+ *      that cannot be read, is never official: no mail and no webhook in this
+ *      request. The next commit calls the writer again, and the completion
+ *      sweep repairs everything but the mail;
+ *   2. the mail of the notice the writer claimed
+ *      (lib/notifications/completion-notices.ts), at most one. It goes before
+ *      the webhook because nothing retries a mail, while a message with no
+ *      latch is sent later by the hold sweep;
+ *   3. the CRM webhook, on the rules of the cmi5 route
+ *      (decideCompletionWebhook) and the same latch. A SCORM completion always
+ *      carries its result, so it fires at once; a pass after a message that
+ *      said not passed fires once more; a complete row with no message and no
+ *      change is left to the sweep. So at most two messages go for an attempt.
+ *      A row that carries a webhook_skip_reason makes no webhook call.
+ * On a database without 0107 the writer is missing: the row is saved and
+ * nothing else happens (step 72 allows no fallback).
  */
 export async function POST(
   request: NextRequest,
@@ -154,8 +153,10 @@ export async function POST(
         is_revision?: boolean | null;
         /** 0104 (ADR 0017); undefined on a database without it. */
         ignored_pass?: unknown;
+        /** 0082; undefined on a database without it, which the webhook decision tells from null. */
+        completion_webhook_at?: string | null;
         /** 0107 (ADR 0024); undefined on a database without it. */
-        context_kind?: string | null;
+        webhook_skip_reason?: string | null;
         organization_id?: string;
         course_version_id?: string;
         course_versions?: {
@@ -288,7 +289,7 @@ export async function POST(
     : null;
   if (frozen) {
     // From here on the route reads the row's values, so nothing downstream sees
-    // a change: no justCompleted, no justPassed, and the echo is the row's.
+    // a change, and the echo is the row's.
     ({ completion_status, success_status, status, score } = frozen.echo);
     if (frozen.event) {
       console.warn(
@@ -378,9 +379,9 @@ export async function POST(
     return NextResponse.json({ error: error.message }, { status: 400 });
   }
 
-  // ADR 0014 step 4: a revision visit's commit ends here: no classification,
-  // no RPC, no milestone, no webhook, no email. The answer carries the row's
-  // values, which this commit did not change.
+  // ADR 0014 step 4: a revision visit's commit ends here: no writer call, no
+  // email, no webhook. The answer carries the row's values, which this commit
+  // did not change.
   if (decision.revisionOnly) {
     return NextResponse.json({
       ok: true,
@@ -391,241 +392,56 @@ export async function POST(
     });
   }
 
-  // ADR 0024 step 60 (P2-5 item 5): a Preview is never official, so its commit
-  // ends here, after its own row is written: no classification, no RPC, no
-  // milestone, no webhook, no email, no path completion. The answer is the
-  // write's, as for any learner.
-  if (a.context_kind === "preview") {
-    return NextResponse.json({
-      ok: true,
-      completion_status,
-      success_status,
-      status,
-      score,
-    });
-  }
-
-  // 0081 revision rule: once the attempt is complete, decide whether it is
-  // the learner's OFFICIAL attempt (inside the scoring window) or a revision
-  // run. Only official completions move journey days, XP and the CRM
-  // webhook; a revision run changes nothing but its own row.
-  const nowComplete = completion_status === "completed" || success_status === "passed";
-  let kind: Awaited<ReturnType<typeof classifyAttempt>> = null;
-  if (nowComplete) {
-    try {
-      kind = await classifyAttempt(svc, attemptId);
-    } catch (e) {
-      console.warn("[scorm/commit] attempt classification failed (treated as official):", e);
+  // ADR 0024 phase 3 (see the header): the writer, then the mail, then the
+  // webhook. A skipped or failed answer ends here: no mail and no webhook.
+  const writer = await recordLearningActivity(svc, attemptId);
+  if (writer.kind === "answered") {
+    if (writer.notices.length > 0) {
+      await failSoft(attemptId, "mail", async () => {
+        await queueCompletionNotices(svc, {
+          attemptId,
+          organizationId: a.organization_id ?? "",
+          userId: user.id,
+          learnerEmail: user.email ?? "",
+          // The row's score: this commit's, or the one it left in place.
+          score: score ?? a.score ?? null,
+          notices: writer.notices,
+          portalBase: await originFromRequest().catch(() => ""),
+        });
+      });
     }
-  }
-  // A revision visit's row is never an official run (ADR 0014 step 4; it
-  // returned above, and the gate says so again).
-  const officialRun = a.is_revision !== true && (!nowComplete || !kind || kind.official);
-
-  // Gamification engine: one fail-isolated RPC on EVERY commit (it self-detects
-  // completion from the row just written, dedupes via unique keys, and updates
-  // streak/XP/badges). A failure here must never fail the learner's commit.
-  if (officialRun) {
-    try {
-      await svc.rpc("gamification_record_activity", { p_attempt_id: attemptId });
-      // Yoddha journey (0058): credits the tagged day; no-ops for untagged
-      // attempts and on databases without the function yet.
-      await svc.rpc("journey_record_completion", { p_attempt_id: attemptId });
-    } catch (e) {
-      console.warn("[scorm/commit] gamification failed:", e);
+    // A marker is terminal: that row's message is never sent.
+    if (!a.webhook_skip_reason) {
+      await failSoft(attemptId, "webhook", async () => {
+        const before = {
+          complete: isCompletedAttempt(a),
+          successStatus: normalizeSuccess(a.success_status),
+          webhookAt: a.completion_webhook_at,
+        };
+        const after = {
+          complete: isCompletedAttempt({ completion_status, success_status }),
+          successStatus: normalizeSuccess(success_status),
+        };
+        const message = decideCompletionWebhook({
+          official: writer.official || !after.complete,
+          before,
+          after,
+          batch: { completingStatementCarriedSuccess: true, terminated: false },
+        });
+        const pathFacts =
+          writer.context.kind === "path"
+            ? { passedEver: writer.passedEver, passedByRule: writer.passedByRule, doneRecordedAt: writer.doneRecordedAt }
+            : undefined;
+        if (message === "fire") {
+          await fireCompletionWebhookForAttempt(attemptId, writer.attemptNumber, { pathFacts });
+        } else if (message === "refire" && typeof before.webhookAt === "string") {
+          console.warn(JSON.stringify({ event: "webhook_refired", attempt_id: attemptId }));
+          await fireCompletionWebhookForAttempt(attemptId, writer.attemptNumber, { refireFrom: before.webhookAt, pathFacts });
+        } else if (message === "hold") {
+          console.warn(JSON.stringify({ event: "webhook_held", attempt_id: attemptId }));
+        }
+      });
     }
-  }
-
-  // If this commit transitioned the attempt to completed/passed, fire the
-  // milestone notification once. Compare against previous values.
-  const justCompleted =
-    currentCompletion !== "completed" && completion_status === "completed";
-  const justPassed =
-    currentSuccess !== "passed" && success_status === "passed";
-  if ((justCompleted || justPassed) && officialRun) {
-    await (async () => {
-      try {
-        const { data: row } = await svc
-          .from("course_attempts")
-          .select(
-            // Disambiguate the embed: course_versions <-> courses has TWO FKs
-            // (course_versions.course_id and courses.current_version_id), so an
-            // unqualified courses(...) embed errors out ("more than one
-            // relationship found") and silently skipped the completion email.
-            "organization_id, course_version_id, course_versions(course_id, courses!course_versions_course_id_fkey(title)), score"
-          )
-          .eq("id", attemptId)
-          .maybeSingle();
-        const r = row as
-          | {
-              organization_id?: string;
-              course_versions?: {
-                course_id?: string;
-                courses?: { title?: string } | { title?: string }[];
-              };
-              score?: number | null;
-            }
-          | null;
-        const orgId = r?.organization_id;
-        const courseTitle = (() => {
-          const c = r?.course_versions?.courses;
-          if (!c) return undefined;
-          if (Array.isArray(c)) return c[0]?.title;
-          return c.title;
-        })();
-        if (!orgId) return;
-        const { data: orgRow } = await svc
-          .from("organizations")
-          .select("name, slug")
-          .eq("id", orgId)
-          .maybeSingle();
-        const portalBase = await originFromRequest();
-
-        // CRM completion webhook (0071) — fail-isolated inside this already
-        // fail-isolated block; the employee's CRM record updates in
-        // near-real-time without polling.
-        try {
-          const { data: memRow } = await svc
-            .from("organization_members")
-            .select("employee_id")
-            .eq("organization_id", orgId)
-            .eq("user_id", user.id)
-            .maybeSingle();
-          const webhookCourseId = r?.course_versions?.course_id ?? "";
-          const courseCodes = await fetchReferenceCodes(svc, "courses", [webhookCourseId]);
-          await fireCompletionWebhook(orgId, {
-            event: "course_completed",
-            organization: (orgRow as { slug?: string } | null)?.slug ?? "",
-            employee_id:
-              (memRow as { employee_id?: string | null } | null)?.employee_id ?? null,
-            email: user.email ?? null,
-            user_id: user.id,
-            course_id: webhookCourseId,
-            course_code: courseCodes.get(webhookCourseId) ?? null,
-            course_title: courseTitle ?? "",
-            score: typeof r?.score === "number" ? Math.round(r.score * 100) : null,
-            passed: justPassed || success_status === "passed",
-            completed_at: new Date().toISOString(),
-            attempt_number: kind?.attemptNumber ?? null,
-            official: true,
-          });
-        } catch (e) {
-          console.warn("[scorm/commit] CRM webhook failed:", e);
-        }
-        // The completion mail. The attempt, the points, the journey credit and
-        // the webhook are all written above, and nothing below waits for a
-        // send. One run of the organisation's mail for every mail of this
-        // commit, opened as a single send opens its own (no request budget).
-        const run = await openRun({ organizationId: orgId, db: svc });
-        const orgName = (orgRow as { name?: string } | null)?.name ?? "your org";
-        const dashboard = portalBase
-          ? `${portalBase}/${(orgRow as { slug?: string } | null)?.slug ?? ""}/dashboard`
-          : "";
-        const learner = { user_id: user.id, email: user.email ?? "" };
-        const courseContext = {
-          learner_name: user.email ?? "Learner",
-          learner_email: user.email ?? undefined,
-          course_name: courseTitle ?? "the course",
-          org_name: orgName,
-          score:
-            typeof r?.score === "number"
-              ? `Final score: ${Math.round(r.score * 100)}%.`
-              : "",
-          portal_url: dashboard,
-        };
-        const pathContext = {
-          learner_name: user.email ?? "Learner",
-          learner_email: user.email ?? undefined,
-          org_name: orgName,
-          portal_url: dashboard,
-          direct_link: dashboard,
-        };
-
-        // ---- Did this completion close out a learning path? -----------
-        // A path read that fails leaves the list empty: the course's mail is
-        // queued all the same.
-        const courseId = r?.course_versions?.course_id ?? null;
-        let finished: FinishedPath[] = [];
-        if (courseId) {
-          try {
-            finished = await finishedPathsOf(svc, user.id, orgId, courseId);
-          } catch (e) {
-            console.warn("[scorm/commit] path completion read failed:", e);
-          }
-        }
-
-        // A completion mail through the run, as before the waiting list. The
-        // run's gate decides it as it always has, and writes its row.
-        const sendCourse = () =>
-          sendNotification(
-            { organizationId: orgId, event: "asset_completion", to: learner, context: courseContext },
-            { run }
-          );
-        const sendPath = (p: FinishedPath) =>
-          sendNotification(
-            { organizationId: orgId, event: "path_completion", to: learner, context: { ...pathContext, path_name: p.name, path_id: p.id } },
-            { run }
-          );
-
-        // One insert: the course's mail first, then each finished path's. A
-        // learner with no address cannot wait on the list, so their mail
-        // goes as it did before it.
-        const answer = learner.email
-          ? await queueMail(run, [
-              {
-                event: "asset_completion",
-                to: learner,
-                context: courseContext,
-                key: attemptKey(attemptId, "asset_completion", courseId ?? courseVersionId),
-              },
-              ...finished.map((p): OutboxMail => ({
-                event: "path_completion",
-                to: learner,
-                context: { ...pathContext, path_name: p.name, path_id: p.id },
-                key: attemptKey(attemptId, "path_completion", p.id),
-              })),
-            ])
-          : null;
-
-        if (!answer || answer.kind === "missing") {
-          // No waiting list on this database: sent here, last, as before it.
-          await sendCourse();
-          for (const p of finished) await sendPath(p);
-          return;
-        }
-        const notQueued = new Map<string, number>();
-        const notTaken: Array<{ args: SendArgs; error: string }> = [];
-        for (const [k, q] of answer.results.entries()) {
-          // Queued, or already waiting under its key: the drain sends it.
-          if (q.status === "queued" || q.status === "duplicate") continue;
-          if (q.status === "refused") {
-            // Not for the list (no SMTP set up, a pause, settings that could
-            // not be read): the same gate refuses it on the run, so no send
-            // starts, and its row and the not-sent alert are written as
-            // before the list.
-            if (k === 0) await sendCourse();
-            else await sendPath(finished[k - 1]);
-            continue;
-          }
-          // The list did not take it: nothing is sent.
-          notQueued.set(q.status, (notQueued.get(q.status) ?? 0) + 1);
-          notTaken.push({
-            args:
-              k === 0
-                ? { organizationId: orgId, event: "asset_completion", to: learner, context: courseContext }
-                : { organizationId: orgId, event: "path_completion", to: learner, context: { ...pathContext, path_name: finished[k - 1].name, path_id: finished[k - 1].id } },
-            error: q.error,
-          });
-        }
-        for (const [code, count] of notQueued) {
-          console.warn(JSON.stringify({ event: COMPLETION_NOT_QUEUED_EVENT, attempt_id: attemptId, code, count }));
-        }
-        // No administrator reads this answer: each mail not taken gets one failed log row, in one insert.
-        await logNotQueued(run, notTaken);
-      } catch (e) {
-        console.warn("[scorm/commit] notify failed:", e);
-      }
-    })();
   }
 
   return NextResponse.json({
@@ -637,6 +453,15 @@ export async function POST(
   });
 }
 
+/** A step after the save: whatever it throws, the next step runs and the learner's answer stands. */
+async function failSoft(attemptId: string, step: "mail" | "webhook", run: () => Promise<void>): Promise<void> {
+  try {
+    await run();
+  } catch (e) {
+    console.warn(JSON.stringify({ event: "completion_step_failed", attempt_id: attemptId, step, error: e instanceof Error ? e.name : "unknown" }));
+  }
+}
+
 /**
  * ADR 0010 refusal body: the error code, the attempt's manifest_type for a
  * 409 (that string only, no ids) and a fixed message.
@@ -644,161 +469,4 @@ export async function POST(
 function runtimeRefusalResponse(r: CommitRuntimeRefusal) {
   const { status, ...body } = r;
   return NextResponse.json(body, { status });
-}
-
-/** The fixed log line of a completion mail the waiting list did not take: the attempt's id, a code and a count, never an address. */
-const COMPLETION_NOT_QUEUED_EVENT = "completion_mail_not_queued";
-
-type FinishedPath = { id: string; name: string };
-
-/**
- * The learning paths this learner has now finished within the path, each
- * with its name: the paths that hold the course, those the learner is
- * assigned to (directly, by a team of the organisation, or organisation-wide),
- * and of those the ones whose every course has a completed or passed attempt
- * launched from within that path. Empty when any step finds nothing; a read
- * that fails reads as nothing, as before.
- */
-async function finishedPathsOf(
-  svc: SupabaseClient,
-  userId: string,
-  orgId: string,
-  courseId: string
-): Promise<FinishedPath[]> {
-  // Find paths containing this course.
-  const { data: stepRows } = await svc
-    .from("learning_path_courses")
-    .select("path_id")
-    .eq("course_id", courseId);
-  const candidatePathIds = (stepRows ?? []).map(
-    (s) => s.path_id as string
-  );
-  if (candidatePathIds.length === 0) return [];
-
-  // Which of those paths is this user actually assigned to?
-  // Reuse the assignment-expansion: direct, team, or org-wide.
-  const { data: teamRows2 } = await svc
-    .from("team_members")
-    .select("team_id, teams!inner(organization_id)")
-    .eq("user_id", userId);
-  const teamIds = ((teamRows2 ?? []) as Array<{
-    team_id: string;
-    teams:
-      | { organization_id: string }
-      | Array<{ organization_id: string }>;
-  }>)
-    .filter((tr) => {
-      const t = Array.isArray(tr.teams) ? tr.teams[0] : tr.teams;
-      return t?.organization_id === orgId;
-    })
-    .map((tr) => tr.team_id);
-
-  const { data: paRows } = await svc
-    .from("learning_path_assignments")
-    .select("path_id, assignee_type, user_id, team_id")
-    .in("path_id", candidatePathIds);
-  const assignedPathIds = new Set(
-    ((paRows ?? []) as Array<{
-      path_id: string;
-      assignee_type: "user" | "team" | "org";
-      user_id: string | null;
-      team_id: string | null;
-    }>)
-      .filter(
-        (a) =>
-          (a.assignee_type === "user" && a.user_id === userId) ||
-          a.assignee_type === "org" ||
-          (a.assignee_type === "team" &&
-            a.team_id &&
-            teamIds.includes(a.team_id))
-      )
-      .map((a) => a.path_id)
-  );
-  if (assignedPathIds.size === 0) return [];
-
-  // For each assigned path, check whether the user has completed
-  // every course in it.
-  const { data: allSteps } = await svc
-    .from("learning_path_courses")
-    .select("path_id, course_id")
-    .in("path_id", Array.from(assignedPathIds));
-  const stepsByPath = new Map<string, string[]>();
-  for (const s of (allSteps ?? []) as Array<{
-    path_id: string;
-    course_id: string;
-  }>) {
-    const arr = stepsByPath.get(s.path_id) ?? [];
-    arr.push(s.course_id);
-    stepsByPath.set(s.path_id, arr);
-  }
-  const allCourseIds = Array.from(
-    new Set(Array.from(stepsByPath.values()).flat())
-  );
-  const { data: vRows } = await svc
-    .from("course_versions")
-    .select("id, course_id")
-    .in("course_id", allCourseIds);
-  const verToCourse = new Map(
-    ((vRows ?? []) as Array<{ id: string; course_id: string }>).map(
-      (v) => [v.id, v.course_id]
-    )
-  );
-  const verIds = Array.from(verToCourse.keys());
-  // ADR 0024 P2-5 item 5b: a Preview never completes a path step, so the
-  // read drops `context_kind = 'preview'` rows (a by-role row the 0107
-  // paste labelled keeps its path tag). On a database without 0107 the
-  // filter's missing-column error reads today's select once
-  // (readWithContextFilter). Phase 3's writer replaces this read.
-  const previews: ContextFilterState = { applies: null };
-  const { data: aRows } = verIds.length
-    ? await readWithContextFilter(previews, (apply) =>
-        withoutPreviews(
-          svc
-            .from("course_attempts")
-            .select(
-              "course_version_id, completion_status, success_status, learning_path_id"
-            )
-            .eq("user_id", userId)
-            .in("course_version_id", verIds),
-          apply
-        )
-      )
-    : { data: [] };
-  // Path completion counts ONLY attempts launched from WITHIN the path
-  // (learning_path_id === that path). A standalone completion of the same
-  // module does not retroactively advance a path. (Product decision L2.)
-  // Done-courses are keyed per path.
-  const doneByPath = new Map<string, Set<string>>();
-  for (const a of (aRows ?? []) as Array<{
-    course_version_id: string;
-    completion_status: string;
-    success_status: string;
-    learning_path_id: string | null;
-  }>) {
-    if (!a.learning_path_id) continue;
-    if (
-      a.completion_status === "completed" ||
-      a.success_status === "passed"
-    ) {
-      const cid = verToCourse.get(a.course_version_id);
-      if (!cid) continue;
-      const set = doneByPath.get(a.learning_path_id) ?? new Set<string>();
-      set.add(cid);
-      doneByPath.set(a.learning_path_id, set);
-    }
-  }
-
-  // Resolve names for any path the user has now finished within-path.
-  const finishedPathIds = Array.from(assignedPathIds).filter((pid) => {
-    const steps = stepsByPath.get(pid) ?? [];
-    const done = doneByPath.get(pid) ?? new Set<string>();
-    return steps.length > 0 && steps.every((cid) => done.has(cid));
-  });
-  if (finishedPathIds.length === 0) return [];
-
-  const { data: pathNameRows } = await svc
-    .from("learning_paths")
-    .select("id, name")
-    .in("id", finishedPathIds);
-  return ((pathNameRows ?? []) as Array<{ id: string; name: string }>).map((p) => ({ id: p.id, name: p.name }));
 }

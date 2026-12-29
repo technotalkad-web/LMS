@@ -618,8 +618,38 @@ address or a text):
   how many were not emailed. Seen again and again, check the database and
   send the lines to the architect.
 - `completion_mail_not_queued`: a completion mail the list did not take. It
-  carries the attempt's id, a code and a count. The learner's result is
-  stored all the same.
+  carries the attempt's id, a code and a count (and the organisation's id,
+  `org_id`, when no attempt is behind the mail). The learner's result is
+  stored all the same, and the mail is not tried again. The codes:
+  `queue_unwritable` as above; `left` for mail past one request's room;
+  `thrown` for an error of our own (send the line to the architect); and
+  `address_unreadable`: the learner's address could not be read, so nobody
+  of that read was mailed. The skip is then also on record under the site
+  `completion-notices`, as for every sender that could not read its
+  recipients (`mail_recipients_unreadable`). Seen again and again, check the
+  database.
+- `learning_activity_failed`: the completion writer (the database function
+  `record_learning_activity`, migration 0107) gave no usable answer for a
+  stored result. It carries the attempt's id and a code. The learner's
+  result is stored; in that request no points, credit, completion, mail or
+  webhook followed. Nothing is to be done for one line: the attempt's next
+  save calls the writer again, else the completion sweep repairs all of it
+  but the completion mail, which is then never sent, and the webhook goes
+  from its own sweep. The codes: `PGRST202` means the database has no 0107
+  (paste the migration; every completion is affected until then);
+  `unreadable` means the answer is not in the shape this build knows, so the
+  build and the migration do not match: send it to the architect;
+  `unknown` and `thrown` mean the call got no answer; any other is the
+  database's error code. Repeated lines: check the database.
+- `completion_notice_unstamped`: a completion mail was sent, and its notice
+  could not be marked as sent. It carries the notice's id and a code. The
+  learner has the mail and gets no second one; only `sent_at` stays empty in
+  `completion_notices`. It can come only where mail is sent without the list
+  (a database without 0118). Nothing to do unless it repeats.
+- `completion_step_failed`: the mail or the webhook step after a SCORM save
+  stopped on an error of our own. It carries the attempt's id, the step and
+  the error's name. The result is stored and the other step still ran. Send
+  the line to the architect.
 - `mail_outbox_claim_failed`: a claim did not answer. It carries the
   organisation's id when the call named one, and the database's error code.
   The call stops and nothing was claimed.

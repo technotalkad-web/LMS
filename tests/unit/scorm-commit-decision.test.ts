@@ -68,11 +68,9 @@ console.log("\nthe route applies the decision (source)");
   eq("one write: updateAttemptFailSoft(svc, attemptId, update, { userId: user.id })",
     (src.match(/updateAttemptFailSoft\(/g) ?? []).length, 1);
   const ret = src.indexOf("if (decision.revisionOnly) {");
-  eq("the revision commit returns after the write, before classification, RPCs and the webhook",
-    ret > src.indexOf("updateAttemptFailSoft(svc") && ret < src.indexOf("classifyAttempt(svc") &&
-      ret < src.indexOf('svc.rpc("gamification_record_activity"') && ret < src.indexOf("fireCompletionWebhook("), true);
-  eq("officialRun carries the flag gate too",
-    /const officialRun = a\.is_revision !== true && \(!nowComplete \|\| !kind \|\| kind\.official\);/.test(src), true);
+  const at = ["updateAttemptFailSoft(svc", "if (decision.revisionOnly) {", "recordLearningActivity(svc", "queueCompletionNotices(svc", "fireCompletionWebhookForAttempt(attemptId"].map((x) => src.indexOf(x));
+  eq("the revision commit returns after the write, before the writer, the mail and the webhook, in that order",
+    [ret > 0, at.every((x, n) => x > 0 && (n === 0 || x > at[n - 1]))], [true, true]);
 }
 
 console.log("\nADR 0017 step 9: the freeze is a third outcome of the twin");

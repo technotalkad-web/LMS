@@ -14,8 +14,10 @@
  *         (the first page decides), and its every
  *         caller, grantSnapshotForUsers's paged grant read included, is
  *         listed;
- *   (ii)  both gamification_record_activity call sites carry the revision
- *         gate (`officialRun` starts with the row's flag);
+ *   (ii)  a revision visit reaches no side effect: the statements route's
+ *         gamification_record_activity call carries the gate (`officialRun`
+ *         starts with the row's flag), and the SCORM commit returns before its
+ *         one call of the completion writer;
  *   (iii) no `.delete()` touches course_attempts, xapi_statements, xp_events
  *         or revision_visits under app/, lib/ and components/;
  *   (iv)  every officialStatuses / loadEnrolledCourseStatus caller is listed,
@@ -393,13 +395,12 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
     }), Object.keys(PAGED_OTHER).map(() => true));
 }
 
-console.log("\n(ii) both gamification_record_activity call sites carry the revision gate");
+console.log("\n(ii) a revision visit reaches no side effect: the statements route's gate, the commit route's early return");
 {
   const sites = [...sources.entries()].filter(([, s]) => /\.rpc\(\s*"gamification_record_activity"/.test(s)).map(([f]) => f).sort();
-  eq("exactly two call sites: the SCORM commit and the xAPI statements route", sites, ["app/api/scorm/[attemptId]/commit/route.ts", "app/api/xapi/statements/route.ts"].sort());
+  eq("one gamification_record_activity call site: the xAPI statements route", sites, ["app/api/xapi/statements/route.ts"]);
   const GATES: Record<string, RegExp> = {
     "app/api/xapi/statements/route.ts": /const officialRun = !isRevision && \(!nowComplete \|\| !kind \|\| kind\.official\);/,
-    "app/api/scorm/[attemptId]/commit/route.ts": /const officialRun = a\.is_revision !== true && \(!nowComplete \|\| !kind \|\| kind\.official\);/,
   };
   for (const f of sites) {
     const src = sources.get(f) ?? "";
@@ -408,6 +409,11 @@ console.log("\n(ii) both gamification_record_activity call sites carry the revis
     const gate = src.lastIndexOf("if (officialRun) {", at);
     eq(`${f}: the RPC sits under if (officialRun)`, gate > 0 && gate > src.indexOf("const officialRun ="), true);
   }
+  // ADR 0024 step 28: the commit route's one side-effect call is the completion writer.
+  const commit = sources.get("app/api/scorm/[attemptId]/commit/route.ts") ?? "";
+  const revisionReturn = commit.indexOf("if (decision.revisionOnly) {");
+  eq("the SCORM commit calls the completion writer once, after the revision visit's return",
+    [(commit.match(/recordLearningActivity\(svc, attemptId\)/g) ?? []).length, revisionReturn > 0 && revisionReturn < commit.indexOf("recordLearningActivity(svc, attemptId)")], [1, true]);
   eq("the statements route reads isRevision from the bound row, never from the token",
     /const isRevision = row\.is_revision === true;/.test(sources.get("app/api/xapi/statements/route.ts") ?? ""), true);
 }

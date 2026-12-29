@@ -582,7 +582,6 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   /** Each read P2-5 filters outside the launch page, by its scanner key; each must read `preview`. */
   const FIVE_B: Array<[string, string]> = [
     ["lib/scoring/attempt-kind.ts :: listFor :: preview", "item 5b: the list classifyAttempt scores (phase 3's writer replaces it)"],
-    ["app/api/scorm/[attemptId]/commit/route.ts :: finishedPathsOf :: preview", "item 5b: the commit route's path-completion read (phase 3's writer replaces it)"],
     ["app/[org]/(learner)/courses/[courseId]/page.tsx :: CourseDetailPage :: preview", "item 4: the course page's own record ('Request another attempt' follows the attempt's context)"],
     ["lib/courses/learner-history.ts :: countLearnerAttempts :: preview", "item 4: the record-protection count, by context_kind"],
     ["app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: POST :: preview", "item 4: the restart's classes, by context_kind"],
@@ -596,8 +595,7 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   const files = new Set(FIVE_B.map(([k]) => k.split(" :: ")[0]));
   const found = reads.filter((s) => files.has(s.file)).map(key);
   eq("every listed read is found, filtered", FIVE_B.map(([k]) => k).filter((k) => !found.includes(k)), []);
-  // The files' other reads, none in item 5b's list: the commit route's bound
-  // row and its completion-email row (both by the attempt's id), the status
+  // The files' other reads, none in item 5b's list: the status
   // route's own attempt, classifyAttempt's own row and
   // classifyAttemptInContext's (which answers "not official" for a preview by
   // the row's own context_kind), the restart's selection
@@ -611,8 +609,6 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   // files fails here until it is decided.
   eq("…and the files' unfiltered reads are exactly the known single-row or selection reads", found.filter((k) => k.endsWith(":: none")).sort(), [
     "app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: select :: none",
-    "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
-    "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
     "lib/attempts/force-restart.ts :: readSelection :: none",
     "lib/attempts/force-restart.ts :: rereadShortfall :: none",
     "lib/scoring/attempt-kind.ts :: classifyAttemptInContext :: none",

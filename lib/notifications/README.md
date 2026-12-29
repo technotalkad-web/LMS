@@ -46,12 +46,12 @@ in `templates.ts`; admins can override per-event in Settings.
 | `account_creation` | `/api/users` (POST), `/api/users/bulk`                | The new learner         |
 | `asset_assignment` | `/api/assignments` (POST)                             | Affected learners       |
 | `asset_unassignment`| `/api/assignments/[id]` (DELETE)                     | Affected learners       |
-| `asset_completion` | `/api/scorm/[id]/commit` on first-time terminal state | The completing learner  |
+| `asset_completion` | `/api/scorm/[id]/commit`, for the completion writer's notice (`completion-notices.ts`) | The completing learner  |
 | `asset_reminder`   | `/api/cron/reminders` (POST)                          | Assigned, not-yet-done  |
 | `asset_update`     | `/api/courses/upload` (with `notify_update`) and `/api/learning-paths/[id]/courses` (with `notify_update`) | Assigned learners       |
 | `path_assignment`  | `/api/learning-path-assignments` (POST)               | Affected learners       |
 | `path_unassignment`| `/api/learning-path-assignments/[id]` (DELETE)        | Affected learners       |
-| `path_completion`  | `/api/scorm/[id]/commit` (derived path-done check)    | The completing learner  |
+| `path_completion`  | as `asset_completion`; a path's step sends no mail of its own | The completing learner  |
 | `custom_broadcast` | `/api/notifications/broadcast` (admin-initiated)      | Selected audience       |
 
 The two public credential events, `password_reset` and `magic_link`, are
@@ -123,8 +123,10 @@ written then, once.
   - `deliver: "queue_only"`: the mail to administrators from a ticket
     (`lib/tickets/notify.ts`) or an attempt request (`lib/attempts/requests.ts`).
     Queued; none is sent in the request.
-  - `queueMail`: completion mail (`/api/scorm/[id]/commit`), the course's and
-    each finished path's, in one insert; the route waits for no send.
+  - `queueMail`: completion mail (`completion-notices.ts`, called by
+    `/api/scorm/[id]/commit`), one mail for the notice the completion writer
+    claimed, the course's or the path's; the route waits for no send. The
+    list's finishing call stamps the notice's `sent_at`.
 - **What never waits.** Reminders (`/api/cron/reminders`), journey nudges and
   escalations (`/api/cron/journey-nudges`), a manager's nudges
   (`lib/manager/actions.ts`), decision mail (an attempt request's answer, the
@@ -159,7 +161,7 @@ written then, once.
   wait again, with no row. A row this build cannot read as mail ends
   `cancelled` (`unreadable`) with one `failed` log row (`queue_unreadable`).
 - **Keys.** `batch:<batch>:<user>` for an action's mail and
-  `attempt:<attempt>:<event>:<course or path>` for completion mail. The unique
+  `notice:<completion notice>` for completion mail. The unique
   index on the organisation and the key skips a mail already waiting.
 - **Size.** A row at most `QUEUE_ROW_MAX_BYTES`, one request at most
   `QUEUE_REQUEST_MAX_BYTES`, in inserts of at most `QUEUE_INSERT_MAX_ROWS`
@@ -170,8 +172,8 @@ written then, once.
 - **Answers.** `mailCounts` adds `queued` and `batch_id` only when some mail
   waits, so an answer that queued nothing reads as before the list.
 - **Mail the list did not take** (`queue_unwritable`) is never sent by the
-  request. An action's answer counts it as not emailed. The commit route and
-  the `queue_only` senders, whose answer no administrator reads, also write
+  request. An action's answer counts it as not emailed. `completion-notices.ts`
+  and the `queue_only` senders, whose answer no administrator reads, also write
   one `failed` log row for each (`logNotQueued`), while the run can still
   make a call.
 - **Without migration 0118** the first insert finds no table and the mail is

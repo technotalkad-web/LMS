@@ -266,7 +266,7 @@ async function main() {
     const deliverClean = `await sendMany(run, people, (p) => ({ event: "custom_broadcast", to, context: {}, override }), { deliver: "first_group" });`;
     eq("a queued broadcast from the broadcast route passes", scanSource("app/api/notifications/broadcast/route.ts", deliverClean).findings, []);
     const queuedClean = `await queueMail(run, [{ event: "asset_completion", to, context: {}, key }, { event: "path_completion", to, context: {}, key: k2 }]);`;
-    eq("…and a queueMail of completion mail from the commit route", scanSource("app/api/scorm/[attemptId]/commit/route.ts", queuedClean).findings, []);
+    eq("…and a queueMail of completion mail from the completion notices' sender", scanSource("lib/notifications/completion-notices.ts", queuedClean).findings, []);
     const reminder = `await queueMail(run, [{ event: "asset_reminder", to, context: {}, key }]);
       await sendMany(run, due, (d) => ({ event: "asset_reminder", to, context: {} }), { deliver: "first_group" });
       await sendMany(run, due, (d) => ({ event: "asset_reminder", to, context: {} }));`;
