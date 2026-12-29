@@ -33,7 +33,7 @@ The writer calls work on a row whose settled mark is taken off first, in a trans
 | `refresh_gamification_views()` | 0.5 s | 1.0 s | 3.0 s |
 | `refresh_report_views()` | recorded | recorded | recorded |
 
-"Twice the 1,000 figure" has a floor of 1 ms, below which the clock decides. Read it with the learner's own rows in mind (printed for each scale): the seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above, and a path read works through the learner's rows, so its figure grows with them and not with the table. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+"Twice the 1,000 figure" has a floor of 1 ms, below which the clock decides. The seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above (the count is printed), so the 1,000 figure is that of a lighter learner. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
 
 ## What a result means
 

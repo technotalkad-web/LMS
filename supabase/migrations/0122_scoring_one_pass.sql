@@ -23,9 +23,10 @@
 --      the learner and the context reaches course_attempts.
 --   The rows are the same, column by column. Names, column order and types
 --   are the same too (create or replace view refuses any other), and so are
---   the option, the comment and the grants. Every window of the views names
---   all the keys of the view (course, learner, context) in its partition by:
---   that is what lets a filter pass. A later change must keep it.
+--   the option, the comment and the grants. A window lets a condition
+--   through only on the columns it is partitioned by, so each window here is
+--   partitioned by the course, the learner and (in the first view) the
+--   context; a later change of these views must do the same.
 --   Every reader keeps its text: the two summaries, the path views,
 --   official_attempt_in_context, record_learning_activity, launch_context
 --   and the report matviews.
@@ -44,8 +45,8 @@
 --   0105, 0106 if not yet pasted, 0107, 0112, THIS FILE, the release tag,
 --   0108, 0109.
 --
--- REQUIRES 0107 (section 0 refuses without it). It reads nothing of 0112,
--- 0108 or 0109, and may be pasted before or after them.
+-- REQUIRES 0107 (section 0 refuses without it). It reads nothing of 0112 or
+-- 0108 and may be pasted before or after them; staging holds both.
 --
 -- RE-PASTE. Idempotent: a second paste writes the same two views. After ANY
 -- later paste of 0107 (possible on staging until 0109), paste 0112 and then

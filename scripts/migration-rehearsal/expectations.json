@@ -5724,7 +5724,7 @@
     },
     {
       "name": "0121-then-0105-0107-0112-0122-0108",
-      "title": "ADR 0024 steps 9 and 74, production's order: the 0115-then-sitting scenario with 0113, 0114, 0117, 0118, 0121 and 0106 pasted before the sitting, as on production since December 2026; then the sitting: 0105, 0107, 0112, 0122 directly after it, and 0108 after the tag. Every 0107 assertion file runs before 0122 and all but assert-0107-launch.sql (its (45b) reads the refresh answer that 0112 replaces) after it, and assert-0122.sql, the parity and the rule-change files run again after 0108.",
+      "title": "ADR 0024 steps 9 and 74, production's order: the 0115-then-sitting scenario with 0113, 0114, 0117, 0118, 0121 and 0106 pasted before the sitting, as on production since December 2026; then the sitting: 0105, 0107, 0112, 0122 directly after it, and 0108 after the tag. Every 0107 assertion file runs before 0122 and all but assert-0107-launch.sql (its (45b) reads the refresh answer that 0112 replaces) after it, and assert-0122.sql, the parity and the rule-change files run again after 0108. Last, staging's order: the 0122 reverse, then 0122 pasted on a database that holds 0108, with the same comparisons and files.",
       "steps": [
         { "sql": "shim.sql" },
         { "sql": "shim-dashboard.sql" },
@@ -5789,6 +5789,17 @@
         { "sql": "assert-0115.sql" },
         { "script": { "label": "the after-checks run alone after the sitting", "file": "ops/0115-after-checks.sql", "times": 1 } },
         { "sql": "assert-0122.sql" },
+        { "sql": "assert-0107-parity.sql" },
+        { "sql": "assert-0107-rulechange.sql" },
+        { "script": { "label": "the 0122 reverse after 0108 (the state staging is in today)", "file": "ops/0122-reverse.sql", "times": 1 } },
+        { "fingerprint": { "take": "staging_today" } },
+        { "rows": { "take": "staging_today" } },
+        { "apply": { "label": "0122 after 0108, staging's order, pasted twice", "files": ["0122"], "times": 2 } },
+        { "fingerprint": { "label": "after 0122 on staging's order: the two bodies and nothing else", "equals": "staging_today", "except": { "view:v_context_attempt_scoring": "0122: the one-pass body", "view:v_course_attempt_scoring": "0122: the one-pass body" } } },
+        { "rows": { "label": "after 0122 on staging's order", "equals": "staging_today" } },
+        { "sql": "assert-0122.sql" },
+        { "sql": "assert-0108.sql" },
+        { "sql": "assert-0112.sql" },
         { "sql": "assert-0107-parity.sql" },
         { "sql": "assert-0107-rulechange.sql" }
       ]
