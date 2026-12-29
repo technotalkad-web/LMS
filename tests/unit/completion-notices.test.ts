@@ -14,6 +14,12 @@
  * no request at all; no log line names an address; and the calls: 6 when the
  * caller gives the address, 7 when it is read here.
  *
+ * The list form (many learners of one organisation, no attempt): the same 7
+ * calls for 1, 2 and 60 learners; each learner's own outcome among others'
+ * (a duplicate, no address, an address read that failed); what is past a
+ * cap or a budget is counted and recorded, never dropped; and a database
+ * without the list keeps the whole request within 40 calls.
+ *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/completion-notices.test.ts   (or npm run test:unit)
@@ -21,7 +27,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { COMPLETION_NOT_QUEUED_EVENT, NOTICE_UNSTAMPED_EVENT, queueCompletionNotices, type CompletionNoticesArgs } from "../../lib/notifications/completion-notices";
+import { ADDRESS_CHUNK, COMPLETION_NOT_QUEUED_EVENT, NOTICE_LIST_MAX, NOTICE_UNSTAMPED_EVENT, NO_ADDRESS, queueCompletionNoticeList, queueCompletionNotices, type CompletionNoticeListArgs, type CompletionNoticesArgs, type LearnerNotice } from "../../lib/notifications/completion-notices";
+import { ADMIN_REQUEST_OWN_CALLS, CALL_SUM_LIMIT, requestBudget } from "../../lib/notifications/smtp-state";
 import type { WriterNotice } from "../../lib/attempts/learning-activity";
 import { ORG, captureLogs, eq, finish, freshWorld, installStub, removeStub, requests, world, type Row, type World } from "./mail-world";
 
@@ -136,7 +143,7 @@ async function noList() {
   const c = await run([COURSE_NOTICE]);
   eq("sent once, its row written, its notice stamped and no other", [c.value, inserts().length, sends().map((r) => (r.body as Row).to), logged(), stamped()], [["sent"], 1, [EMAIL], [["asset_completion", LEARNER, "sent", null]], [COURSE_NOTICE.id]]);
   const patch = requests.find((r) => r.table === "completion_notices")!;
-  eq("the stamp is a conditional update of sent_at alone", [patch.method, patch.query.get("id"), patch.query.get("sent_at"), Object.keys(patch.body as Row)], ["PATCH", `eq.${COURSE_NOTICE.id}`, "is.null", ["sent_at"]]);
+  eq("the stamp is a conditional update of sent_at alone", [patch.method, patch.query.get("id"), patch.query.get("sent_at"), Object.keys(patch.body as Row)], ["PATCH", `in.(${COURSE_NOTICE.id})`, "is.null", ["sent_at"]]);
   eq("the stamp is the last request, after the send", requests.indexOf(patch) > requests.indexOf(sends()[0]), true);
   const p = await run([PATH_NOTICE]);
   eq("a path's mail the same way", [p.value, (sends()[0].body as Row).subject, stampOf(PATH_NOTICE) !== null], [["sent"], "You finished Lending basics! 🎉", true]);
@@ -213,6 +220,120 @@ async function neverThrows() {
   eq("a client that throws: an answer for each notice, one line with a fixed code", [r.value, r.json, r.lines.some((l) => l.includes(EMAIL))], [["unsupported", "not_queued"], [line("thrown")], false]);
 }
 
+/* ---------------- the list form ---------------- */
+
+const learnerId = (n: number) => `0f000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const learnerEmail = (n: number) => `learner${n}@example.test`;
+const pathNotice = (n: number): WriterNotice => ({ id: `0d000000-0000-4000-8000-${String(n).padStart(12, "0")}`, productKind: "path", instanceId: PATH, eventType: "path_completion" });
+const keyOf = (n: number) => `notice:${pathNotice(n).id}`;
+const many = (n: number): LearnerNotice[] => Array.from({ length: n }, (_, i) => ({ userId: learnerId(i + 1), notice: pathNotice(i + 1) }));
+const count = (list: unknown[], v: unknown) => list.filter((x) => x === v).length;
+/** A world that holds n learners' addresses and unsent notices. */
+const freshMany = (n: number, over: Partial<World> = {}) => fresh({
+  profiles: Object.fromEntries(many(n).map((l, i) => [l.userId, learnerEmail(i + 1)])),
+  tables: { courses: [{ id: COURSE, title: "Home loans" }], learning_paths: [{ id: PATH, name: "Lending basics" }], completion_notices: many(n).map((l) => noticeRow(l.notice)) },
+  ...over,
+});
+async function runList(learners: LearnerNotice[], over: Partial<CompletionNoticeListArgs> = {}) {
+  requests.splice(0);
+  const { value, lines } = await captureLogs(() =>
+    queueCompletionNoticeList(svc(), { attemptId: null, organizationId: ORG, portalBase: "https://lms.example.test", learners, ...over }));
+  return { value, lines, json: lines.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Row), made: requests.length, calls: requests.map((r) => `${r.method} ${r.table}`).sort() };
+}
+/** The log line of a call with no attempt behind it. */
+const orgLine = (code: string, n: number) => ({ event: COMPLETION_NOT_QUEUED_EVENT, attempt_id: null, org_id: ORG, code, count: n });
+
+async function listQueued() {
+  console.log("\nthe list form: the calls do not grow with the learners");
+  const CALLS = ["GET learning_paths", "GET organizations", "GET profiles", ...RUN_READS, "POST mail_outbox"].sort();
+  for (const n of [1, 2, 60]) {
+    freshMany(n);
+    const r = await runList(many(n));
+    eq(`${n}: all queued in one insert, 7 calls, nothing sent, stamped or logged`, [count(r.value, "queued"), r.value.length, r.made, r.calls, sends().length, stamped(), r.lines], [n, n, 7, CALLS, 0, [], []]);
+    eq(`…${n}: each learner's own address, id and key`, world.outboxRows.map((x) => [x.to_user_id, x.to_address, x.dedupe_key, x.event_type]), many(n).map((l, i) => [l.userId, learnerEmail(i + 1), keyOf(i + 1), "path_completion"]));
+  }
+  eq("each mail names its own learner and the one path", world.outboxRows.slice(0, 2).map((x) => { const c = (x.payload as Row).context as Row; return [c.learner_name, c.path_name, c.path_id, c.portal_url]; }),
+    [[learnerEmail(1), "Lending basics", PATH, PORTAL], [learnerEmail(2), "Lending basics", PATH, PORTAL]]);
+  const empty = await runList([]);
+  eq("no learner: no call", [empty.value, empty.made], [[], 0]);
+
+  console.log("\neach learner's own outcome, the others' mail untouched");
+  freshMany(3);
+  await runList([many(3)[1]]);
+  const d = await runList(many(3));
+  eq("one already waiting among three: that one is the duplicate, two rows more", [d.value, world.outboxRows.map((x) => x.dedupe_key), d.lines], [["queued", "duplicate", "queued"], [keyOf(2), keyOf(1), keyOf(3)], []]);
+
+  freshMany(3);
+  delete world.profiles[learnerId(2)];
+  const a = await runList(many(3));
+  eq("one with no address: one failed row that says so, no send, the two others queued", [a.value, sends().length, logged(), world.outboxRows.map((x) => x.dedupe_key)],
+    [["queued", "not_sent", "queued"], 0, [["path_completion", learnerId(2), "failed", NO_ADDRESS]], [keyOf(1), keyOf(3)]]);
+  eq("…nothing is learnt of the organisation's SMTP from it", [world.state, requests.some((r) => r.table === "tenant_smtp_state")], [null, false]);
+  eq("…and one call more, that row's", a.made, 8);
+
+  freshMany(2);
+  const mixed = await runList([many(2)[0], { ...many(2)[1], notice: { ...JOURNEY_NOTICE } }, { userId: LEARNER, learnerEmail: EMAIL, score: 0.5, notice: COURSE_NOTICE }]);
+  eq("a path's, a journey's and a course's notice in one list: the outcomes keep the caller's order, still one insert", [mixed.value, inserts().length, world.outboxRows.map((x) => [x.event_type, x.to_address]).sort()],
+    [["queued", "unsupported", "queued"], 1, [["asset_completion", EMAIL], ["path_completion", learnerEmail(1)]]]);
+
+  const TWO = ADDRESS_CHUNK + 10;
+  freshMany(TWO);
+  world.onRequest = (r) => { if (r.table === "profiles") world.profilesFail = (r.query.get("id") ?? "").includes(learnerId(ADDRESS_CHUNK + 1)); };
+  const u = await runList(many(TWO));
+  eq("one address read of two fails: its own 10 people are held back, the 150 others queued", [u.value.map((o, i) => [o, i < ADDRESS_CHUNK]).filter(([o, first]) => (o === "queued") !== first).length, count(u.value, "not_queued"), world.outboxRows.length], [0, 10, ADDRESS_CHUNK]);
+  eq("…counted in the line, and the skip recorded once", u.json, [orgLine("address_unreadable", 10), { event: "mail_recipients_unreadable", site: "completion-notices", org_id: ORG }]);
+}
+
+async function listLimits() {
+  console.log("\nthe list form past its limits: counted and recorded, never dropped");
+  const OVER = NOTICE_LIST_MAX + 5;
+  freshMany(OVER);
+  const c = await runList(many(OVER));
+  const failedRows = world.log.filter((r) => r.status === "failed");
+  eq("every learner is either on the list or has a failed row", [count(c.value, "queued") === world.outboxRows.length, count(c.value, "not_queued") === failedRows.length, world.outboxRows.length + failedRows.length], [true, true, OVER]);
+  eq("…the five past the cap among them, and the line counts all", [c.value.slice(-5), c.json.filter((l) => l.event === COMPLETION_NOT_QUEUED_EVENT)], [Array(5).fill("not_queued"), [orgLine("left", failedRows.length)]]);
+  eq(`…the calls (${c.made}) with the route's own stay within ${CALL_SUM_LIMIT}`, c.made + ADMIN_REQUEST_OWN_CALLS <= CALL_SUM_LIMIT, true);
+
+  freshMany(60, { outboxFails: (what) => what === "insert" });
+  const f = await runList(many(60));
+  eq("an insert that fails: 60 not queued, one line, 60 failed rows in one insert, nothing sent", [count(f.value, "not_queued"), f.json.filter((l) => l.event === COMPLETION_NOT_QUEUED_EVENT), world.log.length, requests.filter((r) => r.table === "notification_log").length, sends().length, f.made],
+    [60, [orgLine("queue_unwritable", 60)], 60, 1, 0, 8]);
+  eq("…no line names an address", f.lines.some((l) => l.includes("@example.test")), false);
+
+  freshMany(60, { settings: null });
+  const g = await runList(many(60));
+  eq("no SMTP set up: 60 rows in one insert, nothing queued or sent, and the calls do not grow", [count(g.value, "not_sent"), world.log.length, requests.filter((r) => r.table === "notification_log").length, inserts().length, sends().length, g.made <= 10], [60, 60, 1, 0, 0, true]);
+}
+
+async function listNoList() {
+  console.log("\nthe list form on a database without the waiting list");
+  freshMany(3, { outbox: "missing", smtp: (to) => (to === learnerEmail(2) ? { ok: false, error: "550 5.1.1 user unknown" } : { ok: true }) });
+  const three = await runList(many(3));
+  eq("three: one refused by its mailbox, the two others sent and stamped in one update", [three.value, stamped(), requests.filter((r) => r.table === "completion_notices").length], [["sent", "not_sent", "sent"], [pathNotice(1).id, pathNotice(3).id], 1]);
+
+  freshMany(60, { outbox: "missing" });
+  const r = await runList(many(60));
+  const sent = count(r.value, "sent"), left = count(r.value, "not_queued");
+  eq(`sixty: ${sent} sent, ${left} left; each sent one stamped, each left one with its failed row, the line counts them`,
+    [sent > 0, left > 0, sent + left, sends().length, stamped().length, world.log.filter((x) => x.status === "sent").length, world.log.filter((x) => x.status === "failed").length, r.json],
+    [true, true, 60, sent, sent, sent, left, [orgLine("left", left)]]);
+  eq(`…the calls (${r.made}) with the route's own stay within ${CALL_SUM_LIMIT}`, r.made + ADMIN_REQUEST_OWN_CALLS <= CALL_SUM_LIMIT, true);
+
+  const gaps: unknown[] = [];
+  // With no daily limit in the way, and with one that is met after 1 to 5 sends (the run then also marks its alert).
+  for (let spent = ADMIN_REQUEST_OWN_CALLS; spent <= 30; spent++) for (const sent24h of [null, 0, 1, 2, 3, 4]) {
+    freshMany(60, { outbox: "missing", ...(sent24h === null ? {} : { sent24h, state: { organization_id: ORG, state: null, state_changed_at: "2026-12-01T00:00:00+00:00", failed_recipients: [], daily_limit: 30 } }) });
+    const b = await runList(many(60), { budget: requestBudget({ spent }) });
+    const unsaid = 60 - stamped().length - world.log.filter((x) => x.status === "failed").length;
+    if (unsaid !== 0 || count(b.value, "sent") !== stamped().length || b.made + spent > CALL_SUM_LIMIT) gaps.push([spent, sent24h, b.made, unsaid]);
+  }
+  eq("whatever the route has spent (10 to 30 calls): each of the sixty is stamped or has its failed row, within the limit", gaps, []);
+
+  freshMany(4, { outbox: "missing", state: { organization_id: ORG, state: "healthy", state_changed_at: "2026-12-01T00:00:00+00:00", failed_recipients: [], daily_limit: 30 }, sent24h: 3 });
+  const lim = await runList(many(4));
+  eq("the daily limit reached on the way: those past it are not sent and each has its row", [count(lim.value, "sent"), count(lim.value, "not_sent"), world.log.filter((x) => x.error === "daily_limit").length], [2, 2, 2]);
+}
+
 async function main() {
   installStub();
   try {
@@ -224,6 +345,9 @@ async function main() {
     await addresses();
     await wording();
     await neverThrows();
+    await listQueued();
+    await listLimits();
+    await listNoList();
   } finally {
     removeStub();
   }
