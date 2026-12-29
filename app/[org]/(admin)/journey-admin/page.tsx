@@ -1,4 +1,4 @@
-import { redirect } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
 import { canManage } from "@/lib/auth/permissions";
 import { createClient } from "@/lib/supabase/server";
@@ -10,6 +10,7 @@ import { fetchScoringRule } from "@/lib/scoring/resolve";
 import { computeJourneyState, creditedDaysFor, parseVersionDays } from "@/lib/journey/journey";
 import { readJourneyCredits } from "@/lib/journey/credits-read";
 import { readDraftDays } from "@/lib/journey/draft-read";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { courseProgress } from "@/lib/courses/progress-view";
 import { readWithOptionalColumn } from "@/lib/scoring/attempt-kind";
 import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
@@ -39,6 +40,8 @@ export default async function JourneyAdminPage({
   const sp = (await searchParams) ?? {};
   const { org, role } = await requireOrgAccess(orgSlug);
   if (!canManage(role)) redirect(`/${orgSlug}/dashboard?denied=1`);
+  // Journeys switched off (ADR 0033 step 2).
+  if (!journeysEnabled()) notFound();
 
   const supabase = await createClient();
   const svc = createServiceClient(
