@@ -38,7 +38,7 @@ const started = Date.now();
 let passed = 0;
 // Release switches (ADR 0033 step 4): on for every unit test file, as on
 // staging. A test of the off state unsets the name itself.
-const SWITCHES_ON = { PRODUCT_JOURNEYS: "on" };
+const SWITCHES_ON = { PRODUCT_JOURNEYS: "on", CRM_INTEGRATION: "on" };
 for (const f of files) {
   const rel = path.posix.join("tests", "unit", f);
   console.log(`\n[unit] ${rel}`);

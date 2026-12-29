@@ -120,8 +120,9 @@ export NEXT_PUBLIC_SITE_URL="$BASE"
 export STORAGE_DRIVER="supabase"
 export SUPABASE_STORAGE_BUCKET="course-content"
 export ALDS_P4="on"
-# Journeys on, as on the staging Worker (ADR 0033 step 4).
+# Journeys and the CRM integration on, as on the staging Worker (ADR 0033 step 4).
 export PRODUCT_JOURNEYS="on"
+export CRM_INTEGRATION="on"
 # Playwright tests this server and does not start its own (playwright.config.ts).
 export E2E_BASE_URL="$BASE"
 export E2E_EXTERNAL_SERVER=1

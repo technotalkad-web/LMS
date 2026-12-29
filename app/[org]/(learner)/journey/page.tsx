@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 import {
   Check,
   Eye,
@@ -29,6 +30,7 @@ import {
   type Milestone,
 } from "@/lib/journey/journey";
 import { readJourneyCredits } from "@/lib/journey/credits-read";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { readWithOptionalColumn } from "@/lib/scoring/attempt-kind";
 import { languageSwitchLaunchUrl, SWITCH_CHOOSE } from "@/lib/courses/slot-routing";
 
@@ -69,6 +71,8 @@ export default async function JourneyPage({
   const { org: orgSlug } = await params;
   const sp = (await searchParams) ?? {};
   const { user, org, role } = await requireOrgAccess(orgSlug);
+  // Journeys switched off (ADR 0033 step 2).
+  if (!journeysEnabled()) notFound();
   // ADR 0024 step 23 ("Buttons"): each day offers the report-viewing roles a
   // Preview of its module (DayPreview). It opens the course outside the
   // journey (no ?journey= or &day=), so it is never a journey attempt.
