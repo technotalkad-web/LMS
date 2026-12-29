@@ -1,10 +1,11 @@
 /**
- * The release switches (ADR 0033 step 1). This file holds the Journeys
- * switch (ADR 0033, the note of 2026-12-02).
+ * The release switches (ADR 0033 step 1): PRODUCT_JOURNEYS
+ * (lib/journey/flag.ts) and CRM_INTEGRATION (lib/integrations/flag.ts). Each
+ * part runs for both names.
  *
- *   (i)   The reading: lib/journey/flag.ts reads PRODUCT_JOURNEYS as on only
- *         for "on", "1" and "true" (trimmed, any case). Absent, empty and
- *         every other value read off, and no other name is read.
+ *   (i)   The reading: on only for "on", "1" and "true" (trimmed, any case).
+ *         Absent, empty and every other value read off, and no other name is
+ *         read, the other switch's included.
  *   (ii)  wrangler.toml: the top-level [vars] (the staging Worker's) set the
  *         name on; [env.production.vars] carries no such line, so production
  *         reads off in the pilot (ADR 0033 part 2); the name is set once in
@@ -12,8 +13,8 @@
  *         [env.production.vars] and passes over a comment line.
  *   (iii) Step 4's other places set it on: both in-runner scripts, and the
  *         unit runner for every unit test file.
- *   (iv)  Who reads the switch: the files of app/, lib/ and components/ that
- *         import lib/journey/flag, read with the TypeScript parser (an
+ *   (iv)  Who reads each switch: the files of app/, lib/ and components/
+ *         that import its module, read with the TypeScript parser (an
  *         import, an export from, a dynamic import or a require; a comment
  *         is not an import).
  *
@@ -32,7 +33,26 @@ const eq = (n: string, got: unknown, want: unknown) => {
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
-const NAME = "PRODUCT_JOURNEYS";
+
+type Reader = (env?: Record<string, string | undefined>) => boolean;
+/** Each switch: its setting's name, its module, and what the module exports. */
+const SWITCHES = [
+  {
+    name: "PRODUCT_JOURNEYS",
+    module: "lib/journey/flag",
+    load: async (): Promise<[string, Reader]> => { const m = await import("../../lib/journey/flag"); return [m.PRODUCT_JOURNEYS_ENV, m.journeysEnabled]; },
+    // The build of the other entry points (ADR 0033 step 2's other rows)
+    // widens this list in its own pull request.
+    readers: ["app/api/cron/journey-nudges/route.ts"],
+  },
+  {
+    name: "CRM_INTEGRATION",
+    module: "lib/integrations/flag",
+    load: async (): Promise<[string, Reader]> => { const m = await import("../../lib/integrations/flag"); return [m.CRM_INTEGRATION_ENV, m.crmEnabled]; },
+    // Step 3's entry points are built in their own change, which widens this list.
+    readers: [] as string[],
+  },
+];
 
 /**
  * The settings of each table of a TOML text, by the table's name: the
@@ -70,11 +90,11 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-/** Whether a source (at `rel`, from the repository's root) imports lib/journey/flag. */
-function importsFlag(rel: string, src: string): boolean {
+/** Whether a source (at `rel`, from the repository's root) imports the module `mod`. */
+function importsFlag(rel: string, src: string, mod: string): boolean {
   const target = (spec: string) => {
     const s = spec.startsWith("@/") ? spec.slice(2) : spec.startsWith(".") ? path.posix.join(path.posix.dirname(rel), spec) : spec;
-    return path.posix.normalize(s).replace(/\.(ts|tsx|js)$/, "") === "lib/journey/flag";
+    return path.posix.normalize(s).replace(/\.(ts|tsx|js)$/, "") === mod;
   };
   const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.Latest, true, rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   let found = false;
@@ -87,57 +107,63 @@ function importsFlag(rel: string, src: string): boolean {
   return found;
 }
 
-type FlagModule = { PRODUCT_JOURNEYS_ENV?: string; journeysEnabled?: (env?: Record<string, string | undefined>) => boolean };
-
 async function main() {
-  console.log("\n(i) the reading");
-  {
-    const mod = (await import("../../lib/journey/flag").catch(() => null)) as FlagModule | null;
-    eq("lib/journey/flag.ts names PRODUCT_JOURNEYS and gives journeysEnabled", [mod?.PRODUCT_JOURNEYS_ENV, typeof mod?.journeysEnabled], [NAME, "function"]);
-    const on = (env: Record<string, string | undefined>) => mod?.journeysEnabled?.(env) ?? null;
-    eq("absent reads off", [on({}), on({ [NAME]: undefined })], [false, false]);
-    for (const v of ["", "off", "0", "false", "no", "yes", "enabled"]) eq(`${JSON.stringify(v)} reads off`, on({ [NAME]: v }), false);
-    for (const v of ["on", "1", "true", " ON ", "True"]) eq(`${JSON.stringify(v)} reads on`, on({ [NAME]: v }), true);
-    eq("no other name is read", on({ NEXT_PUBLIC_PRODUCT_JOURNEYS: "on", PRODUCT_JOURNEYS_ON: "1" }), false);
-  }
+  const files = ["app", "lib", "components"].flatMap((d) => walk(path.join(ROOT, d)));
+  eq(`non-vacuous: files read (${files.length})`, files.length > 300, true);
 
-  console.log("\n(ii) wrangler.toml: on for the staging Worker, absent from production");
-  {
-    const toml = read("wrangler.toml");
-    const tables = settingsOf(toml);
-    eq("the top-level [vars] (the staging Worker) set it on", tables.get("vars")?.get(NAME) ?? null, "on");
-    const prod = tables.get("env.production.vars");
-    eq("[env.production.vars] is found (it sets ALDS_P4) and carries no PRODUCT_JOURNEYS line", [prod?.has("ALDS_P4") ?? false, prod?.has(NAME) ?? false], [true, false]);
-    eq("the name is set once in the whole file", timesSet(toml, NAME), 1);
-    const planted = `[vars]\nALDS_P4 = "on"\n${NAME} = "on"\n\n[env.production.vars]\nALDS_P4 = "on"\n${NAME} = "on"\n`;
-    eq("planted: a line under [env.production.vars] is seen", settingsOf(planted).get("env.production.vars")?.has(NAME) ?? false, true);
-    eq("planted: a comment line is not a setting", timesSet(`[env.production.vars]\n# ${NAME} = "on"\nALDS_P4 = "on"\n`, NAME), 0);
-  }
-
-  console.log("\n(iii) the in-runner scripts and the unit runner set it on");
-  {
-    for (const f of ["scripts/e2e-in-runner.sh", "scripts/lifecycle-nightly.sh"]) {
-      eq(`${f} exports PRODUCT_JOURNEYS="on"`, /^\s*export PRODUCT_JOURNEYS="on"\s*$/m.test(read(f)), true);
+  for (const { name, module, load, readers } of SWITCHES) {
+    console.log(`\n${name}: (i) the reading`);
+    {
+      const [exported, enabled] = await load();
+      eq(`${module}.ts names it`, exported, name);
+      eq("absent reads off", [enabled({}), enabled({ [name]: undefined })], [false, false]);
+      for (const v of ["", "off", "0", "false", "no", "yes", "enabled"]) eq(`${JSON.stringify(v)} reads off`, enabled({ [name]: v }), false);
+      for (const v of ["on", "1", "true", " ON ", "True"]) eq(`${JSON.stringify(v)} reads on`, enabled({ [name]: v }), true);
+      const others = SWITCHES.filter((o) => o.name !== name).map((o) => [o.name, "on"]);
+      eq("no other name is read", enabled({ [`NEXT_PUBLIC_${name}`]: "on", [`${name}_ON`]: "1", ...Object.fromEntries(others) }), false);
+      const saved = process.env[name];
+      const now: boolean[] = [];
+      for (const v of ["on", "off"]) { process.env[name] = v; now.push(enabled()); }
+      if (saved === undefined) delete process.env[name]; else process.env[name] = saved;
+      eq("without an argument it reads the process's settings, at each call", now, [true, false]);
     }
-    const runner = read("scripts/run-unit-tests.mjs");
-    eq("scripts/run-unit-tests.mjs sets it on and passes it to every test file",
-      [/PRODUCT_JOURNEYS:\s*"on"/.test(runner), /env:\s*\{\s*\.\.\.process\.env,\s*\.\.\.SWITCHES_ON\s*\}/.test(runner)], [true, true]);
-  }
 
-  console.log("\n(iv) who reads the switch");
-  {
-    eq("planted: an import by the @/ name is found", importsFlag("app/x/route.ts", `import { journeysEnabled } from "@/lib/journey/flag";`), true);
-    eq("planted: a relative import is found", importsFlag("lib/journey/other.ts", `import { journeysEnabled } from "./flag";`), true);
-    eq("planted: a comment naming the module is not an import", importsFlag("app/x/route.ts", `// read from "@/lib/journey/flag" later\nexport const a = 1;`), false);
-    const files = ["app", "lib", "components"].flatMap((d) => walk(path.join(ROOT, d)));
-    eq(`non-vacuous: files read (${files.length})`, files.length > 300, true);
-    const readers = files
-      .map((abs) => path.relative(ROOT, abs).split(path.sep).join("/"))
-      .filter((rel) => importsFlag(rel, read(rel)))
-      .sort();
-    // The build of the other entry points (ADR 0033 step 2's other rows)
-    // widens this list in its own pull request.
-    eq("only the hourly reminder job reads it", readers, ["app/api/cron/journey-nudges/route.ts"]);
+    console.log(`\n${name}: (ii) wrangler.toml: on for the staging Worker, absent from production`);
+    {
+      const toml = read("wrangler.toml");
+      const tables = settingsOf(toml);
+      eq("the top-level [vars] (the staging Worker) set it on", tables.get("vars")?.get(name) ?? null, "on");
+      const prod = tables.get("env.production.vars");
+      eq("[env.production.vars] is found (it sets ALDS_P4) and carries no such line", [prod?.has("ALDS_P4") ?? false, prod?.has(name) ?? false], [true, false]);
+      eq("the name is set once in the whole file", timesSet(toml, name), 1);
+      const planted = `[vars]\nALDS_P4 = "on"\n${name} = "on"\n\n[env.production.vars]\nALDS_P4 = "on"\n${name} = "on"\n`;
+      eq("planted: a line under [env.production.vars] is seen", settingsOf(planted).get("env.production.vars")?.has(name) ?? false, true);
+      eq("planted: a comment line is not a setting", timesSet(`[env.production.vars]\n# ${name} = "on"\nALDS_P4 = "on"\n`, name), 0);
+    }
+
+    console.log(`\n${name}: (iii) the in-runner scripts and the unit runner set it on`);
+    {
+      for (const f of ["scripts/e2e-in-runner.sh", "scripts/lifecycle-nightly.sh"]) {
+        eq(`${f} exports ${name}="on"`, new RegExp(`^\\s*export ${name}="on"\\s*$`, "m").test(read(f)), true);
+      }
+      const runner = read("scripts/run-unit-tests.mjs");
+      const line = /const SWITCHES_ON = \{([^}]*)\}/.exec(runner)?.[1] ?? "";
+      eq("scripts/run-unit-tests.mjs sets it on and passes it to every test file",
+        [new RegExp(`\\b${name}:\\s*"on"`).test(line), /env:\s*\{\s*\.\.\.process\.env,\s*\.\.\.SWITCHES_ON\s*\}/.test(runner)], [true, true]);
+    }
+
+    console.log(`\n${name}: (iv) who reads the switch`);
+    {
+      const own = path.posix.dirname(module);
+      eq("planted: an import by the @/ name is found", importsFlag("app/x/route.ts", `import { x } from "@/${module}";`, module), true);
+      eq("planted: a relative import is found", importsFlag(`${own}/other.ts`, `import { x } from "./flag";`, module), true);
+      eq("planted: a comment naming the module is not an import", importsFlag("app/x/route.ts", `// read from "@/${module}" later\nexport const a = 1;`, module), false);
+      const found = files
+        .map((abs) => path.relative(ROOT, abs).split(path.sep).join("/"))
+        .filter((rel) => importsFlag(rel, read(rel), module))
+        .sort();
+      eq("the files that read it", found, readers);
+    }
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
