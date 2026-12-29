@@ -37,8 +37,8 @@
 -- An attempt written by the app while the file runs can differ too: paste
 -- the file again. If it refuses twice, stop and report it.
 --
--- ORDER (recommended; the owner's answer and the dated note in ADR 0024 are
--- pending):
+-- ORDER (the owner's yes to the file, staging first, and the reasons: ADR
+-- 0024, note of 2026-12-29; the production paste needs its own yes):
 --   Staging: once this file and its rehearsal are reviewed, in a window
 --   clear of the harness runs that 0107's header lists.
 --   Production: in the owner's sitting of step 74, directly after 0112:
