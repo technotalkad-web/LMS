@@ -29,7 +29,19 @@
  *         of 0107 read green; a drain error (57014 included), PGRST202 beside
  *         a refresh whose sweep carries `stopped`, and two stalled calls in a
  *         row (D-S4) read red, and the refresh still runs after a red drain;
- *         the request count, measured, is held to 12.
+ *         the request count, measured, is held to 12;
+ *   (v)   the four parts of 0109 (ADR 0024, note of 2026-12-30, points 8 and
+ *         9). Sections (i) to (iv) run on a database without 0109: part 1
+ *         answers PGRST202 and the single function is called once, as
+ *         before. Here the parts are there: called 1, 2, 3, 4 after the
+ *         drain, the single function never; their entries one after another
+ *         under the index keys, `parts` with each part's time and error,
+ *         `total_ms` their sum. A cancelled part reads red and the parts
+ *         after it are still called; an error that is not PGRST202 never
+ *         falls back; PGRST202 on a later part is that part's error; an
+ *         empty answer is an error; a fall-back whose answer holds the
+ *         matview only 0109 adds reads red; so does a drain that is not
+ *         found beside parts that are. The request count is held to 13.
  *
  * No database, no network.
  *
@@ -56,6 +68,11 @@ let answer: { body: unknown } | { error: { code: string; message: string } } = {
 /** What the drain calls answer, in order; when the list runs out, 'done' with nothing. */
 type DrainAnswer = { body: Record<string, unknown> } | { error: { code: string; message: string }; status: number };
 let drainScript: DrainAnswer[] = [];
+/** What each part of 0109 answers, by number; null: a database without 0109, PGRST202 to every number. */
+type PartAnswer = { body: unknown } | { error: { code: string; message: string }; status: number };
+let partScript: Record<number, PartAnswer> | null = null;
+const PART_ABSENT: PartAnswer = { error: { code: "PGRST202", message: "Could not find the function public.refresh_report_views_part(p_part) in the schema cache" }, status: 404 };
+const PART_CANCELLED: PartAnswer = { error: { code: "57014", message: "canceling statement due to statement timeout" }, status: 500 };
 const unmatched: string[] = [];
 
 const json = (body: unknown, status = 200) =>
@@ -78,6 +95,10 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   }
   if (url.pathname === "/rest/v1/rpc/refresh_report_views") {
     return "error" in answer ? json(answer.error, 500) : json(answer.body);
+  }
+  if (url.pathname === "/rest/v1/rpc/refresh_report_views_part" && method === "POST") {
+    const a = partScript?.[(JSON.parse(body) as { p_part: number }).p_part] ?? PART_ABSENT;
+    return "error" in a ? json(a.error, a.status) : json(a.body);
   }
   if (url.pathname === "/rest/v1/ops_heartbeats") return json([], 201);
   unmatched.push(`${method} ${url.pathname}`);
@@ -105,8 +126,18 @@ const sweepEntry = (error: string | null, sweep: Record<string, unknown> | null 
 /** The same entry from 0112's bodies: the six-key answer of the timed sweep. */
 const timedEntry = (stopped = "time") => sweepEntry(null, { candidates: 16, handled: 16, failed: 0, errors: [], stopped, ms: 1501 });
 
+/** 0109's four parts, all good: each part's entries, part 4 with the day's snapshot. */
+const PART_VIEWS: Record<number, string[]> = {
+  1: ["mv_course_enrollment_status", "mv_course_performance"],
+  2: ["mv_path_enrollment_status", "mv_path_performance"],
+  3: ["mv_course_interaction_breakdown", "mv_course_interaction_top_wrong", "mv_product_leaderboard"],
+  4: ["mv_journey_progress", "mv_journey_enrollment_status", "mv_product_dashboard", "mv_product_dashboard_agg", "product_metrics_snapshot"],
+};
+const goodParts = (): Record<number, PartAnswer> =>
+  Object.fromEntries(Object.entries(PART_VIEWS).map(([n, names]) => [n, { body: names.map((v) => view(v)) }]));
+
 type Drain = { calls: number; candidates: number; handled: number; failed: number; stalled: number; stopped: string; ms: number };
-type Body = Record<string, unknown> & { ok: boolean; total_ms: number; error?: string; completion_sweep_drain?: Drain };
+type Body = Record<string, unknown> & { ok: boolean; total_ms: number; error?: string; completion_sweep_drain?: Drain; parts?: { part: number; ms: number; error: string | null }[] };
 type Heartbeat = { name: string; last_status: string; last_detail: Body | null };
 
 async function main() {
@@ -131,6 +162,7 @@ async function main() {
       const order = requests.map((r) =>
         r.path.endsWith("/sweep_completion_side_effects_timed") ? "drain"
           : r.path.endsWith("/refresh_report_views") ? "refresh"
+          : r.path.endsWith("/refresh_report_views_part") ? `part ${(JSON.parse(r.body) as { p_part: number }).p_part}`
           : r.path === "/rest/v1/ops_heartbeats" ? "heartbeat" : r.path);
       return { status: res.status, body, beats, rpcs, drains, order, count: requests.length };
     };
@@ -225,7 +257,7 @@ async function main() {
       const r = await call();
       eq(`'time' and 'limit' on every call: ${REPORT_DRAIN_MAX_CALLS} drain calls (REPORT_DRAIN_MAX_CALLS), 200, ok`,
         [r.drains, r.status, r.body.ok, r.body.completion_sweep_drain?.handled], [REPORT_DRAIN_MAX_CALLS, 200, true, 70 * REPORT_DRAIN_MAX_CALLS]);
-      eq("…the drain calls, then the refresh, then the heartbeat", r.order, [...Array(REPORT_DRAIN_MAX_CALLS).fill("drain"), "refresh", "heartbeat"]);
+      eq("…the drain calls, then part 1 (not there), then the refresh once, then the heartbeat", r.order, [...Array(REPORT_DRAIN_MAX_CALLS).fill("drain"), "part 1", "refresh", "heartbeat"]);
       console.log(`  measured: the worst healthy request (${REPORT_DRAIN_MAX_CALLS} drain calls) makes ${r.count} subrequests`);
       eq("the request count, measured, is held to 12", r.count <= 12, true);
       drainScript = [];
@@ -254,7 +286,7 @@ async function main() {
       const r = await call();
       eq("a drain call answering 57014: 500, red, its message, heartbeat error",
         [r.status, r.body.ok, r.body.error, r.beats.map((b) => b.last_status)], [500, false, "completion_sweep: canceling statement due to statement timeout", ["error"]]);
-      eq("…the drain stopped at that call and the refresh still ran", [r.drains, r.rpcs, r.order, entries(r.body).length], [2, 1, ["drain", "drain", "refresh", "heartbeat"], 7]);
+      eq("…the drain stopped at that call and the refresh still ran", [r.drains, r.rpcs, r.order, entries(r.body).length], [2, 1, ["drain", "drain", "part 1", "refresh", "heartbeat"], 7]);
     }
     {
       drainScript = [drainAnswer("limit", 0, 200), drainAnswer("time", 0, 7)];
@@ -271,6 +303,106 @@ async function main() {
         src.indexOf("drainCompletionSweep(svc") > 0 && src.indexOf("drainCompletionSweep(svc") < src.indexOf("const t0 = Date.now();"), true);
       eq("the route imports the helper and keeps no copy of completionSweepError",
         [/from "@\/lib\/ops\/completion-sweep";/.test(src), /function completionSweepError/.test(src)], [true, false]);
+    }
+    console.log("\n(v) the four parts of 0109");
+    const names = (b: Body) => entries(b).map((e) => (e as { view: string }).view);
+    const errorsOf = (b: Body) => b.parts?.map((p) => [p.part, p.error]);
+    const ALL_VIEWS = Object.values(PART_VIEWS).flat();
+    {
+      drainScript = [drainAnswer("time", 9), drainAnswer("done", 2)];
+      partScript = goodParts();
+      // an answer the route must not ask for
+      answer = { error: { code: "XX000", message: "the single function was called" } };
+      const r = await call();
+      eq("all four good: 200, ok, no error key, heartbeat ok", [r.status, r.body.ok, "error" in r.body, r.beats.map((b) => b.last_status)], [200, true, false, ["ok"]]);
+      eq("the drain, parts 1, 2, 3 and 4 in order, the heartbeat; the single function is not called", r.order,
+        ["drain", "drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"]);
+      eq("the entries of the parts, one after another, under the index keys", names(r.body), ALL_VIEWS);
+      eq("parts: each part's number, time and error, no other key", r.body.parts?.map((p) => [Object.keys(p).join(), typeof p.ms, p.part, p.error]),
+        [1, 2, 3, 4].map((n) => ["part,ms,error", "number", n, null]));
+      eq("total_ms is the sum of the parts' times", r.body.total_ms, r.body.parts?.reduce((s, p) => s + p.ms, 0));
+      eq("the body's other keys", Object.keys(r.body).filter((k) => !/^\d+$/.test(k)).sort(), ["completion_sweep_drain", "ok", "parts", "total_ms"]);
+      eq("the heartbeat's detail is the body", r.beats[0]?.last_detail, r.body);
+    }
+    {
+      partScript = { ...goodParts(), 2: PART_CANCELLED };
+      const r = await call();
+      eq("part 2 cancelled: 500, ok false, heartbeat error, the part named", [r.status, r.body.ok, r.body.error, r.beats.map((b) => b.last_status)],
+        [500, false, "refresh part 2: 57014 canceling statement due to statement timeout", ["error"]]);
+      eq("…parts 3 and 4 are still called, and nothing falls back", r.order, ["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"]);
+      eq("…its error is in parts, and the other parts' entries are in the body", [errorsOf(r.body), names(r.body)],
+        [[[1, null], [2, "57014 canceling statement due to statement timeout"], [3, null], [4, null]], ALL_VIEWS.filter((v) => !PART_VIEWS[2].includes(v))]);
+    }
+    {
+      partScript = { ...goodParts(), 1: PART_CANCELLED };
+      const r = await call();
+      eq("part 1 cancelled: no fall-back, the other three called, 500", [r.rpcs, r.order, r.status],
+        [0, ["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"], 500]);
+      partScript = { ...goodParts(), 1: { error: { code: "42501", message: "permission denied for function refresh_report_views_part" }, status: 403 } };
+      const denied = await call();
+      eq("part 1 refused: no fall-back, 500", [denied.rpcs, denied.status, denied.body.error],
+        [0, 500, "refresh part 1: 42501 permission denied for function refresh_report_views_part"]);
+    }
+    {
+      partScript = { ...goodParts(), 3: PART_ABSENT };
+      const r = await call();
+      eq("PGRST202 on part 3: an error of that part, part 4 still called, no fall-back, 500", [r.order, r.status, errorsOf(r.body)?.[2]],
+        [["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"], 500,
+          [3, "PGRST202 Could not find the function public.refresh_report_views_part(p_part) in the schema cache"]]);
+    }
+    {
+      partScript = { ...goodParts(), 1: { body: null }, 4: { body: [] } };
+      const r = await call();
+      eq("a part that answers nothing: an error of that part, never green", [r.status, errorsOf(r.body), r.rpcs],
+        [500, [[1, "answered an unexpected shape"], [2, null], [3, null], [4, "answered an unexpected shape"]], 0]);
+    }
+    {
+      partScript = { ...goodParts(), 4: { error: { code: "22P02", message: 'invalid input syntax for type uuid: "Marker learner"' }, status: 400 } };
+      const r = await call();
+      eq("an error's quoted value is in neither the body nor the heartbeat", [r.status, errorsOf(r.body)?.[3], /Marker/.test(JSON.stringify([r.body, r.beats]))],
+        [500, [4, "22P02 invalid input syntax for type uuid:"], false]);
+    }
+    {
+      partScript = { ...goodParts(), 3: { body: [view("mv_course_interaction_breakdown", "55000 cannot refresh materialized view"), ...PART_VIEWS[3].slice(1).map((v) => view(v))] } };
+      const r = await call();
+      eq("a view entry's error inside a part: 200, ok true, the error kept in its entry (the rule of (iii))",
+        [r.status, r.body.ok, (entries(r.body)[4] as { error: string }).error], [200, true, "55000 cannot refresh materialized view"]);
+    }
+    {
+      partScript = null;
+      answer = { body: [...VIEWS, sweepEntry(null)] };
+      const r = await call();
+      eq("no part function, the answer of before: 200, one fall-back call, no part call after it", [r.status, r.body.ok, r.order, "parts" in r.body],
+        [200, true, ["drain", "part 1", "refresh", "heartbeat"], false]);
+      answer = { body: [...ALL_VIEWS.map((v) => view(v)), timedEntry("done")] };
+      const hidden = await call();
+      eq("no part function, an answer with the matview only 0109 adds: 500, refresh parts not visible, heartbeat error",
+        [hidden.status, hidden.body.ok, hidden.body.error, hidden.order, hidden.beats.map((b) => b.last_status)],
+        [500, false, "refresh parts not visible", ["drain", "part 1", "refresh", "heartbeat"], ["error"]]);
+      eq("…its entries are in the body", names(hidden.body), [...ALL_VIEWS, "completion_sweep"]);
+      answer = { error: { code: "57014", message: "canceling statement due to statement timeout" } };
+      const failed = await call();
+      eq("no part function, the fall-back cancelled: 500, its message", [failed.status, failed.body.error, failed.order],
+        [500, "canceling statement due to statement timeout", ["drain", "part 1", "refresh", "heartbeat"]]);
+    }
+    {
+      drainScript = [DRAIN_ABSENT];
+      partScript = goodParts();
+      const r = await call();
+      eq("a drain not found beside parts that are: 500, red, the parts still called", [r.status, r.body.error, r.order, r.beats.map((b) => b.last_status)],
+        [500, "completion_sweep: drain function not visible", ["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"], ["error"]]);
+      drainScript = [DRAIN_TIMEOUT];
+      partScript = { ...goodParts(), 4: PART_CANCELLED };
+      const both = await call();
+      eq("a part and the drain failed: both are named", both.body.error,
+        "refresh part 4: 57014 canceling statement due to statement timeout; completion_sweep: canceling statement due to statement timeout");
+    }
+    {
+      drainScript = Array.from({ length: REPORT_DRAIN_MAX_CALLS }, () => drainAnswer("time", 70));
+      partScript = goodParts();
+      const r = await call();
+      console.log(`  measured: the longest run (${REPORT_DRAIN_MAX_CALLS} drain calls, four parts) makes ${r.count} subrequests`);
+      eq("the request count, measured, is held to 13", [r.count <= 13, r.status], [true, 200]);
     }
     eq("every request the route made was stubbed", unmatched, []);
   } finally {

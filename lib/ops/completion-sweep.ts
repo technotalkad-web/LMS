@@ -49,7 +49,10 @@
  *   3. the drain read PGRST202 while the refresh answer's `sweep` carries
  *      `stopped`: 0112 is there and the Data API does not see its function
  *      ("drain function not visible"), which would otherwise read green for
- *      ever;
+ *      ever. The twin for the report route from 0109: its parts run no sweep,
+ *      so there is no `sweep` to read, and the proof is the part function
+ *      itself (0109 needs 0112): the drain read PGRST202 while part 1 was
+ *      found;
  *   4. with STALL_READS_RED (the note's D-S4), the drain stopped on two
  *      consecutive stalled calls ("stalled (N failed, 0 handled, 2 calls)").
  * Not an error: a call that stopped on its box, its limit or 'busy'; rows in
@@ -93,7 +96,7 @@ export const REPORT_DRAIN_MAX_CALLS = 8;
 export const STALL_READS_RED = true;
 
 /** PostgREST's code for a function it cannot find in its schema cache. */
-const NO_FUNCTION = "PGRST202";
+export const NO_FUNCTION = "PGRST202";
 
 export type DrainStop = "done" | "busy" | "time" | "limit" | "stalled" | "error" | "absent";
 
@@ -239,13 +242,19 @@ export function refreshSweepIsTimed(data: unknown): boolean {
  * The note's item 5: the message after "completion_sweep: " when the route
  * must read red, or null. `refreshData` is the refresh RPC's answer (the
  * route reports an RPC error of the refresh itself by today's rule, before
- * this is asked).
+ * this is asked). `partsFound`: the report route found 0109's part function,
+ * so 0112 is there whatever `refreshData` holds.
  */
-export function completionSweepFailure(run: DrainRun, refreshData: unknown, stallReadsRed: boolean = STALL_READS_RED): string | null {
+export function completionSweepFailure(
+  run: DrainRun,
+  refreshData: unknown,
+  stallReadsRed: boolean = STALL_READS_RED,
+  partsFound: boolean = false
+): string | null {
   if (run.error !== null) return run.error;
   const own = completionSweepError(refreshData);
   if (own !== null) return own;
-  if (run.drain.stopped === "absent" && refreshSweepIsTimed(refreshData)) return "drain function not visible";
+  if (run.drain.stopped === "absent" && (partsFound || refreshSweepIsTimed(refreshData))) return "drain function not visible";
   if (stallReadsRed && run.drain.stopped === "stalled") return `stalled (${run.stallFailed} failed, 0 handled, 2 calls)`;
   return null;
 }

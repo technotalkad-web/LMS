@@ -1,26 +1,50 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
 import { recordHeartbeat } from "@/lib/ops/heartbeat";
 import {
+  NO_FUNCTION,
   REPORT_DRAIN_MAX_CALLS,
+  STALL_READS_RED,
   completionSweepFailure,
   drainCompletionSweep,
+  type DrainRun,
 } from "@/lib/ops/completion-sweep";
 
 /**
  *   POST /api/cron/refresh-report-views
  *   header: x-cron-secret: <CRON_SECRET>
  *
- * Refreshes the five materialized views that back the analytics &
- * reporting surfaces (#175). Runs nightly at 03:30 UTC via the
- * Cloudflare cron trigger configured in wrangler.toml.
+ * Refreshes the materialized views that back the analytics & reporting
+ * surfaces (#175). Runs nightly at 03:30 UTC, posted by
+ * .github/workflows/cron.yml.
  *
- * Implementation delegates to the database function
- * public.refresh_report_views() (defined in migration 0031) which
- * issues REFRESH MATERIALIZED VIEW CONCURRENTLY for each view and
- * returns a per-view runtime + rowcount payload. CONCURRENTLY keeps
- * the views queryable during refresh — admins staring at the reports
- * page during 03:30 UTC see no blank screen.
+ * The work is the database's: REFRESH MATERIALIZED VIEW CONCURRENTLY for
+ * each view, with a per-view runtime + rowcount answer. CONCURRENTLY keeps
+ * the views queryable during refresh — admins staring at the reports page
+ * during 03:30 UTC see no blank screen.
+ *
+ * Four calls (ADR 0024, note of 2026-12-30, points 8 and 9). The Data API
+ * cancels a statement at 8 s, and the whole refresh takes longer than that
+ * at 60,000 attempts. So the route calls 0109's
+ * public.refresh_report_views_part(p_part) for parts 1 to 4, in order, each a
+ * statement of its own. Every rule that links two views is inside part 4, so
+ * nothing is carried from one call to the next. A part that fails (a cancel,
+ * 57014, among them) changes nothing: its views keep last night's rows. The
+ * route records {part, ms, error} in `parts`, goes on with the next part,
+ * and answers 500 with a heartbeat that reads "error". The body holds the
+ * entries of the parts one after another under their index keys, as before,
+ * and `total_ms` is the sum of the parts' times.
+ *
+ * A database without 0109 answers PGRST202 to part 1. Then, and only then,
+ * the route calls public.refresh_report_views() once, as it did before, and
+ * makes no part call after it, so this code can go live before the
+ * migration. If that answer holds an entry of mv_journey_progress, which only
+ * 0109 adds, the parts exist and the Data API does not see them: 500,
+ * "refresh parts not visible". PGRST202 on part 2, 3 or 4 is an error of
+ * that part.
+ *
+ * Subrequests: at most REPORT_DRAIN_MAX_CALLS (8) drain calls, four part
+ * calls (or the first and the fall-back) and the heartbeat, 13.
  *
  * Manual trigger (admin debug): hit this endpoint with the CRON_SECRET
  * header any time. Useful when you\'ve just imported test data and
@@ -54,11 +78,29 @@ function unauthorized() {
  * not see its function), or when the drain stopped on two consecutive
  * stalled calls (the note's D-S4). A row that failed inside the sweep is
  * counted in `failed` and retried by the next run; it is not an error of the
- * refresh. Every other entry keeps today's behaviour (a view's error is
+ * refresh. The parts of 0109 run no sweep and answer no such entry: there the
+ * drain is the sweep, and a drain that read PGRST202 while part 1 was found
+ * reads red the same way (0109 needs 0112). Every other entry keeps today's behaviour (a view's error is
  * reported in its entry and the route answers 200), and a database without
  * 0107 has no such entry. The answer has no entry for Preview data: nothing
  * deletes it on a schedule (step 81).
  */
+const PARTS = [1, 2, 3, 4] as const;
+/** The matview only 0109 adds: its entry in the single call's answer proves the parts exist. */
+const ONLY_0109 = "mv_journey_progress";
+
+type PartRun = { part: number; ms: number; error: string | null };
+type RpcError = { code?: string; message: string };
+
+/** An error as the parts keep it: its code and its message up to the first double quote (Postgres quotes stored values there). */
+function partError(e: RpcError): string {
+  return `${e.code ? `${e.code} ` : ""}${e.message.split('"')[0].trim().slice(0, 120)}`;
+}
+
+function holdsView(data: unknown, view: string): boolean {
+  return Array.isArray(data) && data.some((e) => (e as { view?: unknown } | null)?.view === view);
+}
+
 async function run() {
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -70,6 +112,39 @@ async function run() {
   const sweepRun = await drainCompletionSweep(svc, REPORT_DRAIN_MAX_CALLS);
   const completion_sweep_drain = sweepRun.drain;
 
+  const entries: unknown[] = [];
+  const parts: PartRun[] = [];
+  for (const part of PARTS) {
+    const t0 = Date.now();
+    const { data, error } = await svc.rpc("refresh_report_views_part", { p_part: part });
+    const ms = Date.now() - t0;
+    if (part === 1 && error?.code === NO_FUNCTION) return runInOneCall(svc, sweepRun);
+    if (error) {
+      parts.push({ part, ms, error: partError(error) });
+    } else if (!Array.isArray(data) || data.length === 0) {
+      parts.push({ part, ms, error: "answered an unexpected shape" });
+    } else {
+      parts.push({ part, ms, error: null });
+      entries.push(...data);
+    }
+  }
+
+  const failures = parts.filter((p) => p.error !== null).map((p) => `refresh part ${p.part}: ${p.error}`);
+  const sweepError = completionSweepFailure(sweepRun, entries, STALL_READS_RED, true);
+  if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
+  return {
+    ok: failures.length === 0,
+    total_ms: parts.reduce((sum, p) => sum + p.ms, 0),
+    ...entries,
+    parts,
+    completion_sweep_drain,
+    ...(failures.length === 0 ? {} : { error: failures.join("; ") }),
+  };
+}
+
+/** A database without 0109: the whole refresh in one call, read as before. */
+async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
+  const completion_sweep_drain = sweepRun.drain;
   const t0 = Date.now();
   const { data, error } = await svc.rpc("refresh_report_views");
   const total_ms = Date.now() - t0;
@@ -83,13 +158,16 @@ async function run() {
     };
   }
 
+  const failures: string[] = [];
+  if (holdsView(data, ONLY_0109)) failures.push("refresh parts not visible");
   const sweepError = completionSweepFailure(sweepRun, data);
+  if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
   return {
-    ok: sweepError === null,
+    ok: failures.length === 0,
     total_ms,
     ...(data as Record<string, unknown>),
     completion_sweep_drain,
-    ...(sweepError === null ? {} : { error: `completion_sweep: ${sweepError}` }),
+    ...(failures.length === 0 ? {} : { error: failures.join("; ") }),
   };
 }
 

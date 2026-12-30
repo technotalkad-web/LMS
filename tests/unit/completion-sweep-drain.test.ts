@@ -155,6 +155,7 @@ async function main() {
     {
       const { run, d, left } = await drain([NO_FN, ans("done", 1)]);
       eq("one call, stopped absent, no error", [d.calls, d.stopped, run.error, left], [1, "absent", null, 1]);
+      eq("…red beside 0109's parts, which answer no sweep entry", completionSweepFailure(run, refresh("none"), STALL_READS_RED, true), "drain function not visible");
       eq("…green with 0107's refresh answer (production between 0107 and 0112, staging before S3)", completionSweepFailure(run, refresh("0107")), null);
       eq("…green with an answer without the entry (a database without 0107: production today)", completionSweepFailure(run, refresh("none")), null);
       eq("…green with a non-array answer", completionSweepFailure(run, { mv_leaderboard: "refreshed" }), null);
