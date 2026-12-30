@@ -37,6 +37,7 @@ import { addMember, createAuthUser, createOrg, svc } from "./data";
 import { authedContext } from "../lib/session";
 import { GUARDIAN_ROUTE_TIMEOUT_MS } from "./helpers";
 import { fixtureAttemptContext } from "./p0-helpers";
+import { readWithLens, type LensState } from "../../../lib/interactions/lens";
 
 const ZIP = process.env.KIVO_RELEASE_A_XAPI_ZIP ?? "";
 const TINCAN = process.env.KIVO_RELEASE_A_TINCAN ?? "";
@@ -190,10 +191,14 @@ async function refreshReportViews() {
   expect(view!.error, "the breakdown refreshed").toBeNull();
 }
 
+type BreakdownRow = { interaction_id: string; interaction_label: string | null; total_responses: number; distinct_learners: number };
+/** One row a question, with migration 0109 (every product together) and without it: the pages' own read (ADR 0024 step 49). */
 async function breakdownRows() {
-  const { data, error } = await svc().from("mv_course_interaction_breakdown").select("interaction_id, interaction_label, total_responses, distinct_learners").eq("course_id", state.courseId!);
+  const lens: LensState = { applies: null };
+  const { data, error } = await readWithLens<BreakdownRow>(lens, "interaction_id, interaction_label, total_responses, distinct_learners", (columns, inLens) =>
+    inLens(svc().from("mv_course_interaction_breakdown").select(columns).eq("course_id", state.courseId!)));
   expect(error).toBeNull();
-  return (data ?? []) as { interaction_id: string; interaction_label: string | null; total_responses: number; distinct_learners: number }[];
+  return data;
 }
 
 /** The course reports page shows each question's text. The renderer prints the id in a <code>
