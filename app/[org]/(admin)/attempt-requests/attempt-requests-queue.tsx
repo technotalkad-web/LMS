@@ -26,7 +26,7 @@ import {
   StatusPill,
 } from "@/components/admin";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
-import { placeLabel, type ContextPlace } from "@/lib/attempts/request-decision";
+import { placeLabel, wireContextFor, type ContextPlace, type WireContext } from "@/lib/attempts/request-decision";
 
 export type AttemptRequestRow = {
   id: string;
@@ -223,6 +223,11 @@ function BulkGrantPanel({
   onDone: () => void;
 }) {
   const [courseId, setCourseId] = useState("");
+  // The product the grants are for (ADR 0024 step 37): "" is the Library,
+  // else one of the chosen module's learning paths.
+  const [pathId, setPathId] = useState("");
+  const paths = courses.find((c) => c.id === courseId)?.paths ?? [];
+  const pathsKnown = courses.some((c) => c.paths !== null);
   const [expiry, setExpiry] = useState("30");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -238,6 +243,7 @@ function BulkGrantPanel({
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         courseId,
+        context: wireContextFor(pathId || null),
         expires_in_days: expiry === "never" ? null : Number(expiry),
       }),
     });
@@ -249,11 +255,17 @@ function BulkGrantPanel({
       skipped_live_retake?: number;
       failed_total?: number;
       email?: MailOutcomeAnswer;
+      context?: WireContext;
     };
     if (!res.ok) {
       setErr((j.error && BULK_ERRORS[j.error]) ?? j.error ?? `HTTP ${res.status}`);
       return;
     }
+    // The product the route decided, not the one chosen here.
+    const done = j.context;
+    const where = !pathsKnown || !done
+      ? ""
+      : `${placeLabel({ kind: done.kind, path_name: done.kind === "path" ? paths.find((p) => p.id === done.path_id)?.name ?? null : null })}: `;
     // ADR 0029 rule T4: what the grants' emails did.
     const mailWords = mailOutcomeWords(j.email);
     // ADR 0014 step 11 (5): a learner whose granted retake is live is skipped
@@ -261,10 +273,10 @@ function BulkGrantPanel({
     // learner was skipped for it either.
     const liveRetake = j.skipped_live_retake ?? 0;
     if ((j.failed_total ?? 0) === 0 && liveRetake === 0) {
-      setMsg("No learners have failed this module's official attempt — nothing to grant.");
+      setMsg(`${where}No learners have failed this module's official attempt — nothing to grant.`);
     } else {
       setMsg(
-        `Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? "" : "s"}` +
+        `${where}Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? "" : "s"}` +
           ((j.skipped ?? 0) > 0 ? ` · ${j.skipped} already had an open grant` : "") +
           (liveRetake > 0 ? ` · ${liveRetake} had a granted retake in progress` : "") +
           `.` +
@@ -289,7 +301,10 @@ function BulkGrantPanel({
           <div className="flex flex-wrap items-center gap-2 mt-3">
             <select
               value={courseId}
-              onChange={(e) => setCourseId(e.target.value)}
+              onChange={(e) => {
+                setCourseId(e.target.value);
+                setPathId("");
+              }}
               disabled={busy}
               className="text-sm px-3 py-2 border border-line rounded-lg bg-canvas outline-none hover:border-ink max-w-[320px]"
             >
@@ -301,6 +316,22 @@ function BulkGrantPanel({
                 </option>
               ))}
             </select>
+            {pathsKnown && (
+              <select
+                value={pathId}
+                onChange={(e) => setPathId(e.target.value)}
+                disabled={busy || !courseId}
+                data-testid="bulk-grant-in"
+                className="text-sm px-3 py-2 border border-line rounded-lg bg-canvas outline-none hover:border-ink max-w-[320px] disabled:opacity-50"
+              >
+                <option value="">Grant in: {placeLabel({ kind: "individual", path_name: null })}</option>
+                {paths.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Grant in: {placeLabel({ kind: "path", path_name: p.name })}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               value={expiry}
               onChange={(e) => setExpiry(e.target.value)}

@@ -63,6 +63,11 @@ export function resultStands(scoring: ScoringResult, passRequired: boolean): boo
  */
 export type WireContext = { kind: "individual" } | { kind: "path"; path_id: string };
 
+/** The `context` a screen sends: a path's id, or none for the Library. Always sent, so the product is stated and never left to a default. */
+export function wireContextFor(pathId: string | null): WireContext {
+  return pathId ? { kind: "path", path_id: pathId } : { kind: "individual" };
+}
+
 /** The context a request or a grant belongs to, for the administrator's screens. */
 export type ContextPlace = { kind: "individual" | "path" | "journey"; path_name: string | null };
 

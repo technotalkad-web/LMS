@@ -312,6 +312,7 @@ function TicketCard({
       {mode === "act" && primary && actionable && (
         <div className="space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/30 p-3 text-xs">
           <div className="font-semibold text-sm">{primary === "grant_retry" ? "Grant one extra attempt" : primary === "assign" ? "Assign the course" : "Set a new due date"} for {t.people.length} {t.people.length === 1 ? "person" : "people"} on {t.content?.title}</div>
+          {primary === "grant_retry" && <p data-testid="ticket-retry-scope" className="text-muted">Retry for the Library course only.</p>}
           {primary === "grant_retry" && (
             <label className="block">
               <span className="block text-[10px] uppercase tracking-wide text-muted mb-0.5">Grant expires in</span>

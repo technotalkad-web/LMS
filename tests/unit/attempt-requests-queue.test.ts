@@ -12,16 +12,20 @@
  *       own context (note N9);
  *   (c) a failed read of the paths, and a path or a step that is gone;
  *   (d) a database without 0107: today's figures, no chip, no path to choose;
- *   (e) the paths a bulk grant can be made in, per course;
+ *   (e) the paths a bulk grant can be made in, per course; the panel always
+ *       sends the product it grants in, and its answer names the one decided;
  *   (f) the page's request count, which does not grow with the rows.
  *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/attempt-requests-queue.test.ts   (or npm run test:unit)
  */
+import { readFileSync } from "node:fs";
 import Module from "node:module";
 import React, { type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { wireContextFor } from "../../lib/attempts/request-decision";
+import { parseRequestContext, wireContext } from "../../lib/attempts/request-context";
 import type { AttemptRequestRow, BulkCourse } from "../../app/[org]/(admin)/attempt-requests/attempt-requests-queue";
 
 let pass = 0, fail = 0;
@@ -224,7 +228,7 @@ async function main() {
       for (const no0103 of [false, true]) {
         const r = await open({ no0107: true, no0103, rows: TWO.slice(0, 1), attempts: BOTH });
         eq(`today's figures over every row of the course, no chip, no path to choose, nothing unavailable${no0103 ? " (nor 0103)" : ""}`,
-          [figures(r.row("r-lib")), r.row("r-lib").place, r.html.includes(">Library<"), r.courses.map((c) => c.paths), r.events], [["passed", 90, 1, true, false], null, false, [null, null], []]);
+          [figures(r.row("r-lib")), r.row("r-lib").place, r.html.includes(">Library<"), r.html.includes("Grant in:"), r.courses.map((c) => c.paths), r.events], [["passed", 90, 1, true, false], null, false, false, [null, null], []]);
       }
     }
 
@@ -232,6 +236,7 @@ async function main() {
     {
       const r = await open({ paths: [ONBOARDING, { id: PATH2, name: "Closed", active: false, steps: [{ course: COURSE }] }] });
       eq("per course: the active paths that hold it", r.courses.map((c) => [c.id, c.paths]), [[COURSE, [{ id: PATH, name: "Onboarding" }]], [OTHER, []]]);
+      eq("…the panel says where it grants, the Library first", [r.html.includes('data-testid="bulk-grant-in"'), r.html.includes(">Grant in: Library</option>")], [true, true]);
       eq("…read for this organisation, on the service client, after the role check",
         requests.filter((q) => q.path === "/rest/v1/learning_paths").map((q) => [q.query.get("organization_id"), q.apikey]), [["eq.o1", SERVICE_KEY]]);
       let denied = "";
@@ -250,6 +255,18 @@ async function main() {
       eq("the same for 2 rows and for 60", [two.calls, many.calls], [16, 16]);
       const old = await open({ no0107: true, rows: TWO, attempts: BOTH });
       eq("…without 0107: one more (the attempts read falls back once)", old.calls, 17);
+    }
+    {
+      // The panel's own steps run in a browser; what it sends and says is read from the source.
+      const src = readFileSync("app/[org]/(admin)/attempt-requests/attempt-requests-queue.tsx", "utf8").replace(/\r\n/g, "\n");
+      const panel = src.slice(src.indexOf("function BulkGrantPanel("), src.indexOf("function RequestCard("));
+      eq("the wire form: a path's id under path_id, none is the Library, by name", [wireContextFor(PATH), wireContextFor(null)], [{ kind: "path", path_id: PATH }, { kind: "individual" }]);
+      eq("…the route's reader takes both back as they were sent", [PATH, null].map((id) => { const p = parseRequestContext(wireContextFor(id)); return p.ok ? wireContext(p.context) : null; }), [wireContextFor(PATH), wireContextFor(null)]);
+      eq("the panel sends it on every grant, drops a path when the module changes, and names the product the answer carries",
+        [/context: wireContextFor\(pathId \|\| null\),/.test(panel), /setCourseId\(e\.target\.value\);\s*setPathId\(""\);/.test(panel), /const done = j\.context;/.test(panel), (panel.match(/\$\{where\}/g) ?? []).length], [true, true, true, 2]);
+      const inbox = readFileSync("app/[org]/(admin)/tickets/tickets-inbox.tsx", "utf8");
+      eq("a manager's ticket says its retry is for the Library course only, on the grant action only",
+        /\{primary === "grant_retry" && <p [^>]*>Retry for the Library course only\.<\/p>\}/.test(inbox), true);
     }
     eq("the stub answered every request the page made", [...new Set(unmatched)], []);
   } finally {
