@@ -13,18 +13,20 @@ import { canManage, canViewReports } from "@/lib/auth/permissions";
 import { learnerCanAccessCourse } from "@/lib/auth/course-access";
 import { createClient } from "@/lib/supabase/server";
 import { languageDisplay } from "@/lib/i18n/languages";
-import { computeScoring, hasLiveGrantedRetake, isRevisionAttempt, latestResetRetake } from "@/lib/scoring/policy";
-import { resolvePolicy } from "@/lib/scoring/resolve";
-import { grantSnapshotFor, fetchPassRequired, type GrantSnapshot } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import { isRevisionAttempt, latestResetRetake } from "@/lib/scoring/policy";
+import { grantSnapshotFor, fetchPassRequired, isSchemaMissing, type GrantSnapshot } from "@/lib/scoring/attempt-kind";
+import { individualResultOf, readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
 import {
   officialHistory,
   officialRetakeState,
   type HistoryEntry,
   type HistoryGrantInfo,
 } from "@/lib/scoring/official-history";
+import { LocalDateTime } from "@/components/ui/local-datetime";
+import { courseEntryOf, type CourseEntry, type CourseHolder, type LaunchContextFacts } from "@/lib/attempts/launch-context";
 import { requestDecision, resultStands } from "@/lib/attempts/request-decision";
 import { fetchMyRevisits } from "@/lib/attempts/revision-visits";
+import { journeysEnabled } from "@/lib/journey/flag";
 import { courseProgress } from "@/lib/courses/progress-view";
 import {
   ChangeLanguageMenu,
@@ -64,6 +66,7 @@ type Course = {
   thumbnail_pos_y: number | null;
   /** 0072 — optional so pre-migration rows read as "visible". */
   show_attempts_history?: boolean;
+  visibility?: string | null;
 };
 
 type Attempt = {
@@ -82,6 +85,8 @@ type Attempt = {
   is_revision?: boolean | null;
   /** 0107 (ADR 0024): the row's product context; undefined on a database without it. */
   context_kind?: string | null;
+  context_key?: string | null;
+  learning_path_id?: string | null;
 };
 
 export default async function CourseDetailPage({
@@ -92,11 +97,12 @@ export default async function CourseDetailPage({
   /**
    * ?switch=<lang>: opens the menu's confirm for that language (before ADR 0024 P2-9 the launch page sent rule (1) here; it now goes to the launch's own picker).
    * ?retry=1: the launch page refused this launch (ADR 0014 step 3: fail closed); the learner may retry.
+   * ?choose=1: a plain Start of a course held in several products came back here to choose one (courseEntryOf).
    */
-  searchParams: Promise<{ switch?: string; retry?: string }>;
+  searchParams: Promise<{ switch?: string; retry?: string; choose?: string }>;
 }) {
   const { org: orgSlug, courseId } = await params;
-  const { switch: switchParam, retry: retryParam } = await searchParams;
+  const { switch: switchParam, retry: retryParam, choose: chooseParam } = await searchParams;
   const { org, user, role, impersonation } = await requireOrgAccess(orgSlug);
   // ADR 0024 step 23 (D7, the owner's R6 answer): the role no longer decides
   // who may start this course. Without the mode every role is a learner with
@@ -146,11 +152,15 @@ export default async function CourseDetailPage({
     // This page has no mode: it shows the caller's own record, so it never
     // passes without an entitlement (the launch alone takes ?mode=preview).
     preview: false,
+    visibility: c.visibility ?? null,
   });
   const previewOnly = !access.allowed || impersonation !== null;
-  // A role that may not preview goes to the dashboard's notices before any
-  // further read.
-  if (previewOnly && !canPreview) {
+  // Entitled, but not released yet: every role sees the card that says so,
+  // with the date and no Start.
+  const notReleased = impersonation === null && !access.allowed && access.upcomingAt !== null;
+  // Any other viewer that may not preview goes to the dashboard's notices
+  // before any further read.
+  if (previewOnly && !canPreview && !notReleased) {
     redirect(
       access.upcomingAt
         ? `/${orgSlug}/dashboard?upcoming=${c.id}`
@@ -159,7 +169,7 @@ export default async function CourseDetailPage({
   }
 
   // select("*") for 0077 deploy safety (upload_status).
-  const { data: versions } = await supabase
+  const { data: versions, error: versionsErr } = await supabase
     .from("course_versions")
     .select("*")
     .eq("course_id", c.id)
@@ -179,13 +189,14 @@ export default async function CourseDetailPage({
   // Launch button is replaced by a "Not available right now" state.
   const { data: pkgRows } = await supabase
     .from("course_packages")
-    .select("id, language, display_name, is_active")
+    .select("id, language, display_name, is_active, current_version_id")
     .eq("course_id", c.id);
   const allPkgs = (pkgRows ?? []) as Array<{
     id: string;
     language: string | null;
     display_name: string | null;
     is_active: boolean | null;
+    current_version_id: string | null;
   }>;
   const activePkgs = allPkgs.filter((p) => p.is_active === true);
   const noActiveLanguage = allPkgs.length > 0 && activePkgs.length === 0;
@@ -224,8 +235,14 @@ export default async function CourseDetailPage({
             {impersonation
               ? "You're impersonating, so this course opens as a preview only."
               : access.upcomingAt
-                ? "This course is not released to you yet."
+                ? "Not released to you yet."
                 : "You're not enrolled in this course."}
+            {notReleased && access.upcomingAt && (
+              <>
+                {" "}
+                <LocalDateTime iso={access.upcomingAt} prefix="Unlocks " />
+              </>
+            )}
           </p>
           {canPreview && current && !noActiveLanguage ? (
             <>
@@ -238,13 +255,13 @@ export default async function CourseDetailPage({
               </Link>
               <p className="text-xs text-muted">A preview is not an official record.</p>
             </>
-          ) : (
+          ) : canPreview ? (
             <p className="text-sm text-muted" data-testid="preview-unavailable">
               {current
                 ? "Not available right now: every language of this course is hidden."
                 : "This course doesn't have a version yet."}
             </p>
-          )}
+          ) : null}
         </div>
       </div>
     );
@@ -293,13 +310,10 @@ export default async function CourseDetailPage({
           apply
         ).order("started_at", { ascending: false })
       )
-    : { data: [] as Attempt[] };
-  const attempts = (attemptsResp.data ?? []) as Attempt[];
+    : { data: [] as Attempt[], error: null };
+  const allAttempts = attemptsResp.data as Attempt[] | null;
   const versionById = new Map(list.map((v) => [v.id, v]));
 
-  // 0073: which attempts count (scoring window / official basis / what
-  // happens after the window). Fail-soft → platform default pre-migration.
-  const policy = await resolvePolicy(supabase, c.id);
   // ADR 0014 step 7 (strict reads): one strict grant read, used two ways.
   // On a failed read the history block and the row markers read "History
   // unavailable. Please reload." (a record is never guessed), while the
@@ -310,31 +324,141 @@ export default async function CourseDetailPage({
   let snapshot: GrantSnapshot | null = null;
   let historyUnavailable = false;
   try {
-    snapshot = await grantSnapshotFor(supabase, user.id, c.id);
+    // With each grant's context, unless the read above found no 0107.
+    snapshot = await grantSnapshotFor(supabase, user.id, c.id, undefined, undefined, previews.applies !== false);
   } catch {
     historyUnavailable = true;
   }
-  const retakeIds: Set<string> = snapshot?.retakeIds ?? new Set<string>();
-  const scoring = computeScoring(attempts, policy, retakeIds);
   const passRequired = (await fetchPassRequired(supabase, [c.id])).has(c.id);
-  // ADR 0014 step 10: a granted retake is running. courseStatus is not
-  // called on this page, so the step is applied here: the CTA resumes it,
-  // the "Revision" pill and the revisit notice are hidden, and the official
-  // score card keeps the standing result.
-  const liveRetake = hasLiveGrantedRetake(attempts, scoring.retakeIds);
+  // ADR 0024 step 42: this page is the course on its own, so every result,
+  // label, button and list below reads the Individual rows only. A path's and
+  // a journey's result live on their own pages. On a database without 0107 the
+  // rows are not divided and all of them are read, as before.
+  const individual = individualResultOf({
+    attempts: versionsErr || attemptsResp.error ? null : allAttempts,
+    grants: snapshot?.rows ?? [],
+    passRequired,
+  });
+  if (!individual.ok) {
+    // The rows could not be read: say so. "Not started" and a Start would be a guess.
+    console.warn(JSON.stringify({ event: "course_results_unreadable", where: "course_page", user_id: user.id }));
+    return (
+      <div className="max-w-4xl mx-auto space-y-6">
+        <Link
+          href={`/${orgSlug}/dashboard`}
+          className="inline-flex items-center gap-1.5 text-sm text-muted hover:text-ink"
+        >
+          <ArrowLeft className="w-4 h-4" /> Back to dashboard
+        </Link>
+        <div className="bg-paper border border-line rounded-2xl shadow-sm p-7 sm:p-9 space-y-4" data-testid="course-result-unreadable">
+          <h1 className="text-2xl font-semibold leading-tight">{c.title}</h1>
+          <p className="text-sm text-ink">
+            Your result on this course could not be loaded right now. Refresh the page to try again.
+          </p>
+        </div>
+      </div>
+    );
+  }
+  const { scoring, retakeIds, unusedGrant } = individual.result;
+  // The page's order (newest first), the Individual rows only.
+  const ownIds = new Set(individual.result.rows.map((r) => r.id));
+  const attempts = (allAttempts ?? []).filter((a) => ownIds.has(a.id));
+  // ADR 0014 step 10: a granted retake is running. The CTA resumes it, the
+  // review notice is hidden, and the official score card keeps the standing
+  // result.
+  const liveRetake = individual.result.liveRetake;
   // ADR 0014 step 7: the official-result chain (one definition for every
   // surface) and its retake state.
   const history = officialHistory(attempts, snapshot?.rows ?? []);
   const retakeState = officialRetakeState(history);
-  // "Revisited N times": revision_visits is deny-all (0103), so this one read
-  // goes through the service client, scoped to the signed-in user's own id
-  // and this course. Nothing else on this page uses the service client.
+  // The service client serves two calls: "Revisited N times" (revision_visits
+  // is deny-all, 0103), scoped to the signed-in user's own id and this course,
+  // and launch_context (0107: only the service role may execute it), called as
+  // the launch page calls it, with the user and the organisation
+  // requireOrgAccess answered and nothing from the address. The call is a
+  // POST, so Next never memoizes it.
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { persistSession: false } }
   );
-  const revisits = await fetchMyRevisits(svc, user.id, c.id);
+  const [revisits, factsAnswer] = await Promise.all([
+    fetchMyRevisits(svc, user.id, c.id),
+    svc
+      .rpc("launch_context", {
+        p_user: user.id,
+        p_org: org.id,
+        p_course: c.id,
+        p_path: null,
+        p_enrollment: null,
+        p_day_id: null,
+        p_day: null,
+      })
+      .abortSignal(new AbortController().signal),
+  ]);
+  // Where else the learner holds the course, and what Start may do. Null on a
+  // database without 0107 (the function is missing) and when the call failed:
+  // no line, no chooser, today's Start, and the launch decides.
+  let entry: CourseEntry | null = null;
+  const facts = factsAnswer.data as LaunchContextFacts | null;
+  if (!factsAnswer.error && facts && facts.v === 1) {
+    try {
+      entry = courseEntryOf({
+        courseId: c.id,
+        role,
+        facts,
+        now: new Date().toISOString(),
+        choose: chooseParam === "1",
+        ownReleaseAt: access.ownReleaseAt ?? null,
+      });
+    } catch {
+      entry = null;
+    }
+  }
+  if (entry === null && !(factsAnswer.error && isSchemaMissing(factsAnswer.error))) {
+    console.warn(JSON.stringify({ event: "course_holders_unreadable", course_id: c.id, code: factsAnswer.error?.code ?? null }));
+  }
+  const start: CourseEntry["start"] = entry?.start ?? (access.ownReleaseAt ? "upcoming" : "start");
+  const notReleasedAt = entry ? entry.upcomingAt : access.ownReleaseAt ?? null;
+  // Start opens the course on its own. When it goes into a path or a journey
+  // instead, that product's attempt decides, so the Individual result's words
+  // ("Review course", "Start granted attempt") would promise the wrong thing.
+  const plainStart = start === "start" && (entry === null || entry.own);
+
+  // The names of those paths, in one read on the learner's own session. The
+  // same read tells which paths are active for the attempts list of a database
+  // without 0107, whose rows of an inactive path open nothing any more.
+  const taggedPaths = individual.contextColumns ? [] : attempts.map((a) => a.learning_path_id).filter((id): id is string => !!id);
+  const heldPaths = (entry?.holders ?? []).flatMap((h) => (h.kind === "path" ? [h.pathId] : []));
+  const pathIds = [...new Set([...heldPaths, ...taggedPaths].map((id) => id.toLowerCase()))];
+  type PathRow = {
+    id: string;
+    name: string | null;
+    learning_path_courses: Array<{ step_number: number; courses: { is_active: boolean | null } | Array<{ is_active: boolean | null }> | null }> | null;
+  };
+  const pathById = new Map<string, PathRow>();
+  if (pathIds.length > 0) {
+    const { data: pathRows } = await supabase
+      .from("learning_paths")
+      .select("id, name, learning_path_courses(step_number, courses(is_active))")
+      .eq("organization_id", org.id)
+      .eq("is_active", true)
+      .in("id", pathIds);
+    for (const p of (pathRows ?? []) as unknown as PathRow[]) pathById.set(p.id.toLowerCase(), p);
+  }
+  // One line or button per holder. A path whose name cannot be read is left out.
+  const holderLines = (entry?.holders ?? []).flatMap((h) => {
+    const label = holderLabel(h, h.kind === "path" ? pathById.get(h.pathId) : undefined);
+    return label === null ? [] : [{ holder: h, label }];
+  });
+  // Each line links to its product's page. While Journeys is switched off that
+  // page answers "not found" (ADR 0033 step 2), so its line is left out. The
+  // chooser's button stays: the launch never reads the switch (step 5).
+  const productLines = holderLines.flatMap(({ holder, label }) => {
+    const line = { key: holderKey(holder), label };
+    if (holder.kind === "path") return [{ ...line, href: `/${orgSlug}/paths/${holder.pathId}`, link: "Open path" }];
+    return journeysEnabled() ? [{ ...line, href: `/${orgSlug}/journey`, link: "Open journey" }] : [];
+  });
 
   // 0083: this learner's extra-attempt request/grant state for the course. A
   // live (approved, unexpired, unused) grant unblocks the launch — the launch
@@ -347,16 +471,19 @@ export default async function CourseDetailPage({
   try {
     const { data: arRows } = await supabase
       .from("attempt_requests")
-      .select("status, used_at, expires_at, decision_note, created_at")
+      // select("*") for 0107 deploy safety (context_key).
+      .select("*")
       .eq("user_id", user.id)
       .eq("course_id", c.id)
       .order("created_at", { ascending: false });
-    const reqs = (arRows ?? []) as Array<{
+    const reqs = ((arRows ?? []) as Array<{
+      context_key?: string | null;
       status: string;
       used_at: string | null;
       expires_at: string | null;
       decision_note: string | null;
-    }>;
+      // A path's or a journey's request is not this page's.
+    }>).filter((r) => (r.context_key ?? "individual") === "individual");
     const nowMs = Date.now();
     const liveGrant = reqs.find(
       (r) => r.status === "approved" && !r.used_at && (!r.expires_at || new Date(r.expires_at).getTime() > nowMs)
@@ -375,6 +502,12 @@ export default async function CourseDetailPage({
   } catch {
     /* pre-0083 */
   }
+  // The strict grant read's own answer, when the request read above failed.
+  if (!hasUnusedGrant && unusedGrant !== null) {
+    attemptRequestState = "granted";
+    grantExpiresAt = unusedGrant.expires_at;
+    hasUnusedGrant = true;
+  }
 
   // ADR 0014 step 11 (1): the learner may ask for another official attempt
   // once an official result exists and no granted retake is live (the rule
@@ -384,7 +517,7 @@ export default async function CourseDetailPage({
   // live, so the button is hidden for this render (the route stays the
   // backstop). ADR 0014 step 9 retired the block rule, so nothing refuses a
   // launch here any more. ADR 0024 step 23: the button follows the
-  // attempt's context, not the role. `attempts` holds no preview row, so an
+  // attempt's context, not the role. `attempts` holds the Individual rows only, so an
   // admin's or analyst's real attempt can ask for another one, as any
   // learner's can.
   const canRequestAttempt =
@@ -449,13 +582,7 @@ export default async function CourseDetailPage({
   let resetByAdmin = false;
   const latestAttempt = attempts.find((a) => !isRevisionAttempt(a));
   if (latestAttempt?.status === "abandoned") {
-    const { data: allPkgRows } = await supabase
-      .from("course_packages")
-      .select("id, current_version_id, is_active")
-      .eq("course_id", c.id);
-    const pkgOfLatest = ((allPkgRows ?? []) as Array<{ id: string; current_version_id: string | null; is_active: boolean }>).find(
-      (p) => p.id === versionById.get(latestAttempt.course_version_id)?.package_id
-    );
+    const pkgOfLatest = allPkgs.find((p) => p.id === versionById.get(latestAttempt.course_version_id)?.package_id);
     resetByAdmin =
       !!pkgOfLatest && (pkgOfLatest.is_active === false || pkgOfLatest.current_version_id !== latestAttempt.course_version_id);
   }
@@ -483,6 +610,15 @@ export default async function CourseDetailPage({
   // the retake's progress (a per-course display, so courseProgress gets the
   // retake ids).
   const attemptRows = attempts.filter((a) => !isRevisionAttempt(a));
+  // A learner who holds the course only inside a path or a journey and never
+  // took it on its own has no list here: "No attempts yet" would read as if
+  // the attempts made there were lost.
+  const ownListShown = attemptRows.length > 0 || entry === null || entry.own;
+  // The attempt page opens nothing to a learner for an attempt of a path that
+  // is not active (ADR 0024 O5-d), or whose activity cannot be read. Such rows reach this list only on a
+  // database without 0107; they are listed without a link.
+  const closedAttempt = (a: Attempt): boolean =>
+    !individual.contextColumns && !!a.learning_path_id && !pathById.has(a.learning_path_id.toLowerCase());
   const markers = historyUnavailable ? new Map<string, string[]>() : attemptMarkers(history, retakeState.current);
   const runningPct =
     retakeState.state === "in_progress" ? courseProgress(attempts, undefined, { retakeIds: scoring.retakeIds }).pct : null;
@@ -525,9 +661,12 @@ export default async function CourseDetailPage({
             />
           )}
           <div className="relative">
-            <div className="inline-flex items-center gap-1.5 bg-white/15 backdrop-blur-sm text-[10px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-full mb-3">
-              Individual Course
-            </div>
+            {/* Not for a learner who holds the course only inside a path or a journey. */}
+            {(entry === null || entry.own) && (
+              <div className="inline-flex items-center gap-1.5 bg-white/15 backdrop-blur-sm text-[10px] font-semibold uppercase tracking-wider px-2.5 py-1 rounded-full mb-3">
+                Individual Course
+              </div>
+            )}
             <h1 className="text-2xl sm:text-3xl font-semibold leading-tight">
               {c.title}
             </h1>
@@ -628,7 +767,7 @@ export default async function CourseDetailPage({
                 Could not open the course. Please try again.
               </p>
             )}
-            {hasUnusedGrant && (
+            {plainStart && hasUnusedGrant && (
               <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
                 You&apos;ve been granted another attempt. Launch the course to start
                 fresh — your new result replaces the previous one.
@@ -638,10 +777,9 @@ export default async function CourseDetailPage({
                 ) : null}
               </p>
             )}
-            {!hasUnusedGrant && !liveRetake && scoring.practiceMode && (
+            {plainStart && !hasUnusedGrant && !liveRetake && isComplete && (
               <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                You&apos;ve completed this course. You can revisit it any time to
-                review — revisiting won&apos;t change your result.
+                Review only. Your result does not change.
               </p>
             )}
             {attemptRequestState === "pending" && (
@@ -670,6 +808,37 @@ export default async function CourseDetailPage({
             )}
           </div>
 
+          {/* Where else the learner holds the course (ADR 0024 step 42). Each
+              line names the product and links to it, with no result: the
+              path rule has one home, the path's page. */}
+          {start === "start" && productLines.length > 0 && (
+            <ul className="space-y-2" data-testid="course-holders">
+              {productLines.map(({ key, label, href, link }) => (
+                <li
+                  key={key}
+                  className="border border-line rounded-xl px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-3 text-sm"
+                >
+                  <span className="min-w-0 break-words py-1.5">
+                    {entry?.own ? "Also in " : "In "}
+                    {label}
+                  </span>
+                  <Link
+                    href={href}
+                    className="inline-flex items-center min-h-11 font-medium text-indigo-700 hover:text-indigo-900"
+                  >
+                    {link}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {notReleasedAt && (
+            <p className="text-sm text-ink" data-testid="course-not-released">
+              Not released to you yet. <LocalDateTime iso={notReleasedAt} prefix="Unlocks " />
+            </p>
+          )}
+
           {/* Launch CTA */}
           <div className="pt-4 border-t border-line flex flex-wrap items-center gap-3">
             {current && noActiveLanguage ? (
@@ -683,6 +852,28 @@ export default async function CourseDetailPage({
                 <PlayCircle className="w-5 h-5" />
                 Not available right now
               </button>
+            ) : current && start === "upcoming" ? null : current && start === "choose" ? (
+              <div className="w-full space-y-3" data-testid="course-chooser">
+                {holderLines.length > 0 ? (
+                  <>
+                    <p className="text-sm font-medium text-ink">Open this course in:</p>
+                    <div className="flex flex-col sm:flex-row sm:flex-wrap gap-3">
+                      {holderLines.map(({ holder, label }) => (
+                        <Link
+                          key={holderKey(holder)}
+                          href={`/${orgSlug}/courses/${c.id}/launch?${holderQuery(holder)}`}
+                          className="w-full sm:w-auto min-w-0 min-h-11 inline-flex items-center justify-center gap-3 bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-3 rounded-xl text-sm font-semibold transition shadow-sm"
+                        >
+                          <PlayCircle className="w-5 h-5 shrink-0" />
+                          <span className="min-w-0 break-words">{label.charAt(0).toUpperCase() + label.slice(1)}</span>
+                        </Link>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-sm text-ink">This course could not be shown right now. Refresh the page to try again.</p>
+                )}
+              </div>
             ) : current ? (
               <Link
                 // A plain Start, or `?lp=` of the "Everyone" path that alone
@@ -692,12 +883,14 @@ export default async function CourseDetailPage({
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-3 bg-indigo-600 hover:bg-indigo-700 text-white px-7 py-3.5 rounded-xl font-semibold transition shadow-sm"
               >
                 <PlayCircle className="w-5 h-5" />
-                {liveRetake
+                {!plainStart
+                  ? "Launch course"
+                  : liveRetake
                   ? "Resume course"
                   : hasUnusedGrant
                     ? "Start granted attempt"
                     : isComplete
-                      ? "Relaunch course"
+                      ? "Review course"
                       : isInProgress
                         ? "Resume course"
                         : "Launch course"}
@@ -707,14 +900,9 @@ export default async function CourseDetailPage({
                 This course doesn&apos;t have a version yet.
               </div>
             )}
-            {current && !noActiveLanguage && hasUnusedGrant && (
+            {current && !noActiveLanguage && plainStart && hasUnusedGrant && (
               <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-100 text-emerald-800 border border-emerald-200">
                 Official retake
-              </span>
-            )}
-            {current && !noActiveLanguage && !hasUnusedGrant && !liveRetake && scoring.practiceMode && (
-              <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-amber-100 text-amber-800 border border-amber-200">
-                Revision
               </span>
             )}
             {/* ADR 0024 step 23: Preview for the report-viewing roles, beside
@@ -735,24 +923,25 @@ export default async function CourseDetailPage({
             )}
             {/* Phase 3: Change language — auto-hides if <2 active packages.
                 ADR 0024 P2-9: it switches the Individual course, so its
-                inProgress is the Individual rows only (a null or absent
-                context_kind is a database without 0107: today's reading). */}
-            <ChangeLanguageMenu
-              orgSlug={orgSlug}
-              courseId={c.id}
-              options={languageOptions}
-              currentLanguage={savedLanguage}
-              initialSwitch={switchParam ?? null}
-              inProgress={attempts
-                .filter((a) => a.status === "in_progress" && !isRevisionAttempt(a))
-                .filter((a) => (a.context_kind ?? "individual") === "individual")
-                .map((a) => ({
-                  language: packageLanguageOf.get(
-                    versionById.get(a.course_version_id)?.package_id ?? ""
-                  ) ?? null,
-                  grantedRetake: retakeIds.has(a.id),
-                }))}
-            />
+                inProgress is the Individual rows only. Not shown while a plain
+                Start is not: a switch opens the course as one would. */}
+            {start === "start" && (
+              <ChangeLanguageMenu
+                orgSlug={orgSlug}
+                courseId={c.id}
+                options={languageOptions}
+                currentLanguage={savedLanguage}
+                initialSwitch={switchParam ?? null}
+                inProgress={attempts
+                  .filter((a) => a.status === "in_progress" && !isRevisionAttempt(a))
+                  .map((a) => ({
+                    language: packageLanguageOf.get(
+                      versionById.get(a.course_version_id)?.package_id ?? ""
+                    ) ?? null,
+                    grantedRetake: retakeIds.has(a.id),
+                  }))}
+              />
+            )}
             {isAdmin && (
               <Link
                 href={`/${orgSlug}/library/${c.id}`}
@@ -767,7 +956,7 @@ export default async function CourseDetailPage({
 
       {/* Attempts — hidden from learners when the admin turned the course's
           "show attempt history" toggle off (0072). */}
-      {showAttemptsSection && (
+      {showAttemptsSection && ownListShown && (
       <section className="bg-paper border border-line rounded-2xl overflow-hidden shadow-sm">
         <header className="px-6 py-4 border-b border-line">
           <h2 className="font-semibold flex items-center gap-2">
@@ -814,6 +1003,7 @@ export default async function CourseDetailPage({
                 version={versionById.get(a.course_version_id)}
                 orgSlug={orgSlug}
                 courseId={c.id}
+                closed={closedAttempt(a)}
               />
             ))}
           </ul>
@@ -822,6 +1012,29 @@ export default async function CourseDetailPage({
       )}
     </div>
   );
+}
+
+/** A holder's words; null when the path's name could not be read. */
+function holderLabel(
+  h: CourseHolder,
+  path?: { name: string | null; learning_path_courses: Array<{ step_number: number; courses: { is_active: boolean | null } | Array<{ is_active: boolean | null }> | null }> | null }
+): string | null {
+  if (h.kind === "journey") return `your journey: Day ${h.dayNumber}`;
+  if (!path?.name) return null;
+  // The number the path's page shows: a step whose course is inactive is not
+  // shown there and does not count.
+  const shown = (path.learning_path_courses ?? []).filter((s) => {
+    const course = Array.isArray(s.courses) ? s.courses[0] : s.courses;
+    return course?.is_active === true && s.step_number <= h.stepNumber;
+  }).length;
+  return `Learning Path: ${path.name} · Step ${shown || h.stepNumber}`;
+}
+
+const holderKey = (h: CourseHolder): string => (h.kind === "path" ? h.pathId : `${h.enrollmentId}:${h.dayNumber}`);
+
+/** The launch inside one holder, from the ids launch_context answered. */
+function holderQuery(h: CourseHolder): string {
+  return new URLSearchParams(h.kind === "path" ? { lp: h.pathId } : { journey: h.enrollmentId, day: h.dayId ?? String(h.dayNumber) }).toString();
 }
 
 function pct(v: number | null): string {
@@ -924,6 +1137,7 @@ function AttemptRow({
   version,
   orgSlug,
   courseId,
+  closed,
 }: {
   attempt: Attempt;
   number: number;
@@ -931,6 +1145,8 @@ function AttemptRow({
   version: Version | undefined;
   orgSlug: string;
   courseId: string;
+  /** The attempt's own page would not open: the row is text. */
+  closed: boolean;
 }) {
   const score =
     attempt.score === null
@@ -945,12 +1161,9 @@ function AttemptRow({
         )
       : "—";
 
-  return (
-    <li>
-      <Link
-        href={`/${orgSlug}/courses/${courseId}/attempts/${attempt.id}`}
-        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 sm:px-6 py-3.5 hover:bg-canvas/40 transition-colors"
-      >
+  const layout = "flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 sm:px-6 py-3.5";
+  const cells = (
+    <>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
           <span className="text-xs text-muted tabular-nums w-7 shrink-0">
             #{number}
@@ -987,7 +1200,20 @@ function AttemptRow({
           <span>{date}</span>
           <span className="hidden sm:inline tabular-nums">{duration}</span>
         </div>
-      </Link>
+    </>
+  );
+  return (
+    <li>
+      {closed ? (
+        <div className={layout}>{cells}</div>
+      ) : (
+        <Link
+          href={`/${orgSlug}/courses/${courseId}/attempts/${attempt.id}`}
+          className={`${layout} hover:bg-canvas/40 transition-colors`}
+        >
+          {cells}
+        </Link>
+      )}
     </li>
   );
 }

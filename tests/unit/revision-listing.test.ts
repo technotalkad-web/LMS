@@ -162,10 +162,12 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "app/[org]/(learner)/courses/[courseId]/page.tsx": {
-    calls: ["computeScoring(attempts)", "hasLiveGrantedRetake(attempts)", "latestResetRetake(attempts)", "officialHistory(attempts)", "officialRetakeState(history)"],
+    // ADR 0024 phase 6: the result comes from individualResultOf; the chain and
+    // the notices read the Individual rows it answers.
+    calls: ["latestResetRetake(attempts)", "officialHistory(attempts)", "officialRetakeState(history)"],
     feeds: [
       ["attempts are read with select(\"*\")", /\.from\("course_attempts"\)\s*\.select\("\*"\)\s*\.eq\("user_id", user\.id\)/],
-      ["…into `attempts`", /const attempts = \(attemptsResp\.data \?\? \[\]\) as Attempt\[\];/],
+      ["…and `attempts` is the Individual rows of them", /const allAttempts = attemptsResp\.data as Attempt\[\] \| null;[\s\S]*?attempts: versionsErr \|\| attemptsResp\.error \? null : allAttempts,[\s\S]*?const ownIds = new Set\(individual\.result\.rows\.map\(\(r\) => r\.id\)\);\s*const attempts = \(allAttempts \?\? \[\]\)\.filter\(\(a\) => ownIds\.has\(a\.id\)\);/],
     ],
   },
   // Touched by PR 1a, no scoring call: listed so a new one must be checked here.
@@ -197,12 +199,14 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     // The pages are taken in id order, so they are disjoint.
     feeds: [...columnsFeeds(), pagedFeed(/readPagedWithOptionalColumn<unknown>\(\s*"is_revision",[\s\S]{0,600}?\.order\("id"\)\s*\.range\(f, t\)[\s\S]{0,200}?ATTEMPT_COLUMNS,\s*\{ maxPages: 500 \}\s*\)/)],
   },
+  // ADR 0024 phase 6: both score through individualResultOf (contextResult),
+  // from the rows they read whole.
   "app/[org]/(learner)/courses/page.tsx": {
-    calls: ["computeScoring(my)", "hasLiveGrantedRetake(my)"],
+    calls: [],
     feeds: [STAR_FEED],
   },
   "app/[org]/(learner)/dashboard/page.tsx": {
-    calls: ["computeScoring(list)", "computeScoring(my)", "hasLiveGrantedRetake(my)"],
+    calls: [],
     feeds: [STAR_FEED],
   },
   // ADR 0024 P2-7: the path page reads the path's rows through
@@ -364,8 +368,9 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
   // page and the status route onto readContextResult and pathProgress (each
   // stays listed with calls: []), 17 since step 37 moved the learner's
   // request and its approval the same way, 16 since step 38 moved the
-  // forced restart.
-  eq("non-vacuous: the scan finds the listed callers (16 since step 38)", callers.filter((f) => f in SCOPED).length >= 16, true);
+  // forced restart, 14 since phase 6 moved the dashboard's and the Library's
+  // cards onto individualResultOf.
+  eq("non-vacuous: the scan finds the listed callers (14 since phase 6's cards)", callers.filter((f) => f in SCOPED).length >= 14, true);
   // The paged fallback's callers are listed too (the eight paged
   // attempts reads and attempt-kind.ts's paged grant reader), each in SCOPED
   // with its pagedFeed, so a new paged read cannot slip in unlisted.
@@ -577,11 +582,8 @@ const PENDING_0024: string[] = [
   // The launch page left in P2-6: it reads through readContextResult. The
   // continue page, the path page and the status route left in P2-7 (the
   // continue page and the status route read through readContextResult, the
-  // path page through pathProgress); the dashboard stays for its course
-  // cards until phase 6.
-  "app/[org]/(learner)/courses/[courseId]/page.tsx",
-  "app/[org]/(learner)/courses/page.tsx",
-  "app/[org]/(learner)/dashboard/page.tsx",
+  // path page through pathProgress). The dashboard, the Library and the course
+  // page left in phase 6 (individualResultOf).
   // The learner's request and its approval left with ADR 0024 step 37, the
   // forced restart with step 38: each reads through readRecordsInContext
   // (readContextResult). The bulk and the named grants stay: they score many
@@ -611,10 +613,11 @@ console.log("\n(vii) ADR 0024 step 41: computeScoring is called by contextResult
   // (20 on 2026-11-14; 19 since P2-6 took the launch page off on
   // 2026-11-15; 16 since P2-7 took the continue page, the path page and the
   // status route off; 14 since step 37 took the learner's request and its
-  // approval off; 13 since step 38 took the forced restart off). Each later slice that removes a file lowers it to the
+  // approval off; 13 since step 38 took the forced restart off; 10 since phase
+  // 6 took the dashboard, the Library and the course page off). Each later slice that removes a file lowers it to the
   // new length in the same pull request, so a new direct caller cannot take
   // a removed file's place on the list.
-  eq("PENDING_0024 never grows: at most its 13 files since step 38", PENDING_0024.length <= 13, true);
+  eq("PENDING_0024 never grows: at most its 10 files since phase 6", PENDING_0024.length <= 10, true);
 
   // H3 (the ADR's note of 2026-11-14): the forms that call computeScoring
   // under another name, which the scan by name above cannot see, are refused

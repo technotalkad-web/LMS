@@ -10,6 +10,7 @@ import {
   Award,
   BookOpen,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock,
   List as ListIcon,
@@ -22,7 +23,9 @@ export type CardStatus =
   | "completed"
   | "passed"
   | "failed"
-  | "upcoming";
+  | "upcoming"
+  /** The learner's result could not be read: the card names no status. */
+  | "unreadable";
 
 export type GridCard = {
   /** Course id — or the learning-path id when kind is "path". */
@@ -45,36 +48,27 @@ export type GridCard = {
   progressTotal?: number;
   /** Course tiles: real in-module progress % of the open attempt (0075); null = unknown. */
   progressPct?: number | null;
-  /** 0073 scoring window: scored attempts the learner still has (null = unknown). */
-  scoredLeft?: number | null;
-  /**
-   * The official attempt is used: further launches are review-only revision
-   * visits (ADR 0014). False while a granted retake runs (step 10). The
-   * block rule and the card's revision line are retired (steps 9 and 7).
-   */
-  practiceMode?: boolean;
+  /** Course tiles: the attempt in progress is a granted retake. */
+  retakeRunning?: boolean;
+  /** Course tiles: an unused extra attempt waits beside the standing result. */
+  attemptGranted?: boolean;
   thumbnail_url?: string | null;
   thumbnail_fit?: string | null;
   thumbnail_pos_x?: number | null;
   thumbnail_pos_y?: number | null;
-  /**
-   * Course cards: the "Everyone" path whose `?lp=` the Start carries, set by
-   * the dashboard from lib/auth/course-access.ts everyonePathStart (ADR 0024
-   * ruling A3). Null or absent: a plain Start.
-   */
-  startPathId?: string | null;
 };
 
 /**
- * A course card's button target: the course page once the course is
- * completed or passed ("View details"), else the launch with
- * `?back=dashboard`, and `&lp=` when the card names an "Everyone" path to
- * start in (startPathId). Every other card's Start stays plain.
+ * A course card's button target. The course page once the course is completed
+ * or passed, when the result could not be read, and while an extra attempt
+ * waits (a launch would use it, and the button says "Review"); else the launch
+ * with `?back=dashboard`. A card is the course on its own (ADR 0024 step 42),
+ * so its Start names no path.
  */
-export function courseCardHref(orgSlug: string, card: Pick<GridCard, "course_id" | "status" | "startPathId">): string {
-  if (card.status === "completed" || card.status === "passed") return `/${orgSlug}/courses/${card.course_id}`;
-  const lp = card.startPathId ? `&lp=${encodeURIComponent(card.startPathId)}` : "";
-  return `/${orgSlug}/courses/${card.course_id}/launch?back=dashboard${lp}`;
+export function courseCardHref(orgSlug: string, card: Pick<GridCard, "course_id" | "status" | "attemptGranted">): string {
+  const page = `/${orgSlug}/courses/${card.course_id}`;
+  if (card.status === "completed" || card.status === "passed" || card.status === "unreadable" || card.attemptGranted) return page;
+  return `${page}/launch?back=dashboard`;
 }
 
 type Filter = "all" | "in_progress" | "not_started" | "completed";
@@ -83,9 +77,11 @@ type Filter = "all" | "in_progress" | "not_started" | "completed";
  * Which dashboard bucket a card belongs to. A module the learner has FINISHED
  * is Completed whether they passed or not — a failed attempt is still a
  * completion — even while a practice run or retry is open. Only modules
- * never finished can be In progress or Not started.
+ * never finished can be In progress or Not started. A card whose result could
+ * not be read is in none of them (it counts under All only).
  */
-export function bucketOf(status: CardStatus): Exclude<Filter, "all"> {
+export function bucketOf(status: CardStatus): Exclude<Filter, "all"> | null {
+  if (status === "unreadable") return null;
   if (status === "completed" || status === "passed" || status === "failed") return "completed";
   if (status === "in_progress") return "in_progress";
   return "not_started";
@@ -97,6 +93,22 @@ const labels: Record<Filter, string> = {
   not_started: "Not started",
   completed: "Completed",
 };
+
+/**
+ * Shown above the cards by the dashboard and the Library when a read behind
+ * them failed: what is missing is not "nothing assigned".
+ */
+export function UnreadableNotice() {
+  return (
+    <div
+      className="border border-amber-200 bg-amber-50 text-amber-900 rounded-xl px-4 py-3 text-sm flex items-start gap-2"
+      data-testid="learning-unreadable"
+    >
+      <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+      <span>Some of your learning could not be loaded right now. Refresh the page to try again.</span>
+    </div>
+  );
+}
 
 export function DashboardGrid({
   cards,
@@ -115,7 +127,7 @@ export function DashboardGrid({
       const b = bucketOf(c.status);
       if (b === "in_progress") inProg++;
       else if (b === "not_started") notStarted++;
-      else done++;
+      else if (b === "completed") done++;
     }
     return { inProg, notStarted, done };
   }, [cards]);
@@ -418,27 +430,15 @@ function Card({ card, orgSlug }: { card: GridCard; orgSlug: string }) {
     card.status === "completed" || card.status === "passed";
   const isFailed = card.status === "failed";
   const isUpcoming = card.status === "upcoming";
-  // What a learner who did not pass can do next, under the current rule.
-  // An open retry (progressPct known) resumes rather than restarts.
-  const retryOpen = isFailed && typeof card.progressPct === "number";
-  const retryLabel = retryOpen
-    ? card.practiceMode
-      ? "Resume revision"
-      : "Resume"
-    : card.practiceMode
-      ? "Revise"
-      : "Try again";
-  const attemptsLeftLine = retryOpen
-    ? `${card.practiceMode ? "Revision" : "Retry"} in progress · ${card.progressPct}% complete`
-    : card.practiceMode
-      ? "Official attempt used · revision only, never changes your score"
-      : typeof card.scoredLeft === "number"
-        ? `${card.scoredLeft} official attempt${card.scoredLeft === 1 ? "" : "s"} left`
-        : null;
+  const isUnreadable = card.status === "unreadable";
+  // A result stands: completed, passed or not passed.
+  const hasResult = isCompleted || isFailed;
   // Unreleased content can't be overdue — the learner couldn't have started it.
   const overdue =
     !isCompleted &&
     !isUpcoming &&
+    // Nor is a course called late when its result could not be read.
+    !isUnreadable &&
     card.dueAt &&
     new Date(card.dueAt).getTime() < Date.now();
 
@@ -448,14 +448,22 @@ function Card({ card, orgSlug }: { card: GridCard; orgSlug: string }) {
       : `Due ${new Date(card.dueAt).toISOString().slice(0, 10)}`
     : null;
 
+  const pctKnown = typeof card.progressPct === "number";
+  const inProgressLine = card.retakeRunning
+    ? `In progress${pctKnown ? ` · ${card.progressPct}%` : ""}`
+    : pctKnown
+      ? `${card.progressPct}% complete`
+      : "In progress";
+
   const statusPill = (() => {
+    if (isUnreadable) return null;
     if (card.status === "passed")
       return { tone: "emerald", label: "Passed" };
     if (card.status === "completed")
       return { tone: "indigo", label: "Completed" };
     if (card.status === "in_progress")
       return { tone: "amber", label: "In progress" };
-    if (card.status === "failed") return { tone: "red", label: "Failed" };
+    if (card.status === "failed") return { tone: "red", label: "Not passed" };
     if (card.status === "upcoming")
       return { tone: "sky", label: "Coming soon" };
     return { tone: "slate", label: "Not started" };
@@ -503,23 +511,25 @@ function Card({ card, orgSlug }: { card: GridCard; orgSlug: string }) {
             <RotateCcw className="w-3 h-3" /> Updated
           </span>
         )}
-        <span
-          className={`absolute bottom-3 left-3 inline-block text-[10px] font-bold px-2 py-1 rounded-md ${
-            statusPill.tone === "emerald"
-              ? "bg-emerald-100 text-emerald-800"
-              : statusPill.tone === "indigo"
-                ? "bg-indigo-100 text-indigo-800"
-                : statusPill.tone === "amber"
-                  ? "bg-amber-100 text-amber-900"
-                  : statusPill.tone === "red"
-                    ? "bg-red-100 text-red-800"
-                    : statusPill.tone === "sky"
-                      ? "bg-sky-100 text-sky-800"
-                      : "bg-white/95 text-slate-700"
-          }`}
-        >
-          {statusPill.label}
-        </span>
+        {statusPill && (
+          <span
+            className={`absolute bottom-3 left-3 inline-block text-[10px] font-bold px-2 py-1 rounded-md ${
+              statusPill.tone === "emerald"
+                ? "bg-emerald-100 text-emerald-800"
+                : statusPill.tone === "indigo"
+                  ? "bg-indigo-100 text-indigo-800"
+                  : statusPill.tone === "amber"
+                    ? "bg-amber-100 text-amber-900"
+                    : statusPill.tone === "red"
+                      ? "bg-red-100 text-red-800"
+                      : statusPill.tone === "sky"
+                        ? "bg-sky-100 text-sky-800"
+                        : "bg-white/95 text-slate-700"
+            }`}
+          >
+            {statusPill.label}
+          </span>
+        )}
         {/* The banner is the course "promotion": clicking it opens the Course
             Description page. The Start button below still launches directly.
             Upcoming (unreleased) courses have no description to open yet. */}
@@ -544,45 +554,38 @@ function Card({ card, orgSlug }: { card: GridCard; orgSlug: string }) {
         )}
 
         <div className="mt-auto">
-          {isCompleted ? (
-            <div className="flex items-center justify-between bg-emerald-50 px-3 py-2 rounded-lg border border-emerald-100 mb-3 text-sm">
-              <div className="flex items-center gap-1.5 text-emerald-700 font-semibold">
-                <Award className="w-4 h-4" />
-                {card.status === "passed" ? "Passed" : "Completed"}
-                <span className="font-normal text-emerald-700/70 text-xs">· official</span>
-              </div>
-              {card.bestScore !== null && (
-                <span className="font-bold text-emerald-800">
-                  {Math.round(card.bestScore * 100)}%
-                </span>
-              )}
-            </div>
-          ) : isFailed ? (
+          {hasResult ? (
             <div className="mb-3">
-              <div className="flex items-center justify-between bg-red-50 px-3 py-2 rounded-lg border border-red-100 text-sm">
-                <div className="flex items-center gap-1.5 text-red-700 font-semibold">
-                  <RotateCcw className="w-4 h-4" />
-                  Completed · Failed
-                  <span className="font-normal text-red-700/70 text-xs">· official</span>
+              <div
+                className={`flex items-center justify-between px-3 py-2 rounded-lg border text-sm ${
+                  isFailed ? "bg-red-50 border-red-100" : "bg-emerald-50 border-emerald-100"
+                }`}
+              >
+                <div
+                  className={`flex items-center gap-1.5 font-semibold ${isFailed ? "text-red-700" : "text-emerald-700"}`}
+                >
+                  {isFailed ? <RotateCcw className="w-4 h-4" /> : <Award className="w-4 h-4" />}
+                  {isFailed ? "Not passed" : card.status === "passed" ? "Passed" : "Completed"}
+                  <span className={`font-normal text-xs ${isFailed ? "text-red-700/70" : "text-emerald-700/70"}`}>
+                    · official
+                  </span>
                 </div>
                 {card.bestScore !== null && (
-                  <span className="font-bold text-red-800">
+                  <span className={`font-bold ${isFailed ? "text-red-800" : "text-emerald-800"}`}>
                     {Math.round(card.bestScore * 100)}%
                   </span>
                 )}
               </div>
-              {attemptsLeftLine && (
-                <div className="text-[11px] text-muted mt-1.5 font-medium">{attemptsLeftLine}</div>
+              {card.attemptGranted && (
+                <div className="text-[11px] text-emerald-800 mt-1.5 font-medium">Another attempt granted</div>
               )}
             </div>
-          ) : (
+          ) : isUnreadable ? null : (
             <>
               <div className="flex justify-between text-[11px] mb-1 font-medium">
                 <span className="text-muted">
                   {card.status === "in_progress"
-                    ? typeof card.progressPct === "number"
-                      ? `${card.progressPct}% complete`
-                      : "In progress"
+                    ? inProgressLine
                     : isUpcoming
                       ? "Coming soon"
                       : "Not started"}
@@ -636,20 +639,18 @@ function Card({ card, orgSlug }: { card: GridCard; orgSlug: string }) {
             <Link
               href={courseCardHref(orgSlug, card)}
               className={`w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                isCompleted
+                isCompleted || isUnreadable
                   ? "bg-canvas hover:bg-canvas/70 text-ink border border-line"
                   : overdue
                     ? "bg-red-600 hover:bg-red-700 text-white shadow-sm"
                     : "bg-ink text-canvas hover:opacity-90 shadow-sm"
               }`}
             >
-              {isCompleted ? (
+              {isUnreadable ? (
+                <>View details</>
+              ) : hasResult ? (
                 <>
-                  <Award className="w-4 h-4" /> View details
-                </>
-              ) : isFailed ? (
-                <>
-                  <RotateCcw className="w-4 h-4" /> {retryLabel}
+                  {isFailed ? <RotateCcw className="w-4 h-4" /> : <Award className="w-4 h-4" />} Review
                 </>
               ) : card.status === "in_progress" ? (
                 <>

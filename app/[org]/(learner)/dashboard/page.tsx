@@ -7,11 +7,10 @@ import {
   Lock,
   ShieldAlert,
 } from "lucide-react";
-import { isReleased, laterOf } from "@/lib/learner/release";
+import { individualReleaseAt, isReleased, laterOf } from "@/lib/learner/release";
 import { LocalDateTime } from "@/components/ui/local-datetime";
 import { JourneyIcon } from "@/components/ui/journey-icon";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
-import { everyonePathStart } from "@/lib/auth/course-access";
 import type { OrgRole } from "@/lib/auth/require-org-access";
 import { createClient } from "@/lib/supabase/server";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
@@ -20,7 +19,7 @@ import {
   AnnouncementsBanner,
   type Announcement,
 } from "../_components/announcements-banner";
-import { DashboardGrid, type GridCard } from "./dashboard-grid";
+import { DashboardGrid, UnreadableNotice, type GridCard } from "./dashboard-grid";
 import {
   MotivationStrip,
   type MyGamification,
@@ -45,15 +44,7 @@ import {
   pickActiveBackground,
   type DashboardBackground as DashboardBackgroundRow,
 } from "@/lib/theme/dashboard-background";
-import {
-  DEFAULT_POLICY,
-  computeScoring,
-  courseStatus,
-  hasLiveGrantedRetake,
-  isRevisionAttempt,
-  officialDone,
-} from "@/lib/scoring/policy";
-import { resolvePolicies } from "@/lib/scoring/resolve";
+import { individualCardOf, individualResultOf } from "@/lib/scoring/context-read";
 import { fetchPassRequired, readWithOptionalColumn } from "@/lib/scoring/attempt-kind";
 import { pathDisplay, pathProgress, resolvedStepRule, type PathDisplayState } from "@/lib/paths/progress";
 import {
@@ -63,7 +54,6 @@ import {
   readPathCompletions,
   readPathStepFacts,
   readPathTerms,
-  retakeIdsByCourse,
 } from "@/lib/paths/facts-read";
 
 type Course = {
@@ -338,7 +328,7 @@ export default async function DashboardPage({
   const announcements = (annRows ?? []) as Announcement[];
 
   // 1) Course assignments. select("*") for 0069 deploy safety (group_id).
-  const { data: assignmentRows } = await supabase
+  const { data: assignmentRows, error: assignmentsErr } = await supabase
     .from("course_assignments")
     .select("*")
     .eq("organization_id", org.id);
@@ -380,7 +370,7 @@ export default async function DashboardPage({
   );
 
   // 2) Learning path assignments. select("*") for 0069 deploy safety.
-  const { data: pathAssignRows } = await supabase
+  const { data: pathAssignRows, error: pathAssignsErr } = await supabase
     .from("learning_path_assignments")
     .select("*")
     .eq("organization_id", org.id);
@@ -435,7 +425,7 @@ export default async function DashboardPage({
   // the 'org' tier so they're picked up by the existing step / title
   // pull-through logic. The course ids are stored separately and
   // unioned into allCourseIds below.
-  const { data: orgPublicCourseRows } = await supabase
+  const { data: orgPublicCourseRows, error: orgPublicCoursesErr } = await supabase
     .from("courses")
     .select("id")
     .eq("organization_id", org.id)
@@ -445,7 +435,7 @@ export default async function DashboardPage({
     id: string;
   }>).map((r) => r.id);
 
-  const { data: orgPublicPathRows } = await supabase
+  const { data: orgPublicPathRows, error: orgPublicPathsErr } = await supabase
     .from("learning_paths")
     .select("id")
     .eq("organization_id", org.id)
@@ -456,22 +446,16 @@ export default async function DashboardPage({
       pathSrcRank.set(r.id, prec.org);
     }
   }
-  // Kept apart for the path-only cards' Start (10 below): the paths the
-  // learner has an assignment row on, and the "Everyone" paths. After the
-  // fold above pathSrcRank no longer tells them apart.
-  const assignedPathIds = new Set(myPathAssigns.map((a) => a.path_id));
-  const everyonePathIds = new Set(((orgPublicPathRows ?? []) as Array<{ id: string }>).map((r) => r.id));
-
   const myPathIds = Array.from(pathSrcRank.keys());
 
   // 3) Path metadata + steps + course titles (active only).
-  const { data: pathRows } = myPathIds.length
+  const { data: pathRows, error: pathsErr } = myPathIds.length
     ? await supabase
         .from("learning_paths")
         .select("id, name, description, thumbnail_url, sequence_mode")
         .eq("is_active", true)
         .in("id", myPathIds)
-    : { data: [] };
+    : { data: [], error: null };
   const pathsList = (pathRows ?? []) as Array<{
     id: string;
     name: string;
@@ -554,6 +538,13 @@ export default async function DashboardPage({
     />
   ) : null;
 
+  // A read that names what the learner holds and failed: the page says so
+  // instead of reading as "nothing assigned" (a course held only inside a path
+  // has no card of its own, so a missing path is otherwise not visible).
+  const holdingsUnreadable = !!(
+    assignmentsErr || pathAssignsErr || orgPublicCoursesErr || orgPublicPathsErr || pathsErr || stepsErr
+  );
+
   if (allCourseIds.length === 0) {
     return (
       <div data-dashboard-root="" className="relative isolate">
@@ -573,17 +564,21 @@ export default async function DashboardPage({
             <JourneyBanner orgSlug={orgSlug} journey={journey} />
           </div>
         )}
-        <EmptyDashboard
-          orgName={org.name}
-          role={role}
-          displayName={displayName}
-        />
+        {holdingsUnreadable ? (
+          <UnreadableNotice />
+        ) : (
+          <EmptyDashboard
+            orgName={org.name}
+            role={role}
+            displayName={displayName}
+          />
+        )}
       </div>
     );
   }
 
   // 5) Courses (active only — inactive ones are hidden from learners).
-  const { data: courseRows } = await supabase
+  const { data: courseRows, error: coursesErr } = await supabase
     .from("courses")
     .select(
       "id, title, description, current_version_id, updated_at, thumbnail_url, thumbnail_fit, thumbnail_pos_x, thumbnail_pos_y"
@@ -613,41 +608,36 @@ export default async function DashboardPage({
         .in("course_version_id", versionIds)
     : { data: [] as Attempt[], error: null };
   const attempts = (attemptRows ?? []) as Attempt[];
-  // 0073 scoring rules per course (one RPC; fail-soft → defaults).
-  const policies = await resolvePolicies(supabase, [
-    ...new Set(versions.map((v) => v.course_id)),
-  ]);
 
-  // 8) Completed course set (GLOBAL; used for standalone course tiles +
-  // deadlines). 0081 revision rule: only OFFICIAL attempts (inside the
-  // scoring window) complete anything; revision runs never do. A failed
-  // official attempt still counts as learning completed unless the module
-  // is "pass required".
+  // 8) Each course's Individual result (ADR 0024 step 42): the course cards,
+  // the deadlines and the average score read the course on its own, never a
+  // path's or a journey's rows. 0081 revision rule: only OFFICIAL attempts
+  // complete anything; revision runs never do. A failed official attempt still
+  // counts as learning completed unless the module is "pass required". On a
+  // database without 0107 every row reads as one undivided context.
   const passRequired = await fetchPassRequired(supabase, [...new Set(versions.map((v) => v.course_id))]);
-  // Consumed extra-attempt grants (Phase 2) widen a learner's official window
-  // so a granted retake is scored and becomes official on every surface. One
-  // read of the learner's approved grants on these courses, as rows: the
-  // path tiles take the rows (pathProgress, strict: a failed read leaves the
-  // tiles out), the course cards their consumed ids, empty on a failed read
-  // as before (fetchGrantRetakeIds's reading).
+  // The learner's approved grants on these courses, in one read, as rows with
+  // their context: a granted retake is official on every surface. The path
+  // tiles and the cards take the same rows; a failed read leaves the tiles out
+  // and the cards without a status, never "not started".
   const grantsRead = await readGrantRows(supabase, user.id, [...new Set(versions.map((v) => v.course_id))]);
-  const extraByCourse = grantsRead.ok ? retakeIdsByCourse(grantsRead.grants) : new Map<string, Set<string>>();
-  // Completion follows the OFFICIAL attempt (officialDone), exactly as the CRM
-  // feeds do — NOT "any attempt in the window", which diverged for a legacy
-  // window >= 2 where the official (first) attempt failed but a later scored
-  // attempt passed. The official attempt is the one officialDone judges.
-  const completedCourseIds = new Set<string>();
-  {
-    const byCourse = new Map<string, typeof attempts>();
-    for (const a of attempts) {
-      const v = versionById.get(a.course_version_id);
-      if (!v) continue;
-      byCourse.set(v.course_id, [...(byCourse.get(v.course_id) ?? []), a]);
-    }
-    for (const [cid, list] of byCourse) {
-      const s = computeScoring(list, policies.get(cid) ?? DEFAULT_POLICY, extraByCourse.get(cid) ?? []);
-      if (officialDone(s, passRequired.has(cid))) completedCourseIds.add(cid);
-    }
+  const attemptsByCourse = new Map<string, Attempt[]>();
+  for (const a of attempts) {
+    const cid = versionById.get(a.course_version_id)?.course_id;
+    if (cid) attemptsByCourse.set(cid, [...(attemptsByCourse.get(cid) ?? []), a]);
+  }
+  const individualOf = new Map(
+    allCourseIds.map((cid) => [
+      cid,
+      individualResultOf({
+        attempts: versionsErr || attemptsErr ? null : attemptsByCourse.get(cid) ?? [],
+        grants: grantsRead.ok ? grantsRead.grants.filter((g) => g.course_id === cid) : null,
+        passRequired: passRequired.has(cid),
+      }),
+    ])
+  );
+  if ([...individualOf.values()].some((r) => !r.ok)) {
+    console.warn(JSON.stringify({ event: "course_results_unreadable", where: "dashboard", user_id: user.id }));
   }
 
   // 8.2) Gamification: own stats in one RPC round trip (fail-soft — the
@@ -661,10 +651,10 @@ export default async function DashboardPage({
   } catch {
     myGamification = null;
   }
-  // Avg of OFFICIAL scores per completed course (0073 scoring rules —
-  // practice attempts excluded), from the attempts already fetched.
-  const completedScores = [...completedCourseIds]
-    .map((cid) => officialScoreForCourse(cid))
+  // Avg of OFFICIAL scores per course completed on its own (practice attempts
+  // excluded), from the attempts already fetched.
+  const completedScores = [...individualOf.values()]
+    .map((r) => (r.ok && r.result.done ? r.result.scoring.officialScore : null))
     .filter((s): s is number => typeof s === "number");
   const avgScore = completedScores.length
     ? completedScores.reduce((x, y) => x + y, 0) / completedScores.length
@@ -685,7 +675,9 @@ export default async function DashboardPage({
   for (const a of [...mine, ...mineTeams, ...mineGroups, ...orgWide]) {
     if (!a.due_at) continue;
     if (seenForDeadline.has(a.course_id)) continue;
-    if (completedCourseIds.has(a.course_id)) continue;
+    // Done, or not known: a course is never called late on a guess.
+    const own = individualOf.get(a.course_id);
+    if (!own || !own.ok || own.result.done) continue;
     // Unreleased content never belongs in the urgency callout — its launch
     // CTA would just bounce to "coming soon".
     if (!isReleased(a.release_at, nowMs)) continue;
@@ -713,9 +705,9 @@ export default async function DashboardPage({
   // are seen), then pathDisplay() (the owner's P2-Q1 answer and O5-d): a
   // step whose course is inactive is left out, and a path with no shown step
   // is left off the dashboard. When any of those reads fails the path keeps
-  // its shown steps (the course cards and the path-only cards need them) but
-  // no state, and its tile is left out rather than shown on a guess, as the
-  // journey banner is on a failed credits read.
+  // its shown steps (the course cards' badge needs them) but no state, and
+  // its tile is left out rather than shown on a guess, as the journey banner
+  // is on a failed credits read; the page then says that something is missing.
   const pathIds = pathsList.map((p) => p.id);
   const svcPaths = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -805,27 +797,13 @@ export default async function DashboardPage({
     }
   }
 
-  // Scheduled-release gates for grid cards (mirrors the launch page):
-  // - assignment gate: open when ANY applicable row is released (null/past),
-  //   else the earliest future release_at. Uses ALL applicable rows, not just
-  //   the precedence winner. org_public courses are always open.
-  // - path gate: the LATEST future step release_at across the user's paths
-  //   (launch blocks while any enforced path is unreleased).
-  const assignmentGateByCourse = new Map<string, string | null>(); // null = open
-  for (const a of [...mine, ...mineTeams, ...mineGroups, ...orgWide]) {
-    const prev = assignmentGateByCourse.get(a.course_id);
-    if (prev === null) continue; // already open
-    if (isReleased(a.release_at, nowMs)) {
-      assignmentGateByCourse.set(a.course_id, null);
-    } else if (
-      prev === undefined ||
-      new Date(a.release_at!).getTime() < new Date(prev).getTime()
-    ) {
-      assignmentGateByCourse.set(a.course_id, a.release_at);
-    }
-  }
-  for (const cid of orgPublicCourseIds) assignmentGateByCourse.set(cid, null);
-
+  // Scheduled release. A card is the course on its own, so only the Individual
+  // gate holds it back (individualReleaseAt; ADR 0024 D2: a path's step date
+  // holds back that step only). The ?upcoming= notice names a date for either:
+  // the later of the course's own and the latest future step date.
+  const reachingRows = [...mine, ...mineTeams, ...mineGroups, ...orgWide];
+  const ownReleaseAt = (courseId: string): string | null =>
+    individualReleaseAt(reachingRows.filter((a) => a.course_id === courseId), orgPublicCourseIds.includes(courseId), nowMs);
   const pathGateByCourse = new Map<string, string>();
   for (const s of allPathSteps) {
     if (!s.release_at || isReleased(s.release_at, nowMs)) continue;
@@ -835,176 +813,44 @@ export default async function DashboardPage({
     }
   }
 
-  /** Future release time gating this course for this learner, or null if open. */
-  function effectiveReleaseFor(courseId: string): string | null {
-    return laterOf(
-      assignmentGateByCourse.get(courseId) ?? null,
-      pathGateByCourse.get(courseId) ?? null
-    );
-  }
-
   const cards: GridCard[] = [];
   const seen = new Set<string>();
 
-  function attemptStatusForCourse(courseId: string): GridCard["status"] {
-    const courseAttempts = attempts.filter((a) => {
-      const v = versionById.get(a.course_version_id);
-      return v?.course_id === courseId;
-    });
-    if (courseAttempts.length === 0) return "not_started";
-    // 0081 revision rule: the card follows the OFFICIAL attempt only. Sticky:
-    // once the official attempt is complete the card never drags back to
-    // "in progress" when a revision run opens, and a revision pass never
-    // turns a failed module green.
-    return courseStatus(scoringForCourse(courseId).scoring, courseAttempts);
-  }
-
-  // Official score under the course's scoring rule (0073). The card prop is
-  // still called bestScore; practice attempts never feed it.
-  function officialScoreForCourse(courseId: string): number | null {
-    return scoringForCourse(courseId).scoring.officialScore;
-  }
-
-  // Scoring state for the card: how many scored attempts remain, and whether
-  // further launches are review-only revision visits. ADR 0014 retired the
-  // window and the block rule (step 9) and the card's revision line (step
-  // 7). While a granted retake runs the card reads "in progress" through
-  // courseStatus (step 10), so it must not also say "revision only"
-  // (practiceMode false); the retake's open progress_pct then makes the
-  // label "Resume".
-  function scoringForCourse(courseId: string) {
-    const my = attempts.filter((a) => {
-      const v = versionById.get(a.course_version_id);
-      return v?.course_id === courseId;
-    });
-    const policy = policies.get(courseId) ?? DEFAULT_POLICY;
-    const scoring = computeScoring(my, policy, extraByCourse.get(courseId) ?? []);
-    return {
-      scoring,
-      scoredLeft: Math.max(0, policy.max_scored_attempts + scoring.extraAttempts - scoring.scoredAttempts),
-      practiceMode: scoring.practiceMode && !hasLiveGrantedRetake(my, scoring.retakeIds),
-    };
-  }
-
-  // Progress of the learner's most recent open attempt (0075); null when
-  // the package gives no progress signal. A revision visit's row never
-  // supplies it (ADR 0014 step 12: the "latest in-progress row" pick).
-  function progressForCourse(courseId: string): number | null {
-    const open = attempts
-      .filter((a) => {
-        const v = versionById.get(a.course_version_id);
-        return (
-          v?.course_id === courseId &&
-          a.completion_status === "in_progress" &&
-          a.status !== "abandoned" &&
-          !isRevisionAttempt(a)
-        );
-      })
-      .sort((x, y) => (x.started_at < y.started_at ? 1 : -1))[0];
-    return typeof open?.progress_pct === "number" ? open.progress_pct : null;
-  }
-
-  function attemptsLeftProps(courseId: string) {
-    const s = scoringForCourse(courseId);
-    return {
-      scoredLeft: s.scoredLeft,
-      practiceMode: s.practiceMode,
-    };
-  }
-
-  function pushCard(a: Assignment, source: "user" | "team" | "org") {
-    if (seen.has(a.course_id)) return;
-    const course = courseById.get(a.course_id);
-    if (!course) return;
-    let status = attemptStatusForCourse(a.course_id);
-    const releaseAt = effectiveReleaseFor(a.course_id);
-    // Completed/passed never regresses to "Coming soon".
-    if (releaseAt && status !== "completed" && status !== "passed") {
-      status = "upcoming";
-    }
+  function pushCard(courseId: string, source: "user" | "team" | "org", dueAt: string | null) {
+    if (seen.has(courseId)) return;
+    const course = courseById.get(courseId);
+    const own = individualOf.get(courseId);
+    if (!course || !own) return;
+    const releaseAt = ownReleaseAt(courseId);
     cards.push({
       course_id: course.id,
       title: course.title,
       description: course.description,
       source,
-      status,
+      ...individualCardOf(own, releaseAt),
       releaseAt,
       isRevised: false,
-      dueAt: a.due_at,
-      bestScore: officialScoreForCourse(course.id),
-      ...attemptsLeftProps(course.id),
-      progressPct: progressForCourse(course.id),
+      dueAt,
       pathName: pathNameByCourseId.get(course.id) ?? null,
       thumbnail_url: course.thumbnail_url,
       thumbnail_fit: course.thumbnail_fit,
       thumbnail_pos_x: course.thumbnail_pos_x,
       thumbnail_pos_y: course.thumbnail_pos_y,
     });
-    seen.add(a.course_id);
+    seen.add(courseId);
   }
 
-  for (const a of mine) pushCard(a, "user");
-  for (const a of mineTeams) pushCard(a, "team");
+  for (const a of mine) pushCard(a.course_id, "user", a.due_at);
+  for (const a of mineTeams) pushCard(a.course_id, "team", a.due_at);
   // Group assignments render like team assignments (a group IS the audience).
-  for (const a of mineGroups) pushCard(a, "team");
-  for (const a of orgWide) pushCard(a, "org");
-  // Include path-only courses (no direct course assignment).
-  const sequenceModeByPath = new Map(pathsList.map((p) => [p.id, p.sequence_mode]));
-  for (const [cid, pathName] of pathNameByCourseId) {
-    if (seen.has(cid)) continue;
-    const course = courseById.get(cid);
-    if (!course) continue;
-    let status = attemptStatusForCourse(cid);
-    const releaseAt = effectiveReleaseFor(cid);
-    if (releaseAt && status !== "completed" && status !== "passed") {
-      status = "upcoming";
-    }
-    // A course the learner reaches only through an "Everyone" path with no
-    // row of theirs: its Start carries that path's ?lp= (ADR 0024 ruling A3
-    // enrols them at the launch; a plain Start is refused not_enrolled), and
-    // the badge names the same path. No direct assignment reaches this card
-    // (those have theirs above), and `paths` holds active paths only. Of
-    // several "Everyone" paths, one whose step can launch now: the step
-    // states above (9), the step's position and the path's order rank them
-    // (no further read).
-    const startPathId = everyonePathStart({
-      courseIsEveryone: orgPublicCourseIds.includes(cid),
-      directlyHeld: false,
-      steps: paths.flatMap((p) =>
-        p.steps
-          .filter((s) => s.course_id === cid)
-          .map((s) => ({
-            pathId: p.id,
-            everyone: everyonePathIds.has(p.id),
-            enrolled: assignedPathIds.has(p.id),
-            releaseAt: s.releaseAt,
-            position: s.step_number,
-            sequenceMode: sequenceModeByPath.get(p.id) ?? null,
-            state: s.state,
-          }))
-      ),
-      now: nowMs,
-    });
-    const startPathName = startPathId ? paths.find((p) => p.id === startPathId)?.name : undefined;
-    cards.push({
-      course_id: course.id,
-      title: course.title,
-      description: course.description,
-      source: "user",
-      status,
-      releaseAt,
-      isRevised: false,
-      dueAt: null,
-      bestScore: officialScoreForCourse(cid),
-      ...attemptsLeftProps(cid),
-      pathName: startPathName ?? pathName,
-      startPathId,
-      thumbnail_url: course.thumbnail_url,
-      thumbnail_fit: course.thumbnail_fit,
-      thumbnail_pos_x: course.thumbnail_pos_x,
-      thumbnail_pos_y: course.thumbnail_pos_y,
-    });
-    seen.add(cid);
+  for (const a of mineGroups) pushCard(a.course_id, "team", a.due_at);
+  for (const a of orgWide) pushCard(a.course_id, "org", a.due_at);
+  // A course held only inside a Learning Path has no card of its own (ADR 0024
+  // step 42): the path's tile is where it is opened. An "Everyone" course is
+  // held on its own by every member, so it keeps its card here when one of the
+  // learner's paths names it (the Library lists every "Everyone" course).
+  for (const cid of pathNameByCourseId.keys()) {
+    if (orgPublicCourseIds.includes(cid)) pushCard(cid, "user", null);
   }
 
   // 11) Learning paths join the course grid as labeled tiles (one card per
@@ -1049,13 +895,19 @@ export default async function DashboardPage({
       })
     : false;
 
+  const somethingUnreadable =
+    holdingsUnreadable ||
+    !!coursesErr ||
+    (pathIds.length > 0 && pathInputs === null) ||
+    [...individualOf.values()].some((r) => !r.ok);
+
   const lockedTitle = sp.locked
     ? courseById.get(sp.locked)?.title ?? null
     : null;
   const upcomingTitle = sp.upcoming
     ? courseById.get(sp.upcoming)?.title ?? null
     : null;
-  const upcomingReleaseAt = sp.upcoming ? effectiveReleaseFor(sp.upcoming) : null;
+  const upcomingReleaseAt = sp.upcoming ? laterOf(ownReleaseAt(sp.upcoming), pathGateByCourse.get(sp.upcoming) ?? null) : null;
 
   return (
     <div data-dashboard-root="" className="relative isolate space-y-8">
@@ -1107,6 +959,8 @@ export default async function DashboardPage({
           </span>
         </div>
       )}
+
+      {somethingUnreadable && <UnreadableNotice />}
 
       {/* 48-hour urgent callout */}
       {dueSoon.length > 0 && (

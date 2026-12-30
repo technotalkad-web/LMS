@@ -348,7 +348,8 @@ export default async function LaunchPage({
   // that the parameter is present). One holder: the launch again, inside
   // that path or journey day (a fixed in-app path built from the resolver's
   // ids; the product row never answers another holder redirect, so it cannot
-  // loop). Several: the dashboard until phase 6's chooser. A journey day
+  // loop). Several: the course page's chooser, whose buttons name one
+  // holder each. A journey day
   // started on another course (the day's course swapped after the learner
   // started it): the launch of the same day on the started course, which
   // resumes it (steps 22 and 93; the resolver's journey row, whose answer for
@@ -384,7 +385,7 @@ export default async function LaunchPage({
         return d.enrollmentId && day ? launchInto({ journey: d.enrollmentId, day }, d.courseId ?? c.id) : `/${orgSlug}/dashboard`;
       }
       case "chooser":
-        return `/${orgSlug}/dashboard`;
+        return `/${orgSlug}/courses/${encodeURIComponent(c.id)}?choose=1`;
     }
   };
   // Step 24: the self-enrolment on an "Everyone" course or path, a plain

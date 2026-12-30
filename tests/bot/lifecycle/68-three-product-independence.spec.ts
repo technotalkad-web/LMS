@@ -91,7 +91,7 @@
  * decides the product, and its refusals reach the learner as today's
  * notices (every refusal ?denied=1, P2-N5; upcoming and locked as
  * /dashboard?upcoming= and ?locked=; one holder into that product's launch;
- * several, the dashboard until phase 6's chooser).
+ * several, the course page's chooser, ?choose=1, since phase 6).
  *
  *   Block "three products" (learner R, course C held directly, in path P
  *   and on day 1 of a journey):
@@ -111,7 +111,9 @@
  *         ?denied=1, nothing written;
  *   (p4)  a launch with no parameter of a course R holds only through path Q
  *         goes into Q's launch (?lp=Q), which then opens it in Q's context;
- *         through two paths, to the dashboard; neither redirect writes;
+ *         through two paths, to the course page's chooser (?choose=1, ADR
+ *         0024 step 42), which offers one launch per path and no plain
+ *         Start; neither redirect nor the chooser writes;
  *   (p5)  the journey page links today's mission by the day's id (item 7;
  *         its review links are the block "journey review links" below).
  *
@@ -145,7 +147,8 @@
  *   (q2b) a learner whose team holds the dated assignment starts at once,
  *         with a source='self' row of their own; the team row unchanged;
  *   (f2)  a learner not enrolled on an "Everyone" strict path presses the
- *         Start of step 1 on the dashboard's path-only card, and another on
+ *         Start of step 1 on the path's page, reached from the dashboard's
+ *         path tile (a path-only course has no card, step 42), and another on
  *         the course page: each link, read from the served page and followed
  *         through any redirect inside the course's launch (never ?denied=1),
  *         launches step 1 in the path's context with a source='self' path
@@ -1762,7 +1765,7 @@ test.describe.serial("ADR 0024 P2-6 — one learner through three products at la
     expect(await enrolmentIds(r.id), "no enrolment written").toEqual(before.enrolments);
   });
 
-  test("(p4) a launch with no product parameter of a course R holds only through a path goes into that path's launch; through two paths, to the dashboard (the chooser until phase 6)", async () => {
+  test("(p4) a launch with no product parameter of a course R holds only through a path goes into that path's launch; through two paths, to the course page's chooser, one launch per path", async () => {
     const r = s.r!;
     const req = s.rCtx!.request;
     const before = { attempts: await attemptIds(r.id), enrolments: await enrolmentIds(r.id) };
@@ -1770,8 +1773,15 @@ test.describe.serial("ADR 0024 P2-6 — one learner through three products at la
     const one = await noFollow(req, startUrl(s.d!.id));
     expect(redirectTarget(one), `one holder (path Q): ${describe(one)}`).toBe(into);
     const two = await noFollow(req, startUrl(s.d2!.id));
-    expect(redirectTarget(two), `two holders (Q and Q2): ${describe(two)}`).toBe(`/${slug()}/dashboard`);
-    expect(await attemptIds(r.id), "neither redirect writes an attempt").toEqual(before.attempts);
+    expect(redirectTarget(two), `two holders (Q and Q2): ${describe(two)}`).toBe(`/${slug()}/courses/${s.d2!.id}?choose=1`);
+    const chooser = await noFollow(req, redirectTarget(two)!);
+    expect(chooser.status, `the chooser: ${describe(chooser)}`).toBe(200);
+    expect(redirectTarget(chooser), "the chooser is served").toBeNull();
+    expect(chooser.body, "the chooser").toContain('data-testid="course-chooser"');
+    expect(launchLinks(chooser.body, startUrl(s.d2!.id)).sort(), "one launch per path, no plain Start").toEqual(
+      [s.q, s.q2].map((p) => startUrl(s.d2!.id, `?lp=${p}`)).sort()
+    );
+    expect(await attemptIds(r.id), "neither redirect nor the chooser writes an attempt").toEqual(before.attempts);
     expect(await enrolmentIds(r.id), "nor an enrolment").toEqual(before.enrolments);
 
     // Followed, Q's launch opens D in Q's context.
@@ -2201,14 +2211,15 @@ test.describe.serial("ADR 0024 P2-6 — self-enrolment on an Everyone course and
     expect(await teamRows(), "the team's row unchanged").toEqual(teamBefore);
   });
 
-  test("(f2) a learner not enrolled on an Everyone strict path: the Start of step 1 on the dashboard's path-only card, and on the course page, launches it in path:PE with a source='self' path row (A3), never ?denied=1", async ({
+  test("(f2) a learner not enrolled on an Everyone strict path: the Start of step 1 on the path's page, reached from the dashboard's tile, and on the course page, launches it in path:PE with a source='self' path row (A3), never ?denied=1", async ({
     browser,
     baseURL,
   }) => {
     // The review's F2 (2026-11-15): the dashboard lists every "Everyone"
-    // path's steps as path-only cards, and the course page offers Start on a
-    // step that only such a path grants, so each Start must reach the path's
-    // launch. The links are read from the served pages, never built here,
+    // path as a tile (its steps have no card of their own since ADR 0024 step
+    // 42), the path's page offers Start on step 1, and the course page offers
+    // Start on a step that only such a path grants, so each Start must reach
+    // the path's launch. The links are read from the served pages, never built here,
     // and followed through any redirect inside the course's launch (a holder's
     // relaunch with ?lp=), so the case holds whichever side carries the path.
     // One fresh learner per surface: after the first Start the learner is
@@ -2218,7 +2229,7 @@ test.describe.serial("ADR 0024 P2-6 — self-enrolment on an Everyone course and
     const E1 = s.e1!;
     const launchPath = `/${slug()}/courses/${E1.id}/launch`;
     for (const [key, surface, page] of [
-      ["fd", "the dashboard's path-only card", `/${slug()}/dashboard`],
+      ["fd", "the path's page", `/${slug()}/paths/${PE}`],
       ["fc", "the course page", `/${slug()}/courses/${E1.id}`],
     ] as const) {
       const u = await newLearner(s.org!.id, key);
@@ -2234,6 +2245,16 @@ test.describe.serial("ADR 0024 P2-6 — self-enrolment on an Everyone course and
         course_step: 1,
       });
 
+      if (key === "fd") {
+        // The way there: the dashboard's tile, and no card for the path-only course.
+        const dash = await ctx.request.get(`/${slug()}/dashboard`, { timeout: 120_000 });
+        expect(dash.ok(), `the dashboard → ${dash.status()}`).toBeTruthy();
+        const html = await dash.text();
+        const paths = anchors(html).map((a) => linkUrl(a.href)?.pathname);
+        expect(paths, "the dashboard's tile opens the path").toContain(page);
+        expect(paths, "no card for the path-only course").not.toContain(`/${slug()}/courses/${E1.id}`);
+        expect(launchLinks(html, launchPath), "nor a Start of it").toEqual([]);
+      }
       const res = await ctx.request.get(page, { timeout: 120_000 });
       expect(res.ok(), `${surface} → ${res.status()}`).toBeTruthy();
       const links = launchLinks(await res.text(), launchPath);

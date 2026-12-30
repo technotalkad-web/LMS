@@ -493,6 +493,56 @@ How the counts hold this. Section 6's counts of active keys and of webhook addre
 
 What this note does not change. The six answers of 2026-11-25. No role or permission. No production action is approved by it. The pilot's tag needs the webhook row as well; until then "the CRM is off" rests, for the webhook, on the count of addresses. Owed before the CRM is switched on, as release 2 work with a design of its own: the return address of the embedded mode must be one the LMS can trust. Nothing of that design is built now.
 
+**Note 2026-12-29 (the owner's answers of that date: no card for a course held only inside a path; the words on the cards; a sixth reading for outside destinations of learning data).** Three questions were put to the owner on 2026-12-29, in chat, each with a recommended answer. The owner answered "all as recommended", with one remark on the third, recorded in point 3. No earlier text of this record is edited; where this note differs from it, this note is the current text. Three more answers of the same message are in ADR 0024's note of 2026-12-29 on migration 0122, a file planned for the sitting; that note is the separate record section 4 asks for.
+
+1. **A course the learner holds only inside a Learning Path has no card of its own: yes.** The dashboard and the Library show a card only for a course the learner holds individually (ADR 0024 step 42: the cards read the Individual context only). A course reached only through a path is shown in its path: the path tile and the path page. Under the Individual-only rule its own card would read "Not started" for ever. Today the dashboard still builds such a card in at least one case, a course reached only through an "Everyone" path (`app/[org]/(learner)/dashboard/page.tsx:962-1001`); every such card goes with the build of phase 6's cards. The course page is not closed by this answer: it keeps step 42's line for each path that holds the course.
+
+2. **The words on the course card and the course page: accepted as proposed.** The question put to the owner named the cards and four of the phrases: "Not started", "Passed · official", "Not passed · official" and "Review". The recommendation it stood for is the whole table below, the course page's column included. The rows the question did not name follow the same pattern and stay open to the owner's correction.
+
+   | State | Card (dashboard, Library) | Course page |
+   |---|---|---|
+   | Not started | "Not started", Start | "Launch course" |
+   | In progress | "N% complete", Resume | "Resume course" |
+   | Passed | "Passed · official", the score, "Review" | The official score, "Review course", "Review only. Your result does not change." |
+   | Completed, no pass mark | "Completed · official", "Review" | The same, with "Completed" |
+   | Not passed | "Not passed · official", the score, "Review" | "Not passed", "Request another attempt" |
+   | Revision visit open | The result is not changed; "Review" | "Revisited N times", as today |
+   | Extra attempt granted | "Another attempt granted" | "Start granted attempt", the "Official retake" pill, the use-before date |
+   | Granted retake running | "In progress · N%", Resume | "Official retake in progress"; the earlier result stays in the history |
+   | Not released | "Coming soon · Unlocks", with the date | "Not released to you yet", with the date; no Start |
+
+   On the card they replace "Revise", "Resume revision", "Try again", "N official attempts left" and "Completed · Failed" (`app/[org]/(learner)/dashboard/dashboard-grid.tsx:424-437`, `:565`). They change no rule of section 7. "Official" on a card is the Individual result only. The path page's and the path tile's words are built and stay.
+
+3. **A sixth reading beside the five counts of section 6: yes.** It is read with them: before the gate opens and at each weekly pilot check, read-only, by the owner in the SQL editor on production.
+   - **Why.** The tenant LRS feed sends learners' statements to an address that an organisation's administrator sets. Neither switch of part 2 closes it, and risk 13's sentence covers the CRM only. The owner chose a reading, not a third switch. It finds a feed; it does not prevent one: a feed switched on by mistake sends until the next weekly check.
+   - **What is counted.** `public.tenant_lrs_config` holds one row per organisation (`organization_id` is its key, migration 0044). A row is an active destination when `enabled` is true and `endpoint` is set. Those are the two conditions under which the code queues and sends a statement (`lib/lrs/enqueue.ts:87`, `app/api/cron/lrs-forward/route.ts:223`). A row with only one of the two sends nothing and is not counted. The "test connection" probe sends no statement and is not counted.
+
+     ```sql
+     select count(*) from public.tenant_lrs_config where enabled and coalesce(endpoint, '') <> '';
+     ```
+
+   - **The comparison.** The reading is the number of active destinations that are not on the approved list. The list is empty for the pilot, so the count must read 0, like the other five, and section 6's rule holds: a count above 0 goes to the owner before anything is changed, and nothing is repaired by hand. When it is above 0, one more read-only query lists `organization_id` alone.
+   - **Never printed or selected by the check:** `endpoint`, `auth_key`, `auth_secret`, `webhook_url`, `webhook_secret`, or any key. Organisation ids and counts only.
+   - **The approved list.** A destination goes on it only by the owner's yes, written as a dated line under this record: the date, the kind (tenant LRS feed, or CRM webhook) and the number of organisations. This record is public, so the line carries no organisation id and no address. Once the list is not empty, every check lists the `organization_id` of each active destination and the owner compares the ids with the approved ones; a count alone would let one destination take another's place unseen. An approved destination is not flagged; every other one is.
+   - **The owner's remark.** Once the CRM's completion sync is turned on by intent, the weekly check flags only destinations that are unexpected or not approved. So from that decision on, count 5 (`org_integration_settings` where `webhook_url is not null`) is read by this comparison and no longer as "must read 0". That decision is a record of its own, because part 1 keeps the CRM off for the pilot; it also says how count 4, the active keys, is read. Until then counts 4 and 5 stand as written: each 0.
+   - **Limits, and what is open.** Ids and counts cannot show that an approved organisation's address was changed to another one. How that is caught, and where the ids of approved organisations are kept outside this record, is settled with the first approval, before the list stops being empty.
+   - **What this note does not change.** No migration, table, policy, grant or switch. No production action is approved by it. Step 13's weekly check and the runbook lines of step 9 gain the sixth reading.
+
+**Note 2026-12-29 (after the review of phase 6's learner pages: one row for step 2, two changes on the path page, the new learner texts, and what is owed).** This completes the note above; neither it nor any earlier text is edited. As reported to the architect, one independent review approved the build of the cards and the course page with corrections. The architect read the course page for point 1 and ran nothing. These are the architect's decisions, reported to the owner; none is an owner approval.
+
+1. **One row added to step 2's table.** A journey line needs an enrolment, so with no program there is none.
+
+   | Entry point | File | When off |
+   |---|---|---|
+   | The course page's line for a journey that holds the course | `app/[org]/(learner)/courses/[courseId]/page.tsx` | Not drawn: its link would open the closed journey page. The button for a journey in "Open this course in:" stays, because the launch reads no switch (step 5) |
+
+2. **The path page, two changes, built on this date after the review.**
+   - A link "View your answers" under a step that has a stored official result. It opens that attempt's answer page. It is not drawn when the course hides its attempt history, and it costs no extra read: the step already carries the official attempt's id. Only the standing official attempt is linked, not a result that a granted retake replaced and not a revision visit. Why: with 0107 a path's attempts are no longer in the course page's history (ADR 0024 step 42), and the path page had no link to them.
+   - The banner on a step that needs a pass and has none reads: "This module needs a pass to complete this step. To try again, contact your administrator." It stands until a request and a grant can be made in a path's context (ADR 0024 phase 4). The sentence it replaces (ADR 0019 quotes it) pointed to the course page, whose request button follows the Individual result only.
+3. **Learner texts that are new and outside the accepted table of the note above; each stays open to the owner's correction.** "Some of your learning could not be loaded right now. Refresh the page to try again." (dashboard, Library); "Your result on this course could not be loaded right now. Refresh the page to try again." (course page); "Also in Learning Path:" and "In Learning Path:" with the path's name and "Step N"; "In your journey: Day N"; "Open path"; "Open journey"; "Open this course in:" with one button for each product; "View details" on a card whose result could not be read; "This course could not be shown right now. Refresh the page to try again." (course page, when no product's name can be read); "Back to path" and "Course:" with the course's name (a learner's own attempt of a path); the two texts of point 2. The Library's empty page no longer says "or as part of a learning path"; it says "Courses in a learning path open from the path."
+4. **The pointer in the note above.** ADR 0024's note of 2026-12-29 on migration 0122 is written on another branch. It is in ADR 0024, and 0122 is in the repository, once that branch is merged; until then this branch holds neither.
+5. **Kept, and owed.** The course page keeps ADR 0014 step 7's fallback for one render when the grants cannot be read; a change of that needs a dated note under ADR 0014. Owed to phase 4: requests and grants in a path's context. Owed to phase 7: the course reminder stops on the Individual result only. Owed to the reporting work, before the pilot's gate: the manager's reminder for a course sends nothing for an inactive course; it is the one surface of ADR 0024's O5-d that this build leaves open.
+
 **Note 2026-12-29 (the owner's answer on a manager's ticket: a retry for the Library course only).** In the pilot a manager's ticket gives an extra attempt for the Library course only, never for a step of a Learning Path; the owner answered yes on 2026-12-29, as relayed to the architect. The build, the two answers on the path page given with it, and what is still to come are in ADR 0024's note of 2026-12-29 on phases 4 and 5 (point 1). No earlier text of this record is edited, and no production action is approved by this line.
 
 ## References
