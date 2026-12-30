@@ -1189,6 +1189,22 @@ async function main() {
       const library = await decide("approve", { ...NO_TAGS, context_kind: "individual" });
       eq("a Library request approved: the course's own page, as before, and no path read",
         [library.status, library.text.includes("another official attempt at Course K.") && library.text.includes("Relaunch the course to start"), library.text.includes("Go to course"), library.links, library.names], [200, true, true, [`/tenant-a/courses/${COURSE}`], 0]);
+      const { notifyLearnerOfDecision } = await import("../../lib/attempts/requests");
+      const { createClient } = await import("@supabase/supabase-js");
+      const service = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, { auth: { persistSession: false } });
+      const onDay = async (place: { kind: "journey" } | { kind: "path"; pathId: string; name: null }) => {
+        seed({ attempts: true });
+        await notifyLearnerOfDecision(service, {
+          orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "https://lms.test", courseId: COURSE, courseTitle: "Course K", place,
+          learner: { id: LEARNERS[0], email: "learner-0@tenant.stub" }, approved: true,
+        });
+        return mailTo(() => true);
+      };
+      const journey = await onDay({ kind: "journey" });
+      eq("a grant re-issued on a journey day: the mail says the journey, and never links to the Library course",
+        [journey.text.includes("another official attempt at Course K in your journey."), journey.text.includes("Relaunch the course from your journey"), journey.links], [true, true, []]);
+      const unnamed = await onDay({ kind: "path", pathId: PATH, name: null });
+      eq("a path whose name could not be read: still its page", [unnamed.text.includes("at Course K in a Learning Path."), unnamed.links], [true, [`/tenant-a/paths/${PATH}`]]);
     }
     {
       console.log(`\nPOST /api/attempt-requests/bulk on a learning path's step: ${N} learners who failed it`);

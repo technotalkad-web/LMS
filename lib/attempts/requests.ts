@@ -22,7 +22,6 @@ import { resolveEmailsStrict } from "@/lib/users/emails";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, sendMany, sendNotification, type MailOutcome } from "@/lib/notifications/send";
 import { ADMIN_REQUEST_OWN_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls, type MailBudget, type MailRun } from "@/lib/notifications/smtp-state";
 import { countingMemberIds, resolveOrgMembership } from "@/lib/auth/org-membership";
-import { journeysEnabled } from "@/lib/journey/flag";
 import type { RequestPlace } from "./request-context";
 // Type only: the forced restart takes its notifier as an argument.
 import type { ForceRestartNotify } from "./force-restart";
@@ -145,26 +144,22 @@ async function recipientCounts(
 /**
  * Where an extra attempt is used (ADR 0024 step 37): the page the learner
  * opens it from and the words that name it. A grant for a path or a journey
- * can be used nowhere else, so its mail never points at the Library course.
+ * can be used nowhere else, so its mail never points at the Library course. A
+ * journey's mail has no link: whether its page is open is the journey
+ * switch's to say, which this file does not read.
  */
-function whereUsed(place: RequestPlace): { words: string; relaunch: string; button: string; page: ((courseId: string) => string) | null } {
+function whereUsed(place: RequestPlace): { words: string; relaunch: string; button: { label: string; page: (courseId: string) => string } | null } {
   if (place.kind === "path") {
     return {
       words: place.name ? ` in the Learning Path **${place.name}**` : " in a Learning Path",
       relaunch: "Relaunch the course from this Learning Path",
-      button: "Open path",
-      page: () => `paths/${place.pathId}`,
+      button: { label: "Open path", page: () => `paths/${place.pathId}` },
     };
   }
   if (place.kind === "journey") {
-    return {
-      words: " in your journey",
-      relaunch: "Relaunch the course from your journey",
-      button: "Open journey",
-      page: journeysEnabled() ? () => "journey" : null,
-    };
+    return { words: " in your journey", relaunch: "Relaunch the course from your journey", button: null };
   }
-  return { words: "", relaunch: "Relaunch the course", button: "Go to course", page: (courseId) => `courses/${courseId}` };
+  return { words: "", relaunch: "Relaunch the course", button: { label: "Go to course", page: (courseId) => `courses/${courseId}` } };
 }
 
 /**
@@ -205,7 +200,7 @@ export async function notifyLearnerOfDecision(
     if (counts === "unreadable") return RECIPIENTS_UNREADABLE;
     if (!counts) return mailCounts([]);
     const where = whereUsed(args.place);
-    const link = args.origin && where.page ? `${args.origin}/${args.orgSlug}/${where.page(args.courseId)}` : "";
+    const link = args.origin && where.button ? `${args.origin}/${args.orgSlug}/${where.button.page(args.courseId)}` : "";
     const note = args.note?.trim();
     let body: string;
     let subject: string;
@@ -238,7 +233,7 @@ export async function notifyLearnerOfDecision(
         override: {
           subject,
           body_md: body,
-          buttons: args.approved && link ? [{ label: where.button, url: link }] : [],
+          buttons: args.approved && where.button && link ? [{ label: where.button.label, url: link }] : [],
         },
       },
       args.run ? { run: args.run } : {}
