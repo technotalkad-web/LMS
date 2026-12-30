@@ -498,6 +498,11 @@ const COMMENT_COLUMNS =
  * The newest counted comments of the course (is_latest rows only, so the list
  * matches the counted figure), newest first: the Individual product's where
  * the view names the product, else every product's, as `lens` says.
+ *
+ * The read without the filter asks for every column, so its rows tell when
+ * 0109 was committed between the refused read and this one: they would hold
+ * every product beside a Library figure, so that answer is a failure. Only the
+ * named columns leave this function.
  */
 export async function readFeedbackComments(
   svc: SupabaseClient,
@@ -507,7 +512,7 @@ export async function readFeedbackComments(
   const state: OptionalFilterState = { applies: null };
   try {
     const { data, error } = await readWithOptionalFilter("context_kind", state, async (apply) => {
-      let q = svc.from("v_course_feedback_responses").select(COMMENT_COLUMNS).eq("organization_id", orgId).eq("course_id", courseId);
+      let q = svc.from("v_course_feedback_responses").select(apply ? COMMENT_COLUMNS : "*").eq("organization_id", orgId).eq("course_id", courseId);
       if (apply) q = q.eq("context_kind", "individual");
       return (await q
         .in("interaction_type", [...COMMENT_TYPES])
@@ -518,7 +523,16 @@ export async function readFeedbackComments(
         .limit(limit)) as { data: FeedbackCommentRow[] | null; error: PgError };
     });
     if (error) return { rows: [], lens: null, ...outcome(courseId, error) };
-    return { rows: data ?? [], lens: state.applies ? "individual" : "merged", missing: false, failed: false };
+    if (!state.applies) {
+      if ((data ?? []).some((r) => (r as { context_kind?: unknown }).context_kind !== undefined)) {
+        logFailure(courseId, { code: "lens_changed" });
+        return { rows: [], lens: null, missing: false, failed: true };
+      }
+      const names = COMMENT_COLUMNS.split(", ") as Array<keyof FeedbackCommentRow>;
+      const rows = (data ?? []).map((r) => Object.fromEntries(names.map((n) => [n, r[n]])) as unknown as FeedbackCommentRow);
+      return { rows, lens: "merged", missing: false, failed: false };
+    }
+    return { rows: data ?? [], lens: "individual", missing: false, failed: false };
   } catch (e) {
     logFailure(courseId, e);
     return { rows: [], lens: null, missing: false, failed: true };

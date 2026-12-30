@@ -339,8 +339,13 @@ async function main() {
     eq("the organisation is named, and the Individual product asked for", [arg(q, "eq", "organization_id"), arg(q, "eq", "context_kind"), r.lens, queries.length], [["organization_id", "org-1"], ["context_kind", "individual"], "individual", 1]);
     const old = fakeClient((x) => (arg(x, "eq", "context_kind") ? { error: { code: "42703", message: "column v_course_feedback_responses.context_kind does not exist" } } : { data: rows }));
     const merged = await readFeedbackComments(old.client, SCOPE);
-    eq("without 0109: the same read once more without the product, and the answer says merged",
-      [merged.lens, merged.rows.length, old.queries[1].ops], ["merged", 1, q.ops.filter((o) => o.args[0] !== "context_kind")]);
+    eq("without 0109: the same read once more, every column and no product, and the answer says merged",
+      [merged.lens, merged.rows.length, old.queries[1].ops],
+      ["merged", 1, q.ops.filter((o) => o.args[0] !== "context_kind").map((o) => (o.op === "select" ? { ...o, args: ["*"] } : o))]);
+    eq("…and only the named columns are given back", Object.keys(merged.rows[0]).join(", "), arg(q, "select")?.[0]);
+    const turned = fakeClient((x) => (arg(x, "eq", "context_kind") ? { error: { code: "42703", message: "column v_course_feedback_responses.context_kind does not exist" } } : { data: [{ ...rows[0], context_kind: "path" }] }));
+    const mixed = await captureWarn(() => readFeedbackComments(turned.client, SCOPE));
+    eq("rows that name a product after that: failed, no row, one log line", [mixed.value.failed, mixed.value.lens, mixed.value.rows, mixed.lines.length], [true, null, [], 1]);
     const missing = await readFeedbackComments(fakeClient(() => ({ error: { code: "PGRST205", message: "Could not find the table 'public.v_course_feedback_responses' in the schema cache" } })).client, SCOPE);
     eq("a missing view → missing", [missing.missing, missing.failed], [true, false]);
     const failed = await captureWarn(() => readFeedbackComments(fakeClient(() => ({ error: { code: "XX000", message: "boom" } })).client, SCOPE));

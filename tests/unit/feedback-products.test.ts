@@ -71,10 +71,12 @@ const ROWS: Feedback[] = [
 type World = {
   summaryKnows: boolean; rowsKnow: boolean; none: boolean; role: string; rows: Feedback[]; pathName: string;
   failSummary: Row | null; failView: Row | null; failNames: "error" | "throws" | null; viewFrom: ((offset: number) => boolean) | null;
+  /** Whether the n-th read of the view (from 0) meets a database with 0109. */
+  viewNth: ((n: number) => boolean) | null;
 };
 const WITH = { summaryKnows: true, rowsKnow: true };
 const WITHOUT = { summaryKnows: false, rowsKnow: false };
-const fresh = (): World => ({ ...WITH, none: false, role: "admin", rows: ROWS, pathName: "Onboarding, part 1", failSummary: null, failView: null, failNames: null, viewFrom: null });
+const fresh = (): World => ({ ...WITH, none: false, role: "admin", rows: ROWS, pathName: "Onboarding, part 1", failSummary: null, failView: null, failNames: null, viewFrom: null, viewNth: null });
 let world = fresh();
 let requests: Req[] = [];
 const unmatched: string[] = [];
@@ -125,7 +127,8 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       if (world.failView) return json(world.failView, 500);
       if (world.none) return json({ code: "PGRST205", message: "Could not find the table 'public.v_course_feedback_responses' in the schema cache" }, 404);
       const offset = Number(q.get("offset") ?? 0);
-      const products = world.viewFrom ? world.viewFrom(offset) : world.rowsKnow;
+      const nth = requests.filter((r) => r.path === url.pathname).length - 1;
+      const products = world.viewNth ? world.viewNth(nth) : world.viewFrom ? world.viewFrom(offset) : world.rowsKnow;
       if (q.has("context_kind") && !products) return json({ code: "42703", message: "column v_course_feedback_responses.context_kind does not exist" }, 400);
       let rows = world.rows.map((r) => viewRow(r, products));
       for (const k of ["course_id", "organization_id", "context_kind", "is_latest"]) {
@@ -198,6 +201,9 @@ async function main() {
       eq(`${label}: could not be read, no comment, no figure`, [d.unreadable, d.comments, d.total, d.empty, d.words.slice(0, 2)], [true, [], 0, false, [false, false]]);
       eq("…one log line, with the course and a code only", d.logs, [{ event: "feedback_read_failed", course_id: COURSE, code: "products_differ" }]);
     }
+    const during = await section({ ...WITHOUT, viewNth: (n) => n >= 1 });
+    eq("0109 pasted between the comments' two tries: could not be read, never every product's comments", [during.unreadable, during.comments, during.total, during.empty], [true, [], 0, false]);
+    eq("…one log line, with the course and a code only", during.logs, [{ event: "feedback_read_failed", course_id: COURSE, code: "lens_changed" }]);
 
     console.log("\n3. a failed read");
     const fs = await section({ failSummary: BOOM });
