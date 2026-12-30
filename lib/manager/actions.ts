@@ -221,7 +221,8 @@ export async function sendReminders(
     // the manager clicked may be stale), with the reminder's own read (ADR
     // 0029, note of 2026-11-25, part 1): for the named learners and this
     // course only, by the Report Card's rules, whether each has a line and
-    // its status (readCourseReminderLines, beside the Report Card's reader).
+    // its status (readCourseReminderLines, beside the Report Card's reader),
+    // and no line for inactive content (ADR 0024 O5-f (2)).
     // No line → skip; official result already in → skip. Every read of it
     // decides who is mailed, so each is strict: a failed read, the grants'
     // included, answers 503 and sends nothing (stage 2's one rule), never
@@ -255,7 +256,7 @@ export async function sendReminders(
       const who = people.get(uid);
       if (!who?.email) { byUser.set(uid, { userId: uid, status: "skipped", reason: "no email" }); continue; }
       const line = lines.get(uid);
-      if (!line) { byUser.set(uid, { userId: uid, status: "skipped", reason: "not assigned this course" }); continue; }
+      if (!line) { byUser.set(uid, { userId: uid, status: "skipped", reason: course.is_active === false ? "course inactive" : "not assigned this course" }); continue; }
       if (line.status === "completed" || line.status === "passed" || line.status === "failed") {
         byUser.set(uid, { userId: uid, status: "skipped", reason: "already completed" });
         continue;

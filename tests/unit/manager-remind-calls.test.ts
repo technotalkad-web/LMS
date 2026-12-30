@@ -36,6 +36,9 @@
  * own checks that the budget's count is the calls really made, in every
  * world, so a read left uncounted shows.
  *
+ * Inactive content reminds nobody (ADR 0024 O5-f (2)): an inactive course,
+ * and a course opened only in an inactive path, whatever was opened there.
+ *
  * A journey target does not use that read: 33 calls and 9 emailed, in
  * every world, as before. With Journeys switched off (ADR 0033) it answers a
  * manager 404 journeys_off after the authorisation: nobody emailed, no day
@@ -369,6 +372,28 @@ async function main() {
         [200, 13, before, true, mailed, mailed, 11, ["1 skipped: already completed", "8 skipped: not assigned this course"]]);
       if (!mailed) eq("…the whole request is its reads: no send, no log row, no state written", [o.total, ...nothingDone()], [before, 0, 0, 0, false]);
       else eq("…measured: 1 emailed, 38 calls in all", [o.sent, o.total], [1, 38]);
+    }
+
+    console.log("\nPOST /api/manager/remind, a course target: inactive content reminds nobody");
+    for (const [name, arrange, reason] of [
+      ["an inactive course each has opened", () => { world.tables.courses.find((c) => c.id === COURSE)!.is_active = false; }, "course inactive"],
+      ["a course each has opened in an inactive path, their only way to it", () => {
+        world.tables.course_assignments = [];
+        world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: false }];
+        world.tables.learning_path_courses = [{ path_id: PATH, course_id: COURSE, step_number: 1, release_at: null }];
+        world.tables.learning_path_assignments = [{ id: "0e500000-0000-4000-8000-000000000001", organization_id: ORG, path_id: PATH, assignee_type: "org", user_id: null, team_id: null, group_id: null }];
+        for (const r of world.tables.course_attempts) Object.assign(r, { context_kind: "path", learning_path_id: PATH });
+      }, "not assigned this course"],
+    ] as const) {
+      const team = seed(5, { kind: "opened" });
+      arrange();
+      const r = await remind(bodyFor("course", team));
+      eq(`${name}: 200, everybody skipped, "${reason}"; nothing sent, no log row, no state written, no run opened`,
+        [r.status, outcome((r.body.results as Row[] | undefined) ?? []).other, ...nothingDone()], [200, [`5 skipped: ${reason}`], 0, 0, 0, false]);
+      world.tables.courses.find((c) => c.id === COURSE)!.is_active = true;
+      for (const p of world.tables.learning_paths) p.is_active = true;
+      const again = await remind(bodyFor("course", team));
+      eq("…made active again: everybody is emailed", outcome((again.body.results as Row[] | undefined) ?? []).sent, 5);
     }
 
     console.log("\nPOST /api/manager/remind, a course target: a failed read of the reminder's, step by step (part 1, point 9)");
