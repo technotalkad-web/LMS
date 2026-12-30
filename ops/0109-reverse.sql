@@ -35,8 +35,8 @@
 --       holds (0109's when it has a column context_kind, else the earlier
 --       one), which definition each refresh function holds (0109's when its
 --       body writes report_refresh_log, else the earlier one), and whether
---       course_feedback_summary(uuid, text, uuid) is present. The journey SQL's four objects (journey_enrollment_state,
---       v_journey_progress, mv_journey_enrollment_status and
+--       course_feedback_summary(uuid, text, uuid) is present. The journey SQL's five objects (journey_enrollment_state,
+--       v_journey_progress, mv_journey_progress, mv_journey_enrollment_status and
 --       journey_day_funnel_svc) and the seven Overview objects
 --       (product_metrics_daily, v_product_enrollments, mv_product_dashboard,
 --       mv_product_dashboard_agg, overview_unique_learners,
@@ -74,7 +74,7 @@
 --       v_product_enrollments, product_metrics_daily, whose drop takes its
 --       trigger, its access rule, its constraints and its index, and
 --       product_metrics_daily_append_only()); then the journey SQL, in the
---       order its dependants require (mv_journey_enrollment_status,
+--       order its dependants require (mv_journey_enrollment_status, mv_journey_progress,
 --       v_journey_progress, journey_enrollment_state(uuid),
 --       journey_day_funnel_svc(uuid, uuid)); then
 --       course_feedback_summary(uuid, text, uuid), mv_product_leaderboard,
@@ -91,7 +91,7 @@
 -- replaces course_feedback_summary(uuid) again with the same statements,
 -- comments and grants. It replaces the two refresh functions again with the
 -- same statements, comments and grants. The seven Overview drops and the
--- journey SQL's four find nothing the second time.
+-- journey SQL's five find nothing the second time.
 --
 -- Row writes: none but the rows of report_refresh_log and of
 -- product_metrics_daily, which go with their tables (save them first,
@@ -180,6 +180,7 @@ begin
     from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
                       'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)',
                       'public.journey_enrollment_state(uuid)', 'public.v_journey_progress',
+                      'public.mv_journey_progress',
                       'public.mv_journey_enrollment_status', 'public.journey_day_funnel_svc(uuid, uuid)',
                       'public.product_metrics_daily', 'public.v_product_enrollments',
                       'public.mv_product_dashboard', 'public.mv_product_dashboard_agg',
@@ -1022,6 +1023,7 @@ drop view if exists public.v_product_enrollments;
 drop table if exists public.product_metrics_daily;
 drop function if exists public.product_metrics_daily_append_only();
 drop materialized view if exists public.mv_journey_enrollment_status;
+drop materialized view if exists public.mv_journey_progress;
 drop view if exists public.v_journey_progress;
 drop function if exists public.journey_enrollment_state(uuid);
 drop function if exists public.journey_day_funnel_svc(uuid, uuid);
@@ -1053,10 +1055,11 @@ begin
     bad := bad || 'public.gamification_settings_timezone_guard() of 0109 is still present'::text;
   end if;
 
-  -- the journey SQL's four objects are absent; journey_day_funnel(uuid) of
+  -- the journey SQL's five objects are absent; journey_day_funnel(uuid) of
   -- 0059 is present
   if to_regprocedure('public.journey_enrollment_state(uuid)') is not null
      or to_regclass('public.v_journey_progress') is not null
+     or to_regclass('public.mv_journey_progress') is not null
      or to_regclass('public.mv_journey_enrollment_status') is not null
      or to_regprocedure('public.journey_day_funnel_svc(uuid, uuid)') is not null then
     bad := bad || 'an object of the journey SQL of 0109 is still present'::text;
@@ -1298,7 +1301,7 @@ begin
     end if;
     select p.prosrc into v from pg_proc p where p.oid = to_regprocedure(m.sig);
     if position('sweep_completion_side_effects_timed(200, 1500)' in v) = 0
-       or v ~ '(report_refresh_log|snapshot_product_metrics|mv_product_|mv_journey_enrollment_status)' then
+       or v ~ '(report_refresh_log|snapshot_product_metrics|mv_product_|mv_journey_)' then
       bad := bad || format('%s does not hold the earlier definition', m.sig);
     end if;
     if not (select p.prosecdef from pg_proc p where p.oid = to_regprocedure(m.sig)) then

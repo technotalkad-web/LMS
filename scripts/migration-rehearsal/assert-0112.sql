@@ -30,8 +30,8 @@
 --   (5) a row whose writer call raises 55P03 (a lock wait past the 1 s
 --       lock_timeout) is counted in failed with that code, stays a
 --       candidate, and the rows after it are still handled
---   (6) both refresh functions answer seven and three entries (twelve and
---       three once 0109 is there: its four matviews and its daily snapshot
+--   (6) both refresh functions answer seven and three entries (thirteen and
+--       three once 0109 is there: its five matviews and its daily snapshot
 --       join the nightly run), every view
 --       entry refreshed with its error null, the five-key completion_sweep
 --       entry last, its sweep the six-key answer; with a writer that sleeps
@@ -450,7 +450,7 @@ begin
     execute format('select public.%I()', fn) into res;
     v_sw := res -> (jsonb_array_length(res) - 1);
     if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
-                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 13 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'
@@ -558,7 +558,7 @@ begin
                            || 'error "%s"; rows and sweep null)', fn, v_sw, msg);
     end if;
     if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
-                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 13 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'

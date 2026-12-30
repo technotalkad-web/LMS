@@ -5,6 +5,7 @@
 -- left it. The aggregate is refreshed here once, plainly, because the paste
 -- filled it before the seed. No row is written for today (UTC), so the first
 -- nightly run of the timer stores a whole day.
+refresh materialized view public.mv_journey_progress;
 refresh materialized view public.mv_product_dashboard;
 refresh materialized view public.mv_product_dashboard_agg;
 

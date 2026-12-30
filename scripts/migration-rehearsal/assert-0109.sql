@@ -130,10 +130,12 @@
 --       neither naming auth.uid, is_org_admin or instance_pass_required;
 --       v_journey_progress, security_invoker, its 31 columns with their
 --       types, reading exactly journey_enrollments and depending on
---       journey_enrollment_state; mv_journey_enrollment_status, filled, its
+--       journey_enrollment_state; mv_journey_progress, filled, the same
+--       columns with their types, its unique index on enrollment_id, reading
+--       exactly that view; mv_journey_enrollment_status, filled, its
 --       14 columns with their types, its unique index on (program_id,
 --       version_id), reading exactly journey_day_progress and
---       v_journey_progress; none of the four in the pre_0109 tables, each
+--       mv_journey_progress; none of the five in the pre_0109 tables, each
 --       with a comment that names step 21, select or execute for
 --       service_role only and nothing for PUBLIC. Real refusals: as anon and
 --       as authenticated a select on the view and the matview and a call of
@@ -319,8 +321,8 @@
 --       with no score, a rest day, a credit on a day the pinned version does
 --       not hold, progress mode, a future start, Sundays counted or skipped,
 --       the deadline day itself not overdue; a reset enrolment has no row
---       and one row from the function. The matview after a plain and a
---       concurrent refresh, its counts summing to its totals and its totals
+--       and one row from the function. The two matviews after a plain and a
+--       concurrent refresh, the first equal to the view, the second's counts summing to its totals and its totals
 --       to the view's rows; the funnel by day id with the row for credits on
 --       days no longer in the current version, no row for another
 --       organisation or an unknown program, and the control, 0059's body
@@ -381,7 +383,8 @@
 --       are undone, so (14) starts with an empty daily table
 --   (14) the two refresh functions (ADR 0024 steps 16, 21 and 71): the
 --       15-minute run answers its two matviews and the sweep and stores no
---       day; the nightly run answers its ten matviews in order, the
+--       day; the nightly run answers its eleven matviews in order, works
+--       each journey out once (the engine's count of the calls), the
 --       snapshot with the aggregate's row count and the sweep last, and a
 --       course assigned just before it is in the aggregate (the dashboard is
 --       refreshed first); a second run the same day stores nothing; each
@@ -392,8 +395,11 @@
 --       (only its entry carries the error, its message and not its detail);
 --       the run log cannot be written (one more entry says so, nothing else
 --       is undone); a stored time zone name the database does not know, put
---       there past the guard (only the views that read it fail, and neither
---       that name nor a learner's value is in the log or the answer); a
+--       there past the guard (only the journey rows fail, the two that read
+--       them are not run, and neither that name nor a learner's value is in
+--       the log or the answer); the journey rows cannot refresh (the two
+--       that read them keep their rows and their time and say so; the
+--       control: without the test they pass old rows off as new); a
 --       result.success that is no JSON boolean stops no question matview;
 --       an enrolment whose organisation is not its program's is in no
 --       journey count, no overdue count and no Overview row
@@ -1367,12 +1373,14 @@ $$;
 -- auth.uid, is_org_admin or instance_pass_required; v_journey_progress, one
 -- view, security_invoker, its 31 columns with their types, reading exactly
 -- journey_enrollments and depending on journey_enrollment_state;
+-- mv_journey_progress, one filled matview with the view's columns and types,
+-- its one unique index on enrollment_id, reading exactly the view;
 -- mv_journey_enrollment_status, one filled matview, its 14 columns with
 -- their types, its one unique index on (program_id, version_id), reading
--- exactly journey_day_progress and v_journey_progress. None of the four has
+-- exactly journey_day_progress and mv_journey_progress. None of the five has
 -- a row in the pre_0109 tables (each is new), and each carries a comment
 -- that names step 21. The privilege matrix of the three API roles (maintain
--- included on the two relations): select on the view and the matview and
+-- included on the three relations): select on the view and the matviews and
 -- execute on the two functions for service_role only, and nothing for
 -- PUBLIC.
 do $$
@@ -1492,6 +1500,39 @@ begin
     bad := bad || 'v_journey_progress carries no comment that names step 21'::text;
   end if;
 
+  -- the view's rows as the nightly run keeps them
+  if not exists (select 1 from pg_class c
+                  where c.oid = to_regclass('public.mv_journey_progress') and c.relkind = 'm' and c.relispopulated) then
+    bad := bad || 'mv_journey_progress is not a populated materialized view'::text;
+  end if;
+  if (select array_agg(row(a.attname, a.atttypid, a.atttypmod)::text order by a.attnum) from pg_attribute a
+       where a.attrelid = to_regclass('public.mv_journey_progress') and a.attnum > 0 and not a.attisdropped)
+     is distinct from
+     (select array_agg(row(a.attname, a.atttypid, a.atttypmod)::text order by a.attnum) from pg_attribute a
+       where a.attrelid = to_regclass('public.v_journey_progress') and a.attnum > 0 and not a.attisdropped) then
+    bad := bad || 'mv_journey_progress: its columns are not the view''s'::text;
+  end if;
+  select string_agg(pg_get_indexdef(i.indexrelid), ' | ') into v
+    from pg_index i where i.indrelid = to_regclass('public.mv_journey_progress');
+  if v is distinct from 'CREATE UNIQUE INDEX mv_journey_progress_idx ON public.mv_journey_progress USING btree (enrollment_id)' then
+    bad := bad || format('mv_journey_progress indexes: %s', coalesce(v, 'none'));
+  end if;
+  select string_agg(distinct rc.relname::text, ',') into v
+    from pg_rewrite w
+    join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                    and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+    join pg_class rc on rc.oid = d.refobjid
+   where w.ev_class = to_regclass('public.mv_journey_progress');
+  if v is distinct from 'v_journey_progress' then
+    bad := bad || format('mv_journey_progress reads %s (expected v_journey_progress)', v);
+  end if;
+  if exists (select 1 from pg_temp.pre_0109_matviews where name = 'mv_journey_progress') then
+    bad := bad || 'mv_journey_progress existed before 0109'::text;
+  end if;
+  if coalesce(obj_description(to_regclass('public.mv_journey_progress'), 'pg_class'), '') !~ 'ADR 0024 steps? 21\M' then
+    bad := bad || 'mv_journey_progress carries no comment that names step 21'::text;
+  end if;
+
   -- the matview
   if not exists (select 1 from pg_class c
                   where c.oid = to_regclass('public.mv_journey_enrollment_status') and c.relkind = 'm' and c.relispopulated) then
@@ -1518,8 +1559,8 @@ begin
                     and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
     join pg_class rc on rc.oid = d.refobjid
    where w.ev_class = to_regclass('public.mv_journey_enrollment_status');
-  if v is distinct from '{journey_day_progress,v_journey_progress}' then
-    bad := bad || format('mv_journey_enrollment_status reads %s (expected {journey_day_progress,v_journey_progress})', v);
+  if v is distinct from '{journey_day_progress,mv_journey_progress}' then
+    bad := bad || format('mv_journey_enrollment_status reads %s (expected {journey_day_progress,mv_journey_progress})', v);
   end if;
   if exists (select 1 from pg_temp.pre_0109_matviews where name = 'mv_journey_enrollment_status') then
     bad := bad || 'mv_journey_enrollment_status existed before 0109'::text;
@@ -1531,7 +1572,7 @@ begin
   -- the privileges: the matrix of the three API roles, and PUBLIC's
   for m in
     select o.obj, ro.rol, p.priv
-    from (values ('public.v_journey_progress'), ('public.mv_journey_enrollment_status')) as o(obj)
+    from (values ('public.v_journey_progress'), ('public.mv_journey_progress'), ('public.mv_journey_enrollment_status')) as o(obj)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as ro(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger'),
                        ('maintain')) as p(priv)
@@ -1550,7 +1591,8 @@ begin
     bad := bad || format('%s: execute for %s differs from the expectation', m.sig, m.rol);
   end loop;
   if exists (select 1 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
-              where c.oid in (to_regclass('public.v_journey_progress'), to_regclass('public.mv_journey_enrollment_status'))
+              where c.oid in (to_regclass('public.v_journey_progress'), to_regclass('public.mv_journey_progress'),
+                              to_regclass('public.mv_journey_enrollment_status'))
                 and x.grantee = 0)
      or exists (select 1 from pg_proc pr, aclexplode(coalesce(pr.proacl, acldefault('f', pr.proowner))) x
                  where pr.oid in (to_regprocedure('public.journey_enrollment_state(uuid)'),
@@ -1577,7 +1619,8 @@ $$;
 -- exactly the three product views and organization_members; mv_product_dashboard and
 -- mv_product_dashboard_agg, one filled matview each, their 13 columns with
 -- their types, the one unique index of each, reading exactly
--- v_product_enrollments, and mv_product_dashboard and organizations; the
+-- v_product_enrollments, mv_journey_progress and organization_members, and
+-- mv_product_dashboard and organizations; the
 -- three functions, one of each name, with argument, result, language,
 -- volatility, security definer on the snapshot only, not set-returning, no
 -- argument default and a pinned search_path. None of the seven has a row in
@@ -1766,7 +1809,7 @@ begin
   for m in
     select * from (values
       ('v_product_enrollments', '{organization_members,v_individual_enrollment_status,v_journey_progress,v_path_progress}'),
-      ('mv_product_dashboard', '{v_product_enrollments}'),
+      ('mv_product_dashboard', '{mv_journey_progress,organization_members,v_product_enrollments}'),
       ('mv_product_dashboard_agg', '{mv_product_dashboard,organizations}')
     ) as t(name, reads)
   loop
@@ -1888,6 +1931,7 @@ from (values
   ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
   ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)'),
   ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey rows matview', 'select 1 from public.mv_journey_progress where false'),
   ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
   ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
   ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')'),
@@ -1922,6 +1966,7 @@ from (values
   ('call the feedback summary', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'')'),
   ('call the feedback summary by product', 'select * from public.course_feedback_summary(''00000000-0000-0000-0000-0000000000c1'', ''individual'', null)'),
   ('select the journey progress view', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey rows matview', 'select 1 from public.mv_journey_progress where false'),
   ('select the journey status matview', 'select 1 from public.mv_journey_enrollment_status where false'),
   ('call the journey state', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
   ('call the journey day funnel by day id', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')'),
@@ -2095,6 +2140,7 @@ insert into pg_temp.r0109_roles
 select 'service_role', s.what, pg_temp.as_owner_state(s.stmt)
 from (values
   ('select the journey progress view (control)', 'select 1 from public.v_journey_progress where false'),
+  ('select the journey rows matview (control)', 'select 1 from public.mv_journey_progress where false'),
   ('select the journey status matview (control)', 'select 1 from public.mv_journey_enrollment_status where false'),
   ('call the journey state (control)', 'select * from public.journey_enrollment_state(''00000000-0000-0000-0000-000107063001'')'),
   ('call the journey day funnel by day id (control)', 'select * from public.journey_day_funnel_svc(''00000000-0000-0000-0000-000109999999'', ''00000000-0000-0000-0000-00000000000a'')')
@@ -2171,8 +2217,8 @@ declare
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 104 then
-    bad := bad || format('%s of the 104 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 107 then
+    bad := bad || format('%s of the 107 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -2204,6 +2250,7 @@ begin
       when 'service_role/call the feedback summary (control)' then 'no error, 0 row(s)'
       when 'service_role/call the feedback summary by product (control)' then 'no error, 0 row(s)'
       when 'service_role/select the journey progress view (control)' then 'no error, 0 row(s)'
+      when 'service_role/select the journey rows matview (control)' then 'no error, 0 row(s)'
       when 'service_role/select the journey status matview (control)' then 'no error, 0 row(s)'
       when 'service_role/call the journey state (control)' then 'no error, 1 row(s)'
       when 'service_role/call the journey day funnel by day id (control)' then 'no error, 0 row(s)'
@@ -5945,7 +5992,16 @@ begin
     bad := bad || 'enrolment 7 (reset): the function answers no row'::text;
   end if;
 
-  -- the matview, after a plain and a concurrent refresh
+  -- the two matviews, after a plain and a concurrent refresh; the first holds
+  -- the view's rows, every column
+  refresh materialized view public.mv_journey_progress;
+  refresh materialized view concurrently public.mv_journey_progress;
+  select count(*) into n
+    from ((select * from public.mv_journey_progress except all select * from public.v_journey_progress)
+          union all (select * from public.v_journey_progress except all select * from public.mv_journey_progress)) x;
+  if n <> 0 or not exists (select 1 from public.mv_journey_progress) then
+    bad := bad || format('%s row(s) differ between mv_journey_progress and the view, or it is empty', n);
+  end if;
   refresh materialized view public.mv_journey_enrollment_status;
   refresh materialized view concurrently public.mv_journey_enrollment_status;
   select string_agg(format('%s/%s %s/%s/%s/%s/%s/%s/%s/%s/%s/%s', right(x.program_id::text, 6), right(x.version_id::text, 6),
@@ -6461,6 +6517,7 @@ begin
 end
 $$;
 
+refresh materialized view public.mv_journey_progress;
 refresh materialized view public.mv_product_dashboard;
 refresh materialized view public.mv_product_dashboard_agg;
 refresh materialized view public.mv_path_enrollment_status;
@@ -6872,6 +6929,7 @@ begin
   values (c3, ov, 'C3 (0109)', 'ov-c3-0109', false);
   insert into public.course_assignments (id, course_id, organization_id, assignee_type, user_id, due_at)
   values (pg_temp.id_0109('000109940009'), c3, ov, 'user', pg_temp.id_0109('000109910101'), null);
+  refresh materialized view public.mv_journey_progress;
   refresh materialized view public.mv_product_dashboard;
   refresh materialized view public.mv_product_dashboard_agg;
   select a.enrolled into m from public.mv_product_dashboard_agg a
@@ -6895,6 +6953,7 @@ begin
 
   -- an organisation created later the same day gets its four rows, all zero
   insert into public.organizations (id, name, slug) values (onew, 'ON (0109)', 'on-0109');
+  refresh materialized view public.mv_journey_progress;
   refresh materialized view public.mv_product_dashboard;
   refresh materialized view public.mv_product_dashboard_agg;
   n := public.snapshot_product_metrics();
@@ -6909,6 +6968,7 @@ begin
   -- an organisation removed after the refresh: the aggregate still holds it,
   -- the call raises nothing and writes no row for it
   insert into public.organizations (id, name, slug) values (odel, 'OD (0109)', 'od-0109');
+  refresh materialized view public.mv_journey_progress;
   refresh materialized view public.mv_product_dashboard;
   refresh materialized view public.mv_product_dashboard_agg;
   delete from public.organizations where id = odel;
@@ -7062,7 +7122,7 @@ $$;
 
 create temporary table t14_names as select
   'mv_course_enrollment_status,mv_path_enrollment_status,mv_course_performance,mv_path_performance,'
-  || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_journey_enrollment_status,'
+  || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_journey_progress,mv_journey_enrollment_status,'
   || 'mv_product_leaderboard,mv_product_dashboard,mv_product_dashboard_agg,product_metrics_snapshot' as nightly,
   'mv_leaderboard,mv_learner_metrics' as quarter_hour;
 
@@ -7087,14 +7147,20 @@ begin
 end
 $$;
 
--- a first nightly run, a second one the same day, then the 15-minute run
+-- a first nightly run, a second one the same day, then the 15-minute run.
+-- The nightly run works each journey out once: the engine's own count of the
+-- calls of journey_enrollment_state in one run is the enrolments that are
+-- not reset
 savepoint s14a;
+set local track_functions = 'all';
 do $$
 declare
   bad text[] := '{}';
   r   record;
   agg bigint;
   got text;
+  was bigint;
+  now_calls bigint;
 begin
   select * into r from pg_temp.run_0109('refresh_gamification_views');
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select quarter_hour from t14_names)
@@ -7105,11 +7171,17 @@ begin
     bad := bad || 'the 15-minute run stored a daily row or refreshed the aggregate'::text;
   end if;
 
+  select coalesce(sum(calls), 0) into was from pg_stat_xact_user_functions where funcname = 'journey_enrollment_state';
   select * into r from pg_temp.run_0109('refresh_report_views');
+  select coalesce(sum(calls), 0) into now_calls from pg_stat_xact_user_functions where funcname = 'journey_enrollment_state';
+  if now_calls - was <> (select count(*) from public.journey_enrollments where status <> 'reset') or now_calls = was then
+    bad := bad || format('one nightly run calls the journey state %s times for %s enrolments', now_calls - was,
+                         (select count(*) from public.journey_enrollments where status <> 'reset'));
+  end if;
   select count(*) into agg from public.mv_product_dashboard_agg;
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names)
-     or pg_temp.errors_0109(r.entries) <> 'none' or r.added <> 11 then
-    bad := bad || format('the first nightly run answers %s; %s log rows (expected 11); faults: %s', r.entries, r.added, coalesce(r.faults, 'none'));
+     or pg_temp.errors_0109(r.entries) <> 'none' or r.added <> 12 then
+    bad := bad || format('the first nightly run answers %s; %s log rows (expected 12); faults: %s', r.entries, r.added, coalesce(r.faults, 'none'));
   end if;
   if pg_temp.ov14() is distinct from 7 then
     bad := bad || format('after the nightly run the aggregate reads %s Individual enrolments of OV (expected 7: the dashboard first)', pg_temp.ov14());
@@ -7117,13 +7189,13 @@ begin
   if agg = 0 or r.entries !~ format(E'\nproduct_metrics_snapshot %s ok$', agg)
      or (select count(*) from public.product_metrics_daily) <> agg then
     bad := bad || format('the snapshot''s entry is "%s" and %s daily rows are stored (the aggregate holds %s)',
-                         split_part(r.entries, E'\n', 11), (select count(*) from public.product_metrics_daily), agg);
+                         split_part(r.entries, E'\n', 12), (select count(*) from public.product_metrics_daily), agg);
   end if;
 
   select * into r from pg_temp.run_0109('refresh_report_views');
-  if r.faults is not null or pg_temp.errors_0109(r.entries) <> 'none' or r.added <> 11
+  if r.faults is not null or pg_temp.errors_0109(r.entries) <> 'none' or r.added <> 12
      or r.entries !~ E'\nproduct_metrics_snapshot 0 ok$' or (select count(*) from public.product_metrics_daily) <> agg then
-    bad := bad || format('the second nightly run answers %s; %s log rows (expected 11), %s daily rows (expected %s); faults: %s',
+    bad := bad || format('the second nightly run answers %s; %s log rows (expected 12), %s daily rows (expected %s); faults: %s',
                          r.entries, r.added, (select count(*) from public.product_metrics_daily), agg, coalesce(r.faults, 'none'));
   end if;
   -- the header's read after a refresh: per product and by context the same
@@ -7176,8 +7248,8 @@ begin
       want := format('%s - 55000 cannot refresh materialized view | product_metrics_snapshot - not run: '
                      || 'mv_product_dashboard or mv_product_dashboard_agg did not refresh', c.name);
       if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names)
-         or pg_temp.errors_0109(r.entries) is distinct from want or r.added <> 11 then
-        bad := bad || format('%s cannot refresh: the errors read %s (expected %s); %s log rows (expected 11); faults: %s',
+         or pg_temp.errors_0109(r.entries) is distinct from want or r.added <> 12 then
+        bad := bad || format('%s cannot refresh: the errors read %s (expected %s); %s log rows (expected 12); faults: %s',
                              c.name, pg_temp.errors_0109(r.entries), want, r.added, coalesce(r.faults, 'none'));
       end if;
       if (select count(*) from public.product_metrics_daily) <> 0 or pg_temp.ov14() is distinct from 6 then
@@ -7195,7 +7267,7 @@ begin
     drop index public.mv_product_leaderboard_idx;
     select * into r from pg_temp.run_0109('refresh_report_views');
     got := pg_temp.errors_0109(r.entries);
-    if r.faults is not null or r.added <> 11
+    if r.faults is not null or r.added <> 12
        or got is distinct from 'mv_product_leaderboard - 55000 cannot refresh materialized view'
        or (select count(*) from public.product_metrics_daily) <> (select count(*) from public.mv_product_dashboard_agg) then
       bad := bad || format('mv_product_leaderboard cannot refresh: the errors read %s, %s daily rows; faults: %s', got,
@@ -7227,10 +7299,10 @@ declare
   r record;
 begin
   select * into r from pg_temp.run_0109('refresh_report_views');
-  if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names) or r.added <> 11
+  if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names) or r.added <> 12
      or pg_temp.errors_0109(r.entries) <> 'product_metrics_snapshot - P0001 assert-0109 (14): the snapshot raised on purpose'
      or pg_temp.ov14() is distinct from 7 or (select count(*) from public.product_metrics_daily) <> 0 then
-    raise exception 'assert-0109: (14) the snapshot raises: the answer is %; % log rows (expected 11); the aggregate reads % (expected 8); faults: %',
+    raise exception 'assert-0109: (14) the snapshot raises: the answer is %; % log rows (expected 12); the aggregate reads % (expected 8); faults: %',
       r.entries, r.added, pg_temp.ov14(), coalesce(r.faults, 'none');
   end if;
 end
@@ -7270,8 +7342,9 @@ rollback to savepoint s14d;
 
 -- a stored value that stops a refresh is in neither the answer nor the log:
 -- an unknown time zone, which Postgres quotes in its message, written with
--- the guard of section 12 switched off. The journey matview and the dashboard
--- fail, every other matview is refreshed, and the error names no value
+-- the guard of section 12 switched off. The journey rows fail, the two that
+-- read them are not run, every other matview is refreshed, and the error
+-- names no value
 savepoint s14e;
 alter table public.gamification_settings disable trigger gamification_settings_timezone_guard;
 update public.gamification_settings set timezone = 'Marker/Zone' where organization_id = pg_temp.id_0109('000109600001');
@@ -7292,11 +7365,12 @@ begin
     bad := bad || format('control: the engine says %s', got);
   end if;
   select * into r from pg_temp.run_0109('refresh_report_views');
-  if r.faults is not null or r.added <> 11
-     or pg_temp.errors_0109(r.entries) is distinct from 'mv_journey_enrollment_status - 22023 time zone | '
-        || 'mv_product_dashboard - 22023 time zone | product_metrics_snapshot - not run: mv_product_dashboard or '
+  if r.faults is not null or r.added <> 12
+     or pg_temp.errors_0109(r.entries) is distinct from 'mv_journey_progress - 22023 time zone | '
+        || 'mv_journey_enrollment_status - not run: mv_journey_progress did not refresh | '
+        || 'mv_product_dashboard - not run: mv_journey_progress did not refresh | product_metrics_snapshot - not run: mv_product_dashboard or '
         || 'mv_product_dashboard_agg did not refresh' then
-    bad := bad || format('the errors read %s; %s log rows (expected 11); faults: %s', pg_temp.errors_0109(r.entries), r.added,
+    bad := bad || format('the errors read %s; %s log rows (expected 12); faults: %s', pg_temp.errors_0109(r.entries), r.added,
                          coalesce(r.faults, 'none'));
   end if;
   if r.entries ~* 'marker' or exists (select 1 from public.report_refresh_log l where l::text ~* 'marker') then
@@ -7308,6 +7382,68 @@ begin
 end
 $$;
 rollback to savepoint s14e;
+
+-- the journey rows cannot refresh, with a journey enrolment added since the
+-- last run: the two matviews that read them are not run, say so in the answer
+-- and in the log, and keep every row and their refreshed_at (the dashboard
+-- does not hold C3); the aggregate repeats the dashboard's time, no day is
+-- stored, every other matview is refreshed. The control: without the test
+-- both would be refreshed over the old rows with no error of their own
+savepoint s14h;
+do $$
+declare
+  bad  text[] := '{}';
+  r    record;
+  was  text;
+  got  text;
+  src  text;
+  c_read constant text := $q$
+    select concat_ws(' | ',
+      (select string_agg(m::text, ',' order by m.program_id, m.version_id) from public.mv_journey_enrollment_status m),
+      (select md5(string_agg(d::text, ',' order by d::text)) from public.mv_product_dashboard d))
+  $q$;
+begin
+  execute c_read into was;
+  drop index public.mv_journey_progress_idx;
+  perform pg_temp.p109_put('journey_enrollments', jsonb_build_object(
+    'id', pg_temp.id_0109('0001099e0003'), 'program_id', pg_temp.id_0109('000109680001'),
+    'version_id', pg_temp.id_0109('000109700001'), 'organization_id', pg_temp.id_0109('000109600001'),
+    'user_id', pg_temp.id_0109('000109610112'), 'start_date', '2000-01-01', 'status', 'active'));
+  select * into r from pg_temp.run_0109('refresh_report_views');
+  execute c_read into got;
+  if r.faults is not null or r.added <> 12 or pg_temp.names_0109(r.entries) is distinct from (select nightly from t14_names)
+     or pg_temp.errors_0109(r.entries) is distinct from 'mv_journey_progress - 55000 cannot refresh materialized view | '
+        || 'mv_journey_enrollment_status - not run: mv_journey_progress did not refresh | '
+        || 'mv_product_dashboard - not run: mv_journey_progress did not refresh | product_metrics_snapshot - not run: '
+        || 'mv_product_dashboard or mv_product_dashboard_agg did not refresh' then
+    bad := bad || format('the errors read %s; %s log rows (expected 12); faults: %s', pg_temp.errors_0109(r.entries), r.added,
+                         coalesce(r.faults, 'none'));
+  end if;
+  if (select count(*) from public.report_refresh_log l where l.error = 'not run: mv_journey_progress did not refresh') <> 2 then
+    bad := bad || 'the run log does not name the two that were not run'::text;
+  end if;
+  if was is null or got is distinct from was or pg_temp.ov14() is distinct from 6
+     or (select count(*) from public.product_metrics_daily) <> 0 then
+    bad := bad || format('the two hold other rows than before, the aggregate reads %s (expected 6) or a day is stored', pg_temp.ov14());
+  end if;
+
+  src := pg_get_functiondef('public.refresh_report_views()'::regprocedure);
+  if position('if journeys_failed and view_name in' in src) = 0 then
+    bad := bad || 'control: the test was not found in the function'::text;
+  end if;
+  execute replace(src, 'if journeys_failed and view_name in', 'if false and view_name in');
+  select * into r from pg_temp.run_0109('refresh_report_views');
+  if pg_temp.errors_0109(r.entries) is distinct from 'mv_journey_progress - 55000 cannot refresh materialized view'
+     or pg_temp.ov14() is distinct from 7
+     or (select sum(m.total_enrolled) from public.mv_journey_enrollment_status m) >= (select count(*) from public.v_journey_progress) then
+    bad := bad || format('control: without the test the errors read %s and the aggregate %s', pg_temp.errors_0109(r.entries), pg_temp.ov14());
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) the journey rows cannot refresh: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14h;
 
 -- an answered statement whose result.success is no JSON boolean (a text the
 -- learner typed, the text "true", a number): both question matviews refresh,

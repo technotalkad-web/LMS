@@ -164,14 +164,14 @@ declare
   v_names   text;
 begin
   -- 0109 (ADR 0024 step 21): any object it creates, the whole list of its
-  -- nine relations and eight functions (tests/unit/migration-0109.test.ts).
+  -- ten relations and eight functions (tests/unit/migration-0109.test.ts).
   select string_agg(x, ', ' order by x) into v_names
     from (
       select r as x
         from unnest(array[
           'public.product_metrics_daily', 'public.report_refresh_log', 'public.mv_product_dashboard',
           'public.mv_product_dashboard_agg', 'public.mv_product_leaderboard',
-          'public.mv_journey_enrollment_status', 'public.v_product_enrollments',
+          'public.mv_journey_progress', 'public.mv_journey_enrollment_status', 'public.v_product_enrollments',
           'public.v_individual_enrollment_status', 'public.v_journey_progress']) r
        where to_regclass(r) is not null
       union all

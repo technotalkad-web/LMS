@@ -26,8 +26,8 @@
  *       exactly mv_path_enrollment_status, mv_path_performance,
  *       mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
  *       mv_leaderboard, mv_learner_metrics, mv_product_leaderboard,
- *       mv_journey_enrollment_status, mv_product_dashboard and
- *       mv_product_dashboard_agg, once each, and no drop, create, create
+ *       mv_journey_progress, mv_journey_enrollment_status,
+ *       mv_product_dashboard and mv_product_dashboard_agg, once each, and no drop, create, create
  *       index, revoke, grant or comment statement names
  *       mv_course_enrollment_status or mv_course_performance (the two course
  *       matviews are left alone; the nightly refresh function, which
@@ -138,13 +138,14 @@
  *       its body holds no `--`, and it names none of the pass rule helper's
  *       call, a count of credit rows, auth.uid and is_active; the view's
  *       statement keeps `where e.status <> 'reset'` and holds no case and no
- *       count; the matview's reads `from public.v_journey_progress jp` and
- *       no attempt, completion or success column; no create, drop, grant,
+ *       count; mv_journey_progress is the view and
+ *       nothing else; the status matview reads `from
+ *       public.mv_journey_progress jp` and no attempt, completion or success column; no create, drop, grant,
  *       revoke or comment statement names journey_day_funnel(uuid) of 0059;
  *       the grants of the two functions are exactly the wide revoke and
- *       execute for service_role; the reverse drops the four in the order
- *       mv_journey_enrollment_status, v_journey_progress,
- *       journey_enrollment_state, journey_day_funnel_svc, and creates none
+ *       execute for service_role; the reverse drops the five in the order
+ *       mv_journey_enrollment_status, mv_journey_progress,
+ *       v_journey_progress, journey_enrollment_state, journey_day_funnel_svc, and creates none
  *       of them;
  *   (p) the journey rows the rehearsal pins are the TypeScript twin's: the
  *       inputs of the eleven fixture rows of assert-0109.sql (11) (start,
@@ -165,8 +166,10 @@
  *       member_active, once; the rest of it reads exactly the three product
  *       views, holds "union all" twice, no join and no where, and names no
  *       attempt, no completion or success column, no official result, no pass
- *       rule, no membership and no is_active; mv_product_dashboard reads only
- *       the view; the aggregate and overview_unique_learners hold the same
+ *       rule, no membership and no is_active; mv_product_dashboard is
+ *       the view's rows but the journeys', and those are the view's third
+ *       arm and its membership test, word for word, over
+ *       mv_journey_progress; the aggregate and overview_unique_learners hold the same
  *       predicate, OV_COUNTED (the one line to change here if the rule in the
  *       two readers changes), each count of the aggregate is under it, and
  *       not_active is not; mv_product_dashboard_agg reads only mv_product_dashboard and
@@ -193,7 +196,9 @@
  *   (s) the two refresh functions (ADR 0024 steps 16, 21 and 71): each is a
  *       plpgsql security definer function with a pinned search_path and
  *       0112's two grant lines; refresh_report_views refreshes exactly the
- *       ten matviews in their order (the dashboard before the aggregate)
+ *       eleven matviews in their order (the journey rows before their two
+ *       readers, which are not run when those rows did not refresh; the
+ *       dashboard before the aggregate)
  *       and refresh_gamification_views its two; each calls the timed sweep
  *       once with its 1500 ms box, before the loop, and never the unboxed
  *       one, and answers completion_sweep last; the nightly body calls the
@@ -681,15 +686,15 @@ const plantInLeaderboard = (stmts: string[], name: string, from: string, to: str
 
 console.log("\n(f) the matviews 0109 recreates");
 {
-  eq("drop and create materialized view name exactly the two path, the two question, the three leaderboard, the journey and the two Overview matviews, once each",
+  eq("drop and create materialized view name exactly the two path, the two question, the three leaderboard, the two journey and the two Overview matviews, once each",
     matviewDdl(migStmts),
     ["create mv_course_interaction_breakdown", "create mv_course_interaction_top_wrong",
-      "create mv_journey_enrollment_status",
+      "create mv_journey_enrollment_status", "create mv_journey_progress",
       "create mv_leaderboard", "create mv_learner_metrics",
       "create mv_path_enrollment_status", "create mv_path_performance",
       "create mv_product_dashboard", "create mv_product_dashboard_agg", "create mv_product_leaderboard",
       "drop mv_course_interaction_breakdown", "drop mv_course_interaction_top_wrong",
-      "drop mv_journey_enrollment_status",
+      "drop mv_journey_enrollment_status", "drop mv_journey_progress",
       "drop mv_leaderboard", "drop mv_learner_metrics",
       "drop mv_path_enrollment_status", "drop mv_path_performance",
       "drop mv_product_dashboard", "drop mv_product_dashboard_agg", "drop mv_product_leaderboard"]);
@@ -713,8 +718,10 @@ console.log("\n(g) the matviews' index and grants");
         "grant select on public.mv_course_interaction_breakdown to authenticated",
       ])}`,
     ]);
-  eq("ten created matviews are judged",
-    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 10);
+  eq("eleven created matviews are judged",
+    migStmts.filter((s) => /^create\s+materialized\s+view\s/i.test(s)).length, 11);
+  eq("control: a grant of the journey rows, one per learner, to authenticated is caught",
+    matviewGrantProblems(statements(mig + "\ngrant select on public.mv_journey_progress to authenticated;")).length, 1);
   const planted5 = statements(mig + "\ngrant select on public.mv_product_dashboard_agg to authenticated;");
   eq("control: a planted grant on mv_product_dashboard_agg to authenticated is caught",
     matviewGrantProblems(planted5), [
@@ -1194,11 +1201,12 @@ const JOURNEY_GRANTS = {
 };
 const JOURNEY_DROPS = [
   "drop materialized view if exists public.mv_journey_enrollment_status",
+  "drop materialized view if exists public.mv_journey_progress",
   "drop view if exists public.v_journey_progress",
   "drop function if exists public.journey_enrollment_state(uuid)",
   "drop function if exists public.journey_day_funnel_svc(uuid, uuid)",
 ];
-const JOURNEY_NAMES = /\bpublic\.(journey_enrollment_state|v_journey_progress|mv_journey_enrollment_status|journey_day_funnel_svc)\b/i;
+const JOURNEY_NAMES = /\bpublic\.(journey_enrollment_state|v_journey_progress|mv_journey_progress|mv_journey_enrollment_status|journey_day_funnel_svc)\b/i;
 const FUNNEL_0059 = /\bpublic\.journey_day_funnel\s*\(/i;
 
 /** (o): where the migration's journey SQL leaves its one rule, or the 0059 funnel is touched. */
@@ -1225,8 +1233,12 @@ const journeyProblems = (sql: string) => {
   if (mv === null) out.push("no create statement of mv_journey_enrollment_status");
   else {
     const s = collapse(mv);
-    if (!s.includes("from public.v_journey_progress jp")) out.push('the matview lacks "from public.v_journey_progress jp"');
+    if (!s.includes("from public.mv_journey_progress jp")) out.push('the matview lacks "from public.mv_journey_progress jp"');
+    if (s.includes("public.v_journey_progress")) out.push("the matview works the journeys out again");
     for (const x of MV_NOT) if (s.includes(x)) out.push(`the matview holds "${x}"`);
+  }
+  if (!stmts.some((x) => collapse(x) === "create materialized view public.mv_journey_progress as select * from public.v_journey_progress")) {
+    out.push("mv_journey_progress is not the view as it is");
   }
   const touched = stmts.filter((s) => /^(create|drop|grant|revoke|comment)\b/i.test(s) && FUNNEL_0059.test(s)).map(short);
   for (const t of touched) out.push(`a statement names journey_day_funnel(uuid): ${t}`);
@@ -1237,13 +1249,13 @@ const journeyProblems = (sql: string) => {
   return out;
 };
 
-/** (o): where the reverse leaves the four drops' order or creates one of the four. */
+/** (o): where the reverse leaves the five drops' order or creates one of the five. */
 const reverseJourneyProblems = (sql: string) => {
   const out: string[] = [];
   const stmts = statements(sql).map(collapse);
   const at = JOURNEY_DROPS.map((d) => stmts.indexOf(d));
   if (at.some((k) => k < 0)) out.push(`the reverse lacks a drop: ${JSON.stringify(JOURNEY_DROPS.filter((_, i) => at[i] < 0))}`);
-  else if (at.some((k, i) => i > 0 && k <= at[i - 1])) out.push("the four drops are not in their order");
+  else if (at.some((k, i) => i > 0 && k <= at[i - 1])) out.push("the five drops are not in their order");
   const created = stmts.filter((s) => /^create\b/i.test(s) && JOURNEY_NAMES.test(s)).map(short);
   for (const c of created) out.push(`the reverse creates ${c}`);
   return out;
@@ -1253,7 +1265,7 @@ console.log("\n(o) the journey SQL keeps one rule");
 {
   eq("the state function, the view and the matview keep their one rule, the funnel of 0059 is untouched, and the grants are the literal two lines",
     journeyProblems(mig), []);
-  eq("the reverse drops the four in order and creates none of them", reverseJourneyProblems(rev), []);
+  eq("the reverse drops the five in order and creates none of them", reverseJourneyProblems(rev), []);
   const p1 = mig.replace("     where en.id = p_enrollment_id\n", "     where en.id = p_enrollment_id\n       and jp.is_active\n");
   eq("control: a program activity test planted in the state body is caught", journeyProblems(p1),
     ['the state statement holds "is_active"']);
@@ -1268,7 +1280,11 @@ console.log("\n(o) the journey SQL keeps one rule");
     .replace("drop function if exists public.journey_enrollment_state(uuid);\n",
       "drop function if exists public.journey_enrollment_state(uuid);\ndrop view if exists public.v_journey_progress;\n");
   eq("control: the view dropped after the state function in the reverse is caught", reverseJourneyProblems(p4),
-    ["the four drops are not in their order"]);
+    ["the five drops are not in their order"]);
+  eq("control: a status matview that works the journeys out again is caught",
+    journeyProblems(mig.replace("from public.mv_journey_progress jp", "from public.v_journey_progress jp")).length, 2);
+  eq("control: a filter on the journey rows is caught", journeyProblems(mig.replace("select * from public.v_journey_progress;",
+    "select * from public.v_journey_progress where not finished;")), ["mv_journey_progress is not the view as it is"]);
   eq("control: the four planted texts were found", [p1 !== mig, p2 !== mig, p3 !== mig, p4 !== rev], [true, true, true, true]);
 }
 
@@ -1384,6 +1400,10 @@ const OV_VIEW_NOT = ["course_attempts", "completion_status", "success_status", "
 /** (r): the one membership test, in the view. */
 const OV_MEMBER = "exists (select 1 from public.organization_members m where m.organization_id = x.organization_id "
   + "and m.user_id = x.user_id and m.status = 'active') as member_active";
+/** (r): the same test, as the dashboard's journey arm holds it. */
+const OV_JOURNEY_MEMBER = OV_MEMBER.replace(/ x\./g, " j.").replace(" as member_active", "");
+const OV_COLUMNS = ["organization_id", "product_kind", "instance_id", "user_id", "enrollment_id", "status", "overdue", "behind",
+  "due_at", "started_at", "completed_at", "member_active"];
 /** (r): who the Overview counts: the one predicate of its two readers. */
 const OV_COUNTED = "(d.member_active)";
 const OV_COUNTS = ["count(*) filter (where d.is_counted) as enrolled",
@@ -1410,6 +1430,7 @@ const OV_DROPS = [
 ];
 const OV_LATER_DROPS = [
   "drop materialized view if exists public.mv_journey_enrollment_status",
+  "drop materialized view if exists public.mv_journey_progress",
   "drop view if exists public.v_journey_progress",
   "drop view if exists public.v_individual_enrollment_status",
 ];
@@ -1443,8 +1464,12 @@ const overviewProblems = (sql: string) => {
   }
   const dash = rawStatementAt(sql, OV_DASH_CREATE);
   if (dash === null) out.push("no create statement of mv_product_dashboard");
-  else if (JSON.stringify(readsOf(dash, "mv_product_dashboard")) !== JSON.stringify(["v_product_enrollments"])) {
-    out.push(`the dashboard reads ${JSON.stringify(readsOf(dash, "mv_product_dashboard"))}`);
+  else {
+    // the two first arms are the view's own; the third is the view's text over the kept journey rows
+    const arm = /union all (select j\..*?) from public\.v_journey_progress j\b/.exec(collapse(vw ?? ""))?.[1] ?? "none";
+    const want = `create materialized view public.mv_product_dashboard as select ${OV_COLUMNS.map((c) => `e.${c}`).join(", ")}, now() as refreshed_at `
+      + `from public.v_product_enrollments e where e.product_kind <> 'journey' union all ${arm}, ${OV_JOURNEY_MEMBER}, now() from public.mv_journey_progress j`;
+    if (collapse(dash).replace(/;$/, "") !== want) out.push("the dashboard is not the view with its journeys read from mv_journey_progress");
   }
   const agg = rawStatementAt(sql, OV_AGG_CREATE);
   if (agg === null) out.push("no create statement of mv_product_dashboard_agg");
@@ -1519,7 +1544,7 @@ const overviewProblems = (sql: string) => {
   if (b < 0) out.push("the section of the Overview objects is not found");
   else {
     for (const raw of statements(sql.slice(a, b))) {
-      const st = collapse(raw).replace(OV_MEMBER, "");
+      const st = collapse(raw).replace(OV_MEMBER, "").replace(OV_JOURNEY_MEMBER, "");
       for (const x of ["organization_members", "auth.uid"]) if (st.includes(x)) out.push(`a statement of the section holds "${x}": ${short(st)}`);
     }
   }
@@ -1552,6 +1577,10 @@ console.log("\n(r) the Overview objects count the enrolments of active members, 
   eq("control: sum(unique_learners) planted in the aggregate is caught", overviewProblems(p1), ['the aggregate holds "sum("']);
   const p2 = mig.replace("(a.refreshed_at at time zone 'UTC')::date, a.product_kind", "(now() at time zone 'UTC')::date, a.product_kind");
   eq("control: now() planted in the snapshot is caught", overviewProblems(p2), ['the snapshot holds "now("']);
+  eq("control: another behind test in the dashboard's journey arm is caught", overviewProblems(mig.replace(
+    /(j\.behind_days) > 0(\),\n  j\.deadline_at)/, (_m, a: string, b: string) => `${a} > 1${b}`)).length, 1);
+  eq("control: a dashboard that works the journeys out again is caught", overviewProblems(mig.replace(
+    "from public.v_product_enrollments e\nwhere e.product_kind <> 'journey'", "from public.v_product_enrollments e\nwhere true")).length, 1);
   const p3 = mig.replace("from public.v_journey_progress j\n) x;",
     () => "from public.v_journey_progress j\n  join public.organization_members m on m.user_id = j.user_id\n) x;");
   eq("control: a membership join planted in the view is caught", overviewProblems(p3), [
@@ -1596,7 +1625,7 @@ const RF_CREATE = {
 };
 const RF_VIEWS = {
   report: ["mv_course_enrollment_status", "mv_path_enrollment_status", "mv_course_performance", "mv_path_performance",
-    "mv_course_interaction_breakdown", "mv_course_interaction_top_wrong", "mv_journey_enrollment_status",
+    "mv_course_interaction_breakdown", "mv_course_interaction_top_wrong", "mv_journey_progress", "mv_journey_enrollment_status",
     "mv_product_leaderboard", "mv_product_dashboard", "mv_product_dashboard_agg"],
   gamification: ["mv_leaderboard", "mv_learner_metrics"],
 };
@@ -1609,6 +1638,11 @@ const RF_CATCH = `exception when others then err := ${RF_ERROR}; end;`;
 const RF_GUARD = "if (select count(*) from jsonb_array_elements(result) e where e ->> 'view' in "
   + "('mv_product_dashboard', 'mv_product_dashboard_agg') and e ->> 'error' is null) = 2 then begin " + RF_SNAPSHOT + " " + RF_CATCH
   + " else err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh'; end if;";
+/** The two readers of the journey rows are not run when those rows did not refresh. */
+const RF_JOURNEYS = "if journeys_failed and view_name in ('mv_journey_enrollment_status', 'mv_product_dashboard') then "
+  + "err := 'not run: mv_journey_progress did not refresh'; else begin execute format('refresh materialized view concurrently public.%I', view_name); "
+  + "execute format('select count(*) from public.%I', view_name) into rowcount; "
+  + `exception when others then err := ${RF_ERROR}; journeys_failed := journeys_failed or view_name = 'mv_journey_progress'; end; end if;`;
 const RF_SNAPSHOT_ENTRY = "result := result || jsonb_build_object( 'view', 'product_metrics_snapshot', 'ms', ms, 'rows', rowcount, 'error', err );";
 const RF_LOG = "begin insert into public.report_refresh_log (view_name, duration_ms, rows, error) "
   + "select e ->> 'view', (e ->> 'ms')::numeric, (e ->> 'rows')::bigint, e ->> 'error' from jsonb_array_elements(result) e; "
@@ -1647,6 +1681,7 @@ const refreshProblems = (sql: string) => {
     const last = once("the sweep's entry", "'view', 'completion_sweep'");
     const order = [sweep, loop, loopEnd];
     if (kind === "report") {
+      once("the test of the journey rows", RF_JOURNEYS);
       order.push(once("the guarded snapshot in its own block", RF_GUARD), once("the snapshot's entry", RF_SNAPSHOT_ENTRY));
       if (s.split("snapshot_product_metrics").length !== 2) out.push(`${name} names the snapshot more than once`);
     } else if (/snapshot|mv_product/.test(s)) out.push(`${name} names the snapshot or an Overview matview`);
@@ -1692,9 +1727,11 @@ console.log("\n(s) the two refresh functions");
   };
   const swapped = plant(mig, "    'mv_product_dashboard',\n    'mv_product_dashboard_agg'\n", "    'mv_product_dashboard_agg',\n    'mv_product_dashboard'\n");
   eq("control: the aggregate before the dashboard is caught", refreshProblems(swapped),
-    [`refresh_report_views refreshes ${JSON.stringify([...RF_VIEWS.report.slice(0, 8), "mv_product_dashboard_agg", "mv_product_dashboard"])}`]);
+    [`refresh_report_views refreshes ${JSON.stringify([...RF_VIEWS.report.slice(0, 9), "mv_product_dashboard_agg", "mv_product_dashboard"])}`]);
   const missing = plant(mig, "    'mv_journey_enrollment_status',\n    'mv_product_leaderboard',\n", "    'mv_product_leaderboard',\n");
   eq("control: a matview left out of the nightly list is caught", refreshProblems(missing).length, 1);
+  const passed = plant(mig, "    if journeys_failed and view_name in", "    if false and view_name in");
+  eq("control: old journeys passed off as new are caught", refreshProblems(passed), ["refresh_report_views: the test of the journey rows 0 time(s)"]);
   const noGuard = plant(mig, "and e ->> 'error' is null) = 2 then", ") > 0 then");
   eq("control: the snapshot run after a failed refresh is caught", refreshProblems(noGuard).includes(
     "refresh_report_views: the guarded snapshot in its own block 0 time(s)"), true);
@@ -1710,7 +1747,7 @@ console.log("\n(s) the two refresh functions");
   eq("control: the seconds field read as a duration is caught", refreshProblems(field).includes('refresh_report_views holds "extract(milliseconds"'), true);
   const bareError = plant(mig, `    sweep_err := ${RF_ERROR};`, "    sweep_err := sqlerrm;");
   eq("control: a message kept whole is caught", refreshProblems(bareError), ["refresh_report_views keeps 1 error message(s) as Postgres wrote them"]);
-  const detail = plant(mig, `      err := ${RF_ERROR};\n    end;\n    ms :=`, "      get stacked diagnostics err = pg_exception_detail;\n    end;\n    ms :=");
+  const detail = plant(mig, `        err := ${RF_ERROR};\n        journeys_failed`, "        get stacked diagnostics err = pg_exception_detail;\n        journeys_failed");
   eq("control: an error's detail is caught", refreshProblems(detail).includes('refresh_report_views holds "pg_exception_detail"'), true);
   const removes = plant(mig, "  -- the sweep's entry, last\n", "  delete from public.report_refresh_log;\n");
   eq("control: a delete in the body is caught", refreshProblems(removes), ['refresh_report_views holds "delete from"']);
@@ -1926,8 +1963,8 @@ console.log("\n(v) 0107 and its reverse know the whole of 0109");
 {
   const rev107 = read("ops/0107-reverse.sql");
   eq("ops/0107-reverse.sql asks for every object 0109 adds, and for no other", probed(rev107), droppedForGood(rev));
-  eq("they are nine relations and eight functions",
-    [probed(rev107).filter((x) => !x.includes("(")).length, probed(rev107).filter((x) => x.includes("(")).length], [9, 8]);
+  eq("they are ten relations and eight functions",
+    [probed(rev107).filter((x) => !x.includes("(")).length, probed(rev107).filter((x) => x.includes("(")).length], [10, 8]);
   eq("control: a name left out is seen", JSON.stringify(probed(rev107.replace(", 'public.product_metrics_daily_append_only()'", () => "")))
     === JSON.stringify(droppedForGood(rev)), false);
   const sql107 = read("supabase/migrations/0107_learning_contexts.sql");
