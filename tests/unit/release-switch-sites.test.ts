@@ -10,10 +10,9 @@
  *      reminder; for the CRM a table, a route or page, a cookie, the making
  *      or checking of a key) is on exactly one list: closed, keyed (a route
  *      the key check closes), inert (with the reason nothing happens there
- *      while the switch is off), waiting (a row of step 3 that is not built:
- *      it still works with the switch off) or core. A listed file that names
- *      nothing fails too. An inert, waiting or core file inserts only into a
- *      table it names on the spot, never one of the half's.
+ *      while the switch is off) or core. A listed file that names nothing
+ *      fails too. An inert or core file inserts only into a table it names on
+ *      the spot, never one of the half's.
  *   3. In a closed file the switch is read after the file's own access calls
  *      and before anything else is awaited or written ("answer"), or every
  *      mark in the function stands inside an arm the switch opens ("hide").
@@ -31,9 +30,7 @@
  *
  * "Inert" holds only while there are 0 journey programs. Where a program
  * exists (staging), an inert file still reads and shows it with the switch
- * off. The release's count of programs watches for that, not this test. The
- * waiting webhook likewise sends to any address that is saved: only the count
- * of addresses holds it.
+ * off. The release's count of programs watches for that, not this test.
  *
  * What it does not see, so a new entry point can still pass:
  *   - a file that reaches journeys or the CRM without a mark in its own code: through a
@@ -51,7 +48,8 @@
  * It reads the source with TypeScript's parser: no type checker, no network.
  * It is a tripwire for the common mistakes. The off answers themselves are
  * held by journeys-switch.test.ts, manager-remind-calls.test.ts,
- * journey-nudges-switch.test.ts and crm-switch.test.ts (which also draws the
+ * journey-nudges-switch.test.ts, webhook-context.test.ts and
+ * crm-switch.test.ts (which also draws the
  * integrations page: its forms are in a client file, which cannot read a
  * switch). The planted sources at the end are the forms it is known to catch.
  *
@@ -104,8 +102,6 @@ type Half = {
   /** `heldBy`: the test that holds a file whose switch does not come first, with the reason. */
   closed: Record<string, Site | { heldBy: string; why: string }>;
   inert: Record<string, string>;
-  /** Not closed yet: what still happens there with the switch off. It leaves this list when it reads the switch. */
-  waiting: Record<string, string>;
 };
 
 const LEARNER = "app/[org]/(learner)/", ADMIN = "app/[org]/(admin)/";
@@ -131,6 +127,7 @@ const JOURNEYS: Half = {
     [`${LEARNER}journey/certificate/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "answer" },
     [`${ADMIN}journey-admin/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess", "canManage"], how: "answer" },
     [`${LEARNER}dashboard/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide", helpers: { JourneyBanner: "drawn from the banner's data, which only the switch's arm sets" } },
+    [`${LEARNER}courses/[courseId]/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess"], how: "hide" },
     "app/api/journey/program/route.ts": { fns: "methods", after: ["ctx"], how: "answer", helpers: { readDraft: "the draft the publish and its dry run read" } },
     "app/api/journey/enrollments/route.ts": { fns: "methods", after: ["ctx"], how: "answer" },
     "app/api/manager/remind/route.ts": { fns: "methods", after: ["authorizeManager"], how: "answer", only: 'body.target === "journey"' },
@@ -169,7 +166,6 @@ const JOURNEYS: Half = {
     "lib/reference-codes.ts": `reads a program's code: ${NEEDS_PROGRAM}`,
     "lib/tickets/context.ts": `reads a program's name: ${NEEDS_PROGRAM}`,
   },
-  waiting: {},
 };
 const CRM: Half = {
   switch: "crmEnabled",
@@ -202,6 +198,17 @@ const CRM: Half = {
       fns: ["POST"], after: ["ctx"], how: "answer", only: "url",
       stays: { GET: { why: "shows the Super Owner the saved address, never the secret", writes: [] } },
     },
+    // The one function that sends. Its caller works with the switch off, so that a completion is latched or marked when it happens.
+    "lib/integrations/webhook.ts": {
+      fns: ["fireCompletionWebhook"], after: [], how: "answer",
+      stays: {
+        fireCompletionWebhookForAttempt: {
+          why: "latches or marks the completion, off and on, then hands it to the function that sends",
+          writes: ['update({ webhook_skip_reason: "out_of_scope" })', "update({ completion_webhook_at: new Date().toISOString() })"],
+        },
+        webhookScope: { why: "decides from two texts; no read", writes: [] },
+      },
+    },
     [`${ADMIN}integrations/page.tsx`]: { fns: ["default"], after: ["requireOrgAccess", "redirect"], how: "hide", open: { org_api_keys: "the key list and revoke stay" } },
   },
   inert: {
@@ -210,9 +217,6 @@ const CRM: Half = {
     [`${LEARNER}layout.tsx`]: "hides the menu on a cookie that only the closed entry sets; its link leaves through the exit",
     "app/auth/callback/route.ts": "reads the organisation's name out of a sign-in link's address, for its error page",
     "lib/supabase/middleware.ts": "lets the folder's routes answer without a session, as before: each refuses for itself",
-  },
-  waiting: {
-    "lib/integrations/webhook.ts": "sends a completion to the saved address; closing it is step 3's webhook row",
   },
 };
 const HALVES: Half[] = [JOURNEYS, CRM];
@@ -445,16 +449,16 @@ function problems(tree: Tree): string[] {
     }
     // 2. one list each
     for (const { rel, sf } of sources) {
-      const lists = [rel in half.closed && "closed", half.keyed.includes(rel) && "keyed", rel in half.inert && "inert", rel in half.waiting && "waiting", inCore(rel) && "core"].filter(Boolean);
-      const quiet = rel in half.inert || rel in half.waiting;
+      const lists = [rel in half.closed && "closed", half.keyed.includes(rel) && "keyed", rel in half.inert && "inert", inCore(rel) && "core"].filter(Boolean);
+      const inert = rel in half.inert;
       const names = factsOf(rel, sf).names.get(half)!;
       if (names && lists.length === 0) out.push(`2 ${rel}: on no list`);
       if (lists.length > 1) out.push(`2 ${rel}: on ${lists.join(" and ")}`);
       if (!names && lists.length > 0 && !inCore(rel)) out.push(`2 ${rel}: listed, names nothing`);
-      if (quiet && moduleOf.get(rel)!.includes(half.module)) out.push(`2 ${rel}: ${lists[0]}, imports the switch`);
-      if ((quiet || inCore(rel)) && insertsUnnamed(sf, half)) out.push(`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`);
+      if (inert && moduleOf.get(rel)!.includes(half.module)) out.push(`2 ${rel}: inert, imports the switch`);
+      if ((inert || inCore(rel)) && insertsUnnamed(sf, half)) out.push(`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`);
     }
-    for (const rel of [...Object.keys(half.closed), ...half.keyed, ...Object.keys(half.inert), ...Object.keys(half.waiting)]) if (!tree.has(rel)) out.push(`2 ${rel}: listed, no such file`);
+    for (const rel of [...Object.keys(half.closed), ...half.keyed, ...Object.keys(half.inert)]) if (!tree.has(rel)) out.push(`2 ${rel}: listed, no such file`);
     // 3. the closed files
     for (const [rel, site] of Object.entries(half.closed)) {
       if (!tree.has(rel)) continue;
@@ -631,13 +635,12 @@ function main() {
       ["a new link into the embedded entry", "export const a = (t: string) => `/api/integrations/enter?to=${t}`;"],
     ]) eq(`CRM 2: ${name}`, plant("lib/new.ts", src), ["2 lib/new.ts: on no list"]);
     for (const table of ["org_api_keys", "org_integration_settings"]) {
-      for (const rel of ["app/auth/callback/route.ts", "lib/integrations/webhook.ts", "lib/scoring/policy.ts"]) {
+      for (const rel of ["app/auth/callback/route.ts", "lib/scoring/policy.ts"]) {
         eq(`CRM 2: an insert into ${table}, in ${rel}`, plant(rel, (s) => `${s}\nexport async function planted(db: any) { await db.from("${table}").insert({}); }\n`),
           [`2 ${rel}: inserts into a closed table, or into one it does not name on the spot`]);
       }
     }
     eq("CRM 2: an inert file that reads the switch", plant("app/auth/callback/route.ts", (s) => CRMFLAG + s), ["2 app/auth/callback/route.ts: inert, imports the switch"]);
-    eq("CRM 2: the waiting webhook once it reads the switch: it moves to the closed list", plant("lib/integrations/webhook.ts", (s) => CRMFLAG + s), ["2 lib/integrations/webhook.ts: waiting, imports the switch"]);
 
     eq("CRM 3: the key check without the switch", swap(AUTH, AUTHGATE, ""), [`3 ${AUTH} authenticateApiKey: does not read the switch`]);
     eq("CRM 3: …the switch after the key is looked at", plant(AUTH, (s) => s.replace(AUTHGATE, "").replace("  const key = raw?.trim();\n", `  const key = raw?.trim();\n${AUTHGATE}`)), [`3 ${AUTH} authenticateApiKey: does something before the switch`]);
@@ -656,6 +659,12 @@ function main() {
     eq("CRM 3: a method that stays open is gone", swap(APIKEYS, "export async function DELETE", "async function REMOVE"), [`3 ${APIKEYS}: DELETE, which stays open, is not there`, `3 ${APIKEYS}: names a mark outside its checked functions`]);
     eq("CRM 3: clearing the address closed too", swap(HOOK, URLGATE, OFF409), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
     eq("CRM 3: an address saved before the switch is read", plant(HOOK, (s) => { const t = s.replace(URLGATE, ""), i = t.lastIndexOf("  return NextResponse.json({ ok: true });"); return t.slice(0, i) + URLGATE + t.slice(i); }), [`3 ${HOOK} POST: does not end on if (url && !crmEnabled())`]);
+    const SEND = "lib/integrations/webhook.ts", OFFSEND = "  if (!crmEnabled()) return;\n";
+    eq("CRM 3: the webhook's send without the switch", swap(SEND, OFFSEND, ""), [`3 ${SEND} fireCompletionWebhook: does not read the switch`]);
+    eq("CRM 3: …the switch after the request has left", plant(SEND, (s) => s.replace(OFFSEND, "").replace("    } finally {\n      clearTimeout(timer);", `      if (!crmEnabled()) return;\n    } finally {\n      clearTimeout(timer);`)),
+      [`3 ${SEND} fireCompletionWebhook: writes before the switch`, `3 ${SEND} fireCompletionWebhook: awaits something else before the switch`, `3 ${SEND} fireCompletionWebhook: does not end on if (!crmEnabled())`]);
+    eq("CRM 3: …a second sender beside it", plant(SEND, (s) => `${s}\nexport async function sendOld(db: any) { return db.from("org_integration_settings").select("webhook_url"); }\n`), [`3 ${SEND}: exports sendOld, which is not checked`, `3 ${SEND}: names a mark outside its checked functions`]);
+    eq("CRM 3: …the latch no longer taken", plant(SEND, (s) => s.replace(".update({ completion_webhook_at: new Date().toISOString() })", ".select()")), [`3 ${SEND}: fireCompletionWebhookForAttempt, which stays open, writes something else than listed`]);
     const ARM = `3 ${PAGE} default: names a mark outside the switch's arm`;
     eq("CRM 3: the page's address read outside the switch", swap(PAGE, "      crmEnabled()\n        ? supabase", "      crmEnabled() || true\n        ? supabase"), [ARM]);
     eq("CRM 3: the page's switch before the role check", swap(PAGE, "  if (![", "  crmEnabled();\n  if (!["), [`3 ${PAGE} default: reads the switch before the access check`]);

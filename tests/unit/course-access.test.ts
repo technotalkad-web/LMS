@@ -30,6 +30,8 @@
  *       read at all (no credits, no started read), active or completed; a
  *       failed credit read grants nothing through the journey and makes no
  *       started read.
+ *   (e) an "Everyone" course: open to every member, except that the learner's
+ *       own direct date holds its Start back (P2-Q2).
  *
  * The credit-day cases over the twin (a credited day above, at or below the
  * open day; by number without 0107; the caller's own read) are in
@@ -68,6 +70,8 @@ type World = {
   no0107?: boolean;
   progressError?: PgErr;
   attemptsError?: PgErr;
+  /** The course's assignment rows, or the read's error; the learner is on team t1. */
+  assignments?: Array<Record<string, unknown>> | PgErr;
 };
 
 const START_LONG_AGO = "2026-01-01";
@@ -82,6 +86,10 @@ function stub(w: World) {
     const eqOf = new Map(opsOf("eq").map((a) => [String(a[0]), a[1]]));
     const rows = ((): unknown[] | PgErr => {
       switch (r.table) {
+        case "course_assignments":
+          return w.assignments ?? [];
+        case "team_members":
+          return [{ team_id: "t1", teams: { organization_id: "org-1" } }];
         case "journey_enrollments":
           return enrolments.map((e) => ({
             id: e.id,
@@ -307,6 +315,29 @@ async function main() {
     }
     const failed = await access({ versions: { v1: v }, progressError: { code: "XX000", message: "boom" }, open: [{ enr: "e1", course: "R" }] }, "R");
     eq("a failed credit read grants nothing through the journey and makes no started-day read", [failed.allowed, failed.attemptReads], [false, 0]);
+  }
+
+  console.log("\n(e) an \"Everyone\" course: the learner's own direct date (P2-Q2)");
+  {
+    const FUTURE = "2999-01-01T00:00:00Z", LATER = "2999-06-01T00:00:00Z", PAST = "2020-01-01T00:00:00Z";
+    type A = { assignee_type: string; user_id?: string; team_id?: string; release_at: string | null };
+    const open = async (rows: A[] | PgErr, visibility: string | null = "org_public") => {
+      const s = stub({ assignments: rows });
+      const r = await learnerCanAccessCourse({ supabase: s.client as never, orgId: "org-1", userId: "u1", courseId: "A", preview: false, visibility });
+      return { answer: [r.allowed, r.upcomingAt, r.ownReleaseAt ?? null], reads: s.reqs.map((q) => q.table), ops: s.reqs.find((q) => q.table === "course_assignments")?.ops };
+    };
+    const own = (release_at: string | null, user_id = "u1"): A => ({ assignee_type: "user", user_id, release_at });
+    const none = await open([]);
+    eq("no row: open, one read, of this course in this organisation", [none.answer, none.reads, none.ops], [[true, null, null], ["course_assignments"], [["eq", ["course_id", "A"]], ["eq", ["organization_id", "org-1"]]]]);
+    eq("the learner's own future date: the page stays open and names the date", (await open([own(FUTURE)])).answer, [true, null, FUTURE]);
+    eq("…a team's future date beside it does not move it", (await open([own(LATER), { assignee_type: "team", team_id: "t1", release_at: FUTURE }])).answer, [true, null, LATER]);
+    eq("…a released row that reaches the learner opens the course (organisation-wide, their team)",
+      [(await open([own(FUTURE), { assignee_type: "org", release_at: null }])).answer, (await open([own(FUTURE), { assignee_type: "team", team_id: "t1", release_at: PAST }])).answer], [[true, null, null], [true, null, null]]);
+    eq("…another team's released row does not", (await open([own(FUTURE), { assignee_type: "team", team_id: "t9", release_at: null }])).answer, [true, null, FUTURE]);
+    eq("a past own date, another learner's future date, a team's future date: open, one read",
+      await Promise.all([[own(PAST)], [own(FUTURE, "u2")], [{ assignee_type: "team", team_id: "t1", release_at: FUTURE }]].map(async (r) => { const x = await open(r); return [x.answer, x.reads.length]; })), [[[true, null, null], 1], [[true, null, null], 1], [[true, null, null], 1]]);
+    eq("a failed read: open here, the launch decides again", (await open({ code: "XX000", message: "boom" })).answer, [true, null, null]);
+    eq("a private course is as before: held back, not open", (await open([own(FUTURE)], "private")).answer, [false, FUTURE, null]);
   }
 
   console.warn = quiet;

@@ -109,7 +109,9 @@ function stubClient(attempts: Row[], no0107 = false) {
     b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => Promise.resolve(answer(table, ops, single)).then(res, rej);
     return b;
   };
-  return { from, rpc: async () => ({ data: null, error: null }) };
+  // launch_context's function is missing here: no other holder, today's Start.
+  const missing = { data: null, error: { code: "PGRST202", message: "Could not find the function public.launch_context in the schema cache" } };
+  return { from, rpc: () => ({ abortSignal: async () => missing }) };
 }
 
 /** The first element of the tree whose props hold `options` and `inProgress` (the menu), walking children and fragments. */
@@ -158,9 +160,9 @@ async function main() {
     const row = (id: string, version: string, kind: string | null, extra: Row = {}): Row => ({
       id, user_id: USER, course_version_id: version, status: "in_progress", completion_status: "incomplete", success_status: null,
       score: null, started_at: "2026-11-10T00:00:00Z", completed_at: null, is_revision: false,
-      ...(kind === null ? {} : { context_kind: kind }),
+      ...(kind === null ? {} : { context_kind: kind, context_key: kind === "path" ? `path:${PATH}` : kind === "journey" ? `journey:${ENR}:${DAY}` : kind }),
       learning_path_id: kind === "path" ? PATH : null, journey_enrollment_id: kind === "journey" ? ENR : null,
-      journey_day_id: kind === "journey" ? DAY : null,
+      ...(kind === null ? {} : { journey_day_id: kind === "journey" ? DAY : null }),
       ...extra,
     });
     const PATH_EN = row("path-en", V_EN, "path");

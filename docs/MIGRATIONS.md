@@ -114,7 +114,8 @@ Each file's header is the full rule; this is the cross-file summary.
   official result shows the learner on 0 of 1 scans of `course_attempts`
   before and 1 of 1 after, a learner's path steps on 1 of 3 and 2 of 3; the
   official call took about 67 ms before and 2.2 ms after, the path view's
-  read about 73 ms and 8 ms. One nightly run green is still to be recorded.
+  read about 73 ms and 8 ms. The nightly lifecycle run of 2026-12-30 on
+  `main` was green (243 passed, 0 failed).
   Spec 78 was changed for the faster sweep. **Not pasted on production.**
   The file compares both views' rows before and after itself and changes
   nothing if one differs; an attempt written meanwhile can cause that, so

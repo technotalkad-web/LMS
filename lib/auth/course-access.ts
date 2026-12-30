@@ -1,5 +1,5 @@
 import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
-import { isReleased } from "@/lib/learner/release";
+import { individualReleaseAt, isReleased } from "@/lib/learner/release";
 import { resolveUserGroupIds } from "@/lib/org/groups";
 import {
   computeJourneyState,
@@ -28,6 +28,13 @@ export type CourseAccess = {
    * plain Start.
    */
   startPathId?: string | null;
+  /**
+   * An "Everyone" course the learner's own direct date holds back (ADR 0024,
+   * P2-Q2): the date. `allowed` stays true, because any member may see such a
+   * course; its Start waits. It is what the caller's session can see: a
+   * released team or group row it cannot read is launch_context's to tell.
+   */
+  ownReleaseAt?: string | null;
 };
 
 /**
@@ -67,9 +74,9 @@ export type CourseAccess = {
  *   3. then a path whose order is not strict;
  *   4. then the lowest path id, compared in lower case (launch_context
  *      orders its holders by path id).
- * Each page names the same path whatever order its reads answer in. The two
- * pages differ only where the dashboard knows a strict step is `current` or
- * `locked` and the course page goes by position.
+ * The same path is named whatever order the reads answer in. The course page
+ * is the only caller (a path-only course has no dashboard card since step 42);
+ * it knows no step's state and goes by position.
  *
  * `steps`: each step of an ACTIVE path of the organisation that holds the
  * course (launch_context's holders keep active paths only). `position`,
@@ -197,7 +204,32 @@ export async function learnerCanAccessCourse(opts: {
       .maybeSingle();
     visibility = (data as { visibility?: string | null } | null)?.visibility ?? null;
   }
-  if (visibility === "org_public") return { allowed: true, upcomingAt: null };
+
+  // select("*") for deploy safety across the 0069 group_id migration.
+  type AssignmentRow = {
+    assignee_type: string;
+    user_id: string | null;
+    team_id: string | null;
+    group_id?: string | null;
+    release_at: string | null;
+  };
+  const readAssignments = async (): Promise<AssignmentRow[]> => {
+    const { data } = await supabase
+      .from("course_assignments")
+      .select("*")
+      .eq("course_id", courseId)
+      .eq("organization_id", orgId);
+    return (data ?? []) as AssignmentRow[];
+  };
+  // An "Everyone" course is open to every member, with one exception (ADR
+  // 0024, P2-Q2): the learner's own direct date that is still ahead. Only then
+  // is it worth asking whether another row that reaches them is released. A
+  // failed read leaves the course open here; the launch decides again.
+  const everyone = visibility === "org_public";
+  const everyoneRows = everyone ? await readAssignments() : null;
+  if (everyoneRows && !everyoneRows.some((a) => a.assignee_type === "user" && a.user_id === userId && !isReleased(a.release_at))) {
+    return { allowed: true, upcomingAt: null };
+  }
 
   // Teams this user is on (scoped to the org).
   const { data: teamRows } = await supabase
@@ -216,19 +248,7 @@ export async function learnerCanAccessCourse(opts: {
     })
     .map((r) => r.team_id);
 
-  // select("*") for deploy safety across the 0069 group_id migration.
-  const { data: assignmentRows } = await supabase
-    .from("course_assignments")
-    .select("*")
-    .eq("course_id", courseId)
-    .eq("organization_id", orgId);
-  const assignments = (assignmentRows ?? []) as Array<{
-    assignee_type: string;
-    user_id: string | null;
-    team_id: string | null;
-    group_id?: string | null;
-    release_at: string | null;
-  }>;
+  const assignments = everyoneRows ?? (await readAssignments());
 
   // Custom Group entitlement (0069): membership resolves LIVE through the
   // shared resolver. Group rules live in admin-only tables, so this one
@@ -261,6 +281,8 @@ export async function learnerCanAccessCourse(opts: {
   );
 
   const now = Date.now();
+  // The page stays open (any member may see the course); its Start waits.
+  if (everyone) return { allowed: true, upcomingAt: null, ownReleaseAt: individualReleaseAt(mine, true, now) };
   // Future release times of everything that matched but hasn't unlocked yet.
   const pending: string[] = [];
   for (const a of mine) {

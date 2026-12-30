@@ -1174,7 +1174,7 @@ async function pageCases() {
       const viaNumber = await run({ viewer: "user", journeyHolders: [{ ...holder, day_id: null }] });
       eq("…a holder whose day has no id goes by the day's number", [viaNumber.redirect, writes().length], [`/org/courses/${COURSE_ID}/launch?journey=${ENR_ID}&day=2`, 0]);
       const two = await run({ viewer: "user", journeyHolders: [holder, { ...holder, day_id: DAY3, day_number: 3 }] });
-      eq("…two holders: the dashboard until phase 6's chooser", [two.redirect, writes().length], ["/org/dashboard", 0]);
+      eq("…two holders: the course page's chooser", [two.redirect, writes().length], [`/org/courses/${COURSE_ID}?choose=1`, 0]);
     }
 
     // (l) P2-6 item 6 (writes F4): the launch passes its context into

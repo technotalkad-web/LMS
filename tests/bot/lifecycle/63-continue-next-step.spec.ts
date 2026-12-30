@@ -16,8 +16,9 @@
  *        whose new row carries the path;
  *   (d)  step 2 in progress: the saving banner; the strict lock still refuses
  *        step 3 (today's lock, unchanged);
- *   (e)  a failed result on the pass_required step 2: the failed banner, never
- *        step 3's launch, step 2 still current;
+ *   (e)  a failed result on the pass_required step 2: the failed banner with
+ *        its words (ADR 0024 step 42), never step 3's launch, step 2 still
+ *        current;
  *   (e2) a failed result on step 1 (not pass_required): moves on to step 2;
  *   (k)  the live state on a cmi5 launch (ADR 0019, note of 2026-11-11): C's
  *        step 2 waits; once its pass is stored the status route answers
@@ -60,7 +61,9 @@
  *        the path page leaves the step out (2 of 2; B still finished, C not),
  *        Continue from step 2 goes to the plain path page and from step 3
  *        likewise, the status route answers { stored: false } for C's step 3
- *        attempt, and the dashboard names no card for it; with the path
+ *        attempt, and C's dashboard card for that course, there while it is
+ *        active (C is given the course on its own too: a course held only in
+ *        a path has no card, ADR 0024 step 42), is gone; with the path
  *        inactive the path page and Continue go to the dashboard and the
  *        status route answers { stored: false }; both are made active again
  *        whatever happens;
@@ -446,6 +449,7 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     expect((await attemptsOn(s.a!.id, s.v3!)).length, "no attempt on step 3").toBe(0);
     const html = await getOk(s.aCtx!, pathUrl("?failed=1"));
     expect(html).toContain('data-testid="continue-failed-banner"');
+    expect(html, "the banner says what to do next").toContain("This module needs a pass to complete this step. To try again, contact your administrator.");
     // Step 2 is current: its card launches it (a completed step links to the course page instead).
     expect(html).toContain(`href="${launchUrl(s.c2!)}"`);
     expect(html).not.toContain(`href="${launchUrl(s.c3!)}"`);
@@ -796,6 +800,10 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     expect(bStep3, "B's passed step-3 attempt in the path (case (f))").toBeTruthy();
     expect(await (await s.bCtx!.request.get(statusUrl(bStep3.id))).json(), "the control: B's step 3 is stored while its course is active").toEqual({ stored: true });
     const STEP3 = "QA Continue Step Three";
+    // A course held only inside a path has no card (ADR 0024 step 42), so C
+    // gets step 3's course on its own too: the control for its card below.
+    await assignCourse(s.adminCtx!.request, slug(), s.c3!, s.c!.id);
+    expect(await getOk(s.cCtx!, `/${slug()}/dashboard`), "the control: C's card for step 3's course while it is active").toContain(`aria-label="View ${STEP3} details"`);
     let restoreErrors: Array<string | null> = [];
     try {
       const { error: ce } = await svc().from("courses").update({ is_active: false }).eq("id", s.c3!);

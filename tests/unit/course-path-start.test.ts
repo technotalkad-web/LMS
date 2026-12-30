@@ -6,10 +6,10 @@
  * resolver, whose path holders are the paths the learner has an assignment
  * row on. A learner who reaches a course only through an active "Everyone"
  * (org_public) path with no row of theirs is refused (`not_enrolled`) by a
- * plain Start. The dashboard's path-only card and the course page now carry
- * that path's `?lp=`, so the resolver's path row enrols them first (A3);
- * every other Start stays plain. One pure picker decides it for both pages
- * (everyonePathStart, lib/auth/course-access.ts):
+ * plain Start. The course page carries that path's `?lp=`, so the resolver's
+ * path row enrols them first (A3); every other Start stays plain. One pure
+ * picker decides it (everyonePathStart, lib/auth/course-access.ts). Since
+ * phase 6 a course card is the course on its own, so no card names a path:
  *
  *   (a) the picker: an Everyone-only course gets its path; an individually
  *       held course, an "Everyone" course, a course also on a path the
@@ -33,15 +33,12 @@
  *   (c) `allowed` and `upcomingAt` are unchanged by the two-pass path loop:
  *       every combination of five step kinds and three direct-assignment
  *       states, in both orders, against today's one-pass rule;
- *   (d) the dashboard card's href (courseCardHref): `&lp=` for a card naming
- *       a path, a plain Start otherwise, "View details" for a completed card;
+ *   (d) the course card's href (courseCardHref): a plain Start; the course page
+ *       for a completed or unreadable card and while an extra attempt waits;
  *   (e) source scans with planted cases: the grid's only launch href is
- *       courseCardHref's; the dashboard calls the picker once, in the
- *       path-only card loop, from the assigned-path set read before the
- *       "Everyone" fold, with each step's position, its state from the path
- *       view and its path's order, and only that loop's card carries
- *       startPathId; the course page's Start reads access.startPathId and
- *       its Preview links carry no `lp`.
+ *       courseCardHref's; the dashboard and the Library name no path to start
+ *       in; the course page's Start reads access.startPathId and its Preview
+ *       links carry no `lp`.
  *
  * No database, no network.
  *
@@ -296,23 +293,23 @@ async function accessCases() {
 /* ---------------- (d) the dashboard card's href ---------------- */
 
 function hrefCases() {
-  console.log("\n(d) courseCardHref, the dashboard card's button");
-  eq("a path-only card naming an Everyone path: the launch with &lp=",
-    courseCardHref("o", { course_id: "c1", status: "not_started", startPathId: "pe" }), "/o/courses/c1/launch?back=dashboard&lp=pe");
-  eq("…in progress (Resume) too", courseCardHref("o", { course_id: "c1", status: "in_progress", startPathId: "pe" }), "/o/courses/c1/launch?back=dashboard&lp=pe");
-  eq("…failed (Try again / Revise) too", courseCardHref("o", { course_id: "c1", status: "failed", startPathId: "pe" }), "/o/courses/c1/launch?back=dashboard&lp=pe");
-  eq("an individually held course (no startPathId): a plain Start", courseCardHref("o", { course_id: "c1", status: "not_started" }), "/o/courses/c1/launch?back=dashboard");
-  eq("…startPathId null: a plain Start", courseCardHref("o", { course_id: "c1", status: "in_progress", startPathId: null }), "/o/courses/c1/launch?back=dashboard");
-  eq("completed or passed: \"View details\", the course page, whatever the path",
-    [courseCardHref("o", { course_id: "c1", status: "completed", startPathId: "pe" }), courseCardHref("o", { course_id: "c1", status: "passed" })],
-    ["/o/courses/c1", "/o/courses/c1"]);
-  eq("the path id is encoded", courseCardHref("o", { course_id: "c1", status: "not_started", startPathId: "a b&c" }), "/o/courses/c1/launch?back=dashboard&lp=a%20b%26c");
+  console.log("\n(d) courseCardHref, the course card's button");
+  const href = (card: Parameters<typeof courseCardHref>[1]) => courseCardHref("o", card);
+  const LAUNCH = "/o/courses/c1/launch?back=dashboard";
+  eq("not started and in progress: a plain Start (a card is the course on its own, step 42)",
+    [href({ course_id: "c1", status: "not_started" }), href({ course_id: "c1", status: "in_progress" })], [LAUNCH, LAUNCH]);
+  eq("not passed: the launch (a review visit)", href({ course_id: "c1", status: "failed" }), LAUNCH);
+  eq("completed, passed, or not readable: the course page",
+    [href({ course_id: "c1", status: "completed" }), href({ course_id: "c1", status: "passed" }), href({ course_id: "c1", status: "unreadable" })],
+    ["/o/courses/c1", "/o/courses/c1", "/o/courses/c1"]);
+  eq("an unused extra attempt: the course page, so \"Review\" never uses it", href({ course_id: "c1", status: "failed", attemptGranted: true }), "/o/courses/c1");
 }
 
 /* ---------------- (e) source scans ---------------- */
 
 const GRID = "app/[org]/(learner)/dashboard/dashboard-grid.tsx";
 const DASH = "app/[org]/(learner)/dashboard/page.tsx";
+const LIBRARY = "app/[org]/(learner)/courses/page.tsx";
 const COURSE = "app/[org]/(learner)/courses/[courseId]/page.tsx";
 
 const parse = (name: string, src: string) => ts.createSourceFile(name, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -344,48 +341,13 @@ function gridProblems(src: string): string[] {
   return problems;
 }
 
-/** The dashboard: one picker call, in the path-only loop, fed from the assigned set; only that loop's card carries startPathId. */
-function dashboardProblems(src: string): string[] {
-  const sf = parse(DASH, src);
+/** The dashboard and the Library: no card names a path to start in, so neither calls the picker (ADR 0024 step 42, phase 6). */
+function cardPageProblems(src: string): string[] {
+  const code = parse("page.tsx", src);
   const problems: string[] = [];
-  const calls: ts.CallExpression[] = [];
-  const pushes: Array<{ obj: ts.ObjectLiteralExpression; loop: string | null; fn: string | null }> = [];
-  let assignedInit: string | null = null;
-  let sequenceInit: string | null = null;
-  each(sf, (n) => {
-    if (ts.isCallExpression(n) && n.expression.getText() === "everyonePathStart") calls.push(n);
-    if (ts.isCallExpression(n) && n.expression.getText() === "cards.push" && n.arguments[0] && ts.isObjectLiteralExpression(n.arguments[0])) {
-      const loop = enclosing(n, (x): x is ts.ForOfStatement => ts.isForOfStatement(x));
-      pushes.push({ obj: n.arguments[0], loop: loop ? loop.expression.getText() : null, fn: fnName(n) });
-    }
-    if (ts.isVariableDeclaration(n) && n.name.getText() === "assignedPathIds") assignedInit = n.initializer?.getText() ?? null;
-    if (ts.isVariableDeclaration(n) && n.name.getText() === "sequenceModeByPath") sequenceInit = n.initializer?.getText() ?? null;
+  each(code, (n) => {
+    if (ts.isIdentifier(n) && /^(everyonePathStart|startPathId)$/.test(n.text)) problems.push(n.text);
   });
-  if (calls.length !== 1) problems.push(`everyonePathStart called ${calls.length} time(s), owed 1`);
-  for (const c of calls) {
-    const loop = enclosing(c, (x): x is ts.ForOfStatement => ts.isForOfStatement(x));
-    if (loop?.expression.getText() !== "pathNameByCourseId") problems.push("the picker is called outside the path-only card loop");
-    const arg = c.arguments[0]?.getText() ?? "";
-    if (!/enrolled:\s*assignedPathIds\.has\(/.test(arg)) problems.push("the picker's enrolled is not read from assignedPathIds");
-    if (!/everyone:\s*everyonePathIds\.has\(/.test(arg)) problems.push("the picker's everyone is not read from everyonePathIds");
-    if (!/courseIsEveryone:\s*orgPublicCourseIds\.includes\(/.test(arg)) problems.push("the picker's courseIsEveryone is not read from orgPublicCourseIds");
-    if (!/position:\s*s\.step_number\b/.test(arg)) problems.push("the picker's position is not the step's step_number");
-    if (!/state:\s*s\.state\b/.test(arg)) problems.push("the picker's state is not the step's state from the path view");
-    if (!/sequenceMode:\s*sequenceModeByPath\.get\(p\.id\)/.test(arg)) problems.push("the picker's sequenceMode is not the path's");
-  }
-  if (sequenceInit === null || !/^new Map\(pathsList\.map\(\(p\) => \[p\.id, p\.sequence_mode\]\)\)$/.test(sequenceInit)) {
-    problems.push(`sequenceModeByPath is not built from pathsList's sequence_mode (got ${sequenceInit})`);
-  }
-  if (assignedInit === null || !/^new Set\(myPathAssigns\./.test(assignedInit)) problems.push(`assignedPathIds is not built from myPathAssigns (got ${assignedInit})`);
-  const has = (o: ts.ObjectLiteralExpression, name: string) => o.properties.some((p) => p.name?.getText() === name);
-  const pathOnly = pushes.filter((p) => p.loop === "pathNameByCourseId");
-  const others = pushes.filter((p) => p.loop !== "pathNameByCourseId");
-  if (pathOnly.length !== 1 || !has(pathOnly[0].obj, "startPathId")) problems.push("the path-only card does not carry startPathId");
-  if (pathOnly.length === 1 && !/startPathName/.test(pathOnly[0].obj.properties.find((p) => p.name?.getText() === "pathName")?.getText() ?? "")) {
-    problems.push("the path-only card's badge does not name the picked path");
-  }
-  for (const p of others) if (has(p.obj, "startPathId")) problems.push(`a card outside the path-only loop carries startPathId (${p.fn ?? p.loop})`);
-  if (others.length === 0) problems.push("pushCard's card not found");
   return problems;
 }
 
@@ -402,6 +364,8 @@ function coursePageProblems(src: string): string[] {
       if (/[?&]lp=|startPathId/.test(h)) problems.push(`a Preview link carries lp: ${h}`);
       return;
     }
+    // The chooser's buttons name a holder launch_context answered (course-page-products.test.ts).
+    if (h.includes("holderQuery(holder)")) return;
     starts++;
     if (!/access\.startPathId\s*\?\s*`\?lp=\$\{encodeURIComponent\(access\.startPathId\)\}`\s*:\s*""/.test(h)) problems.push(`a Start without access.startPathId's ?lp=: ${h}`);
   });
@@ -413,26 +377,17 @@ function scanCases() {
   console.log("\n(e) source scans");
   const grid = read(GRID);
   const dash = read(DASH);
+  const library = read(LIBRARY);
   const course = read(COURSE);
   eq("dashboard-grid.tsx: the only launch href is courseCardHref's, used by the Card's Start", gridProblems(grid), []);
-  eq("dashboard/page.tsx: one picker call, in the path-only loop, from the assigned set; only that card carries startPathId", dashboardProblems(dash), []);
+  eq("dashboard/page.tsx and courses/page.tsx: no card names a path to start in", [cardPageProblems(dash), cardPageProblems(library)], [[], []]);
   eq("courses/[courseId]/page.tsx: the Start carries access.startPathId's ?lp=, the Preview links no lp", coursePageProblems(course), []);
 
   console.log("\n(e) planted cases");
   const inlineGrid = grid.replace("href={courseCardHref(orgSlug, card)}", "href={`/${orgSlug}/courses/${card.course_id}/launch?back=dashboard`}");
   eq("planted: the grid's Start back on an inline launch href is flagged", gridProblems(inlineGrid).length, 2);
-  const noStart = dash.replace(/\n(\s*)startPathId,\r?\n/, "\n");
-  eq("planted: the path-only card without startPathId is flagged", dashboardProblems(noStart).includes("the path-only card does not carry startPathId"), true);
-  const onPushCard = dash.replace("      pathName: pathNameByCourseId.get(course.id) ?? null,", "      pathName: pathNameByCourseId.get(course.id) ?? null,\n      startPathId: null,");
-  eq("planted: startPathId on pushCard's card is flagged", dashboardProblems(onPushCard).some((p) => p.startsWith("a card outside the path-only loop")), true);
-  const afterFold = dash.replace("new Set(myPathAssigns.map((a) => a.path_id))", "new Set(myPathIds)");
-  eq("planted: the assigned set built after the Everyone fold is flagged", dashboardProblems(afterFold).some((p) => p.startsWith("assignedPathIds is not built")), true);
-  const noState = dash.replace(/\n\s*state: s\.state,\r?\n/, "\n");
-  eq("planted: the picker without the step's state (A2) is flagged", dashboardProblems(noState).includes("the picker's state is not the step's state from the path view"), true);
-  const noPosition = dash.replace(/\n\s*position: s\.step_number,\r?\n/, "\n");
-  eq("planted: the picker without the step's position is flagged", dashboardProblems(noPosition).includes("the picker's position is not the step's step_number"), true);
-  const badge = dash.replace("pathName: startPathName ?? pathName,", "pathName,");
-  eq("planted: a badge that may name another path is flagged", dashboardProblems(badge).includes("the path-only card's badge does not name the picked path"), true);
+  const named = dash.replace("      pathName: pathNameByCourseId.get(course.id) ?? null,", "      pathName: pathNameByCourseId.get(course.id) ?? null,\n      startPathId: null,");
+  eq("planted: a dashboard card that names a path to start in is flagged", cardPageProblems(named), ["startPathId"]);
   const plain = course.replace(/\$\{access\.startPathId \? `\?lp=\$\{encodeURIComponent\(access\.startPathId\)\}` : ""\}/, "");
   eq("planted: the course page's Start back to a plain /launch is flagged", coursePageProblems(plain).some((p) => p.startsWith("a Start without")), true);
   const lpPreview = course.replace("launch?mode=preview`}\n", "launch?mode=preview&lp=${access.startPathId}`}\n").replace("launch?mode=preview`}\r\n", "launch?mode=preview&lp=${access.startPathId}`}\r\n");

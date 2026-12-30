@@ -45,6 +45,7 @@ const SWITCHES = [
     readers: [
       "app/[org]/(admin)/journey-admin/page.tsx",
       "app/[org]/(admin)/layout.tsx",
+      "app/[org]/(learner)/courses/[courseId]/page.tsx",
       "app/[org]/(learner)/dashboard/page.tsx",
       "app/[org]/(learner)/journey/certificate/page.tsx",
       "app/[org]/(learner)/journey/page.tsx",
@@ -59,7 +60,7 @@ const SWITCHES = [
     name: "CRM_INTEGRATION",
     module: "lib/integrations/flag",
     load: async (): Promise<[string, Reader]> => { const m = await import("../../lib/integrations/flag"); return [m.CRM_INTEGRATION_ENV, m.crmEnabled]; },
-    // As above. The completion webhook's row of step 3 joins in its own change.
+    // As above.
     readers: [
       "app/[org]/(admin)/integrations/page.tsx",
       "app/api/integrations/enter/route.ts",
@@ -67,6 +68,7 @@ const SWITCHES = [
       "app/api/org/api-keys/route.ts",
       "app/api/org/integration-settings/route.ts",
       "lib/integrations/auth.ts",
+      "lib/integrations/webhook.ts",
     ],
   },
 ];

@@ -25,8 +25,9 @@
  *         visit, never a new official attempt; the journey completes once,
  *         with one badge, one claim (origin learner) and one completion mail;
  *   (d)   several active journeys holding one course: a launch with no
- *         product parameter goes to the dashboard (the chooser until phase
- *         6); each journey's launch tags its own enrolment and credits only
+ *         product parameter goes to the course page's chooser (?choose=1, ADR
+ *         0024 step 42), which offers each journey's day and no plain Start
+ *         and writes nothing; each journey's launch tags its own enrolment and credits only
  *         it;
  *   (e)   a stale numeric link (&day=<old number>) after a renumbering
  *         publish never serves another day's attempt: the old number now
@@ -779,8 +780,14 @@ test.describe.serial("ADR 0024 P2-8 spec 69 — journey launches in their own co
     try {
       const req = ctx.request;
       const plain = await noFollow(req, `/${slug()}/courses/${s.y}/launch`);
-      expect(redirectTarget(plain), `no product parameter, two holders: ${describe(plain)}`).toBe(`/${slug()}/dashboard`);
-      expect(await attemptsOf(u.id), "that redirect writes nothing").toEqual([]);
+      expect(redirectTarget(plain), `no product parameter, two holders: ${describe(plain)}`).toBe(`/${slug()}/courses/${s.y}?choose=1`);
+      const chooser = await served(req, redirectTarget(plain)!);
+      expect(chooser, "the chooser").toContain('data-testid="course-chooser"');
+      const offered = [...chooser.matchAll(/<a\b[^>]*\shref="([^"]*)"/g)].map((m) => m[1]).filter((h) => h.startsWith(`/${slug()}/courses/${s.y}/launch`));
+      expect([...new Set(offered)].sort(), "one launch per journey's day, no plain Start").toEqual(
+        [launchUrl(slug(), s.y!, e1, p1.days[1]), launchUrl(slug(), s.y!, e2, p2.days[1])].sort()
+      );
+      expect(await attemptsOf(u.id), "neither the redirect nor the chooser writes").toEqual([]);
       const t1 = await passDay(req, u, slug(), s.y!, e1, p1.days[1]);
       expect((await creditsOf([e2])).length, "the other journey's day is not credited").toBe(0);
       const t2 = await startDay(req, u, slug(), s.y!, e2, p2.days[1]);

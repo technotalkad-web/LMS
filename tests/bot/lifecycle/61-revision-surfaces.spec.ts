@@ -4,10 +4,11 @@
  * (step 17's grant flow; (a)-(h) below).
  *
  *   (a) learner A passes the official attempt: the course page shows the
- *       official score, the "Revision" pill, the "Official result history"
- *       block with one "Official result" line and the request button; the
- *       request modal carries the passed warning; POST /api/attempt-requests
- *       answers 200 (a pass is not a refusal);
+ *       official score, "Passed", "Review course" with the line "Review only.
+ *       Your result does not change." (ADR 0024 step 42's words), the
+ *       "Official result history" block with one "Official result" line and
+ *       the request button; the request modal carries the passed warning;
+ *       POST /api/attempt-requests answers 200 (a pass is not a refusal);
  *   (b) the admin queue shows the confirmation box; PATCH without
  *       override_passed answers 409 with the ADR text, with the box and a
  *       2001-character note 400, with the box and a note 200, and the row
@@ -214,14 +215,16 @@ test.describe.serial("ADR 0014 — the revision surfaces and step 11 (PR 1b)", (
     s.bCtx = await authedContext(browser, baseURL!, s.b!.email, s.b!.password);
   });
 
-  test("(a) A passes the official attempt: score, Revision pill, history, request button, the modal's warning; the request answers 200", async () => {
+  test("(a) A passes the official attempt: score, Review course and its line, history, request button, the modal's warning; the request answers 200", async () => {
     await launchCourse(s.aCtx!, s.org!.slug, s.courseId!);
     const [a1] = await attemptsOf(s.a!.id);
     s.a1 = a1.id;
     await finish(s.aCtx!.request, s.a!, a1.id, "passed", 0.9);
     const page = await s.aCtx!.newPage();
     await page.goto(`/${s.org!.slug}/courses/${s.courseId}`, { timeout: 120_000 });
-    await expect(page.getByText("Revision", { exact: true }).first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Review only. Your result does not change.", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("link", { name: "Review course", exact: true })).toBeVisible();
+    await expect(page.getByText("Passed", { exact: true }).first()).toBeVisible();
     const history = page.getByTestId("official-result-history");
     await expect(history).toBeVisible();
     await expect(history.getByTestId("official-history-line")).toHaveCount(1);

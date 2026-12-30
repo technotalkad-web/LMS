@@ -38,6 +38,12 @@
  * readWithContextFilter(), the one fallback both filters read through, reads
  * today's select once on a database without the column.
  *
+ * individualResultOf() makes no read: it scores rows a page already holds by
+ * the Individual context's rule (ADR 0024 step 42), with the same undivided
+ * reading on a database without 0107
+ * (tests/unit/individual-result.test.ts); individualCardOf() maps that answer
+ * to what a course card says.
+ *
  * Server-side by use, but free of next/* and Supabase runtime imports (the
  * shape of lib/scoring/attempt-kind.ts), so every branch is unit-tested with
  * a stub client (tests/unit/learning-context.test.ts).
@@ -50,7 +56,7 @@ import {
   type OptionalFilterState,
   type PgError,
 } from "@/lib/scoring/attempt-kind";
-import { DEFAULT_POLICY } from "@/lib/scoring/policy";
+import { DEFAULT_POLICY, type CourseStatus } from "@/lib/scoring/policy";
 import {
   ContextKeyError,
   contextKindOfKey,
@@ -323,6 +329,125 @@ export async function readContextResult(
     // A thrown read (a network failure) or a row the rule refuses.
     return fail(e instanceof ContextKeyError ? "rule" : "attempts_read");
   }
+}
+
+/**
+ * A learner's attempt row as a page holds it: `select("*")`, or a select that
+ * names the attempt columns, is_revision and context_key. A select that names
+ * no column of 0107 looks like a database without it, so it is not enough.
+ */
+export type HeldAttempt = { id: string; course_version_id: string };
+/**
+ * An approved grant as a page holds it, with its context_key: readGrantRows
+ * answers it, and grantSnapshotFor when it is asked to (`withContext`). Rows
+ * without it, on a database with 0107, are refused beside attempts, and alone
+ * they read as undivided.
+ */
+export type HeldGrant = { id: string };
+
+export type IndividualResult<A extends HeldAttempt = HeldAttempt, G extends HeldGrant = HeldGrant> =
+  | {
+      ok: true;
+      /** The caller's rows with their other columns kept (`progress_pct` for one). */
+      result: ContextResult<A & ContextAttempt, G & ContextGrant>;
+      /** false: the rows come from a database without 0107, read as one undivided context. True also when there is no row to tell by. */
+      contextColumns: boolean;
+    }
+  | { ok: false; reason: Extract<ContextReadFailure, "empty_answer" | "rule"> };
+
+/**
+ * The learner's Individual result on one course, from rows the caller already
+ * holds (ADR 0024 step 42: the course cards and the course page read the
+ * Individual context only). Pure: no read, no clock but `now`'s default. It
+ * is contextResult() with the key `individual`, so a path's, a journey's and
+ * a preview's rows are ignored, and only an Individual grant can be the
+ * unused one.
+ *
+ * `attempts` are the learner's rows on the versions of ONE course and
+ * `grants` their approved grants on that course, both in every context (a
+ * retake is found by the grant that names it, note N9).
+ *
+ * The rows say which database they come from. No row carries a column of
+ * 0107: a database without it, and every row and grant is read as Individual,
+ * today's undivided reading (the header). With no attempt, the grants say it.
+ * With neither, nothing depends on it, and the answer is "not started".
+ *
+ * It never throws, and it never reads a failure as "not started":
+ *   empty_answer  `attempts` or `grants` is null or undefined, as a failed
+ *                 read leaves `data`: pass that through, never `?? []`;
+ *   rule          the rows contradict each other (some with a context key and
+ *                 some without, a path's grant beside rows with no key) or a
+ *                 row is not one. Read as undivided, a path's attempt would
+ *                 become an Individual result.
+ */
+export function individualResultOf<A extends HeldAttempt, G extends HeldGrant>(i: {
+  attempts: readonly A[] | null | undefined;
+  grants: readonly G[] | null | undefined;
+  /** The course's own rule (courses.pass_required). */
+  passRequired: boolean;
+  /** ISO; for grant expiry. */
+  now?: string;
+}): IndividualResult<A, G> {
+  if (i.attempts == null || i.grants == null) return { ok: false, reason: "empty_answer" };
+  const key = "individual";
+  try {
+    const attempts = i.attempts as ReadonlyArray<Record<string, unknown>>;
+    const grants = i.grants as ReadonlyArray<Record<string, unknown>>;
+    const has0107 = (r: Record<string, unknown>) => CONTEXT_COLUMNS_0107.some((c) => r[c] !== undefined);
+    const contextColumns = attempts.length > 0 ? attempts.some(has0107) : grants.length === 0 || grants.some(has0107);
+    // The grant readers write `individual` for a database without the column
+    // (step 8); any other key can only come from a database with 0107.
+    if (!contextColumns && grants.some((g) => g.context_key !== undefined && g.context_key !== key)) return { ok: false, reason: "rule" };
+    const undivided = contextColumns ? {} : { context_kind: key, context_key: key };
+    const result = contextResult({
+      key,
+      attempts: attempts.map((r) => ({ ...r, ...toAttempt({ ...r, ...undivided }) }) as A & ContextAttempt),
+      grants: grants.map((r) => ({ ...r, ...toGrant(contextColumns ? r : { ...r, context_key: key }) }) as G & ContextGrant),
+      policy: DEFAULT_POLICY,
+      passRequired: i.passRequired,
+      now: i.now ?? new Date().toISOString(),
+    });
+    return { ok: true, result, contextColumns };
+  } catch {
+    // A row the rule refuses (ContextKeyError), or one that is not a row.
+    return { ok: false, reason: "rule" };
+  }
+}
+
+/** What a course card says about the learner's Individual result. */
+export type IndividualCard = {
+  /** `unreadable`: the result could not be read, so the card names no status. */
+  status: CourseStatus | "upcoming" | "unreadable";
+  /** The official score (0..1); null when there is none. */
+  bestScore: number | null;
+  /** The open official attempt's progress, while the card reads in progress; null when the package sends none. */
+  progressPct: number | null;
+  /** The attempt in progress is a granted retake. */
+  retakeRunning: boolean;
+  /** An unused extra attempt waits beside a stored result. */
+  attemptGranted: boolean;
+};
+
+/**
+ * A course card's state from the Individual result (ADR 0024 step 42), one
+ * mapping for the dashboard and the Library. `releaseAt` is the Individual
+ * release date when it is still ahead (individualReleaseAt), else null: a
+ * completed or passed course never goes back to "Coming soon".
+ */
+export function individualCardOf(r: IndividualResult<HeldAttempt & { progress_pct?: number | null }>, releaseAt: string | null): IndividualCard {
+  if (!r.ok) return { status: "unreadable", bestScore: null, progressPct: null, retakeRunning: false, attemptGranted: false };
+  const { status, scoring, liveRetake, stored, unusedGrant, officialRows } = r.result;
+  const upcoming = releaseAt !== null && status !== "completed" && status !== "passed";
+  // The rows are in started_at order; a revision visit's row is not official
+  // and never supplies progress (ADR 0014 step 12).
+  const open = status === "in_progress" ? officialRows.filter((a) => a.completion_status === "in_progress").at(-1) : undefined;
+  return {
+    status: upcoming ? "upcoming" : status,
+    bestScore: scoring.officialScore,
+    progressPct: typeof open?.progress_pct === "number" ? open.progress_pct : null,
+    retakeRunning: liveRetake,
+    attemptGranted: stored && !upcoming && unusedGrant !== null,
+  };
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);

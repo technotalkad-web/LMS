@@ -285,6 +285,8 @@ export type GrantRow = {
   reason: string | null;
   /** 0103; undefined when the database has no such column (the chain then follows no re-issue link). */
   reissued_from?: string | null;
+  /** 0107; only when the caller asks for it (`withContext`) and the database has the column. */
+  context_key?: string | null;
 };
 
 export type GrantSnapshot = {
@@ -317,13 +319,20 @@ const GRANT_COLUMNS = "id, used_attempt_id, used_at, expires_at, created_at, dec
  * `countCall` (ADR 0029 rule FP2), when given, is called before each read,
  * the re-read without `reissued_from` included, so a request that counts
  * its calls counts what this makes.
+ *
+ * `withContext` adds each grant's context_key (0107), for a caller that
+ * scores one context from the rows (individualResultOf). It is off by default,
+ * so the other callers' select, and their number of requests on a database
+ * without 0107, stay as they are; on, a missing context_key re-reads without
+ * it once.
  */
 export async function grantSnapshotFor(
   svc: AnyClient,
   userId: string,
   courseId: string,
   nowIso: string = new Date().toISOString(),
-  countCall?: () => unknown
+  countCall?: () => unknown,
+  withContext = false
 ): Promise<GrantSnapshot> {
   // Its own abort signal: Next memoizes identical GET fetches within one
   // server render, and the launch page reads the grants again after
@@ -341,7 +350,8 @@ export async function grantSnapshotFor(
       .eq("status", "approved")
       .abortSignal(new AbortController().signal);
   };
-  let res: { data: unknown; error: PgError } = await read(`${GRANT_COLUMNS}, reissued_from`);
+  let res: { data: unknown; error: PgError } = await read(`${GRANT_COLUMNS}, reissued_from${withContext ? ", context_key" : ""}`);
+  if (withContext && res.error && isMissingColumn(res.error, "context_key")) res = await read(`${GRANT_COLUMNS}, reissued_from`);
   if (res.error && isMissingColumn(res.error, "reissued_from")) res = await read(GRANT_COLUMNS);
   if (res.error) {
     if (isSchemaMissing(res.error)) return grantSnapshotOf([], nowIso);

@@ -55,6 +55,8 @@ type CourseRow = {
   current_version_id: string | null;
   is_active: boolean | null;
   pass_required: boolean | null;
+  /** 0072: false when an administrator hid the attempts from the learners. */
+  show_attempts_history: boolean | null;
 };
 
 type StepRow = {
@@ -84,6 +86,8 @@ type StepView = {
   label: string | null;
   /** The step's course has two or more active languages: the card offers "Change language" (ADR 0024 P2-9). */
   multiLanguage: boolean;
+  /** The course hides its attempts from the learners (0072): no link to the answers, whose page would refuse it. */
+  answersHidden: boolean;
 };
 
 /**
@@ -191,7 +195,7 @@ export default async function LearningPathDetailPage({
         .select(columns)
         .eq("path_id", pathId)
         .order("step_number", { ascending: true }),
-    "course_id, step_number, release_at, courses(id, title, description, current_version_id, is_active, pass_required)"
+    "course_id, step_number, release_at, courses(id, title, description, current_version_id, is_active, pass_required, show_attempts_history)"
   );
   const steps = ((stepsRaw ?? []) as StepRow[]).map((s) => {
     const course = (Array.isArray(s.courses) ? s.courses[0] : s.courses) ?? null;
@@ -268,6 +272,7 @@ export default async function LearningPathDetailPage({
         manifestType: manifestTypeOf(step.course_id, course?.current_version_id) || null,
         label: label === null ? null : PATH_STEP_LABEL_TEXT[label],
         multiLanguage: false,
+        answersHidden: course?.show_attempts_history === false,
       };
     });
     // ADR 0024 P2-9 (step 27 (c)): a step the learner can launch whose course
@@ -317,7 +322,7 @@ export default async function LearningPathDetailPage({
         >
           <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
           <span>
-            This module needs a pass to complete this step. You can ask for another attempt from the course page.
+            This module needs a pass to complete this step. To try again, contact your administrator.
           </span>
         </div>
       )}
@@ -638,6 +643,19 @@ function StepCard({
             >
               <PlayCircle className="w-4 h-4" />
               {inProgress ? "Resume" : "Launch"}
+            </Link>
+          )}
+          {/* The path's attempts are not on the course page (ADR 0024 step 42),
+              so the way to the learner's answers is here: the attempt the
+              step's result stands on, always a finished official one. The
+              attempt's page makes its own checks. */}
+          {step.official_attempt_id !== null && !view.answersHidden && (
+            <Link
+              href={`/${orgSlug}/courses/${step.course_id}/attempts/${step.official_attempt_id}`}
+              data-testid="step-answers"
+              className="w-full sm:w-auto min-h-11 inline-flex items-center justify-center gap-1.5 bg-paper border border-line hover:border-ink text-muted hover:text-ink px-4 py-1.5 rounded-lg text-xs font-medium transition-colors"
+            >
+              <ListIcon className="w-3.5 h-3.5" /> View your answers
             </Link>
           )}
           {/* Any step, locked or not: a preview runs outside the path's
