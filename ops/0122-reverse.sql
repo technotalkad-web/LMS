@@ -9,7 +9,10 @@
 -- every attempt again. With learners on the database that grows with every
 -- attempt, so a defect is better mended by a new migration.
 --
--- WHAT IT DOES, one transaction: refuses without 0107; writes 0107's two
+-- WHAT IT DOES, one transaction: refuses without 0107, and while 0109 is
+-- applied (its journey SQL reads one learner's result twice per enrolment, and
+-- each read would score every attempt again; ops/0109-reverse.sql goes first);
+-- writes 0107's two
 -- create statements, options, comment and grants again, copied without a
 -- change; compares the rows before and after, as 0122 does; checks the
 -- catalog. ops/0107-reverse.sql does not need this script first.
@@ -24,7 +27,7 @@ begin;
 set local lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
--- 0. Prerequisite: 0107
+-- 0. Prerequisites: 0107 is there, 0109 is not
 -- ---------------------------------------------------------------------------
 do $$
 declare
@@ -38,6 +41,9 @@ begin
   end if;
   if to_regclass('public.v_course_attempt_scoring') is null then
     v_refused := v_refused || 'public.v_course_attempt_scoring is missing (apply 0107 first)'::text;
+  end if;
+  if to_regclass('public.report_refresh_log') is not null then
+    v_refused := v_refused || 'public.report_refresh_log is present, so 0109 is applied: paste ops/0109-reverse.sql first'::text;
   end if;
   if cardinality(v_refused) > 0 then
     raise exception '0122 reverse refused: %. Nothing changed.', array_to_string(v_refused, '; ')

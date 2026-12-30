@@ -12,7 +12,7 @@
  *         with the real classifyAttemptInContext (step 9 (iii)), and that
  *         function itself;
  *   (iv)  WEBHOOK_HOLD_SWEEP_FROM's format, and that it is not in the future;
- *         SCORM_LATCH_FROM, a placeholder until the merge;
+ *         SCORM_LATCH_FROM, its literal;
  *   (v)   the caps never exceed ADR 0015's ceilings;
  *   (vi)  a completed cmi5 Preview is never selected by the sweep or the
  *         provider (a fake that honours the preview filter), and on a database
@@ -696,8 +696,8 @@ async function main() {
 
   console.log("\n(iv) SCORM_LATCH_FROM (ADR 0024 note F1)");
   {
-    // THE REAL VALUE IS SET BEFORE THE MERGE, in the last commit: a UTC time after the deploy of the latched SCORM route has finished.
-    eq("PLACEHOLDER: the far-future literal; its real value, and this line, are set before the merge", SCORM_LATCH_FROM, "9999-12-31T00:00:00.000Z");
+    // A UTC time after the staging deploy of the latched SCORM route has finished; never moved once a sweep has run past it.
+    eq("the literal", SCORM_LATCH_FROM, "2026-12-30T10:00:00.000Z");
     // The step that is easy to forget: PR checks run this file with GitHub's own variables, so while the placeholder stands a
     // pull request into main is red, and so is main. A push to any other branch, and a run on a PC, are not.
     const mustBeSet = (env: Record<string, string | undefined>) => env.GITHUB_REF === "refs/heads/main" || env.GITHUB_BASE_REF === "main";
@@ -889,12 +889,6 @@ async function main() {
         [w.classified, w.res.fired, rows.map((r) => r.webhook_skip_reason)], [["x1"], ["x1"], [null, null, null, null]]);
       const first = at(SCORM_LATCH_FROM, { id: "first", manifest_type: "scorm12" });
       eq("F1: one completed at the bound itself is held", (await sweepAt([first], allOfficial([first]), LATE)).res.fired, ["first"]);
-    }
-    {
-      // With the placeholder no scorm12 row may ever be swept, whatever the day.
-      const rows = ["2026-11-06T00:00:00.000Z", "2027-05-01T00:00:00.000Z", "2099-01-01T00:00:00.000Z"].map((iso, i) => at(iso, { id: `s${i}`, manifest_type: "scorm12" }));
-      const w = await sweepAt(rows, allOfficial(rows), () => new Date("2099-06-01T00:00:00.000Z"));
-      eq("the PLACEHOLDER sweeps no scorm12 row at all (this line goes when the real value is set)", [w.res.scanned, w.fires.length], [0, 0]);
     }
     {
       const base = "2026-12-20T08:00:00.000Z";

@@ -6,6 +6,7 @@ import type { ContentScopes } from "@/lib/content/scopes";
 
 import { useToast } from "@/components/ui/toast";
 import { useConfirm } from "@/components/ui/confirm";
+import { deletePathFlow } from "./delete-path";
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -250,15 +251,19 @@ export function LearningPathsClient({
   }
 
   async function deletePath(id: string, name: string) {
-    if (!await confirm(`Delete path "${name}"? Course assignments to this path will be removed.`))
-      return;
-    const res = await fetch(`/api/learning-paths/${id}`, { method: "DELETE" });
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      toast.error(j.error ?? "Failed");
-      return;
-    }
-    router.refresh();
+    const done = await deletePathFlow(orgSlug, name, {
+      confirm,
+      send: async (body) => {
+        const res = await fetch(`/api/learning-paths/${id}`, {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }).catch(() => null);
+        return { status: res?.status ?? 0, answer: (await res?.json().catch(() => null)) ?? {} };
+      },
+    });
+    if (typeof done === "object") toast.error(done.error);
+    else if (done === "deleted") router.refresh();
   }
 
   async function addCourseToPath(pathId: string) {

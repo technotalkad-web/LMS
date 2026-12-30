@@ -185,11 +185,11 @@ eq(
 
 console.log("\nthe question analytics still count answered only");
 for (const [file, view] of [
-  ["supabase/migrations/0031_reports_foundation.sql", "mv_course_interaction_breakdown"],
-  ["supabase/migrations/0035_interaction_top_wrong.sql", "mv_course_interaction_top_wrong"],
+  ["supabase/migrations/0109_product_reporting.sql", "mv_course_interaction_breakdown"],
+  ["supabase/migrations/0109_product_reporting.sql", "mv_course_interaction_top_wrong"],
 ] as const) {
   const sql = read(file);
-  const from = sql.indexOf(`create materialized view if not exists public.${view}`);
+  const from = sql.indexOf(`create materialized view public.${view}`);
   const filter = from >= 0 ? /where s\.verb in \(([^)]*)\)/.exec(sql.slice(from))?.[1] ?? "" : "";
   eq(`${view}: the verb filter`, filter.split(",").map((v) => v.trim()), [`'${ANSWERED}'`, "'answered'"]);
 }

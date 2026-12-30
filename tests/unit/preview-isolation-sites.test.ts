@@ -50,8 +50,13 @@
  *       a paste must not outlive its request); every `applies:` an object
  *       literal writes under app/, lib/ and components/ is `null`, and only
  *       the fallback (lib/scoring/attempt-kind.ts) assigns `.applies`.
- *   (e) step 81: only lib/preview/purge.ts may name purge_preview_data (no
- *       application file names it today), and no workflow names it.
+ *   (e) step 81: only lib/preview/purge.ts names purge_preview_data; the
+ *       product-delete routes alone import it, never runs.ts; no workflow and
+ *       no script outside the migration rehearsal names the function.
+ *   (e2) step 85: the course's and the language's own delete run on the
+ *       caller's session (the learner-history guard lets the service role
+ *       through), and the course route counts and purges inside its admin
+ *       branch alone.
  *   (f) planted sources: the scanner flags what it must.
  *   (g) P2-5 item 5b and item 4 (one person can hold a preview row and a
  *       real row of a course): the listed reads outside the launch page
@@ -573,7 +578,64 @@ console.log("\n(e) step 81: only lib/preview/purge.ts may name purge_preview_dat
   const wf = path.join(root, ".github/workflows");
   const yml = fs.existsSync(wf) ? fs.readdirSync(wf).filter((f) => /\.ya?ml$/.test(f) && fs.readFileSync(path.join(wf, f), "utf8").includes("purge_preview_data")) : [];
   eq("no workflow names it (nothing deletes Preview data on a schedule)", yml, []);
-  eq("today no application file names it at all (lib/preview/ comes in phase P)", naming, []);
+  eq("lib/preview/purge.ts names it", naming, ["lib/preview/purge.ts"]);
+  const inScripts = (dir: string): string[] => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((d) => {
+    const f = `${dir}/${d.name}`;
+    if (d.isDirectory()) return f === "scripts/migration-rehearsal" ? [] : inScripts(f);
+    return fs.readFileSync(path.join(root, f), "utf8").includes("purge_preview_data") ? [f] : [];
+  });
+  eq("no script outside the migration rehearsal names it", inScripts("scripts"), []);
+  /** The product-delete routes (step 85). The manual delete's route joins them in phase P (step 99). */
+  const PURGE_CALLERS = ["app/api/courses/[courseId]/route.ts", "app/api/learning-paths/[id]/route.ts"];
+  const importers = (all: Map<string, string>) => [...all].filter(([file, src]) => /["'`](?:@\/lib\/preview|\.{1,2}(?:\/[\w.-]+)*|\.)\/purge(?:\.ts)?["'`]/.test(code(file, src))).map(([f]) => f).sort();
+  eq("only the product-delete routes import it", importers(sources), PURGE_CALLERS);
+  eq("planted: runs.ts, or a cron route, that imports it is found",
+    importers(new Map([["lib/preview/runs.ts", 'import { purgeBeforeDelete } from "./purge";'], ["app/api/cron/x/route.ts", 'const p = await import("@/lib/preview/purge");'], ["lib/x.ts", "// @/lib/preview/purge\nexport const a = 1;"]])),
+    ["app/api/cron/x/route.ts", "lib/preview/runs.ts"]);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\n(e2) step 85: the course and language deletes stay on the caller's session; the course's purge sits behind the admin check");
+{
+  const all = <T,>(sf: ts.Node, pick: (n: ts.Node) => T | null): T[] => {
+    const out: T[] = [];
+    const visit = (n: ts.Node) => { const x = pick(n); if (x !== null) out.push(x); ts.forEachChild(n, visit); };
+    visit(sf);
+    return out;
+  };
+  /** What the client of each `X.from(table)….delete()` in the file is: "session" (`X = await createClient()` in the same function, by the session helper), or its text. */
+  const deleters = (file: string, src: string, table: string): string[] => {
+    const sf = parse(file, src);
+    const helper = /import \{ createClient \} from "@\/lib\/supabase\/server"/.test(src);
+    return all(sf, (n) => {
+      if (!ts.isCallExpression(n) || calleeName(n) !== "from" || !isStr(n.arguments[0]) || n.arguments[0].text !== table || !chainMethods(chainOf(n)).includes("delete")) return null;
+      const client = (n.expression as ts.PropertyAccessExpression).expression;
+      let fn: ts.Node | undefined = n.parent;
+      while (fn && !isFn(fn)) fn = fn.parent;
+      const made = all(fn ?? sf, (d) => (ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.name.text === client.getText() && d.initializer ? d.initializer.getText() : null));
+      return helper && made.length === 1 && made[0] === "await createClient()" ? "session" : client.getText();
+    });
+  };
+  const COURSE = "app/api/courses/[courseId]/route.ts", LANGUAGE = "app/api/courses/[courseId]/packages/[packageId]/route.ts";
+  eq("the course route deletes the course once, on the session", deleters(COURSE, read(COURSE), "courses"), ["session"]);
+  eq("the language route deletes the language once, on the session", deleters(LANGUAGE, read(LANGUAGE), "course_packages"), ["session"]);
+  const planted = (init: string) => `import { createClient } from "@/lib/supabase/server";\nexport async function DELETE() { const db = ${init}; await db.from("courses").delete().eq("id", "x"); }`;
+  eq("planted: a session delete, and one on a service client", [deleters("a.ts", planted("await createClient()"), "courses"), deleters("a.ts", planted("createServiceClient(url, key)"), "courses")], [["session"], ["db"]]);
+
+  /** The guarded calls of a file, each with whether it sits in the `then` side of an `if (admin)`. */
+  const GUARDED = new Set(["purgeBeforeDelete", "countKeptOnCourse", "countLearnerAttemptsOnCourse"]);
+  const guarded = (file: string, src: string) => all(parse(file, src), (n) => {
+    if (!ts.isCallExpression(n) || !GUARDED.has(calleeName(n) ?? "")) return null;
+    for (let p: ts.Node | undefined = n.parent; p && !isFn(p); p = p.parent) {
+      if (ts.isIfStatement(p) && ts.isIdentifier(p.expression) && p.expression.text === "admin" && within(n, p.thenStatement)) return `${calleeName(n)}: admin`;
+    }
+    return `${calleeName(n)}: anyone`;
+  });
+  eq("the course route counts and purges inside its admin branch alone", guarded(COURSE, read(COURSE)), ["countLearnerAttemptsOnCourse: admin", "countKeptOnCourse: admin", "purgeBeforeDelete: admin"]);
+  eq("…admin is the caller's role, read by isOrgAdminCaller", /const admin = await isOrgAdminCaller\(supabase, orgId, user\.id\);\s*if \(admin === null\)[^\n]*503[^\n]*\n\s*if \(admin\) \{/.test(read(COURSE).slice(read(COURSE).indexOf("export async function DELETE("))), true);
+  eq("planted: a purge call after the branch, or in its else, is found",
+    guarded("a.ts", "async function f() { if (admin) { await purgeBeforeDelete(a); } else { await purgeBeforeDelete(b); } await purgeBeforeDelete(c); }"),
+    ["purgeBeforeDelete: admin", "purgeBeforeDelete: anyone", "purgeBeforeDelete: anyone"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -585,11 +647,9 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
     ["lib/courses/learner-history.ts :: countLearnerAttempts :: preview", "item 4: the record-protection count, by context_kind"],
     ["app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: POST :: preview", "item 4: the restart's classes, by context_kind"],
     // The P2-5 review (gate F2, writes F1): a Preview beside a real attempt.
-    ["app/api/attempt-requests/route.ts :: POST :: preview", "the request: the official result it checks and attempts_used (phase 4, step 37, moves it to readContextResult)"],
-    ["app/api/attempt-requests/[id]/route.ts :: PATCH :: preview", "the approval rule: whether the result stands (phase 4, step 37)"],
-    ["app/api/attempt-requests/bulk/route.ts :: POST :: preview", "the bulk grant: who failed, one decision for every page (phase 4, step 37)"],
-    ["lib/attempts/grant.ts :: grantExtraAttempts :: preview", "the ticket grant: who failed, one decision for every page (phase 4, step 37)"],
-    ["lib/attempts/force-restart.ts :: read :: preview", "the forced restart's 23505 path: whether the result stands, one decision per run (phase 4, step 37)"],
+    // Phase 4, step 37: one product context's rows, no longer every row but the previews.
+    ["app/api/attempt-requests/bulk/route.ts :: POST :: individual", "the bulk grant: who failed, one decision for every page (a path's rows by its key)"],
+    ["lib/attempts/grant.ts :: grantExtraAttempts :: individual", "the ticket grant: who failed the Individual course, one decision for every page"],
   ];
   // Two files whose filtered list read went with the old official rule (ADR
   // 0024 step 28): still watched, so a new unfiltered read there fails below.
@@ -604,16 +664,12 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   // (fetchAll by version: every open row is restarted, and the listed read
   // splits the classes), and officialFailedAttemptId, the attempt page's
   // ignored-pass remedy line (a learner's list on the course, read for an
-  // ignored pass the writer refused; the attempt page's phase moves it), and
-  // the forced restart's selection and its re-read by id (as the restart
-  // route's selection: every open row on the older versions is restarted;
-  // the re-read checks the selected ids). A new unfiltered read in these
-  // files fails here until it is decided.
+  // ignored pass the writer refused; the attempt page's phase moves it). A
+  // new unfiltered read in these files fails here until it is decided. The
+  // forced restart's own two reads are checked below.
   eq("…and the files' unfiltered reads are exactly the known single-row or selection reads", found.filter((k) => k.endsWith(":: none")).sort(), [
     "app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: select :: none",
     "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
-    "lib/attempts/force-restart.ts :: readSelection :: none",
-    "lib/attempts/force-restart.ts :: rereadShortfall :: none",
     "lib/scoring/attempt-kind.ts :: classifyAttemptInContext :: none",
     "lib/scoring/attempt-kind.ts :: officialFailedAttemptId :: none",
   ]);
@@ -633,14 +689,24 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   eq("…and the status route's own read is the attempt by its id and the learner",
     /\.from\("course_attempts"\)\s*\.select\(columns\)\s*\.eq\("id", attemptId\)\s*\.eq\("user_id", user\.id\)\s*\.maybeSingle\(\)/.test(read(STATUS)), true);
 
-  // The grant sites decide once per request (or per forced-restart run): a
-  // fresh state inside the handler, never a module-level one ((d) holds that
-  // for every file); the forced restart hands the run's state to each 23505
-  // read.
-  const fr = read("lib/attempts/force-restart.ts");
-  eq("the forced restart: one state per re-issue run, handed to every 23505 read",
-    /const previews: ContextFilterState = \{ applies: null \};[\s\S]*?approvePendingRequest\(svc, args, link, note, expiresAt, previews\)/.test(fr) &&
-      /expiresAt: string \| null,\s*previews: ContextFilterState\s*\)/.test(fr), true);
+  // Step 37: the learner's request and its approval read one context's rows
+  // through readRecordsInContext, whose key is never a preview's
+  // (parseRequestContext and contextOfRow give none), so neither file has a
+  // course_attempts read of its own.
+  const ASK = "app/api/attempt-requests/route.ts";
+  const DECIDE = "app/api/attempt-requests/[id]/route.ts";
+  eq("step 37: the request and its approval read no course_attempts directly, and both read through readRecordsInContext",
+    [reads.filter((s) => s.file === ASK || s.file === DECIDE).map(key), [ASK, DECIDE].map((f) => /await readRecordsInContext\(s, \{/.test(read(f)))], [[], [true, true]]);
+
+  // Step 38: the forced restart reads course_attempts for its selection and
+  // its re-read by id only (every open row on the older versions is
+  // restarted, whatever its context; the re-read checks the selected ids).
+  // Whether a result stands is read through readRecordsInContext, in the
+  // reset attempt's context.
+  const RESTART = "lib/attempts/force-restart.ts";
+  eq("step 38: the forced restart's own reads are the selection and its re-read; the result is read through readRecordsInContext",
+    [reads.filter((s) => s.file === RESTART).map(key).sort(), /await readRecordsInContext\(svc, \{[^}]*key: stored\.key/.test(read(RESTART))],
+    [[`${RESTART} :: readSelection :: none`, `${RESTART} :: rereadShortfall :: none`], true]);
 
   // P2-9 (step 27): the language switch reads and abandons the open rows of
   // one context, by its key, with no fallback (A19). Its key is never a

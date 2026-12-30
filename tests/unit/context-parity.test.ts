@@ -5,7 +5,8 @@
  * read through the one loader both sides import
  * (scripts/migration-rehearsal/parity-cases.mjs), run through the TypeScript
  * twins. The rehearsal runs the same cases through the SQL rules
- * (assert-0107-parity.sql), so each case's `expect` is what both sides answer.
+ * (assert-0107-parity.sql; the individual pair's in assert-0109.sql (5)), so
+ * each case's `expect` is what both sides answer.
  *
  *   (a) pair 1, the official rule: contextResult() on the learner's rows of
  *       the course, any context, and the approved grants of the (learner,
@@ -24,21 +25,51 @@
  *       computeJourneyState() and resumableDayIdsFor() (step 45; N14, N18);
  *       every column of journey_credit_state's answer and finished. Phase 1
  *       held these cases on a dated pending list; phase 2 (P2-4) runs them
- *       and the list is gone (N17, contract A14).
- *   (d) the files themselves: the four load, and the projection lists the
+ *       and the list is gone (N17, contract A14). Each case's state block
+ *       (ADR 0024 phase 7), which assert-0109.sql (12) compares with
+ *       journey_enrollment_state, is compared field by field with
+ *       computeJourneyState's answer at the file's now, blocked_failed's two
+ *       inputs from contextResult() on the open day (journeyBlockInputsOf);
+ *       the clock guard: every case's state is the same at the file's now
+ *       and at 2999-12-31, so the database's later clock reads it too; the
+ *       control: a state block with pct changed is reported on that field.
+ *   (d) the files themselves: the five load, and the projection lists the
  *       loader enforces are the ones this test compares;
  *   (e) the loader refuses a file that could let a side pass by omission or
  *       disagree with the database's clock (a minimal file in a temporary
- *       folder, edited one rule at a time);
+ *       folder, edited one rule at a time), and a state block outside the
+ *       journey pair, or a journey case whose state block is missing or
+ *       lacks a field;
  *   (f) the key twin: contextKeyOf() built from each fixture row's kind and
  *       tags gives the context_key the row names, which the SQL side compares
  *       with the generated column (contract 1.1);
  *   (g) H1 and H2 of the ADR's note of 2026-11-14: each pair's count of cases
  *       both sides run equals the loader's pinned BOTH_SIDED (the SQL side
- *       compares the same numbers in assert-0107-parity.sql), the loader's
+ *       compares the same numbers in assert-0107-parity.sql, and the
+ *       individual pair's in assert-0109.sql), the loader's
  *       ONE_SIDED names exactly the files' one-sided cases, and the loader
  *       refuses a one-sided case off that list and a launch case whose SQL
- *       call and resolver params disagree (in (e)).
+ *       call and resolver params disagree (in (e));
+ *   (h) pair 5, the Individual status of the reports (ADR 0024 step 52):
+ *       courseStatus() and officialDone() on contextResult()'s Individual
+ *       rows, mapped by individualStatusOf to the status word and done side
+ *       by side (the SQL side is v_individual_enrollment_status, in
+ *       assert-0109.sql (5)):
+ *       (h1) the word's truth table on every reachable (status, done) pair;
+ *       (h2) the cases named "from official" are the official pair's
+ *            Individual cases, row for row, on the same world;
+ *       (h3) every case on every field, and each both-sided case reached
+ *            the comparison;
+ *       (h4) the control: a mapping that reads done from the word fails
+ *            exactly the cases where the word and done part ways;
+ *       (h5) assert-0109.sql's comparator p109_diff is assert-0107-parity.sql's
+ *            par_diff renamed, character for character, and its pinned count
+ *            is BOTH_SIDED.individual (the control: a changed body is told
+ *            apart).
+ *       The loader's refusals for this pair are in (e); a writer case reads
+ *       its own refusal, "an individual case is no writer case", before its
+ *       expect is read (three shapes: writer alone, writer with an
+ *       expect.writer, writer on the TypeScript side only).
  *
  * The launch pair runs in launch-context-facts.test.ts, as the record names
  * it (step 62).
@@ -58,7 +89,14 @@ import {
   type ContextRef,
 } from "../../lib/scoring/context";
 import { pathProgress, type PathAttempt, type PathGrant, type PathStepFact, type PathStepInput } from "../../lib/paths/progress";
-import { DEFAULT_POLICY } from "../../lib/scoring/policy";
+import {
+  DEFAULT_POLICY,
+  courseStatus,
+  officialDone,
+  type CourseStatus,
+  type ScorableAttempt,
+  type ScoringResult,
+} from "../../lib/scoring/policy";
 import {
   computeJourneyState,
   courseDaysOf,
@@ -82,6 +120,8 @@ type ParityCase = {
   given: Tables;
   call: Record<string, unknown>;
   expect: Record<string, unknown>;
+  /** The journey pair's state block (ADR 0024 phase 7); absent elsewhere. */
+  state?: Record<string, unknown>;
 };
 type ParityDoc = { pair: string; now: string; world: Tables; cases: ParityCase[] };
 
@@ -285,12 +325,52 @@ function runPath(doc: ParityDoc, c: ParityCase): string[] {
 // day_ids, computeJourneyState() on those day numbers and the version's course
 // days, and resumableDayIdsFor() over the enrolment's attempts. The SQL side
 // is journey_credit_state() with finished = required_days > 0 and next_day is
-// null (assert-0107-parity.sql (P3)). The phase 1 dated list that held these
+// null (assert-0107-parity.sql (P3)), and journey_enrollment_state() for the
+// state block (assert-0109.sql (12)). The phase 1 dated list that held these
 // cases pending (N17) is gone: phase 2 runs them here. Each case that reaches
 // the comparison records the fields it compared, so the run below can prove
-// every both-sided case was compared on every SQL field.
+// every both-sided case was compared on every SQL field and every state field.
+//
+// The state block holds what computeJourneyState answers for the case at the
+// file's now (ADR 0024 step 45): the same answer at
+// 2999-12-31, so the database's later clock reads it too (the clock guard
+// below). blocked_failed's two inputs come from journeyBlockInputsOf, a small
+// pure mapper kept in this test: contextResult() on the open day's context
+// and course with the day's resolved rule (the day's own boolean in the
+// pinned version, else the course's); the day's official result failed when
+// its status is failed and it is not done, and an unused journey grant is
+// contextResult's unusedGrant.
+const JOURNEY_STATE_FIELDS = ["days_total", "allowed_day", "current_day", "today_unlocked", "openable_day",
+  "pending_days", "behind_days", "days_remaining", "pct", "blocked_failed"];
 const journeyCompared = new Map<string, string[]>();
-function runJourney(doc: ParityDoc, c: ParityCase): string[] {
+const stateCompared = new Map<string, string[]>();
+function journeyBlockInputsOf(doc: ParityDoc, c: ParityCase, enr: Row, version: Row, dayIds: Record<string, unknown>,
+  nextDay: number | null): { currentDayFailed: boolean; unusedJourneyGrant: boolean } {
+  if (nextDay === null) return { currentDayFailed: false, unusedJourneyGrant: false };
+  const t = tables(doc, c);
+  const day = parseVersionDays(version.days, dayIds).get(nextDay);
+  if (!day || !day.dayId || !day.course_id) return { currentDayFailed: false, unusedJourneyGrant: false };
+  const raw = (Array.isArray(version.days) ? (version.days as Row[]) : [])
+    .find((e) => String(e?.day) === String(nextDay) && typeof e?.course_id === "string" && e.course_id !== "");
+  const coursePass = t("courses").find((x) => x.id === day.course_id)?.pass_required === true;
+  const passRequired = typeof raw?.pass_required === "boolean" ? raw.pass_required : coursePass;
+  const userId = String(enr.user_id);
+  const courseOf = courseOfVersion(t);
+  const attempts = t("course_attempts")
+    .filter((r) => r.user_id === userId && courseOf.get(String(r.course_version_id)) === day.course_id)
+    .map((r) => attemptOf(r, courseOf));
+  const grants = grantsOf(t("attempt_requests"), userId).filter((g) => g.course_id === day.course_id);
+  const r = contextResult({
+    key: `journey:${String(enr.id)}:${day.dayId}`,
+    attempts,
+    grants,
+    policy: DEFAULT_POLICY,
+    passRequired,
+    now: doc.now,
+  });
+  return { currentDayFailed: r.status === "failed" && !r.done, unusedJourneyGrant: r.unusedGrant !== null };
+}
+function runJourney(doc: ParityDoc, c: ParityCase, guard: string[] = []): string[] {
   const t = tables(doc, c);
   const enrollmentId = String(c.call.enrollment_id);
   const enr = t("journey_enrollments").find((e) => e.id === enrollmentId);
@@ -308,21 +388,25 @@ function runJourney(doc: ParityDoc, c: ParityCase): string[] {
     .map((p) => ({ day_id: str(p.day_id), day_number: Number(p.day_number), completed_at: str(p.completed_at) }));
   const creditedDays = creditedDaysFor({ days: version.days, days_total: daysTotal, day_ids: dayIds }, credits);
   const courseDays = courseDaysOf(version.days, daysTotal);
-  const state = computeJourneyState({
+  const resumableDayIds = resumableDayIdsFor(enrollmentId, t("course_attempts").map((r) => ({
+    journey_enrollment_id: str(r.journey_enrollment_id),
+    context_kind: str(r.context_kind),
+    status: str(r.status),
+    is_revision: r.is_revision === true,
+    journey_day_id: str(r.journey_day_id),
+  })));
+  const nextDay = courseDays.find((d) => !creditedDays.includes(d)) ?? null;
+  const stateAt = (today: string) => computeJourneyState({
     startDate: String(enr.start_date),
-    today: doc.now.slice(0, 10),
+    today,
     creditedDays,
     daysTotal,
     countSundays: false,
     courseDays,
-    resumableDayIds: resumableDayIdsFor(enrollmentId, t("course_attempts").map((r) => ({
-      journey_enrollment_id: str(r.journey_enrollment_id),
-      context_kind: str(r.context_kind),
-      status: str(r.status),
-      is_revision: r.is_revision === true,
-      journey_day_id: str(r.journey_day_id),
-    }))),
+    resumableDayIds,
+    ...journeyBlockInputsOf(doc, c, enr, version, dayIds, nextDay),
   });
+  const state = stateAt(doc.now.slice(0, 10));
   const byNumber = parseVersionDays(version.days, dayIds);
   const idOf = (n: number | null) => (n === null ? null : (byNumber.get(n)?.dayId ?? null));
   const credited = courseDays.filter((d) => creditedDays.includes(d));
@@ -338,12 +422,81 @@ function runJourney(doc: ParityDoc, c: ParityCase): string[] {
   };
   const want = only(c.expect, FIELDS.journey.sql);
   journeyCompared.set(c.name, Object.keys(want).sort());
+  const out = diff("expect", want, got);
+  // the state block: computeJourneyState's answer, field by field
+  const stateOf = (s: typeof state) => ({
+    days_total: s.daysTotal,
+    allowed_day: s.allowedDay,
+    current_day: s.currentDay,
+    today_unlocked: s.todayUnlocked,
+    openable_day: s.openableDay,
+    pending_days: s.pendingDays,
+    behind_days: s.behindDays,
+    days_remaining: s.daysRemaining,
+    pct: s.pct,
+    blocked_failed: s.blockedFailed,
+  });
+  const wantState = c.state ?? {};
+  stateCompared.set(c.name, Object.keys(wantState).sort());
+  diff("state", wantState, stateOf(state), out);
+  // the clock guard: the same state at the file's now and at 2999-12-31
+  if (JSON.stringify(stateOf(state)) !== JSON.stringify(stateOf(stateAt("2999-12-31")))) {
+    guard.push(`${c.name}: the state at ${doc.now.slice(0, 10)} differs from the state at 2999-12-31`);
+  }
+  return out;
+}
+
+// --- (h) pair 5, the Individual status of the reports ---------------------
+// ADR 0024 step 52's four words, the TypeScript twin of
+// v_individual_enrollment_status (0109): courseStatus() and officialDone() on
+// contextResult()'s Individual rows, mapped by individualStatusOf, which
+// returns the word and done side by side. done is officialDone()'s and is
+// never read from the word; completed_at and overdue read done, so a live
+// granted retake over a done result reads in_progress, keeps its
+// completed_at and is not overdue (ADR 0014 steps 7 and 10). Kept here until
+// the Individual loader takes it.
+type IndividualWord = "not_started" | "in_progress" | "completed" | "failed";
+function wordOf(status: CourseStatus, done: boolean): IndividualWord {
+  return status === "passed" || status === "completed" ? (done ? "completed" : "in_progress") : status;
+}
+function individualStatusOf(scoring: ScoringResult, officialRows: ScorableAttempt[], passRequired: boolean): { status: IndividualWord; done: boolean } {
+  const done = officialDone(scoring, passRequired);
+  return { status: wordOf(courseStatus(scoring, officialRows), done), done };
+}
+type IndividualMap = typeof individualStatusOf;
+const individualCompared = new Map<string, string[]>();
+function runIndividual(doc: ParityDoc, c: ParityCase, map: IndividualMap = individualStatusOf): string[] {
+  const t = tables(doc, c);
+  const userId = String(c.call.user_id);
+  const courseId = String(c.call.course_id);
+  const passRequired = c.call.pass_required === true;
+  const courseOf = courseOfVersion(t);
+  const attempts = t("course_attempts")
+    .filter((r) => r.user_id === userId && courseOf.get(String(r.course_version_id)) === courseId)
+    .map((r) => attemptOf(r, courseOf));
+  const grants = grantsOf(t("attempt_requests"), userId).filter((g) => g.course_id === courseId);
+  const r = contextResult({ key: "individual", attempts, grants, policy: DEFAULT_POLICY, passRequired, now: doc.now });
+  const m = map(r.scoring, r.officialRows, passRequired);
+  const enrolment = t("course_assignments").find((a) => a.user_id === userId && a.course_id === courseId);
+  const dueAt = str(enrolment?.due_at);
+  const got = {
+    status: m.status,
+    done: m.done,
+    passed: r.scoring.officialStatus === "passed",
+    official_score: r.scoring.officialScore,
+    started_at: r.officialRows[0]?.started_at ?? null,   // officialRows are ordered by started_at, then id
+    completed_at: m.done ? (r.scoring.officialAttempt?.completed_at ?? null) : null,
+    due_at: dueAt,
+    overdue: dueAt !== null && Date.parse(dueAt) < Date.parse(doc.now) && !m.done,
+  };
+  const want = only(c.expect, FIELDS.individual.ts);
+  if (map === individualStatusOf) individualCompared.set(c.name, Object.keys(want).sort());
   return diff("expect", want, got);
 }
 
 // --- run ----------------------------------------------------------------------
 const docs = new Map<string, ParityDoc>();
-console.log("\n(d) the four files load through the one loader");
+console.log("\n(d) the five files load through the one loader");
 for (const f of CASE_FILES) {
   try {
     const d = load(f);
@@ -356,6 +509,8 @@ for (const f of CASE_FILES) {
 ok("the loader's projection lists are the ones compared here", [
   ...(FIELDS.official.sql.every((k: string) => FIELDS.official.ts.includes(k)) ? [] : ["an official SQL field the TypeScript side does not compare"]),
   ...(FIELDS.path.top.join() === "steps,progress,terms" ? [] : ["the path projection's parts changed"]),
+  ...(FIELDS.individual.sql.join() === FIELDS.individual.ts.join() ? [] : ["the individual pair's two sides compare different fields"]),
+  ...(FIELDS.journey.state.join() === JOURNEY_STATE_FIELDS.join() ? [] : ["the journey state block's fields are not the ones compared here"]),
 ]);
 
 const official = docs.get("official");
@@ -372,7 +527,9 @@ const journey = docs.get("journey");
 if (journey) {
   console.log("\n(c) the journey credit rule: creditedDaysFor() and computeJourneyState()");
   const run = journey.cases.filter((x) => x.sides.includes("ts"));
-  for (const c of run) ok(c.name, runJourney(journey, c));
+  const guard: string[] = [];
+  for (const c of run) ok(c.name, runJourney(journey, c, guard));
+  ok("the clock guard: every case's state is the same at the file's now and at 2999-12-31", guard);
   ok("the TypeScript side runs every journey case both sides run (N17: nothing pending)",
     run.length === (BOTH_SIDED as Record<string, number>).journey ? [] : [`${run.length} run, ${(BOTH_SIDED as Record<string, number>).journey} pinned`]);
   // Counted from the comparisons made, not from the list filtered above: a
@@ -384,12 +541,112 @@ if (journey) {
     ...bothSided.filter((n) => journeyCompared.has(n) && journeyCompared.get(n)?.join() !== fields).map((n) => `${n}: compared ${journeyCompared.get(n)?.join()}`),
     ...(bothSided.filter((n) => journeyCompared.has(n)).length === (BOTH_SIDED as Record<string, number>).journey ? [] : [`${bothSided.filter((n) => journeyCompared.has(n)).length} compared, ${(BOTH_SIDED as Record<string, number>).journey} pinned`]),
   ]);
+  const stateFields = [...FIELDS.journey.state].sort().join();
+  ok("…and each of them compared every field of its state block with computeJourneyState", [
+    ...bothSided.filter((n) => stateCompared.get(n)?.join() !== stateFields).map((n) => `${n}: compared ${stateCompared.get(n)?.join() ?? "nothing"}`),
+  ]);
+  // the control: a state block with pct changed is told apart
+  const first = run[0];
+  const changed = first ? runJourney(journey, { ...first, state: { ...(first.state ?? {}), pct: Number(first.state?.pct) + 1 } }) : [];
+  ok("control: a state block with pct changed is reported on that field alone",
+    changed.length === 1 && changed[0].startsWith("state.pct: ") ? [] : [`reported ${JSON.stringify(changed)}`]);
+}
+const individual = docs.get("individual");
+if (individual) {
+  console.log("\n(h1) the Individual status word: wordOf() on every reachable (status, done) pair");
+  const table: Array<[CourseStatus, boolean, IndividualWord]> = [
+    ["not_started", false, "not_started"],
+    ["in_progress", false, "in_progress"],
+    ["in_progress", true, "in_progress"],
+    ["failed", false, "failed"],
+    ["failed", true, "failed"],
+    ["completed", false, "in_progress"],
+    ["completed", true, "completed"],
+    ["passed", true, "completed"],
+  ];
+  for (const [status, done, word] of table) {
+    ok(`${status}, done ${done}: ${word}`, wordOf(status, done) === word ? [] : [`got ${wordOf(status, done)}`]);
+  }
+
+  console.log("\n(h2) the cases named \"from official\" are the official pair's Individual cases, row for row");
+  if (!official) ok("the official file is loaded", ["it is not"]);
+  else {
+    ok("the world is the official pair's", diff("world", official.world, individual.world));
+    const mirrored = official.cases.filter((c) => c.sides.length === 2 && c.call.context_key === "individual");
+    ok("the official pair has 13 Individual cases both sides run (pinned)", mirrored.length === 13 ? [] : [`it has ${mirrored.length}`]);
+    for (const o of mirrored) {
+      const name = `individual/from official: ${o.name.slice("official/".length)}`;
+      const c = individual.cases.find((x) => x.name === name);
+      ok(name, c ? [
+        ...diff("given.course_attempts", o.given.course_attempts, c.given.course_attempts),
+        ...diff("given.attempt_requests", o.given.attempt_requests, c.given.attempt_requests),
+        ...["user_id", "course_id", "pass_required"].flatMap((k) =>
+          c.call[k] === o.call[k] ? [] : [`call.${k}: ${JSON.stringify(c.call[k])}, the official case's ${JSON.stringify(o.call[k])}`]),
+      ] : ["the case is missing"]);
+    }
+  }
+
+  console.log("\n(h3) the Individual status: individualStatusOf() on contextResult()");
+  for (const c of individual.cases.filter((x) => x.sides.includes("ts"))) ok(c.name, runIndividual(individual, c));
+  // Counted from the comparisons made, as the journey block does.
+  const bothSided = individual.cases.filter((x) => x.sides.length === 2).map((x) => x.name);
+  const fields = [...FIELDS.individual.ts].sort().join();
+  const pinned = (BOTH_SIDED as Record<string, number>).individual;
+  ok("each both-sided case reached the comparison on every field", [
+    ...(FIELDS.individual.ts.length === 8 ? [] : [`the projection has ${FIELDS.individual.ts.length} fields (expected 8)`]),
+    ...bothSided.filter((n) => !individualCompared.has(n)).map((n) => `${n}: never compared`),
+    ...[...individualCompared.keys()].filter((n) => !bothSided.includes(n)).map((n) => `${n}: compared, and not a both-sided case`),
+    ...bothSided.filter((n) => individualCompared.has(n) && individualCompared.get(n)?.join() !== fields).map((n) => `${n}: compared ${individualCompared.get(n)?.join()}`),
+    ...(individualCompared.size === pinned ? [] : [`${individualCompared.size} compared, ${pinned} pinned`]),
+  ]);
+
+  console.log("\n(h4) the control: a mapping that reads done from the word must fail");
+  const fromWord: IndividualMap = (scoring, rows, pr) => {
+    const w = wordOf(courseStatus(scoring, rows), officialDone(scoring, pr));
+    return { status: w, done: w === "completed" };
+  };
+  const partWays = individual.cases.filter((c) => c.expect.done === true && c.expect.status !== "completed").map((c) => c.name).sort();
+  ok("the word and done part ways in 6 cases (pinned)", partWays.length === 6 ? [] : [`in ${partWays.length}: ${partWays.join(" | ")}`]);
+  const caught = individual.cases.filter((c) => runIndividual(individual, c, fromWord).length > 0).map((c) => c.name).sort();
+  ok("done read from the word fails exactly those cases", diff("caught", partWays, caught));
+}
+
+// --- (h5) the SQL side's copy of the comparator ---------------------------------
+// assert-0109.sql (5) carries its own scaffold, because assert-0107-parity.sql's
+// functions are rolled back with that file; its comparator must stay the
+// official pair's, so both sides of every pair compare alike.
+const repoRoot = path.resolve(__dirname, "../..");
+const readText = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8").replace(/\r\n/g, "\n");
+function fnText(sql: string, name: string): string | null {
+  const start = sql.indexOf(`create function pg_temp.${name}(`);
+  if (start < 0) return null;
+  const end = sql.indexOf("\n$$;", start);
+  return end < 0 ? null : sql.slice(start, end + "\n$$;".length);
+}
+console.log("\n(h5) assert-0109.sql's p109_diff is assert-0107-parity.sql's par_diff renamed");
+{
+  const parity = readText("scripts/migration-rehearsal/assert-0107-parity.sql");
+  const a0109 = readText("scripts/migration-rehearsal/assert-0109.sql");
+  const original = fnText(parity, "par_diff");
+  const copy = fnText(a0109, "p109_diff");
+  const renamed = original === null ? null : original.split("par_diff").join("p109_diff");
+  ok("p109_diff is par_diff with only its name changed", [
+    ...(original === null ? ["assert-0107-parity.sql has no par_diff"] : []),
+    ...(copy === null ? ["assert-0109.sql has no p109_diff"] : []),
+    ...(renamed !== null && copy !== null && renamed !== copy ? ["the two bodies differ"] : []),
+  ]);
+  const pinnedSql = /n_ran <> (\d+)/.exec(a0109)?.[1] ?? null;
+  const pinned = (BOTH_SIDED as Record<string, number>).individual;
+  ok("assert-0109.sql (5) pins BOTH_SIDED.individual", pinnedSql === String(pinned) ? [] : [`it pins ${pinnedSql ?? "nothing"}, BOTH_SIDED.individual is ${pinned}`]);
+  const changed = copy === null ? null : copy.replace("round(", "trunc(");
+  ok("…the control: a body with round( changed to trunc( is told apart",
+    changed !== null && changed !== copy && changed !== renamed ? [] : ["the changed body reads as the same"]);
 }
 
 // --- (f) the key twin: contextKeyOf() against the generated column -------------
 // The SQL side compares every context_key a fixture row names with the value
 // the database generates (assert-0107-parity.sql, par_put); here every such
-// row of the four files is given to contextKeyOf() built from the row's kind
+// row of the five files is given to contextKeyOf() built from the row's kind
 // and tags (twins contract 1.1), so the two keys are one string on both sides.
 console.log("\n(f) contextKeyOf() gives every fixture row's generated key");
 for (const d of docs.values()) {
@@ -426,8 +683,8 @@ console.log("\n(g) H1: the cases both sides run, pinned per pair; the one-sided 
   const pinned = BOTH_SIDED as Record<string, number>;
   ok("each pair's both-sided count is the pinned BOTH_SIDED", [...new Set([...Object.keys(counts), ...Object.keys(pinned)])].sort()
     .flatMap((p) => (counts[p] === pinned[p] ? [] : [`${p}: ${counts[p] ?? "no file"} cases on both sides, pinned ${pinned[p] ?? "none"}`])));
-  ok("the pinned counts (official 17, path 27, journey 17; launch 36 with the owner's O5 cases on 2026-11-14, 37 with P2-6's ruling A3 case)",
-    JSON.stringify(pinned) === JSON.stringify({ official: 17, path: 27, journey: 17, launch: 37 }) ? [] : [`BOTH_SIDED is ${JSON.stringify(pinned)}`]);
+  ok("the pinned counts (official 17, path 27, journey 17; launch 36 with the owner's O5 cases on 2026-11-14, 37 with P2-6's ruling A3 case; individual 25 with ADR 0024 phase 7's Individual status pair; official 19 and individual 27 with an earlier Preview and a second version)",
+    JSON.stringify(pinned) === JSON.stringify({ official: 19, path: 27, journey: 17, launch: 37, individual: 27 }) ? [] : [`BOTH_SIDED is ${JSON.stringify(pinned)}`]);
   const oneSided = [...docs.values()].flatMap((d) => d.cases.filter((c) => c.sides.length === 1).map((c) => `${d.pair} ${c.sides[0]} ${c.name}`)).sort();
   const listed = Object.entries(ONE_SIDED as Record<string, Record<string, { side: string }>>)
     .flatMap(([pair, cases]) => Object.entries(cases).map(([name, v]) => `${pair} ${v.side} ${name}`)).sort();
@@ -492,6 +749,32 @@ console.log("\n(e) the loader's refusals (a minimal official file, written to a 
     const err = tryLoad(what.replace(/\W+/g, "-"), edit);
     ok(`refused: ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
   }
+  // the journey pair's state block (ADR 0024 phase 7): an official case
+  // carrying one is refused, and so is a journey case (the real file's
+  // first, edited) without one or with a field missing
+  {
+    const err = tryLoad("a-state-block-outside-the-journey-pair", (d) => { (d.cases[0] as Record<string, unknown>).state = {}; });
+    ok("refused: a state block outside the journey pair",
+      err !== null && /only a journey case carries state/.test(err) ? [] : [`got ${err ?? "no error"}`]);
+  }
+  const journeyRaw = readText("scripts/migration-rehearsal/fixtures/parity-journey.cases.json");
+  const journeyEdits: Array<[string, (c: Record<string, unknown>) => void, RegExp]> = [
+    ["a journey case without its state block", (c) => { delete c.state; }, /: state is not an object/],
+    ["a journey case's state block with a field missing", (c) => { delete (c.state as Row).pct; }, /: state: missing pct/],
+  ];
+  for (const [what, edit, re] of journeyEdits) {
+    const d = JSON.parse(journeyRaw) as { cases: Array<Record<string, unknown>> };
+    edit(d.cases[0]);
+    const file = path.join(dir, `${what.replace(/\W+/g, "-")}.cases.json`);
+    fs.writeFileSync(file, JSON.stringify(d));
+    let err: string | null = null;
+    try {
+      loadCases(file);
+    } catch (e) {
+      err = String(e);
+    }
+    ok(`refused: ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
+  }
 
   // H2: a minimal launch file, its SQL call and its resolver params edited
   // one rule at a time
@@ -546,6 +829,89 @@ console.log("\n(e) the loader's refusals (a minimal official file, written to a 
   for (const [what, edit, re] of launchRefusals) {
     const err = tryLaunch(`launch-${what.replace(/\W+/g, "-")}`, edit);
     ok(`refused (H2): ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
+  }
+
+  // Pair 5: a minimal individual file, its enrolment, call and expect edited
+  // one rule at a time; the last three entries are writer cases, each refused
+  // with the loader's own message before the expect check
+  type IndividualCase = { name: string; given: Tables; call: Record<string, unknown>; expect: Record<string, unknown> };
+  const individualBase = () => ({
+    format: 1,
+    pair: "individual",
+    now: "2026-06-01T00:00:00Z",
+    ids: {
+      "@O": "00000000-0000-0000-0107-0a0000000001", "@L": "00000000-0000-0000-0107-010000000001",
+      "@C": "00000000-0000-0000-0107-020000000001", "@V": "00000000-0000-0000-0107-040000000001",
+      "@S": "00000000-0000-0000-0107-110000000001", "@A": "00000000-0000-0000-0107-0b0000000001",
+    },
+    world: {
+      organizations: [{ id: "@O" }],
+      users: [{ id: "@L", organization_id: "@O" }],
+      courses: [{ id: "@C", organization_id: "@O", pass_required: true }],
+      course_versions: [{ id: "@V", course_id: "@C" }],
+    } as Tables,
+    cases: [{
+      name: "individual/minimal",
+      given: {
+        course_assignments: [{ id: "@S", course_id: "@C", organization_id: "@O", assignee_type: "user", user_id: "@L", due_at: "2000-01-01T00:00:00Z" }],
+      },
+      call: { user_id: "@L", course_id: "@C", pass_required: true },
+      expect: {
+        status: "not_started", done: false, passed: false, official_score: null, started_at: null, completed_at: null,
+        due_at: "2000-01-01T00:00:00Z", overdue: true,
+      },
+    }] as IndividualCase[],
+  });
+  type IndividualDoc = ReturnType<typeof individualBase>;
+  const tryIndividual = (name: string, edit: (d: IndividualDoc) => void): string | null => {
+    const d = individualBase();
+    edit(d);
+    const file = path.join(dir, `${name}.cases.json`);
+    fs.writeFileSync(file, JSON.stringify(d));
+    try {
+      loadCases(file);
+      return null;
+    } catch (e) {
+      return String(e);
+    }
+  };
+  ok("the minimal individual file loads", tryIndividual("individual-ok", () => {}) === null ? [] : [String(tryIndividual("individual-ok", () => {}))]);
+  const individualRefusals: Array<[string, (d: IndividualDoc) => void, RegExp]> = [
+    ["no enrolment row", (d) => { delete d.cases[0].given.course_assignments; }, /exactly one course_assignments row/],
+    ["two enrolment rows", (d) => {
+      d.cases[0].given.course_assignments.push({ ...d.cases[0].given.course_assignments[0] });
+    }, /exactly one course_assignments row/],
+    ["an enrolment with no due date", (d) => { d.cases[0].given.course_assignments[0].due_at = null; }, /no due date in the past/],
+    ["an enrolment due in the future", (d) => {
+      d.cases[0].given.course_assignments[0].due_at = "2999-01-01T00:00:00Z";
+      d.cases[0].expect.due_at = "2999-01-01T00:00:00Z";
+    }, /no due date in the past/],
+    ["expect.due_at another instant than the enrolment's", (d) => { d.cases[0].expect.due_at = "1999-01-01T00:00:00Z"; },
+      /expect\.due_at and the enrolment's due_at differ/],
+    ["call.pass_required other than the course's", (d) => { d.cases[0].call.pass_required = false; },
+      /call\.pass_required and the course's pass_required differ/],
+    ["a completed attempt row that names no completed_at", (d) => {
+      d.cases[0].given.course_attempts = [{ id: "@A", course_version_id: "@V", user_id: "@L", organization_id: "@O",
+        context_kind: "individual", context_key: "individual", status: "completed", completion_status: "completed",
+        success_status: "unknown", started_at: "2026-02-01T09:00:00Z", completed_at: null }];
+    }, /is completed and names no completed_at/],
+    ["a status outside the four words", (d) => { d.cases[0].expect.status = "passed"; }, /is not one of not_started/],
+    ["expect without done", (d) => { delete d.cases[0].expect.done; }, /missing done/],
+    ["a call that names a context key", (d) => { d.cases[0].call.context_key = "individual"; },
+      /call holds exactly user_id, course_id and pass_required/],
+    ["a writer case", (d) => { (d.cases[0] as Record<string, unknown>).writer = true; }, /an individual case is no writer case/],
+    ["a writer case that carries expect.writer", (d) => {
+      (d.cases[0] as Record<string, unknown>).writer = true;
+      d.cases[0].expect.writer = Object.fromEntries(FIELDS.writer.map((k: string) => [k, null]));
+    }, /an individual case is no writer case/],
+    ["a writer case on the TypeScript side only", (d) => {
+      (d.cases[0] as Record<string, unknown>).writer = true;
+      (d.cases[0] as Record<string, unknown>).sides = ["ts"];
+    }, /an individual case is no writer case/],
+  ];
+  for (const [what, edit, re] of individualRefusals) {
+    const err = tryIndividual(`individual-${what.replace(/\W+/g, "-")}`, edit);
+    ok(`refused (individual): ${what}`, err !== null && re.test(err) ? [] : [`got ${err ?? "no error"}`]);
   }
   fs.rmSync(dir, { recursive: true, force: true });
 }

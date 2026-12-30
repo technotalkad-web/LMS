@@ -8,7 +8,8 @@ import {
   type GrantSnapshot,
   type PgError,
 } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
+import { inRequestContext, type RequestContext } from "./request-context";
 import { GRANT_EXPIRY_CHOICES, expiryFromDays, notifyLearnerOfDecision } from "./requests";
 import { countingMemberIds } from "@/lib/auth/org-membership";
 import { orgCourse } from "@/lib/courses/lookup";
@@ -45,14 +46,17 @@ import type { ActionError, PerLearnerResult } from "@/lib/actions/types";
  * not read the learner's records") and inserts nothing; the expiry sweep
  * stays fail-soft.
  *
- * ADR 0024 P2-5: a Preview is never an official result. The attempts read
- * drops `context_kind = 'preview'` rows (readWithContextFilter and
- * withoutPreviews, one decision for every page of the call), as the queue
- * page does, so a learner whose only failed row is a Preview is skipped as
- * not failed and `attempts_used` counts real attempts only. On a database
- * without 0107 the filter's missing-column error reads today's select once;
- * any other error reports every learner failed, as before. Phase 4 (step 37)
- * moves this read to readContextResult.
+ * ADR 0024 step 37: these grants are for the Individual course only (a
+ * manager's ticket names a course, never a path). Every read and update here
+ * is the Individual course's: the attempts, the expiry sweep, the open rows
+ * and the read-back. A learner who failed the course only inside a learning
+ * path or a journey is skipped as not failed, an open request there holds
+ * nothing back, and a lapsed grant there is left alone. A Preview is never
+ * one of these rows. On a database without 0107, whose rows all are
+ * Individual, the filter's missing-column error reads today's rows once
+ * (one decision for the call); any other error reports every learner
+ * failed, as before. The attempts are paged here for the named learners
+ * instead of reading each through readContextResult.
  *
  * ADR 0030 rule 10: each granted learner is mailed only while their
  * membership counts. The organisation's members that count are read once
@@ -98,6 +102,8 @@ import type { ActionError, PerLearnerResult } from "@/lib/actions/types";
  */
 /** `status` is a 0002 column; only `is_revision` (0103) can be missing (the narrower-select fallback). */
 const ATTEMPT_COLUMNS = "id, user_id, status, score, started_at, completed_at, completion_status, success_status";
+/** The one context these grants are for (the header). */
+const INDIVIDUAL: RequestContext = { kind: "individual" };
 export async function grantExtraAttempts(
   svc: SupabaseClient,
   args: {
@@ -135,25 +141,27 @@ export async function grantExtraAttempts(
   const verIds = (verRows as Array<{ id: string }>).map((v) => v.id);
   type Att = ScorableAttempt & { user_id: string };
   const attempts: Att[] = [];
+  // One decision of the Individual filter for every read and update of the call.
+  const inContext: ContextFilterState = { applies: null };
   if (verIds.length) {
     // The rows carry `is_revision` (the narrower-select fallback,
     // readPagedWithOptionalColumn: the first page decides the column list
     // for the rest). Any failed page, or a page with neither rows nor an
-    // error, reports every learner failed. Previews are dropped (the header).
-    // Each call is counted where it is built: every page and each fallback.
-    const previews: ContextFilterState = { applies: null };
+    // error, reports every learner failed. The Individual course's rows only
+    // (the header). Each call is counted where it is built: every page and
+    // each fallback.
     const attemptsRead = await readPagedWithOptionalColumn<Att>(
       "is_revision",
-      (cols, from, to) =>
-        readWithContextFilter(previews, (apply) => {
-          spendCalls(budget, 1);
-          return withoutPreviews(
-            svc.from("course_attempts").select(cols).eq("organization_id", args.orgId).in("user_id", ids).in("course_version_id", verIds),
-            apply
-          )
-            .order("id")
-            .range(from, to);
-        }) as unknown as PromiseLike<{ data: Att[] | null; error: PgError }>,
+      individualContextOnly<Att>(inContext, (cols, from, to, apply) => {
+        spendCalls(budget, 1);
+        return inRequestContext(
+          svc.from("course_attempts").select(cols).eq("organization_id", args.orgId).in("user_id", ids).in("course_version_id", verIds),
+          INDIVIDUAL,
+          apply
+        )
+          .order("id")
+          .range(from, to) as unknown as PromiseLike<{ data: Att[] | null; error: PgError }>;
+      }),
       ATTEMPT_COLUMNS,
       { nullIsError: true }
     );
@@ -175,26 +183,33 @@ export async function grantExtraAttempts(
   }
 
   // A lapsed grant (approved, unused, expired) still occupies the one-open
-  // slot; close it so a new grant can be made.
-  spendCalls(budget, 1);
-  await svc
-    .from("attempt_requests")
-    .update({ status: "expired" })
-    .eq("organization_id", args.orgId)
-    .eq("course_id", course.id)
-    .in("user_id", ids)
-    .eq("status", "approved")
-    .is("used_at", null)
-    .lt("expires_at", new Date().toISOString())
-    .then(({ error }) => {
-      if (error && (error as { code?: string }).code !== "23514") console.warn("[grant] expiry sweep:", error.message);
-    });
-  spendCalls(budget, 1);
-  const { data: openRows, error: openErr } = await svc
-    .from("attempt_requests")
-    .select("user_id, status, used_at")
-    .eq("course_id", course.id)
-    .in("user_id", ids);
+  // slot of its context; close it so a new grant can be made. An update that
+  // names a missing column writes nothing, so the fallback is safe here too.
+  const { error: sweepErr } = await readWithContextFilter(inContext, (apply) => {
+    spendCalls(budget, 1);
+    return inRequestContext(
+      svc
+        .from("attempt_requests")
+        .update({ status: "expired" })
+        .eq("organization_id", args.orgId)
+        .eq("course_id", course.id)
+        .in("user_id", ids)
+        .eq("status", "approved")
+        .is("used_at", null)
+        .lt("expires_at", new Date().toISOString()),
+      INDIVIDUAL,
+      apply
+    );
+  });
+  if (sweepErr && (sweepErr as { code?: string }).code !== "23514") console.warn("[grant] expiry sweep:", sweepErr.message);
+  const { data: openRows, error: openErr } = await readWithContextFilter(inContext, (apply) => {
+    spendCalls(budget, 1);
+    return inRequestContext(
+      svc.from("attempt_requests").select("user_id, status, used_at").eq("course_id", course.id).in("user_id", ids),
+      INDIVIDUAL,
+      apply
+    );
+  });
   if (openErr || !openRows) return unreadable("open requests");
   const open = new Set<string>();
   for (const r of openRows as Array<{ user_id: string; status: string; used_at: string | null }>) {
@@ -283,16 +298,23 @@ export async function grantExtraAttempts(
     const found = new Set<string>();
     for (const part of chunk(list.map((g) => g.uid), 150)) {
       if (!room()) return "unconfirmed";
-      spendCalls(budget, 1);
-      const { data, error } = await svc
-        .from("attempt_requests")
-        .select("user_id")
-        .eq("organization_id", args.orgId)
-        .eq("course_id", course.id)
-        .eq("status", "approved")
-        .eq("decided_by", args.decidedBy)
-        .eq("decided_at", nowIso)
-        .in("user_id", part);
+      // The open rows' read has decided the filter, so this is one call.
+      const { data, error } = await readWithContextFilter(inContext, (apply) => {
+        spendCalls(budget, 1);
+        return inRequestContext(
+          svc
+            .from("attempt_requests")
+            .select("user_id")
+            .eq("organization_id", args.orgId)
+            .eq("course_id", course.id)
+            .eq("status", "approved")
+            .eq("decided_by", args.decidedBy)
+            .eq("decided_at", nowIso)
+            .in("user_id", part),
+          INDIVIDUAL,
+          apply
+        );
+      });
       if (error || !Array.isArray(data)) return "unconfirmed";
       for (const r of data as Array<{ user_id: string }>) found.add(r.user_id);
     }

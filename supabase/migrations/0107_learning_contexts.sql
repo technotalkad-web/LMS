@@ -371,6 +371,12 @@ declare
   r record;
   v_cols text;
 begin
+  -- never after 0109: this file's refresh functions and views would take the place of 0109's
+  if to_regclass('public.v_individual_enrollment_status') is not null then
+    raise exception '0107 refused: public.v_individual_enrollment_status is present, so 0109 is applied. Nothing changed.'
+      using errcode = 'P0001', hint = 'ADR 0024 step 21: 0107 is never pasted after 0109. On staging paste ops/0109-reverse.sql first.';
+  end if;
+
   for r in
     select * from (values
       ('public.organizations',                    '0001'),
@@ -389,19 +395,13 @@ begin
       ('public.learning_path_assignments',        '0008'),
       ('public.notification_templates',           '0014'),
       ('public.lrs_forward_outbox',               '0044'),
-      ('public.xp_events',                        '0053'),
-      ('public.user_badges',                      '0053'),
-      ('public.gamification_settings',            '0053'),
-      ('public.user_gamification',                '0053'),
-      ('public.gamification_badges',              '0053'),
-      ('public.gamification_recognitions',        '0053'),
-      ('public.journey_programs',                 '0058'),
-      ('public.journey_days',                     '0058'),
-      ('public.journey_versions',                 '0058'),
-      ('public.journey_enrollments',              '0058'),
+      ('public.xp_events', '0053'), ('public.user_badges', '0053'),
+      ('public.gamification_settings', '0053'), ('public.user_gamification', '0053'),
+      ('public.gamification_badges', '0053'), ('public.gamification_recognitions', '0053'),
+      ('public.journey_programs', '0058'), ('public.journey_days', '0058'),
+      ('public.journey_versions', '0058'), ('public.journey_enrollments', '0058'),
       ('public.journey_day_progress',             '0058'),
-      ('public.org_api_keys',                     '0071'),
-      ('public.org_integration_settings',         '0071'),
+      ('public.org_api_keys', '0071'), ('public.org_integration_settings', '0071'),
       ('public.attempt_requests',                 '0083'),
       ('public.mv_course_interaction_breakdown',  '0031'),
       ('public.mv_course_interaction_top_wrong',  '0035'),

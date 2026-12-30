@@ -3,6 +3,8 @@ import { createClient } from "@/lib/supabase/server";
 import { CHECK_FAILED, isOrgAdminCaller } from "@/lib/auth/api-admin";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { countLearnerAttemptsOnCourse, isLearnerHistoryError } from "@/lib/courses/learner-history";
+import { purgeBeforeDelete, type DeleteRequest } from "@/lib/preview/purge";
+import { countKeptOnCourse } from "@/lib/preview/runs";
 
 /**
  *   PATCH  /api/courses/[courseId]
@@ -162,11 +164,23 @@ export async function PATCH(
 /**
  * DELETE refuses (409) while learner attempts exist on any version of the
  * course (ADR 0003 step 12; same definition as the 0098 delete guard: staff
- * attempts don't count, former members' do). The delete itself stays an RLS
- * delete, so a non-admin still deletes nothing.
+ * attempts don't count, former members' do), and while earlier staff attempts
+ * that are kept exist (ADR 0024 steps 82 and 85).
+ *
+ * An administrator's delete is two requests (ADR 0024 step 85). Without
+ * `confirm` it answers { deleted: false, counts, selection_hash }, the summary
+ * of the preview data the delete takes along, and deletes nothing. With
+ * `confirm` and that hash: the preview data (lib/preview/purge.ts), then the
+ * course. A purge call that fails is a 503, also on a database without 0107;
+ * a preview kept for review is a 409.
+ *
+ * The delete itself stays on the caller's session, never the service role,
+ * which the learner-history guard lets through. A caller who is no
+ * administrator reaches no count and no purge, and their RLS delete removes
+ * nothing.
  */
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ courseId: string }> }
 ) {
   const { courseId } = await params;
@@ -180,15 +194,20 @@ export async function DELETE(
       { status: 409 }
     );
 
+  const body = ((await request.json().catch(() => null)) ?? {}) as DeleteRequest;
+  let purged = false;
   const {
     data: { user },
   } = await supabase.auth.getUser();
   if (user) {
-    const { data: course } = await supabase
+    const { data: course, error: courseError } = await supabase
       .from("courses")
       .select("id, organization_id")
       .eq("id", courseId)
       .maybeSingle();
+    // A course that cannot be read is not deleted unchecked. An id that is not
+    // a uuid (22P02) names no course and takes the delete's own answer below.
+    if (courseError && courseError.code !== "22P02") return NextResponse.json({ error: CHECK_FAILED }, { status: 503 });
     const orgId = (course as { organization_id?: string } | null)?.organization_id;
     if (orgId) {
       // ADR 0030: administrator rights only from a membership that counts.
@@ -203,25 +222,37 @@ export async function DELETE(
           { auth: { persistSession: false } }
         );
         let learnerAttempts: number;
+        let kept = 0;
         try {
           learnerAttempts = await countLearnerAttemptsOnCourse(svc, courseId);
+          if (learnerAttempts === 0) kept = await countKeptOnCourse(svc, courseId);
         } catch (e) {
-          return NextResponse.json(
-            { error: e instanceof Error ? e.message : "Could not check learner history" },
-            { status: 503 }
-          );
+          console.warn("[courses] delete: attempts not counted:", e instanceof Error ? e.message : "unknown");
+          return NextResponse.json({ error: "Could not check learner history. Nothing was deleted. Try again" }, { status: 503 });
         }
         if (learnerAttempts > 0) return refuse(learnerAttempts);
+        if (kept > 0) {
+          return NextResponse.json(
+            { error: "This item holds earlier staff attempts that are kept. Archive it instead", attempt_count: kept },
+            { status: 409 }
+          );
+        }
+        const purge = await purgeBeforeDelete(svc, { orgId, actorId: user.id, scope: { course_id: courseId } }, body);
+        if (!purge.go) return NextResponse.json(purge.body, { status: purge.status });
+        purged = true;
       }
     }
   }
 
-  const { error } = await supabase
+  const { data: deleted, error } = await supabase
     .from("courses")
     .delete()
-    .eq("id", courseId);
+    .eq("id", courseId)
+    .select("id");
   // A learner attempt that arrived after the count: the 0098 trigger refuses.
   if (isLearnerHistoryError(error)) return refuse(null);
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-  return NextResponse.json({ ok: true });
+  if (!purged) return NextResponse.json({ ok: true });
+  if ((deleted ?? []).length === 0) return NextResponse.json({ error: "Course not found" }, { status: 404 });
+  return NextResponse.json({ ok: true, deleted: true });
 }

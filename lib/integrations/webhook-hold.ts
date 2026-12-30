@@ -58,12 +58,10 @@
  *   - SCORM 1.2 rows completed before SCORM_LATCH_FROM (note F1 of ADR 0024).
  *     Before the SCORM commit route joined the latch (ADR 0024 step 28) it
  *     sent `course_completed` inline and left the latch null, so without this
- *     bound the sweep would send each of those completions a second time. The
- *     constant is a
- *     PLACEHOLDER far in the future, which sweeps no SCORM row at all. The
- *     real value is written in the last commit before the merge that puts the
- *     latched route on staging: a UTC time after that deploy has finished;
- *     corrected before the merge if the deploy slips, never moved once live.
+ *     bound the sweep would send each of those completions a second time. Its
+ *     value is a UTC time after the staging deploy of the latched route has
+ *     finished: corrected before that time if the deploy slips, never moved
+ *     once a sweep has run past it.
  *   - Previews. The writer never stamps one, but 0107's own backfill stamped
  *     every row already complete at the paste, previews included.
  * PostgREST cannot OR a parent column with an embedded one, so the bound makes
@@ -209,23 +207,12 @@ export const WEBHOOK_HOLD_ATTENTION_HOURS = 24;
 export const WEBHOOK_HOLD_SWEEP_FROM = "2026-11-05T00:00:00.000Z";
 
 /**
- * PLACEHOLDER, set before the merge (note F1 of ADR 0024; see the header): a
- * SCORM 1.2 row completed before this instant is never held, because the old
- * commit route sent its message without the latch. The far-future value is
- * the safe default: no SCORM 1.2 row is swept. Too early a value sends
- * messages twice; too late only loses the sweep's retry for a few rows.
- *
- * The commit that sets the real value changes, together:
- *   - the constant below;
- *   - the word PLACEHOLDER and its sentences, in this comment (this list
- *     too) and in the header above;
- *   - tests/unit/webhook-hold.test.ts: the literal and the name of the
- *     "PLACEHOLDER: the far-future literal" check, and the whole block of
- *     "the PLACEHOLDER sweeps no scorm12 row at all", which goes. Both turn
- *     red as soon as the value is real. The check that main must have a real
- *     value stays as it is.
+ * Note F1 of ADR 0024 (see the header): a SCORM 1.2 row completed before this
+ * instant is never held, because the old commit route sent its message without
+ * the latch. Too early a value sends messages twice; too late only loses the
+ * sweep's retry for a few rows. Never moved once a sweep has run past it.
  */
-export const SCORM_LATCH_FROM = "9999-12-31T00:00:00.000Z";
+export const SCORM_LATCH_FROM = "2026-12-30T10:00:00.000Z";
 
 /**
  * Subrequests one Workers request may make on production's Workers plan,

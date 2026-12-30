@@ -800,12 +800,15 @@ $$;
 -- (46) 6n, gamification_close_month's highest_scorer (step 35): in Org Z, of
 --      its own (gamification on, UTC), last month's official results of the
 --      Individual and path contexts are averaged per learner; a revision
---      row, an abandoned row, a preview and a journey row of last month, and
---      an official result of this month, never count
+--      row, an abandoned row, a practice row, a preview and a journey row of
+--      last month, and an official result of this month, never count; a
+--      second call for the same month writes nothing
 --   Z1: Individual C1 0.8 and path PZ C2 0.6, both official, last month; a
 --       revision row 1.0 and an abandoned completed row 1.0 on C1, a
 --       preview 1.0 on C2, last month                       -> 0.7, rank 1
---   Z2: Individual C1 0.5 last month; Individual C2 0.9 this month
+--   Z2: Individual C1 0.5 last month, then a practice row 1.0 on it (a
+--       normal completed attempt after the official one), last month;
+--       Individual C2 0.9 this month
 --                                                           -> 0.5, rank 2
 --   Z3: a journey row 1.0 last month only                   -> no row
 -- ---------------------------------------------------------------------------
@@ -867,6 +870,8 @@ declare
   tm   constant timestamptz := date_trunc('month', (now() at time zone 'UTC'))::timestamp at time zone 'UTC'
                                + interval '1 hour';
   got  text;
+  kept text;
+  again text;
 begin
   insert into public.course_attempts (id, course_version_id, user_id, organization_id, status, completion_status,
                                       success_status, score, started_at, completed_at, context_kind, learning_path_id,
@@ -885,9 +890,11 @@ begin
      lm + interval '2 days', 'individual', null, false, false, null, null, null, null, 'Normal'),
     (pg_temp.u('000107192305'), e3, z1, orgz, 'completed', 'completed', 'unknown', 1.0, lm + interval '3 days',
      lm + interval '3 days', 'preview', null, false, true, 'course', null, null, null, 'Normal'),
-    -- Z2: Individual C1 0.5 last month; Individual C2 0.9 this month
+    -- Z2: Individual C1 0.5 last month and a practice row on it; Individual C2 0.9 this month
     (pg_temp.u('000107192306'), e1, z2, orgz, 'completed', 'completed', 'unknown', 0.5, lm, lm + interval '5 minutes',
      'individual', null, false, false, null, null, null, null, 'Normal'),
+    (pg_temp.u('000107192309'), e1, z2, orgz, 'completed', 'completed', 'unknown', 1.0, lm + interval '1 day',
+     lm + interval '1 day', 'individual', null, false, false, null, null, null, null, 'Normal'),
     (pg_temp.u('000107192307'), e3, z2, orgz, 'completed', 'completed', 'unknown', 0.9, tm, tm + interval '5 minutes',
      'individual', null, false, false, null, null, null, null, 'Normal'),
     -- Z3: a journey row only
@@ -902,6 +909,15 @@ begin
      and r.period = to_char((now() at time zone 'UTC')::date - interval '1 month', 'YYYY-MM');
   if got is distinct from '1 1 0.7000; 2 2 0.5000' then
     bad := bad || format('highest_scorer of Org Z reads %s (expected 1 Z1 0.7000; 2 Z2 0.5000)', coalesce(got, 'nothing'));
+  end if;
+  -- One write per period: the rows are the same stored rows (ctid) after a second call.
+  select string_agg(r.ctid::text || ' ' || r::text, '; ' order by r.category, r.rank) into kept
+    from public.gamification_recognitions r where r.organization_id = orgz;
+  perform public.gamification_close_month();
+  select string_agg(r.ctid::text || ' ' || r::text, '; ' order by r.category, r.rank) into again
+    from public.gamification_recognitions r where r.organization_id = orgz;
+  if again is distinct from kept then
+    bad := bad || format('a second call for the month changed the recognitions of Org Z: %s, before %s', coalesce(again, 'nothing'), coalesce(kept, 'nothing'));
   end if;
   if cardinality(bad) > 0 then
     raise exception 'assert-0107: (46) %', array_to_string(bad, '; ');
