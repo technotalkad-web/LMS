@@ -198,10 +198,24 @@ async function failedEmailItems(svc: AnyClient, orgId: string, orgSlug: string, 
 }
 
 async function overdueItems(svc: AnyClient, orgId: string, orgSlug: string, priority: AttentionPriority): Promise<AttentionItem[]> {
-  // Set-based count in Postgres (migration 0087) — correct (no truncation) and
-  // fast (one indexed query, never blocks the landing). Fail-soft pre-0087.
-  const { data, error } = await svc.rpc("attention_overdue_count", { p_org: orgId });
-  if (error) return [];
+  // One set-based count in Postgres, never truncated. As 0087 defines it, it
+  // counts (learner, course) pairs on courses; as 0109 does, active members
+  // with anything overdue on a course, a path or a journey. The answer does
+  // not say which, so the words below are true of both. Fail-soft: a count
+  // that cannot be read shows no line, and leaves one log line.
+  let data: unknown;
+  let code: string | null | undefined;
+  try {
+    const res = await svc.rpc("attention_overdue_count", { p_org: orgId });
+    data = res.data;
+    if (res.error) code = res.error.code ?? null;
+  } catch {
+    code = "thrown";
+  }
+  if (code !== undefined) {
+    console.warn(JSON.stringify({ event: "attention_overdue_unreadable", org_id: orgId, code }));
+    return [];
+  }
   const row = Array.isArray(data) ? data[0] : data;
   const count = Number(row?.overdue_count ?? 0);
   if (!count) return [];
@@ -211,11 +225,11 @@ async function overdueItems(svc: AnyClient, orgId: string, orgSlug: string, prio
     key: `overdue:all:${count}`,
     type: "overdue",
     priority,
-    title: `${count} learner${count === 1 ? "" : "s"} overdue on assigned courses`,
+    title: `Overdue learning: ${count}`,
     who: null,
-    context: "Past the due date, not completed",
+    context: "Past the due date, not finished",
     occurredAt: row?.latest_due ?? new Date().toISOString(),
-    actionLabel: "Review at-risk learners",
+    actionLabel: "Open reports",
     href: `/${orgSlug}/reports#at-risk`,
     inline: null,
     dismissible: true,

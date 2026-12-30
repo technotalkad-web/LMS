@@ -520,7 +520,7 @@ async function main() {
   {
     const src = read("app/[org]/(admin)/analytics/page.tsx");
     const at = (needle: string) => src.indexOf(needle);
-    const lens = src.slice(at("const { data: qRows }"), at("/* ---- filter options for the bar ---- */"));
+    const lens = src.slice(at("const qRead = await readWithLens"), at("/* ---- filter options for the bar ---- */"));
     eq("imports the helpers", /from "@\/lib\/interactions\/labels"/.test(src), true);
     eq("reads after the ten-row read", lens.indexOf(".limit(10)") < lens.indexOf("missingLabelIds("), true);
     eq("missing, fetch, merge, in that order",
@@ -529,9 +529,9 @@ async function main() {
     eq("and passes those", lens.includes("fetchInteractionLabels(svc, lensVersionIds, missingLabels)"), true);
     eq("no label read on a learner's 360 view, which never renders the list", lens.includes("if (missingLabels.length && !learnerParam) {"), true);
     eq("the list renders only after both learner returns",
-      src.indexOf("{questions.length === 0 ? (") > src.indexOf("if (learner360) {") && src.indexOf("if (learner360) {") > src.indexOf("if (learnerParam && !learner360) {"), true);
+      src.indexOf("questions.length === 0 ? (") > src.indexOf("if (learner360) {") && src.indexOf("if (learner360) {") > src.indexOf("if (learnerParam && !learner360) {"), true);
     eq("never the scoped versionIds", /fetchInteractionLabels\(\s*svc,\s*versionIds/.test(src), false);
-    eq("qs stays a const", /const qs = \(qRows \?\? \[\]\) as QRow\[\];/.test(lens), true);
+    eq("qs stays a const: the rows, or none when a read failed", /const qs = questionsError \? \[\] : qRead\.data;/.test(lens), true);
     eq("questions are built from the merged rows", lens.includes("questions = labelled.map("), true);
     eq("the renderer is unchanged", src.includes('{q.interaction_label ?? q.interaction_id.split("/").pop()}'), true);
     eq("one label read", (src.match(/fetchInteractionLabels\(/g) ?? []).length, 1);

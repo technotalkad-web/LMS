@@ -11,6 +11,7 @@ import {
   feedbackCsvRow,
   FEEDBACK_EXPORT_MAX_ROWS,
   pageFeedbackRows,
+  readFeedbackPathNames,
 } from "@/lib/interactions/feedback";
 import { csvEscape } from "@/lib/util/csv";
 
@@ -21,8 +22,12 @@ import { csvEscape } from "@/lib/util/csv";
  * feedback statement (no staff preview, no revision visit, no reset attempt;
  * the rule of migration 0106's view) with the learner's name, email and
  * employee id, the question, the response and its label, and whether it is
- * the learner's counted (newest) answer. Used by the "Download CSV" form of
- * the Learner feedback section on /[org]/library/[courseId]/reports.
+ * the learner's counted (newest) answer. The last two columns are the product
+ * the answer was given in (Library, Learning path or Journey) and the
+ * learning path's name (ADR 0024 step 50): with migration 0109 Counted is per
+ * product, without it both are empty and Counted is across products. Used by
+ * the "Download CSV" form of the Learner feedback section on
+ * /[org]/library/[courseId]/reports.
  *
  * Scope: administrators only (canManage; Data Analysts and managers get 403,
  * owner 2026-11-07 and 2026-11-10), tenant-scoped (the caller's own client
@@ -31,7 +36,8 @@ import { csvEscape } from "@/lib/util/csv";
  * `from` and `to` are optional bounds on `stored` (when the LMS received the
  * statement); an empty value is absent; a date-only `to` is inclusive. More
  * than 20,000 rows → 413 and no file. A database without 0106 → 503
- * feedback_unavailable; any other read error → 503 feedback_read_failed.
+ * feedback_unavailable; any other read error, the path names' included → 503
+ * feedback_read_failed and no file.
  * Each file written leaves one platform_audit_log row with ids and counts only.
  * The route logs nothing but error codes (in the reader).
  */
@@ -79,9 +85,14 @@ export async function GET(
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { persistSession: false } }
   );
+  const scope = { orgId: org.id, courseId: c.id };
   const rows: string[][] = [feedbackCsvHeader()];
-  const read = await pageFeedbackRows(svc, c.id, { gte: range.gte, lt: range.lt }, (page) => {
-    for (const r of page) rows.push(feedbackCsvRow(r));
+  const pathIds: Array<string | null | undefined> = [];
+  const read = await pageFeedbackRows(svc, scope, { gte: range.gte, lt: range.lt }, (page) => {
+    for (const r of page) {
+      rows.push(feedbackCsvRow(r));
+      pathIds.push(r.learning_path_id);
+    }
   });
   if (read.missing) {
     return NextResponse.json({ error: "feedback_unavailable" }, { status: 503 });
@@ -95,6 +106,16 @@ export async function GET(
       { status: 413 }
     );
   }
+
+  // ---- the last cell, Learning path: the names of this organisation's paths ----
+  const pathNames = await readFeedbackPathNames(svc, scope, pathIds);
+  if (!pathNames) {
+    return NextResponse.json({ error: "feedback_read_failed" }, { status: 503 });
+  }
+  pathIds.forEach((id, i) => {
+    const row = rows[i + 1];
+    if (id) row[row.length - 1] = pathNames.get(id) ?? "";
+  });
 
   // UTF-8 BOM so Excel detects encoding correctly on Windows. Rows are written
   // in the order read; every cell goes through csvEscape (the formula guard).

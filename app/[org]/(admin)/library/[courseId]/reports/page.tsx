@@ -7,6 +7,7 @@ import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { loadEnrolledCourseStatus, userCourseKey } from "@/lib/scoring/status";
 import { fetchCourseRevisitSummary } from "@/lib/attempts/revision-visits";
 import { fetchInteractionLabels, mergeInteractionLabels, missingLabelIds } from "@/lib/interactions/labels";
+import { readWithLens, type LensState } from "@/lib/interactions/lens";
 import FeedbackSection from "./feedback-section";
 
 // =============================================================================
@@ -170,21 +171,8 @@ export default async function CourseReportsPage({
   // Two matviews: one with correct/incorrect counts per question, one
   // with the top wrong responses per question (added in migration 0035).
   // Both are course-scoped so the row counts stay tiny per page render.
-  const { data: interactionRows } = await svc
-    .from("mv_course_interaction_breakdown")
-    .select(
-      "interaction_id, interaction_label, total_responses, distinct_learners, correct_count, incorrect_count, correct_rate"
-    )
-    .eq("course_id", c.id)
-    .order("interaction_id", { ascending: true });
-
-  const { data: topWrongRows } = await svc
-    .from("mv_course_interaction_top_wrong")
-    .select("interaction_id, rank, response, freq")
-    .eq("course_id", c.id)
-    .order("interaction_id", { ascending: true })
-    .order("rank", { ascending: true });
-
+  // Both are read in one lens, every product together (lib/interactions/
+  // lens.ts); a failed read shows an error, never an empty table.
   type InteractionRow = {
     interaction_id: string;
     interaction_label: string | null;
@@ -200,17 +188,36 @@ export default async function CourseReportsPage({
     response: string;
     freq: number;
   };
+  const lens: LensState = { applies: null };
+  const breakdownRead = await readWithLens<InteractionRow>(
+    lens,
+    "interaction_id, interaction_label, total_responses, distinct_learners, correct_count, incorrect_count, correct_rate",
+    (columns, inLens) =>
+      inLens(svc.from("mv_course_interaction_breakdown").select(columns).eq("course_id", c.id))
+        .order("interaction_id", { ascending: true })
+  );
+  const topWrongRead = breakdownRead.error
+    ? null
+    : await readWithLens<WrongRow>(lens, "interaction_id, rank, response, freq", (columns, inLens) =>
+        inLens(svc.from("mv_course_interaction_top_wrong").select(columns).eq("course_id", c.id))
+          .order("interaction_id", { ascending: true })
+          .order("rank", { ascending: true })
+      );
+  const questionsError = breakdownRead.error ?? topWrongRead?.error ?? null;
+  if (questionsError) {
+    console.warn(JSON.stringify({ event: "question_breakdown_unreadable", where: "course_reports", course_id: c.id, code: questionsError.code ?? null }));
+  }
   // ADR 0016 step 13: the matview labels a question from name->>'en-US' only,
   // so a non-English course's rows arrive with a null label. Those are read
   // from the course's answered statements; the id stays the renderer's fallback.
-  const breakdown = (interactionRows ?? []) as InteractionRow[];
+  const breakdown = questionsError ? [] : breakdownRead.data;
   const missingLabels = missingLabelIds(breakdown);
   const labels = missingLabels.length
     ? await fetchInteractionLabels(svc, versionIds, missingLabels)
     : new Map<string, string>();
   const interactions = mergeInteractionLabels(breakdown, labels);
   const topWrongByInteraction = new Map<string, WrongRow[]>();
-  for (const w of (topWrongRows ?? []) as WrongRow[]) {
+  for (const w of topWrongRead?.data ?? []) {
     const list = topWrongByInteraction.get(w.interaction_id) ?? [];
     list.push(w);
     topWrongByInteraction.set(w.interaction_id, list);
@@ -363,7 +370,15 @@ export default async function CourseReportsPage({
       {/* §4.3 Per-question breakdown */}
       <section>
         <h2 className="serif text-xl mb-3">Per-question breakdown</h2>
-        {interactions.length === 0 ? (
+        {questionsError ? (
+          <div
+            className="border border-line rounded-2xl bg-paper p-6 text-sm text-ink"
+            role="alert"
+            data-testid="breakdown-unreadable"
+          >
+            The question breakdown could not be read. Reload the page.
+          </div>
+        ) : interactions.length === 0 ? (
           <div className="border border-dashed border-line rounded-2xl bg-paper p-6 text-sm text-muted">
             <strong className="text-ink">No question data yet.</strong>{" "}
             This section populates after learners submit quiz answers in a
@@ -455,16 +470,21 @@ export default async function CourseReportsPage({
             </table>
           </div>
         )}
-        <p className="text-xs text-muted mt-2">
-          Up to 3 wrong-answer variants are tracked per question. Free-text
-          and select-all-that-apply questions often spread across several
-          near-equal distractors — worth a click into the data when the top
-          pick looks small.
-        </p>
-        <p className="text-xs text-muted mt-1" data-testid="breakdown-population-note">
-          This breakdown counts every attempt, staff previews and resets
-          included.
-        </p>
+        {!questionsError && (
+          <>
+            <p className="text-xs text-muted mt-2">
+              Up to 3 wrong-answer variants are tracked per question. Free-text
+              and select-all-that-apply questions often spread across several
+              near-equal distractors — worth a click into the data when the top
+              pick looks small.
+            </p>
+            <p className="text-xs text-muted mt-1" data-testid="breakdown-population-note">
+              {lens.applies
+                ? "This breakdown counts official answers in every product together (Library, learning paths and journeys). Staff previews, revision visits and reset attempts are not counted."
+                : "This breakdown counts every attempt, staff previews and resets included."}
+            </p>
+          </>
+        )}
       </section>
 
       {/* Learner feedback (ADR 0021): administrators only, live */}

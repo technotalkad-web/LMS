@@ -27,6 +27,7 @@ import { readWithContextFilter, withoutPreviews, type ContextFilterState } from 
 import { fetchRevisionVisitStats } from "@/lib/attempts/revision-visits";
 import { contentFilterInOrg } from "@/lib/content/analytics-filter";
 import { fetchInteractionLabels, mergeInteractionLabels, missingLabelIds } from "@/lib/interactions/labels";
+import { readWithLens, type LensState } from "@/lib/interactions/lens";
 import {
   courseProgress,
   formatCourseProgress,
@@ -906,24 +907,35 @@ export default async function AnalyticsPage({
     correct_count: number; incorrect_count: number; correct_rate: number;
   };
   let questions: Array<QRow & { topWrong: string[] }> = [];
+  type WrongRow = { interaction_id: string; response: string };
+  let questionsUnreadable = false;
   if (lensCourse) {
-    const { data: qRows } = await svc
-      .from("mv_course_interaction_breakdown")
-      .select("interaction_id, interaction_label, total_responses, distinct_learners, correct_count, incorrect_count, correct_rate")
-      .eq("course_id", lensCourse)
-      .order("correct_rate", { ascending: true })
-      .limit(10);
-    const qs = (qRows ?? []) as QRow[];
-    const { data: wRows } = qs.length
-      ? await svc
-          .from("mv_course_interaction_top_wrong")
-          .select("interaction_id, rank, response")
-          .eq("course_id", lensCourse)
-          .in("interaction_id", qs.map((q) => q.interaction_id))
-          .order("rank")
-      : { data: [] };
+    // Every product together (lib/interactions/lens.ts), the lens before the
+    // limit; a failed read shows an error, never an empty table.
+    const questionLens: LensState = { applies: null };
+    const qRead = await readWithLens<QRow>(
+      questionLens,
+      "interaction_id, interaction_label, total_responses, distinct_learners, correct_count, incorrect_count, correct_rate",
+      (columns, inLens) =>
+        inLens(svc.from("mv_course_interaction_breakdown").select(columns).eq("course_id", lensCourse))
+          .order("correct_rate", { ascending: true })
+          .limit(10)
+    );
+    const wRead = qRead.data.length
+      ? await readWithLens<WrongRow>(questionLens, "interaction_id, rank, response", (columns, inLens) =>
+          inLens(svc.from("mv_course_interaction_top_wrong").select(columns).eq("course_id", lensCourse))
+            .in("interaction_id", qRead.data.map((q) => q.interaction_id))
+            .order("rank")
+        )
+      : null;
+    const questionsError = qRead.error ?? wRead?.error ?? null;
+    const qs = questionsError ? [] : qRead.data;
+    if (questionsError) {
+      questionsUnreadable = true;
+      console.warn(JSON.stringify({ event: "question_breakdown_unreadable", where: "learner_analytics", course_id: lensCourse, code: questionsError.code ?? null }));
+    }
     const wrongBy = new Map<string, string[]>();
-    for (const w of (wRows ?? []) as Array<{ interaction_id: string; response: string }>) {
+    for (const w of wRead?.data ?? []) {
       wrongBy.set(w.interaction_id, [...(wrongBy.get(w.interaction_id) ?? []), w.response]);
     }
     // ADR 0016 step 13: the matview labels a question from name->>'en-US' only,
@@ -1363,7 +1375,11 @@ export default async function AnalyticsPage({
               Lowest correct-rate first, with the most common wrong answers. Org-wide data, refreshed nightly.
             </p>
           </div>
-          {questions.length === 0 ? (
+          {questionsUnreadable ? (
+            <p className="px-5 pb-4 text-sm text-ink" role="alert" data-testid="hardest-questions-unreadable">
+              The question breakdown could not be read. Reload the page.
+            </p>
+          ) : questions.length === 0 ? (
             <p className="px-5 pb-4 text-sm text-muted">
               No question-level data yet — this course&apos;s package hasn&apos;t reported answer interactions.
             </p>
