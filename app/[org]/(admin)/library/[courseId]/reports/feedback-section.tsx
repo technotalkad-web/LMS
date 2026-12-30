@@ -5,6 +5,7 @@ import {
   COMMENTS_SHOWN,
   groupQuestions,
   learnerName,
+  logFailure,
   questionText,
   readFeedbackComments,
   readFeedbackSummary,
@@ -24,6 +25,11 @@ import {
 // 0106 objects (granted to service_role only), pinned to the course id the
 // page confirmed belongs to the organisation with the caller's own client.
 //
+// With migration 0109 the section is the Library's answers only and says so;
+// without it every product is one list, under the words it always had. The
+// figures and the comments are two reads: when they do not say the same of
+// what they counted, nothing is shown but the read error (ADR 0024 step 50).
+//
 // No client component holds a row: this is a server component, comments are
 // React text nodes (dangerouslySetInnerHTML is forbidden here), and the CSV
 // control is a plain GET form, so no row enters the page payload.
@@ -31,6 +37,7 @@ import {
 
 export default async function FeedbackSection({
   orgSlug,
+  orgId,
   courseId,
   courseTitle,
   role,
@@ -52,17 +59,26 @@ export default async function FeedbackSection({
   );
   const [summary, comments] = await Promise.all([
     readFeedbackSummary(svc, courseId),
-    readFeedbackComments(svc, courseId, COMMENTS_SHOWN),
+    readFeedbackComments(svc, { orgId, courseId }, COMMENTS_SHOWN),
   ]);
+  const differ = !!summary.lens && !!comments.lens && summary.lens !== comments.lens;
+  if (differ) logFailure(courseId, { code: "products_differ" });
+  const libraryOnly = summary.lens === "individual" && comments.lens === "individual";
 
   const heading = (
     <>
       <h2 className="serif text-xl mb-1">Learner feedback</h2>
       <p className="text-xs text-muted mb-3">
-        From the feedback slides of KIVO modules · live · staff previews,
-        revision visits and reset attempts excluded · each learner&apos;s
-        newest answer is counted
+        From the feedback slides of KIVO modules · live ·{" "}
+        {libraryOnly && "Library only · "}staff previews, revision visits and
+        reset attempts excluded · each learner&apos;s newest answer is counted
       </p>
+      {libraryOnly && (
+        <p className="text-xs text-muted mb-3">
+          Feedback given inside a learning path or a journey is not shown here.
+          It is in the CSV, marked by product.
+        </p>
+      )}
     </>
   );
 
@@ -74,7 +90,7 @@ export default async function FeedbackSection({
       </section>
     );
   }
-  if (summary.failed || comments.failed) {
+  if (summary.failed || comments.failed || differ) {
     return (
       <section data-testid="feedback-section">
         {heading}
