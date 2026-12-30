@@ -77,6 +77,7 @@ import {
   readPathStepRule,
   readRecordsInContext,
   type ContextRow,
+  type RequestPlace,
   type StoredContext,
 } from "@/lib/attempts/request-context";
 import { resultStands } from "@/lib/attempts/request-decision";
@@ -520,6 +521,8 @@ export type ForceRestartNotify = {
       origin: string;
       courseId: string;
       courseTitle: string;
+      /** The re-issued grant's own context: the reset attempt's. */
+      place: RequestPlace;
       learner: { id: string; email: string };
       approved: boolean;
       note?: string | null;
@@ -549,7 +552,7 @@ export type ForceRestartArgs = {
   notify: ForceRestartNotify;
 };
 
-type Regrant = { reissued: number; reissueFailed: number; reissuePending: number; notices: Array<{ userId: string; note: string; expiresAt: string | null }> };
+type Regrant = { reissued: number; reissueFailed: number; reissuePending: number; notices: Array<{ userId: string; note: string; expiresAt: string | null; place: RequestPlace }> };
 
 /**
  * The 23505 path (ADR 0014 step 8): the learner has a pending request in the
@@ -675,7 +678,7 @@ async function reissueGrants(
     }
     if (!error) {
       out.reissued++;
-      out.notices.push({ userId: link.user_id, note, expiresAt });
+      out.notices.push({ userId: link.user_id, note, expiresAt, place: placeOf(stored) });
       continue;
     }
     const code = codeOf(error);
@@ -683,7 +686,7 @@ async function reissueGrants(
       const r = await approvePendingRequest(svc, args, link, stored, note, expiresAt);
       if (r === "approved") {
         out.reissued++;
-        out.notices.push({ userId: link.user_id, note, expiresAt });
+        out.notices.push({ userId: link.user_id, note, expiresAt, place: placeOf(stored) });
       } else if (r === "pending") out.reissuePending++;
       else out.reissueFailed++;
       continue;
@@ -696,6 +699,20 @@ async function reissueGrants(
   return out;
 }
 
+/** Where a re-issued grant is used; a path's name is read once for the run's mails (notifyReissued). */
+function placeOf(stored: StoredContext): RequestPlace {
+  if (!stored.context) return { kind: "journey" };
+  return stored.context.kind === "path" ? { ...stored.context, name: null } : stored.context;
+}
+
+/** The names of the paths the re-issues are in: one read, only when there is one; an unread name is left out of the mail. */
+async function pathNames(svc: SupabaseClient, orgId: string, notices: Regrant["notices"]): Promise<Map<string, string>> {
+  const ids = [...new Set(notices.flatMap((n) => (n.place.kind === "path" ? [n.place.pathId] : [])))];
+  if (ids.length === 0) return new Map();
+  const { data } = await svc.from("learning_paths").select("id, name").eq("organization_id", orgId).in("id", ids);
+  return new Map(((data ?? []) as Array<{ id: string; name: string }>).map((p) => [p.id, p.name]));
+}
+
 /**
  * The learner's email for each re-issued grant; fail-soft, never changes the
  * outcome. ADR 0030 rule 10: the organisation's members that count are read
@@ -705,9 +722,10 @@ async function reissueGrants(
 async function notifyReissued(svc: SupabaseClient, args: ForceRestartArgs, notices: Regrant["notices"]): Promise<void> {
   if (notices.length === 0) return;
   try {
-    const [emails, counting] = await Promise.all([
+    const [emails, counting, names] = await Promise.all([
       args.notify.emails(svc, notices.map((n) => n.userId)),
       countingMemberIds(svc, args.org.id),
+      pathNames(svc, args.org.id, notices),
     ]);
     // ADR 0029: a failed read of the recipients or of their addresses mails
     // nobody and records the skip; the restart is already stored.
@@ -724,6 +742,7 @@ async function notifyReissued(svc: SupabaseClient, args: ForceRestartArgs, notic
           origin: args.origin,
           courseId: args.course.id,
           courseTitle: args.course.title,
+          place: n.place.kind === "path" ? { ...n.place, name: names.get(n.place.pathId) ?? null } : n.place,
           learner: { id: n.userId, email: emails.get(n.userId) ?? "" },
           approved: true,
           note: n.note,

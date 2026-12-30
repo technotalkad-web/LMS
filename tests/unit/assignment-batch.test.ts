@@ -1122,6 +1122,11 @@ async function main() {
       eq("…16 calls before the first send and the one insert that finds no waiting list; 12 of the 25 administrators emailed, the rest left (19 before)",
         [beforeFirstSendLessList(), listInserts(), adminSends()], [16, 1, 12]);
     }
+    /** The first mail to a person `pick` takes: the links it carries, and its text without the tags. */
+    const mailTo = (pick: (to: string) => boolean) => {
+      const html = String((calls.find((c) => c.path === "/functions/v1/send-smtp" && pick(String((c.body as Row | null)?.to ?? "")))?.body as Row | undefined)?.html ?? "");
+      return { links: [...new Set([...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/^https?:\/\/[^/]+/, "")))], text: html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ") };
+    };
     // ADR 0024 step 37: the same two requests on a learning path's step, with
     // the mail working, so the whole of each is counted.
     const pathWorld = () => {
@@ -1143,6 +1148,8 @@ async function main() {
       // launch_context and the step's three reads more: 20 before the first send.
       eq("…the whole request, with the middleware's call: 35 calls, within 40; 20 before the first send, 9 administrators emailed, the rest left",
         [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSendLessList(), adminSends()], [35, true, 20, 9]);
+      const mail = mailTo((to) => to.startsWith("admin-"));
+      eq("…the administrators' mail names the path and links to the queue", [mail.text.includes("another attempt at Course K in the Learning Path Path P."), mail.links], [true, ["/tenant-a/attempt-requests"]]);
     }
     {
       console.log("\nPATCH /api/attempt-requests/{id}: an administrator approves a request on a learning path's step");
@@ -1160,6 +1167,28 @@ async function main() {
       );
       eq("200, the row approved, the learner emailed", [res.status, world.tables.attempt_requests.map((x) => x.status), learnerSends()], [200, ["approved"], 1]);
       eq("…the whole request, with the middleware's call: 22 calls, within 40", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [22, true]);
+      const granted = mailTo(() => true);
+      eq("…the learner's mail names the path and opens it, never the Library course",
+        [granted.text.includes("another official attempt at Course K in the Learning Path Path P."), granted.text.includes("Relaunch the course from this Learning Path"), granted.text.includes("Open path"), granted.links],
+        [true, true, true, [`/tenant-a/paths/${PATH}`]]);
+
+      const decide = async (action: "approve" | "reject", row: Row) => {
+        seed({ attempts: true });
+        world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: false }];
+        world.tables.attempt_requests = [{ id: REQUEST, organization_id: ORG, course_id: COURSE, user_id: LEARNERS[0], status: "pending", used_at: null, used_attempt_id: null, ...row }];
+        const answer = await approveRoute.PATCH(
+          new Request(`http://lms.test/api/attempt-requests/${REQUEST}?orgSlug=tenant-a`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) }),
+          { params: Promise.resolve({ id: REQUEST }) }
+        );
+        return { status: answer.status, ...mailTo(() => true), names: calls.filter((c) => c.table === "learning_paths").length, all: calls.length + MIDDLEWARE_CALLS };
+      };
+      const NO_TAGS = { learning_path_id: null, journey_enrollment_id: null, journey_day: null, journey_day_id: null };
+      const declined = await decide("reject", { ...NO_TAGS, context_kind: "path", learning_path_id: PATH });
+      eq("a path's request declined, its path closed since: the mail names the path, from one read; no button",
+        [declined.status, declined.text.includes("Your request for another attempt at Course K in the Learning Path Path P was not approved."), declined.links, declined.names, declined.all <= 40], [200, true, [], 1, true]);
+      const library = await decide("approve", { ...NO_TAGS, context_kind: "individual" });
+      eq("a Library request approved: the course's own page, as before, and no path read",
+        [library.status, library.text.includes("another official attempt at Course K.") && library.text.includes("Relaunch the course to start"), library.text.includes("Go to course"), library.links, library.names], [200, true, true, [`/tenant-a/courses/${COURSE}`], 0]);
     }
     {
       console.log(`\nPOST /api/attempt-requests/bulk on a learning path's step: ${N} learners who failed it`);
@@ -1173,6 +1202,8 @@ async function main() {
       // The step's three reads more, the course's pass mark one fewer.
       eq("…the whole request, with the middleware's call: within 40; 19 calls before the first send",
         [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSend()], [37, true, 19]);
+      const mail = mailTo(() => true);
+      eq("…each learner's mail names the path and opens it", [mail.text.includes("in the Learning Path Path P."), mail.links], [true, [`/tenant-a/paths/${PATH}`]]);
     }
     {
       // With the waiting list present the administrators' mail is only

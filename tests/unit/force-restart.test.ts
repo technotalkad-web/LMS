@@ -222,6 +222,8 @@ const R2_SELECTS = [`${R2_BASE}, is_revision, ${R2_CONTEXT}`, `${R2_BASE}, ${R2_
 const isR2 = (q: Query) => q.table === "course_attempts" && R2_SELECTS.includes(String(sel(q))) && !has(q, "update");
 /** ADR 0014 step 8: what every forced restart now carries (the admin, the org, the course, the injected notifier). */
 type NotifyCall = { userId: string; approved: boolean; note: string | null | undefined; expiresAt: string | null | undefined; email: string };
+/** Where each notice says the grant is used, beside notifyCalls. */
+let notifyPlaces: unknown[] = [];
 let notifyCalls: NotifyCall[] = [];
 const runArgs = () => ({
   packageId: PKG,
@@ -232,7 +234,8 @@ const runArgs = () => ({
   origin: "",
   course: { id: "c1", title: "Turning Escalations" },
   notify: {
-    decision: async (_svc: unknown, a: { learner: { id: string; email: string }; approved: boolean; note?: string | null; expiresAt?: string | null }) => {
+    decision: async (_svc: unknown, a: { learner: { id: string; email: string }; approved: boolean; note?: string | null; expiresAt?: string | null; place: unknown }) => {
+      notifyPlaces.push(a.place);
       notifyCalls.push({ userId: a.learner.id, approved: a.approved, note: a.note, expiresAt: a.expiresAt, email: a.learner.email });
     },
     emails: async (_svc: unknown, uids: Iterable<string>) => new Map([...uids].map((u) => [u, `${u}@example.test`] as [string, string])),
@@ -1319,14 +1322,20 @@ async function regrant() {
       if (q.table === "learning_path_courses") return { data: { course_id: "c1", pass_required: step.rule ?? null } };
       return next(q);
     };
-    for (const [what, over, tags] of [
-      ["a learning path", IN_PATH, { context_kind: "path", learning_path_id: PATH }],
-      ["a journey day", IN_JOURNEY, IN_JOURNEY],
-      ["the Individual course", {}, {}],
-    ] as Array<[string, Partial<ContextCols>, Record<string, unknown>]>) {
-      const { client, queries } = attemptsWorld(retakeIn(over), { links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }) });
+    for (const [what, over, tags, place] of [
+      ["a learning path", IN_PATH, { context_kind: "path", learning_path_id: PATH }, { kind: "path", pathId: PATH, name: "Path P" }],
+      ["a journey day", IN_JOURNEY, IN_JOURNEY, { kind: "journey" }],
+      ["the Individual course", {}, {}, { kind: "individual" }],
+    ] as Array<[string, Partial<ContextCols>, Record<string, unknown>, { kind: string }]>) {
+      const { client, queries } = attemptsWorld(retakeIn(over), {
+        links: () => ({ data: [linkRow()] }),
+        requests: () => ({ data: null, error: null }),
+        other: (q) => (q.table === "learning_paths" ? { data: arg(q, "eq", "organization_id")?.[1] === "org1" ? [{ id: PATH, name: "Path P" }] : [] } : undefined),
+      });
       const r = await forceRestartOlderVersions(client, runArgs());
       const row = inserts(queries)[0] ?? {};
+      eq(`…the learner's notice for ${what} says where the grant is used`, notifyPlaces.slice(-1), [place]);
+      eq(`…${what}: one read of the path's name, only for a path`, queries.filter((q) => q.table === "learning_paths").length, place.kind === "path" ? 1 : 0);
       eq(`a retake reset in ${what}: the new grant carries exactly its context`,
         [r.reissued, Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith("context") || CONTEXT_COLS.includes(k)))], [1, tags]);
     }

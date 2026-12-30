@@ -130,6 +130,7 @@ export async function POST(request: Request) {
   // course; then the step's own pass rule. The Individual request needs no
   // pass rule: requestDecision reads none.
   let passRequired = false;
+  let pathName: string | null = null;
   if (context.kind === "path") {
     spendCalls(budget, 1);
     const { data: lc, error: lcErr } = await s.rpc("launch_context", {
@@ -153,6 +154,7 @@ export async function POST(request: Request) {
       return refused(rule.reason, CONTEXT_MESSAGES.not_enrolled, 400);
     }
     passRequired = rule.passRequired;
+    pathName = rule.pathName;
   }
 
   // ADR 0014 step 11 (2): the learner's official result in this context, from
@@ -227,6 +229,7 @@ export async function POST(request: Request) {
     orgSlug: body.orgSlug,
     origin,
     courseTitle: (course.title as string) ?? "a course",
+    place: context.kind === "path" ? { ...context, name: pathName } : context,
     learnerEmail: user.email ?? "",
     learnerName: name,
     reason,

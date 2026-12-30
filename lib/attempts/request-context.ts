@@ -155,8 +155,15 @@ export function contextOfRow(row: ContextRow): StoredContext | null {
   }
 }
 
+/**
+ * Where a request or a grant is used, for the mails about it: the Individual
+ * course, a path (its name null when it could not be read), or a journey.
+ */
+export type RequestPlace = { kind: "individual" } | { kind: "path"; pathId: string; name: string | null } | { kind: "journey" };
+
 export type PathStepRule =
-  | { ok: true; passRequired: boolean }
+  /** `pathName` comes with the path's own read, for the chip and the mails: it goes to administrators and to the learner of the request only. */
+  | { ok: true; passRequired: boolean; pathName: string | null }
   /**
    * `path_unavailable`: not this organisation's path, or not active.
    * `not_a_step`: the course is not one of its steps. `no_context_schema`: a
@@ -185,14 +192,15 @@ export async function readPathStepRule(
   const failed = (error: PgError): PathStepRule => ({ ok: false, reason: isSchemaMissing(error) ? "no_context_schema" : "unreadable" });
   try {
     countCall?.();
-    const path: { data: { is_active: boolean | null } | null; error: PgError } = await svc
+    const path: { data: { name?: string | null; is_active: boolean | null } | null; error: PgError } = await svc
       .from("learning_paths")
-      .select("id, is_active")
+      .select("id, name, is_active")
       .eq("id", pathId)
       .eq("organization_id", orgId)
       .maybeSingle();
     if (path.error) return failed(path.error);
     if (!path.data || path.data.is_active !== true) return { ok: false, reason: "path_unavailable" };
+    const pathName = path.data.name ?? null;
     countCall?.();
     const step: { data: { pass_required: boolean | null } | null; error: PgError } = await svc
       .from("learning_path_courses")
@@ -202,7 +210,7 @@ export async function readPathStepRule(
       .maybeSingle();
     if (step.error) return failed(step.error);
     if (!step.data) return { ok: false, reason: "not_a_step" };
-    if (typeof step.data.pass_required === "boolean") return { ok: true, passRequired: step.data.pass_required };
+    if (typeof step.data.pass_required === "boolean") return { ok: true, passRequired: step.data.pass_required, pathName };
     countCall?.();
     const course: { data: { pass_required: boolean | null } | null; error: PgError } = await svc
       .from("courses")
@@ -212,7 +220,7 @@ export async function readPathStepRule(
       .maybeSingle();
     if (course.error) return failed(course.error);
     if (!course.data) return { ok: false, reason: "not_a_step" };
-    return { ok: true, passRequired: resolvedStepRule(step.data.pass_required, course.data.pass_required) };
+    return { ok: true, passRequired: resolvedStepRule(step.data.pass_required, course.data.pass_required), pathName };
   } catch {
     return { ok: false, reason: "unreadable" };
   }

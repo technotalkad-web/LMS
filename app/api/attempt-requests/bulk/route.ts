@@ -15,7 +15,7 @@ import {
 } from "@/lib/scoring/attempt-kind";
 import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
 import { bulkEligibility } from "@/lib/attempts/request-decision";
-import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule } from "@/lib/attempts/request-context";
+import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, type RequestPlace } from "@/lib/attempts/request-context";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { MIDDLEWARE_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls } from "@/lib/notifications/smtp-state";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, type MailCounts, type MailOutcome } from "@/lib/notifications/send";
@@ -127,6 +127,7 @@ export async function POST(request: Request) {
 
   // A path: this organisation's, active, with the course on it, and its step's pass rule.
   let stepRule: boolean | null = null;
+  let place: RequestPlace = { kind: "individual" };
   if (context.kind === "path") {
     const rule = await readPathStepRule(s, org.id, context.pathId, course.id, countCalls(budget));
     if (!rule.ok) {
@@ -135,6 +136,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: CONTEXT_MESSAGES.not_a_step }, { status: 404 });
     }
     stepRule = rule.passRequired;
+    place = { ...context, name: rule.pathName };
   }
 
   // All version ids of the module (scoring spans versions/languages).
@@ -303,6 +305,7 @@ export async function POST(request: Request) {
         origin,
         courseId: course.id as string,
         courseTitle: (course.title as string) ?? "a course",
+        place,
         learner: { id: uid, email: emailMap.get(uid) ?? "" },
         approved: true,
         note: null,

@@ -406,7 +406,7 @@ export async function grantExtraAttempts(
     const who = people.get(uid);
     const one = await notifyLearnerOfDecision(svc, {
       orgId: args.orgId, orgName: args.orgName, orgSlug: args.orgSlug, origin: args.origin,
-      courseId: course.id, courseTitle: course.title,
+      courseId: course.id, courseTitle: course.title, place: { kind: "individual" },
       learner: { id: uid, email: who?.email ?? "" }, approved: true, note: null, expiresAt,
       counting, run,
     });
