@@ -22,9 +22,14 @@ export const READ_LIMITS = {
   steps_learner: { 1000: 100, 2000: 100, 4000: 100, 8000: 100, 20000: 100, 60000: 250, wide: 250 },
   step_delete: { 1000: 200, 2000: 200, 4000: 200, 8000: 200, 20000: 500, 60000: 1500 },
   course_rule: { 1000: 200, 2000: 200, 4000: 200, 8000: 200, 20000: 500, 60000: 1500 },
+  report_enrolled: { 1000: 250, 2000: 250, 4000: 250, 8000: 250, 20000: 250, 60000: 500, wide: 500 },
+  report_started: { 1000: 250, 2000: 250, 4000: 250, 8000: 250, 20000: 250, 60000: 500, wide: 500 },
+  report_steps: { 1000: 250, 2000: 250, 4000: 250, 8000: 250, 20000: 250, 60000: 500, wide: 500 },
 };
 
 const COUNTED = (from) => `select count(*)::int as n, max(t::text) as m from (${from}) t`;
+/** A page of 1,000 rows and the count of all of them, which the Data API answers in one statement. */
+const PAGED = (columns, from, order) => `select count(*)::int as n, max(t::text) as m, (select count(*) from ${from}) as total from (select ${columns} from ${from} order by ${order} limit 1000) t`;
 /**
  * `{org}` and the like are the subjects; `write` = in a transaction that is
  * rolled back; `noted` = known to be slow and read by no page, so it runs with
@@ -42,6 +47,12 @@ export const READS = [
   { key: "products_org_overdue", name: "all products, one organisation, overdue", with0109: true, noted: true, sql: COUNTED("select * from public.v_product_enrollments where organization_id = {org} and overdue") },
   { key: "steps_path", name: "path steps, one path", sql: COUNTED("select * from public.v_path_step_status where path_id = {path}") },
   { key: "steps_learner", name: "one path step of one learner (the completion message)", sql: COUNTED("select passed_ever, passed_by_rule, done_recorded_at from public.v_path_step_status where path_id = {path} and user_id = {stepper} and course_id = {step}") },
+  // the first page of each read of the admin's path report (lib/paths/report-read.ts), with the count where the page asks for it
+  { key: "report_enrolled", name: "path report, the enrolments", sql: PAGED("user_id", "public.v_path_enrollments_expanded where path_id = {path}", "user_id") },
+  { key: "report_started", name: "path report, started without a result", sql: PAGED("user_id, course_id", "public.v_context_attempt_summary where context_key = 'path:' || {path}::text and official_status is null and live_attempt_count > 0", "user_id, course_id") },
+  // no page reads the view itself: 343 ms at 20,000 attempts and 2.8 s at 60,000 on Postgres 17 (fresh statistics)
+  { key: "report_progress", name: "path report, the same learners from v_path_progress", noted: true, sql: COUNTED("select user_id, status, completed, steps_done, steps_total, next_step, next_course_id from public.v_path_progress where organization_id = {pathorg} and path_id = {path} order by user_id limit 1000") },
+  { key: "report_steps", name: "path report, one page of steps", sql: COUNTED("select user_id, course_id, step_number, done, failed, retake_live, open_attempt, latest_result, latest_score from public.v_path_step_status where organization_id = {pathorg} and path_id = {path} order by user_id, step_number, course_id limit 1000") },
   { key: "steps_path_failed", name: "path steps, one path, failed", sql: COUNTED("select * from public.v_path_step_status where path_id = {path} and failed") },
   { key: "step_delete", name: "one path step deleted (trigger)", write: true, sql: "with d as (delete from public.learning_path_courses where path_id = {path} and course_id = {step} returning 1) select count(*)::int as n from d" },
   { key: "course_rule", name: "a course's pass rule changed (trigger)", write: true, sql: "with u as (update public.courses set pass_required = not pass_required where id = {step} returning 1) select count(*)::int as n from u" },
@@ -54,6 +65,7 @@ export async function subjects(db) {
   const path = await one("select path_id as id from public.v_path_enrollments_expanded group by 1 order by count(*) desc, 1 limit 1");
   return {
     org, path,
+    pathorg: await one("select organization_id as id from public.learning_paths where id = $1", [path]),
     small: await one("select organization_id as id from public.course_assignments where organization_id <> $1 group by 1 order by count(*) desc, 1 limit 1", [org]),
     learner: await one("select user_id as id from public.course_attempts where organization_id = $1 and context_kind = 'individual' group by 1 order by count(*) desc, 1 limit 1", [org]),
     stepper: await one("select e.user_id as id from public.v_path_enrollments_expanded e left join public.course_attempts a on a.user_id = e.user_id and a.learning_path_id = e.path_id where e.path_id = $1 group by 1 order by count(a.id) desc, 1 limit 1", [path]),
@@ -176,9 +188,14 @@ export async function readMatrix(db, { state, who, reads }) {
 /** Every scan of course_attempts in the plan of the overdue count's body, prepared with no value: its conditions. */
 export async function countScans(db, org) {
   const body = (await db.query("select prosrc as s from pg_proc where oid = 'public.attention_overdue_count(uuid)'::regprocedure")).rows[0].s;
-  await db.exec("set plan_cache_mode = force_generic_plan");
-  await db.exec(`prepare rt_count(uuid) as ${body.replace(/\bp_org\b/g, "$1").replace(/;\s*$/, "")}`);
-  const v = (await db.query(`explain (costs off, format json) execute rt_count('${org}')`)).rows[0]["QUERY PLAN"];
+  return scansOf(db, body.replace(/\bp_org\b/g, "$1").replace(/;\s*$/, ""), org, "force_generic_plan");
+}
+
+/** Every scan of course_attempts in the plan of a statement with one uuid, $1: its conditions. */
+export async function scansOf(db, sql, value, plan) {
+  await db.exec(`set plan_cache_mode = ${plan}`);
+  await db.exec(`prepare rt_count(uuid) as ${sql}`);
+  const v = (await db.query(`explain (costs off, format json) execute rt_count('${value}')`)).rows[0]["QUERY PLAN"];
   await db.exec("deallocate rt_count");
   await db.exec("set plan_cache_mode = auto");
   const scans = [];
