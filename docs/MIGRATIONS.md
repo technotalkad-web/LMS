@@ -68,12 +68,14 @@ cron jobs and matview readers use `service_role`. When in doubt, grant
 
 Each file's header is the full rule; this is the cross-file summary.
 
-- Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2,
-  recommended and awaiting the owner's answer): 0105, 0106,
+- Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2;
+  the order is the owner's yes of 2026-12-30, each paste its own yes on the
+  day): 0105, 0106,
   `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`,
-  `0122_scoring_one_pass.sql` (its place is recommended and awaits the
-  owner's answer as well), the release tag,
-  `0108_drop_context_derive.sql`, 0109. 0112 goes directly after 0107, so
+  `0122_scoring_one_pass.sql` (its place: the owner's yes, 2026-12-29),
+  the release tag, `0108_drop_context_derive.sql`,
+  `0109_product_reporting.sql`. 0106 is on production already (note
+  2026-12-22), so the sitting starts at 0105 and goes on with 0107. 0112 goes directly after 0107, so
   no deployed route meets 0107's refresh bodies (the sweep with no time box)
   with learners; 0122 goes directly after 0112, so none meets 0107's scoring
   views, where one official result scores every attempt.
@@ -91,9 +93,9 @@ Each file's header is the full rule; this is the cross-file summary.
   ran green by hand on staging that day with 0112 pasted
   (`scripts/lifecycle-nightly.sh`, pull request 273); the paste date was not
   recorded here. **Not yet pasted on production** (2026-11-16). The
-  production paste: recommended in the owner's sitting of step 74, directly
-  after 0107 (the note's D-S2; the owner's answer pending, ADR 0033
-  section 4), with the read-only reads before and after that 0112's header
+  production paste: in the owner's sitting of step 74, directly
+  after 0107 (the note's D-S2; ADR 0033 section 4; the owner's yes of
+  2026-12-30 to the place, the paste itself its own yes on the day), with the read-only reads before and after that 0112's header
   lists; record the date here.
   Reverse: `ops/0112-reverse.sql`, staging only (`ops/0107-reverse.sql`
   drops 0112's two functions too); if the staging job of the note's D-S3 was
@@ -141,12 +143,39 @@ Each file's header is the full rule; this is the cross-file summary.
   0112. After 0122, every later paste of 0107 is followed by 0112 and then by
   0122: 0107 puts its own two scoring bodies back (the answers stay right,
   the cost returns).
-- 0112 refuses after 0109 (it would strip 0109's views from the refresh
-  functions). After 0109 neither 0107 nor 0112 is pasted again. 0109 (not
-  written yet) recreates both refresh functions calling
-  `sweep_completion_side_effects_timed(200, 1500)`, asserts it in its
-  after-check, lists 0112 among its never-paste files, and its reverse
-  restores 0112's refresh bodies.
+- **0109** (`0109_product_reporting.sql`, reports per product: the run log,
+  the Individual status view, the path, question and leaderboard matviews on
+  each product's own results, the overdue count, learner feedback per
+  product, the journey SQL, the Overview's counts with one stored day per
+  night, both refresh functions, and the function that completes a path after
+  an admin removed its last open step; it also replaces `v_path_step_status`
+  of 0107 in place, same rows, for the time of its readers, and refuses when a
+  row differs): written and rehearsed
+  (`scripts/migration-rehearsal`, scenarios `0107-0112-0108-then-0109`,
+  `0109-refused-without-0108-or-0112`, `0109-production-order-empty` and
+  the end of `0121-then-0105-0107-0112-0122-0108`). **Not pasted on staging
+  or production.**
+  Before any paste: the timed run on Postgres 17 passes
+  (`.github/workflows/report-timing.yml`, started by hand; the limits are in
+  `scripts/refresh-timing/README.md`); its figures go into the file's header.
+  Paste it on production only with no learner active: path launches and
+  arriving results wait until it ends (its header, Locks).
+  The reader code goes first, then this file (its header, ORDER). It needs
+  0106, 0107, 0112, 0122 and 0108 and refuses without any of them, and while
+  `gamification_settings` holds a time zone name the database or the app does
+  not know (its header's BEFORE read lists the rows; `Factory`, `localtime`,
+  `posixrules` and names under `posix/` or `right/` count as unknown), tested
+  at its start and again after its trigger is made; from then on a write of
+  such a name is refused. It is the last file of the sitting. The numbers move at the paste: the header says
+  which, and lists the reads to record before and after.
+  After it 0031, 0035, 0049, 0053, 0056, 0059, 0073, 0087, 0090, 0099, 0106,
+  0107 and 0112 are never pasted again: 0107 and 0112 refuse, 0106 fails, the
+  others would put earlier objects back. `ops/0122-reverse.sql` refuses
+  while 0109 is there: `ops/0109-reverse.sql` goes first.
+  Reverse: `ops/0109-reverse.sql`, staging only (it restores 0112's refresh
+  bodies and every earlier view; it refuses while 0122 is missing); only
+  then do `ops/0112-reverse.sql` and `ops/0107-reverse.sql` run. Record the
+  paste dates here.
 
 ## Paste order: the platform sender (ADR 0029)
 

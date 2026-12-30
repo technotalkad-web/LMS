@@ -4206,6 +4206,523 @@
       ]
     },
     {
+      "name": "0107-0112-0108-then-0109",
+      "title": "ADR 0024 phase 7, step 21, the whole of 0109 (0107-0112-0108-then-0109; it replaces step 63's name 0107-0108-then-0109): the 0107-then-0108 scenario with 0112 after each paste of 0107 and before each paste of 0108, the order docs/MIGRATIONS.md gives (0112 directly after 0107; after 0112, every later paste of 0107 is followed by 0112, and by 0108 if 0108 was pasted; on staging 0112 was there by 2026-11-17 and 0108 was pasted on 2026-11-26) (0112 twice after 0107's first paste and its assertion files, with its static rule, a refresh and assert-0112.sql; again after 0107's second paste). Then, on that database: the static rule that 0109 has no generated column and names no delete of course_attempts or preview_runs, no pg_policies and no instance_pass_required call; the fingerprint of public before 0109; 0109 pasted, its fingerprint taken, pasted again and equal; assert-0109.sql (the two objects and their privilege matrix with real 42501 refusals, the Individual status of the seed's learners and of one fixture learner per test, the role reads, one row per enrolment); refresh_report_views() with its twelve entries and assert-0112.sql; 0109-then-0112-refused: 0112 is refused by 0109's real view and changes nothing; 0109-reverse-then-0109: ops/0109-reverse.sql twice, after which public equals its fingerprint from before 0109 with no exception, then 0109 again (equal to its first paste) and assert-0109.sql. Section 2 of 0109: before each assert-0109.sql the cases step loads fixtures/parity-individual.cases.json, whose 27 cases section (5) runs against v_individual_enrollment_status (the TypeScript side is tests/unit/context-parity.test.ts). Section 3 of 0109: before-0109.sql runs right before 0109's static rule, after the last refresh before 0109: it takes back from anon and authenticated the select that grants-0107.sql had given them on the four course and path report matviews (0049, 0090 and 0099 state select for service_role only), checks that each holds select for service_role and nothing else, and keeps their oids in the session's temporary table for assert-0109.sql (0), which reads the four from the catalog. Section 3 of 0109: 0109 drops and creates mv_path_enrollment_status and mv_path_performance on the path's own rule; assert-0109.sql (0) shows the two course matviews left alone (the oids before-0109.sql kept, across both pastes, the reverse and the third paste) and the two path matviews recreated with the same columns, types, unique index and privileges, reading the path views and v_context_attempt_summary, and (6) their counts by context on fixture paths and the seed's; the refresh after the first assert-0109.sql shows that 0112's refresh body refreshes the two new matviews concurrently (it needs their unique indexes) with every error null; after the reverse, which restores the 0099 and 0090 statements, a refresh shows the restored matviews refresh by name with every error null. Section 4 of 0109: before-0109.sql also takes back from anon and authenticated the select on the two question matviews (0049 states select for service_role only) and keeps the six matviews' oids and column lists; 0109 drops and creates mv_course_interaction_breakdown and mv_course_interaction_top_wrong with context_kind in the grain and the unique index, a roll-up row per question, and the official rule; assert-0109.sql (0) shows both recreated with the earlier columns unchanged and context_kind last, their index, what they read and their privileges with real 42501 refusals, and (7) their rows by product kind on the seed's attempts; the refresh after the first assert-0109.sql shows 0112's refresh body refreshes both concurrently on the new unique indexes with every error null; after the reverse, which restores the 0031 and 0035 statements, a refresh shows the restored matviews refresh with every error null. Section 5 of 0109: before-0109.sql also takes back from anon and authenticated the select on mv_leaderboard and mv_learner_metrics (0073 states select for service_role only) and keeps the eight matviews' oids and column lists; 0109 drops and creates the two per product (the average over Individual and path contexts, done from the official attempt of v_context_attempt_summary) and creates mv_product_leaderboard; assert-0109.sql (0) shows the two recreated with their columns, types, unique index and privileges and mv_product_leaderboard new, each reading the summary's official attempt, and (8) the three row by row against the 0073 bodies written inline; assert-0112.sql after 0109 shows that 0112's refresh bodies refresh the two recreated matviews concurrently with every error null; after the reverse, which restores the 0073 statements and drops mv_product_leaderboard, refresh-gamification.sql shows that the restored matviews refresh concurrently with every error null. Section 6 of 0109: before-0109.sql also checks that attention_overdue_count(uuid) holds execute for service_role only (0087's grants) and keeps its definition; 0109 replaces the function in place to count the organisation's active members overdue in at least one product, each once (the overdue column of the Individual and path views, and active journey enrolments past their program's deadline); assert-0109.sql (0) shows it replaced in place with the same oid, signature, attributes and privileges, with real 42501 refusals, and (9) its counts on one fixture organisation per product and on the seed's; the reverse restores 0087's statement, its two grants and a null comment, after which public equals its fingerprint from before 0109. Section 7 of 0109: before-0109.sql also takes back the stand-in select on v_course_feedback_responses, checks that the view and course_feedback_summary(uuid) hold select and execute for service_role only (0106's grants) and keeps both definitions; 0109 replaces the view in place (is_latest per product context; context_kind, context_key, learning_path_id and journey_program_id appended), replaces course_feedback_summary(uuid) in place and creates course_feedback_summary(uuid, text, uuid) (steps 21 and 50); assert-0109.sql (0) shows the earlier columns, signature and privileges kept, with real 42501 refusals, and (10) every row of the view and the figures of each product; 0109-then-0106-refused: 0106 pasted after 0109 is refused (a view cannot lose columns) and changes nothing; the reverse drops and creates the view from 0106, restores 0106's function and drops the new form, after which public equals its fingerprint from before 0109. Section 8 of 0109: before-0109.sql also checks that journey_day_funnel(uuid) of 0059 holds execute for authenticated and service_role only and keeps its definition; 0109 creates journey_enrollment_state(uuid), v_journey_progress, mv_journey_enrollment_status and journey_day_funnel_svc(uuid, uuid) (steps 21 and 45), for service_role only, and leaves journey_day_funnel(uuid) untouched; the cases steps before each assert-0109.sql also load fixtures/parity-journey.cases.json; assert-0109.sql (0) shows the four objects and the untouched funnel, with real 42501 refusals, (11) the journey SQL on fixed-date fixtures (blocked, late, the mean score, legacy credits, rest days, progress mode, a future start, Sundays, the deadline day; the matview, the funnel, and the overdue count's journey arm agreeing with the view enrolment by enrolment) and (12) the 17 parity-journey cases through journey_enrollment_state, each case's state block being the TypeScript twin's; the reverse drops the four, after which public equals its fingerprint from before 0109. Section 9 of 0109: 0109 creates the Overview objects (steps 21, 49 and 52), product_metrics_daily (append-only, with its trigger function product_metrics_daily_append_only()), v_product_enrollments, mv_product_dashboard, mv_product_dashboard_agg, overview_unique_learners(uuid) and snapshot_product_metrics(), for service_role only, and writes no daily row; assert-0109.sql (0) shows the seven new, with real 42501 refusals and the table's deny-all rule, and (13) their counts on fixtures and the daily snapshot; the reverse drops the seven, after which public equals its fingerprint from before 0109. Section 10 of 0109: 0109 replaces refresh_report_views() and refresh_gamification_views() in place (steps 16, 21 and 71): the nightly run refreshes ten matviews, the dashboard before the aggregate, then stores the day's counts and answers them as product_metrics_snapshot, both write report_refresh_log, and the timed sweep with its 1500 ms box is kept; assert-0109.sql (0) shows both with real 42501 refusals, (14) their entries, their log rows and each failure alone; the reverse restores 0112's two functions, after which refresh_report_views() answers seven entries again and public equals its fingerprint from before 0109; the last step refreshes once more after the third paste. Section 11 of 0109: learning_path_complete_finished(uuid), assert-0109.sql (15). Section 12 of 0109: the time zone guard of gamification_settings, assert-0109.sql (16). 0122 goes after each paste of 0112; 0122-reverse-refused-after-0109: the 0122 reverse is refused, and changes nothing, while 0109 is applied; 0109-reverse-refused-without-0122: the 0109 reverse is refused, and changes nothing, while the scoring views are not in one pass.",
+      "steps": [
+        { "sql": "shim.sql" },
+        { "sql": "shim-dashboard.sql" },
+        { "base": { "through": 71, "skip": [32], "files": 70 } },
+        { "sql": "seed.sql" },
+        { "sql": "seed-0071.sql" },
+        {
+          "audit": {
+            "label": "before the sitting",
+            "column": "at_before",
+            "rows": 84,
+            "mismatch": ["A03", "D02"],
+            "z90": "2 / 46 / 50",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0070": "present", "B0071a": "present", "B0071b": "present",
+              "B0099a": "absent", "B0099b": "present", "B0099c": "present", "B0099d": "present", "B0099e": "absent",
+              "C01": "present", "C02": "absent", "C03": "0", "C04": "0", "C05": "legacy only",
+              "D01": "6", "D02": "1", "D03": "2", "D03.00001": "2", "D04": "2",
+              "D05": "1", "D06": "1", "D07": "1", "D07.00001": "webhook host crm.example.com",
+              "D08": "1", "D08.00001": "statement_profile n/a (before 0078)",
+              "D09": "3", "D09.00001": "course default", "D09.00002": "other slot", "D09.00003": "other slot",
+              "D10": "0", "D11": "0", "Z01": "0072", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "absent" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "absent" },
+              { "name": "D04 listed courses", "match": "^D04\\.\\d{5}$", "count": 2 }
+            ],
+            "noteMatches": {
+              "D10": "qa-\\* rows skipped: 1 ",
+              "D11": "qa-\\* rows skipped \\([^)]*\\): 1\\."
+            }
+          }
+        },
+        {
+          "apply": {
+            "label": "the sitting",
+            "files": ["0032", "0072-0098"],
+            "times": 2,
+            "refuseFirst": {
+              "0098": {
+                "why": "by its own guard while a storage prefix is shared (D02 = 1)",
+                "code": "P0001",
+                "contains": "0098 refused: 1 storage_prefix value(s) are shared by more than one course_versions row",
+                "then": "repoint.sql"
+              }
+            }
+          }
+        },
+        {
+          "audit": {
+            "label": "after the sitting",
+            "column": "at_after",
+            "rows": 84,
+            "mismatch": ["A03"],
+            "z90": "40 / 1 / 5",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "absent", "B0099b": "present", "B0099c": "present", "B0099d": "present", "B0099e": "absent",
+              "C01": "absent", "C02": "present", "C03": "0", "C04": "0", "C05": "per-package only",
+              "D01": "6", "D02": "0", "D03": "2", "D04": "2", "D05": "1", "D06": "1", "D07": "1",
+              "D08": "1", "D08.00001": "statement_profile ambak-v1", "D09": "3",
+              "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "absent" }
+            ]
+          }
+        },
+        { "apply": { "label": "0099 (after v1.3.0 is live)", "files": ["0099"], "times": 2 } },
+        { "refresh": { "views": 6 } },
+        { "apply": { "label": "0100 (P4; after v1.4.0 on production)", "files": ["0100"], "times": 2 } },
+        { "sql": "assert-0100.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0100",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0103 after 0100 (ADR 0014; staging's likely order)", "files": ["0103"], "times": 2 } },
+        { "static": { "file": "0103", "mustNotContain": ["served_language", "launch_mode", "is_preview", "learning_sessions", "alds_", "ALDS_P4", "0100_alds_core.sql"] } },
+        { "sql": "assert-0103.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0100 and 0103",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0104 (ADR 0017; a database at 0100 and 0103)", "files": ["0104"], "times": 2 } },
+        { "static": { "file": "0104", "mustNotContain": ["is_revision", "revision_visits", "flag_revision_attempt", "record_revision_visit", "consume_grant", "served_language", "launch_mode", "is_preview", "learning_sessions", "alds_", "ALDS_P4", "0100_alds_core.sql", "0103_revision_visits.sql"] } },
+        { "sql": "assert-0104.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0104",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0105 (ADR 0020; a database at 0100, 0103 and 0104, staging's order)", "files": ["0105"], "times": 2 } },
+        { "static": { "file": "0105", "mustNotContain": ["alds_", "is_preview", "learning_sessions", "is_revision", "ignored_pass", "course_feedback"] } },
+        { "sql": "seed-0105.sql" },
+        { "sql": "assert-0105.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0105",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0106 (ADR 0021; a database at 0100, 0103, 0104 and 0105)", "files": ["0106"], "times": 2 } },
+        { "sql": "assert-0106.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0106",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "sql": "seed-0107.sql" },
+        { "refresh": { "views": 6 } },
+        { "sql": "grants-0107.sql" },
+        { "sql": "grants-0107-defaults.sql" },
+        { "static": { "file": "0107", "generatedStored": 3, "functionList": true, "mustNotContain": [] } },
+        { "apply": { "label": "0107 first paste (ADR 0024; a database at 0106 with 0105 first)", "files": ["0107"], "times": 1 } },
+        { "refresh": { "views": 7 } },
+        { "cases": { "files": ["fixtures/parity-official.cases.json", "fixtures/parity-path.cases.json", "fixtures/parity-journey.cases.json", "fixtures/parity-launch.cases.json"] } },
+        { "sql": "assert-0107.sql" },
+        { "sql": "assert-0107-views.sql" },
+        { "sql": "assert-0107-functions.sql" },
+        { "sql": "assert-0107-plpgsql.sql" },
+        { "sql": "assert-0107-writer.sql" },
+        { "sql": "assert-0107-launch.sql" },
+        { "sql": "assert-0107-parity.sql" },
+        { "sql": "assert-0107-rulechange.sql" },
+        {"static": {"file": "0112", "generatedStored": 0, "functionList": true, "mustNotContain": ["insert into", "update public.", "delete from", "truncate", "alter table", "create table", "create view", "create materialized view", "create index", "create trigger"]}},
+        {"apply": {"label": "0112 after 0107's first paste and before 0108 (docs/MIGRATIONS.md: 0112 directly after 0107, then 0108), pasted twice", "files": ["0112"], "times": 2}},
+        {"refresh": {"views": 7}},
+        {"sql": "assert-0112.sql"},
+        {"apply": {"label": "0122 directly after 0112 (docs/MIGRATIONS.md), pasted twice", "files": ["0122"], "times": 2}},
+        {"sql": "assert-0122.sql"},
+        { "sql": "seed-0108.sql" },
+        { "static": { "file": "0108", "generatedStored": 0, "mustNotContain": [] } },
+        { "apply": { "label": "0108 (ADR 0024 step 20; within 24 hours of a firing, and with a version without day_ids)", "files": ["0108"], "times": 2,
+            "refuseFirst": { "0108": { "why": "by its before-checks: a version without day_ids and a firing of the derive trigger within the last 24 hours", "code": "P0001",
+              "contains": "0108 refused: 1 journey_versions row(s) have no day_ids; the derive trigger fired within the last 24 hours (fired_count 1, last at ",
+              "then": "repair-0108.sql" } } } },
+        { "sql": "assert-0108.sql" },
+        { "refresh": { "views": 7 } },
+        { "apply": { "label": "0107 pasted again after 0108 (staging, before 0109; it recreates the three paste-window objects)", "files": ["0107"], "times": 1 } },
+        { "refresh": { "views": 7 } },
+        { "sql": "assert-0107-launch.sql" },
+        { "sql": "assert-0107-parity.sql" },
+        { "sql": "assert-0107-rulechange.sql" },
+        {"apply": {"label": "0112 pasted again after that 0107 (its header: after any later paste of 0107), before 0108 again", "files": ["0112"], "times": 1}},
+        {"refresh": {"views": 7}},
+        {"sql": "assert-0112.sql"},
+        {"apply": {"label": "0122 pasted again after that 0112 (the header line of 0107)", "files": ["0122"], "times": 1}},
+        {"sql": "assert-0122.sql"},
+        { "apply": { "label": "0108 pasted again after that (its header: paste it again after any later paste of 0107)", "files": ["0108"], "times": 1 } },
+        { "sql": "assert-0108.sql" },
+        {"refresh": {"views": 7}},
+        {"sql": "before-0109.sql"},
+        {"static": {"file": "0109", "generatedStored": 0, "mustNotContain": ["purge_preview_data", "delete from public.course_attempts", "delete from public.preview_runs", "pg_policies", "instance_pass_required("]}},
+        {"fingerprint": {"take": "before-0109"}},
+        {"script": {"label": "0109-guard-refuses-a-changed-row: 0109 with the context's key taken out of its path steps view (a planted fault)", "file": "supabase/migrations/0109_product_reporting.sql", "edit": {"why": "the key of the path's context in section 2b", "cut": "\n     and v.context_key = 'path:' || pe.path_id::text\n  offset 0", "refused": {"code": "P0001", "contains": "0109 refused: the rows of v_path_step_status and v_path_progress changed when v_path_step_status was replaced. Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-guard-refuses-a-changed-row: the refused paste changed nothing", "equals": "before-0109"}},
+        {"script": {"label": "0109-refuses-a-zone-written-during-the-paste: 0109 with one stored name turned to Factory between its sections 0 and 1 (a planted write)", "file": "supabase/migrations/0109_product_reporting.sql", "edit": {"why": "the start of section 1", "cut": "-- ---------------------------------------------------------------------------\n-- 1. public.report_refresh_log (step 21): one row per refreshed view per run\n", "put": "update public.gamification_settings set timezone = 'Factory' where organization_id = (select organization_id from public.gamification_settings order by 1 limit 1);\n-- ---------------------------------------------------------------------------\n-- 1. public.report_refresh_log (step 21): one row per refreshed view per run\n", "refused": {"code": "P0001", "contains": "0109 refused: 1 row(s) of gamification_settings hold a time zone name the database or the app does not know. Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-refuses-a-zone-written-during-the-paste: the refused paste changed nothing", "equals": "before-0109"}},
+        {"apply": {"label": "0109 first paste (ADR 0024 step 21; after 0107, 0112, 0122 and 0108 in the order docs/MIGRATIONS.md gives)", "files": ["0109"], "times": 1}},
+        {"fingerprint": {"take": "after-0109"}},
+        {"apply": {"label": "0109 pasted again (idempotent)", "files": ["0109"], "times": 1}},
+        {"fingerprint": {"label": "0109's second paste changed nothing", "equals": "after-0109"}},
+        {"cases": {"files": ["fixtures/parity-individual.cases.json", "fixtures/parity-journey.cases.json"]}},
+        {"sql": "assert-0109.sql"},
+        {"refresh": {"views": 12}},
+        {"sql": "assert-0112.sql"},
+        {"apply": {"label": "0109-then-0112-refused: 0112 after 0109 (times 0: the refusal only)", "files": ["0112"], "times": 0, "refuseFirst": {"0112": {"why": "(0109-then-0112-refused) by its prerequisite check on 0109's real view, not a stand-in", "code": "P0001", "contains": "0112 refused: public.v_individual_enrollment_status is present, so 0109 is applied"}}}},
+        {"fingerprint": {"label": "0109-then-0112-refused: the refused paste changed nothing", "equals": "after-0109"}},
+        {"apply": {"label": "0109-then-0106-refused: 0106 after 0109 (times 0: the refusal only)", "files": ["0106"], "times": 0, "refuseFirst": {"0106": {"why": "(0109-then-0106-refused) a view cannot lose the columns 0109 appended, so the whole file rolls back", "code": "42P16", "contains": "cannot drop columns from view"}}}},
+        {"fingerprint": {"label": "0109-then-0106-refused: the refused paste changed nothing", "equals": "after-0109"}},
+        {"script": {"label": "0122-reverse-refused-after-0109 (times 0: the refusal only)", "file": "ops/0122-reverse.sql", "times": 0, "refuseFirst": {"why": "(0122-reverse-refused-after-0109) by its section 0: 0109 is applied", "code": "P0001", "contains": "0122 reverse refused: public.report_refresh_log is present, so 0109 is applied: paste ops/0109-reverse.sql first. Nothing changed."}}},
+        {"fingerprint": {"label": "0122-reverse-refused-after-0109: the refused script changed nothing", "equals": "after-0109"}},
+        {"script": {"label": "0109-reverse-refused-without-0122: the 0122 reverse, its refusal taken out, on a database at 0109", "file": "ops/0122-reverse.sql", "times": 1, "edit": {"why": "its refusal while 0109 is applied", "cut": "  if to_regclass('public.report_refresh_log') is not null then\n    v_refused := v_refused || 'public.report_refresh_log is present, so 0109 is applied: paste ops/0109-reverse.sql first'::text;\n  end if;\n"}}},
+        {"fingerprint": {"take": "at-0109-without-0122"}},
+        {"script": {"label": "0109-reverse-refused-without-0122 (times 0: the refusal only)", "file": "ops/0109-reverse.sql", "times": 0, "refuseFirst": {"why": "(0109-reverse-refused-without-0122) by its section 1: the scoring views are not in one pass", "code": "P0001", "contains": "0109 reverse refused: 0122 is not applied (not in one pass: v_context_attempt_scoring, v_course_attempt_scoring). Nothing changed."}}},
+        {"fingerprint": {"label": "0109-reverse-refused-without-0122: the refused script changed nothing", "equals": "at-0109-without-0122"}},
+        {"apply": {"label": "0122 pasted again", "files": ["0122"], "times": 1}},
+        {"fingerprint": {"label": "0122 pasted on a database at 0109 gives the same schema back", "equals": "after-0109"}},
+        {"script": {"label": "0109-reverse-then-0109: the 0109 reverse (staging only), pasted twice", "file": "ops/0109-reverse.sql", "times": 2}},
+        {"fingerprint": {"label": "0109-reverse-then-0109: after the 0109 reverse, schema public equals its fingerprint from before 0109", "equals": "before-0109"}},
+        {"refresh": {"views": 7}},
+        {"sql": "refresh-gamification.sql"},
+        {"apply": {"label": "0109-reverse-then-0109: 0109 pasted again after its reverse", "files": ["0109"], "times": 1}},
+        {"fingerprint": {"label": "0109-reverse-then-0109: the paste after the reverse equals the first", "equals": "after-0109"}},
+        {"cases": {"files": ["fixtures/parity-individual.cases.json", "fixtures/parity-journey.cases.json"]}},
+        {"sql": "assert-0109.sql"},
+        {"refresh": {"views": 12}}
+      ]
+    },
+    {
+      "name": "0109-refused-without-0108-or-0112",
+      "title": "ADR 0024 phase 7, step 21, 0109's prerequisite refusals and, on the same database, the way in and out without a project's default privileges (no grants-0107-defaults.sql): the 0107-then-0108 scenario through 0107's first paste and a refresh; 0109 refused naming 0108 alone, then 0112 alone, then 0122 alone, then the count of settings rows with an unknown time zone name (P0001), public unchanged by each; 0109 pasted twice and assert-0109.sql; 0107 refused by its first check while 0109 is there, and the 0112 and 0107 reverses refused, public unchanged; the 0109 reverse gives back the schema from before; 0107 accepted again, then 0112, 0122 and 0108, the same schema; then the 0122, 0112 and 0107 reverses run, none refused, and assert-0107-reverse.sql.",
+      "steps": [
+        { "sql": "shim.sql" },
+        { "sql": "shim-dashboard.sql" },
+        { "base": { "through": 71, "skip": [32], "files": 70 } },
+        { "sql": "seed.sql" },
+        { "sql": "seed-0071.sql" },
+        {
+          "audit": {
+            "label": "before the sitting",
+            "column": "at_before",
+            "rows": 84,
+            "mismatch": ["A03", "D02"],
+            "z90": "2 / 46 / 50",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0070": "present", "B0071a": "present", "B0071b": "present",
+              "B0099a": "absent", "B0099b": "present", "B0099c": "present", "B0099d": "present", "B0099e": "absent",
+              "C01": "present", "C02": "absent", "C03": "0", "C04": "0", "C05": "legacy only",
+              "D01": "6", "D02": "1", "D03": "2", "D03.00001": "2", "D04": "2",
+              "D05": "1", "D06": "1", "D07": "1", "D07.00001": "webhook host crm.example.com",
+              "D08": "1", "D08.00001": "statement_profile n/a (before 0078)",
+              "D09": "3", "D09.00001": "course default", "D09.00002": "other slot", "D09.00003": "other slot",
+              "D10": "0", "D11": "0", "Z01": "0072", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "absent" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "absent" },
+              { "name": "D04 listed courses", "match": "^D04\\.\\d{5}$", "count": 2 }
+            ],
+            "noteMatches": {
+              "D10": "qa-\\* rows skipped: 1 ",
+              "D11": "qa-\\* rows skipped \\([^)]*\\): 1\\."
+            }
+          }
+        },
+        {
+          "apply": {
+            "label": "the sitting",
+            "files": ["0032", "0072-0098"],
+            "times": 2,
+            "refuseFirst": {
+              "0098": {
+                "why": "by its own guard while a storage prefix is shared (D02 = 1)",
+                "code": "P0001",
+                "contains": "0098 refused: 1 storage_prefix value(s) are shared by more than one course_versions row",
+                "then": "repoint.sql"
+              }
+            }
+          }
+        },
+        {
+          "audit": {
+            "label": "after the sitting",
+            "column": "at_after",
+            "rows": 84,
+            "mismatch": ["A03"],
+            "z90": "40 / 1 / 5",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "absent", "B0099b": "present", "B0099c": "present", "B0099d": "present", "B0099e": "absent",
+              "C01": "absent", "C02": "present", "C03": "0", "C04": "0", "C05": "per-package only",
+              "D01": "6", "D02": "0", "D03": "2", "D04": "2", "D05": "1", "D06": "1", "D07": "1",
+              "D08": "1", "D08.00001": "statement_profile ambak-v1", "D09": "3",
+              "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "absent" }
+            ]
+          }
+        },
+        { "apply": { "label": "0099 (after v1.3.0 is live)", "files": ["0099"], "times": 2 } },
+        { "refresh": { "views": 6 } },
+        { "apply": { "label": "0100 (P4; after v1.4.0 on production)", "files": ["0100"], "times": 2 } },
+        { "sql": "assert-0100.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0100",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0103 after 0100 (ADR 0014; staging's likely order)", "files": ["0103"], "times": 2 } },
+        { "static": { "file": "0103", "mustNotContain": ["served_language", "launch_mode", "is_preview", "learning_sessions", "alds_", "ALDS_P4", "0100_alds_core.sql"] } },
+        { "sql": "assert-0103.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0100 and 0103",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0104 (ADR 0017; a database at 0100 and 0103)", "files": ["0104"], "times": 2 } },
+        { "static": { "file": "0104", "mustNotContain": ["is_revision", "revision_visits", "flag_revision_attempt", "record_revision_visit", "consume_grant", "served_language", "launch_mode", "is_preview", "learning_sessions", "alds_", "ALDS_P4", "0100_alds_core.sql", "0103_revision_visits.sql"] } },
+        { "sql": "assert-0104.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0104",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0105 (ADR 0020; a database at 0100, 0103 and 0104, staging's order)", "files": ["0105"], "times": 2 } },
+        { "static": { "file": "0105", "mustNotContain": ["alds_", "is_preview", "learning_sessions", "is_revision", "ignored_pass", "course_feedback"] } },
+        { "sql": "seed-0105.sql" },
+        { "sql": "assert-0105.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0105",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "apply": { "label": "0106 (ADR 0021; a database at 0100, 0103, 0104 and 0105)", "files": ["0106"], "times": 2 } },
+        { "sql": "assert-0106.sql" },
+        { "refresh": { "views": 6 } },
+        {
+          "audit": {
+            "label": "after 0106",
+            "column": "at_0099",
+            "rows": 84,
+            "mismatch": ["B0100a", "B0100b", "B0100c", "B0100d"],
+            "z90": "49 / 10 / 4",
+            "observed": {
+              "A03": "1", "A04": "postgres",
+              "B0099a": "present", "B0099b": "absent", "B0099c": "absent", "B0099d": "absent", "B0099e": "present",
+              "B0100a": "present", "B0100b": "present", "B0100c": "present", "B0100d": "present",
+              "C05": "per-package only", "D02": "0", "D10": "0", "D11": "0", "Z01": "none", "Z02": "none"
+            },
+            "probes": [
+              { "name": "0072-0098 presence probes (first and end-of-file)", "match": "^B00(7[2-9]|8[0-9]|9[0-8])[a-z]?$", "count": 40, "observed": "present" },
+              { "name": "planned 0100 probes", "match": "^B0100[a-z]$", "count": 4, "observed": "present" }
+            ]
+          }
+        },
+        { "sql": "seed-0107.sql" },
+        { "refresh": { "views": 6 } },
+        { "sql": "grants-0107.sql" },
+        {"fingerprint": {"take": "at_0106"}},
+        { "static": { "file": "0107", "generatedStored": 3, "functionList": true, "mustNotContain": [] } },
+        { "apply": { "label": "0107 first paste (ADR 0024; a database at 0106 with 0105 first)", "files": ["0107"], "times": 1 } },
+        { "refresh": { "views": 7 } },
+        {"apply": {"label": "0112 after 0107's first paste, pasted twice", "files": ["0112"], "times": 2}},
+        {"apply": {"label": "0122 directly after 0112", "files": ["0122"], "times": 1}},
+        {"refresh": {"views": 7}},
+        {"fingerprint": {"take": "at-0107-0112"}},
+        {"apply": {"label": "0109-refused-without-0108: 0109 on a database at 0107 and 0112 only (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-0108) by its section 0: 0108's end state is missing, every other prerequisite present", "code": "P0001", "contains": "0109 refused: 0108 is not applied (context_derive_log is still present; the trigger course_attempts_context_derive is still present; journey_versions.day_ids still allows null). Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-refused-without-0108: the refused paste changed nothing", "equals": "at-0107-0112"}},
+        {"script": {"label": "the 0112 reverse (staging only), so the database holds 0107 without 0112", "file": "ops/0112-reverse.sql", "times": 1}},
+        {"sql": "seed-0108.sql"},
+        {"apply": {"label": "0108 on a database at 0107 without 0112 (within 24 hours of a firing, and with a version without day_ids)", "files": ["0108"], "times": 1, "refuseFirst": {"0108": {"why": "by its before-checks: a version without day_ids and a firing of the derive trigger within the last 24 hours", "code": "P0001", "contains": "0108 refused: 1 journey_versions row(s) have no day_ids; the derive trigger fired within the last 24 hours (fired_count 1, last at ", "then": "repair-0108.sql"}}}},
+        {"sql": "assert-0108.sql"},
+        {"fingerprint": {"take": "at-0107-0108"}},
+        {"apply": {"label": "0109-refused-without-0112: 0109 on a database at 0107 and 0108 only (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-0112) by its section 0: 0112 is missing, every other prerequisite present", "code": "P0001", "contains": "0109 refused: 0112 is not applied (missing: sweep_completion_side_effects_timed(integer, integer), the 1500 ms box in public.refresh_report_views(), the 1500 ms box in public.refresh_gamification_views())"}}}},
+        {"fingerprint": {"label": "0109-refused-without-0112: the refused paste changed nothing", "equals": "at-0107-0108"}},
+        {"apply": {"label": "0112 pasted again, so that 0122 alone is missing next", "files": ["0112"], "times": 1}},
+        {"script": {"label": "the 0122 reverse, so the database holds 0107, 0112 and 0108 without 0122", "file": "ops/0122-reverse.sql", "times": 1}},
+        {"fingerprint": {"take": "at-0107-0112-0108"}},
+        {"apply": {"label": "0109-refused-without-0122: 0109 on a database at 0107, 0112 and 0108 only (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-without-0122) by its section 0: the scoring views are not in one pass, every other prerequisite present", "code": "P0001", "contains": "0109 refused: 0122 is not applied (not in one pass: v_context_attempt_scoring, v_course_attempt_scoring). Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-refused-without-0122: the refused paste changed nothing", "equals": "at-0107-0112-0108"}},
+        {"apply": {"label": "0122 pasted again: every prerequisite is there", "files": ["0122"], "times": 1}},
+        {"refresh": {"views": 7}},
+        {"sql": "before-0109.sql"},
+        {"fingerprint": {"take": "before-0109"}},
+        {"sql": "plant-0109-timezone.sql"},
+        {"apply": {"label": "0109-refused-with-an-unknown-zone: 0109 with two stored names the database and the app do not know (times 0: the refusal only)", "files": ["0109"], "times": 0, "refuseFirst": {"0109": {"why": "(0109-refused-with-an-unknown-zone) by its section 0, with the count and not the names", "code": "P0001", "contains": "0109 refused: 2 row(s) of gamification_settings hold a time zone name the database or the app does not know. Nothing changed.", "then": "repair-0109-timezone.sql"}}}},
+        {"fingerprint": {"label": "0109-refused-with-an-unknown-zone: the refused paste changed nothing", "equals": "before-0109"}},
+        {"apply": {"label": "0109 on a database whose project sets no default privileges (no grants-0107-defaults.sql), pasted twice", "files": ["0109"], "times": 2}},
+        {"fingerprint": {"take": "after-0109"}},
+        {"cases": {"files": ["fixtures/parity-individual.cases.json", "fixtures/parity-journey.cases.json"]}},
+        {"sql": "assert-0109.sql"},
+        {"refresh": {"views": 12}},
+        {"apply": {"label": "0109-then-0107-refused: 0107 after 0109 (times 0: the refusal only)", "files": ["0107"], "times": 0, "refuseFirst": {"0107": {"why": "(0109-then-0107-refused) by its first check: 0109's view is there", "code": "P0001", "contains": "0107 refused: public.v_individual_enrollment_status is present, so 0109 is applied. Nothing changed."}}}},
+        {"fingerprint": {"label": "0109-then-0107-refused: the refused paste changed nothing", "equals": "after-0109"}},
+        {"script": {"label": "the 0112 reverse while 0109 is applied (times 0: the refusal only)", "file": "ops/0112-reverse.sql", "times": 0, "refuseFirst": {"why": "by its check on 0109", "code": "P0001", "contains": "0112 reverse refused"}}},
+        {"script": {"label": "the 0107 reverse while 0109 is applied (times 0: the refusal only)", "file": "ops/0107-reverse.sql", "times": 0, "refuseFirst": {"why": "by its part 1, which names the seventeen objects 0109 adds", "code": "P0001", "contains": "0107 reverse refused: 0109 is applied (public.course_feedback_summary(uuid, text, uuid), public.gamification_settings_timezone_guard(), public.journey_day_funnel_svc(uuid, uuid), public.journey_enrollment_state(uuid), public.learning_path_complete_finished(uuid), public.mv_journey_enrollment_status, public.mv_product_dashboard, public.mv_product_dashboard_agg, public.mv_product_leaderboard, public.overview_unique_learners(uuid), public.product_metrics_daily, public.product_metrics_daily_append_only(), public.report_refresh_log, public.snapshot_product_metrics(), public.v_individual_enrollment_status, public.v_journey_progress, public.v_product_enrollments present): paste ops/0109-reverse.sql first"}}},
+        {"fingerprint": {"label": "the two refused reverses: the refused paste changed nothing", "equals": "after-0109"}},
+        {"script": {"label": "the 0109 reverse", "file": "ops/0109-reverse.sql", "times": 1}},
+        {"fingerprint": {"label": "after the 0109 reverse, without default privileges: the schema from before 0109", "equals": "before-0109"}},
+        {"refresh": {"views": 7}},
+        {"apply": {"label": "0107 is accepted again after the 0109 reverse, then 0112, 0122 and 0108 (docs/MIGRATIONS.md)", "files": ["0107", "0112", "0122", "0108"], "times": 1}},
+        {"fingerprint": {"label": "0107, 0112, 0122 and 0108 pasted again: the same schema", "equals": "before-0109"}},
+        {"refresh": {"views": 7}},
+        {"sql": "snap-0107-reverse.sql"},
+        {"script": {"label": "the 0122 reverse, on the way back", "file": "ops/0122-reverse.sql", "times": 1}},
+        {"script": {"label": "the 0112 reverse no longer refuses", "file": "ops/0112-reverse.sql", "times": 1}},
+        {"script": {"label": "the 0107 reverse no longer refuses", "file": "ops/0107-reverse.sql", "times": 1}},
+        {"sql": "assert-0107-reverse.sql"},
+        {"refresh": {"views": 6}}
+      ]
+    },
+    {
       "name": "0113-defaults",
       "title": "ADR 0029 section J (pull request A), with Supabase's default privileges as a worst-case stand-in: the replay through 0071; grants-0107-defaults.sql, so every object created afterwards holds all privileges for anon, authenticated and service_role until the file takes them back; the fingerprint of public; the static rule that 0113 names no address column, no credential and no wider grant; 0113 pasted twice (idempotent; its in-file after-checks pass on the second paste); assert-0113.sql (empty; columns, defaults, checks and set-null foreign keys; the privilege matrix; real 42501 refusals as service_role on update, delete and truncate and as anon and authenticated on every read and write; the deny-all policy with privileges granted; the checks' 23514; the foreign keys' set null); ops/0113-reverse.sql pasted twice, after which public equals the fingerprint from before 0113; 0113 pasted again (a first paste again) and assert-0113.sql again.",
       "steps": [
@@ -5724,7 +6241,7 @@
     },
     {
       "name": "0121-then-0105-0107-0112-0122-0108",
-      "title": "ADR 0024 steps 9 and 74, production's order: the 0115-then-sitting scenario with 0113, 0114, 0117, 0118, 0121 and 0106 pasted before the sitting, as on production since December 2026; then the sitting: 0105, 0107, 0112, 0122 directly after it, and 0108 after the tag. Every 0107 assertion file runs before 0122 and all but assert-0107-launch.sql (its (45b) reads the refresh answer that 0112 replaces) after it, and assert-0122.sql, the parity and the rule-change files run again after 0108. Last, staging's order: the 0122 reverse, then 0122 pasted on a database that holds 0108, with the same comparisons and files.",
+      "title": "ADR 0024 steps 9 and 74, production's order: the 0115-then-sitting scenario with 0113, 0114, 0117, 0118, 0121 and 0106 pasted before the sitting, as on production since December 2026; then the sitting: 0105, 0107, 0112, 0122 directly after it, and 0108 after the tag. Every 0107 assertion file runs before 0122 and all but assert-0107-launch.sql (its (45b) reads the refresh answer that 0112 replaces) after it, and assert-0122.sql, the parity and the rule-change files run again after 0108. Last, staging's order: the 0122 reverse, then 0122 pasted on a database that holds 0108, with the same comparisons and files. At the end 0109, a refresh, and ops/0115-after-checks.sql, assert-0115.sql and assert-0122.sql.",
       "steps": [
         { "sql": "shim.sql" },
         { "sql": "shim-dashboard.sql" },
@@ -5801,7 +6318,32 @@
         { "sql": "assert-0108.sql" },
         { "sql": "assert-0112.sql" },
         { "sql": "assert-0107-parity.sql" },
-        { "sql": "assert-0107-rulechange.sql" }
+        { "sql": "assert-0107-rulechange.sql" },
+        {"apply": {"label": "the sitting's last file: 0109, on a database that holds 0113, 0114, 0115, 0117, 0118 and 0121", "files": ["0109"], "times": 1}},
+        {"refresh": {"views": 12}},
+        {"script": {"label": "0115's after-checks run alone after 0109", "file": "ops/0115-after-checks.sql", "times": 1}},
+        {"sql": "assert-0115.sql"},
+        {"sql": "assert-0122.sql"}
+      ]
+    },
+    {
+      "name": "0109-production-order-empty",
+      "title": "ADR 0024 steps 21, 71 and 74, production's order on a database with no row: what production holds today (0001 to 0104, 0106, 0113, 0114, 0115, 0117, 0118 and 0121), then the sitting 0105, 0107, 0112, 0122, 0108 and 0109, each accepted at its first paste (no row and no firing to refuse on). assert-0109-empty.sql: a nightly run with no organisation stores no day; with two empty organisations it stores four zero rows each, dated by the aggregate's refresh, and a second run the same day stores nothing. Then a refresh outside a transaction and 0115's after-checks.",
+      "steps": [
+        {"sql": "shim.sql"},
+        {"sql": "shim-dashboard.sql"},
+        {"base": {"through": 71, "skip": [32], "files": 70}},
+        {"apply": {"label": "production's history: 0032 and 0072-0100", "files": ["0032", "0072-0098", "0099", "0100"], "times": 1}},
+        {"apply": {"label": "production's history: 0103 and 0104", "files": ["0103", "0104"], "times": 1}},
+        {"sql": "grants-0115.sql"},
+        {"sql": "grants-0114.sql"},
+        {"sql": "grants-0118.sql"},
+        {"apply": {"label": "on production since December 2026: 0115, 0113, 0114, 0117, 0118, 0106 and 0121", "files": ["0115", "0113", "0114", "0117", "0118", "0106", "0121"], "times": 1}},
+        {"apply": {"label": "the sitting: 0105, 0107, 0112 and 0122", "files": ["0105", "0107", "0112", "0122"], "times": 1}},
+        {"apply": {"label": "the sitting, after the tag: 0108, 0109", "files": ["0108", "0109"], "times": 1}},
+        {"sql": "assert-0109-empty.sql"},
+        {"refresh": {"views": 12}},
+        {"script": {"label": "0115's after-checks run alone after 0109", "file": "ops/0115-after-checks.sql", "times": 1}}
       ]
     }
   ]

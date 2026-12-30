@@ -6,10 +6,26 @@
 // tests/unit/context-parity.test.ts and tests/unit/launch-context-facts.test.ts
 // run the same cases through the TypeScript twins. Node built-ins only.
 //
-// The four files, under fixtures/: parity-official (pair 1, the official
+// The five files, under fixtures/: parity-official (pair 1, the official
 // rule), parity-path (pair 2, the path rule), parity-journey (pair 3, the
-// journey credit rule; its TypeScript side runs since phase 2, P2-4, N17) and
-// parity-launch (pair 4, launch_context's facts and the resolver's decision).
+// journey credit rule; its TypeScript side runs since phase 2, P2-4, N17),
+// parity-launch (pair 4, launch_context's facts and the resolver's decision)
+// and parity-individual (pair 5, below).
+//
+// Pair 5 is the Individual status of the reports (ADR 0024 step 52). Its SQL
+// side is assert-0109.sql (5), because the view it reads,
+// v_individual_enrollment_status, arrives with 0109, so assert-0107-parity.sql
+// never loads it; its TypeScript side is context-parity.test.ts (h). An
+// individual case is no writer case (refused before its expect is read); its
+// call holds exactly user_id, course_id and pass_required, and pass_required
+// is the course's; it gives exactly one course_assignments row, a released
+// user row for the call's learner and course that names its id,
+// organization_id and due_at, with a due date at or before 2001-01-01 (so
+// overdue shows done on the SQL side)
+// that expect.due_at repeats; every attempt row that is completed or passed
+// names its completed_at; expect.status is one of the four words and
+// expect.done, expect.passed and expect.overdue are booleans; the world
+// holds no course_assignments (the enrolments are per case).
 //
 // What the loader enforces, so that neither side can pass by omission:
 //   - format 1, a known pair, `now` an ISO time (the TypeScript side's now);
@@ -29,14 +45,20 @@
 //   - expect: exactly the fields of the pair's projection (FIELDS below), at
 //     every level the projection names, so a field one side compares cannot
 //     be missing and a field neither side compares cannot be there. A
-//     `writer` case also carries expect.writer with exactly its fields.
+//     `writer` case also carries expect.writer with exactly its fields. A
+//     journey case also carries a top-level `state` with exactly the fields
+//     of FIELDS.journey.state (computeJourneyState's answer at the file's
+//     now, compared with journey_enrollment_state in assert-0109.sql (12));
+//     no other pair carries the key. assert-0107-parity.sql compares expect
+//     whole and never reads state.
 //   - attempt and grant rows name the columns whose table defaults the two
 //     sides would otherwise read differently (ROW_REQUIRED);
 //   - one side alone (H1 of the ADR's note of 2026-11-14): a case that names
 //     one side runs there only if ONE_SIDED lists it, by name, with that
 //     side; any other case runs on both sides, so no case goes one-sided by
 //     a word in `sides`. BOTH_SIDED pins each pair's count of cases both
-//     sides run; the unit tests and assert-0107-parity.sql compare with it;
+//     sides run; the unit tests and assert-0107-parity.sql compare with it
+//     (assert-0109.sql for the individual pair);
 //   - a launch case's two halves agree (H2 of the same note): the SQL call's
 //     path_id, enrollment_id, day_id and day are the resolver's params lp,
 //     journey and day as the resolver reads them (trimmed, empty is absent,
@@ -48,7 +70,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-export const PAIRS = ["official", "path", "journey", "launch"];
+export const PAIRS = ["official", "path", "journey", "launch", "individual"];
 
 export const ID_RE = /^00000000-0000-0000-0107-[0-9a-f]{12}$/;
 const SYMBOL_RE = /@[A-Za-z][A-Za-z0-9_]*/g;
@@ -93,8 +115,20 @@ export const FIELDS = {
       "required_days", "credited_days", "credited", "credited_day_ids", "next_day", "next_day_id", "finished",
       "resumable_day_ids",
     ],
+    // the case's top-level state block (ADR 0024 phase 7): what
+    // computeJourneyState answers at the file's now, which
+    // journey_enrollment_state answers on the SQL side (assert-0109.sql (12))
+    state: [
+      "days_total", "allowed_day", "current_day", "today_unlocked", "openable_day", "pending_days", "behind_days",
+      "days_remaining", "pct", "blocked_failed",
+    ],
   },
   launch: { top: ["facts", "decision"] },
+  // the Individual status (ADR 0024 step 52): both sides compare every field
+  individual: {
+    sql: ["status", "done", "passed", "official_score", "started_at", "completed_at", "due_at", "overdue"],
+    ts: ["status", "done", "passed", "official_score", "started_at", "completed_at", "due_at", "overdue"],
+  },
   // record_learning_activity's answer for a case marked writer (contract 6.4;
   // build notes N13, O1-c, O1-e). fact_written: a path row's step holds its
   // learning_path_step_completions row after the call (its done_at is the
@@ -124,14 +158,18 @@ export const ONE_SIDED = {
       why: "the conflict row: the page makes no launch_context call (step 22)",
     },
   },
+  individual: {},
 };
 
 // Each pair's count of cases both sides run (H1), pinned on 2026-11-14 after
 // ruling A1 and H5 changed the launch pair, and raised the same day by the
 // eight launch cases of the owner's O5 answer (28 to 36), then by ADR 0024
-// P2-6's ruling A3 case (36 to 37); a case added on both sides raises the
-// number here in the same change.
-export const BOTH_SIDED = { official: 17, path: 27, journey: 17, launch: 37 };
+// P2-6's ruling A3 case (36 to 37),
+// on 2026-12-01 by ADR 0024 phase 7's Individual status pair (individual 25),
+// and on 2026-12-29 by an earlier Preview and a second version of the course,
+// each in the official and the Individual pair (17 to 19, 25 to 27);
+// a case added on both sides raises the number here in the same change.
+export const BOTH_SIDED = { official: 19, path: 27, journey: 17, launch: 37, individual: 27 };
 
 const UUID_LOWER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The resolver's reading of a launch parameter: trimmed, an empty one absent.
@@ -290,10 +328,64 @@ function checkExpect(doc, c, file) {
   } else if (doc.pair === "launch") {
     problems.push(keyProblem(where, e, FIELDS.launch.top));
     if (isObject(e) && e.facts === null && c.sides.includes("sql")) problems.push(`${where}.facts is null on a case the SQL side runs`);
+  } else if (doc.pair === "individual") {
+    problems.push(keyProblem(where, e, FIELDS.individual.ts));
   }
   if (c.writer && isObject(e)) problems.push(keyProblem(`${where}.writer`, e.writer, FIELDS.writer));
   const bad = problems.filter(Boolean);
   if (bad.length) throw new ParityFixtureError(file, bad.join("; "));
+}
+
+const INDIVIDUAL_WORDS = ["not_started", "in_progress", "completed", "failed"];
+
+// Pair 5 (ADR 0024 step 52): what the SQL side needs to read the same answer
+// the TypeScript side computes. The view has no done column, so every case is
+// due in the past and overdue shows done; the enrolment is the case's own.
+function individualProblems(doc, c, file) {
+  const fail = (message) => {
+    throw new ParityFixtureError(file, message);
+  };
+  const name = c.name;
+  const call = c.call;
+  if (Object.keys(call).sort().join(",") !== "course_id,pass_required,user_id") {
+    fail(`${name}: call holds exactly user_id, course_id and pass_required`);
+  }
+  const course = [...(doc.world.courses ?? []), ...(c.given.courses ?? [])].find((x) => x.id === call.course_id);
+  if (!course || typeof course.pass_required !== "boolean" || course.pass_required !== call.pass_required) {
+    fail(`${name}: call.pass_required and the course's pass_required differ`);
+  }
+  const enrolments = c.given.course_assignments ?? [];
+  if (enrolments.length !== 1) {
+    fail(`${name}: an individual case gives exactly one course_assignments row (it gives ${enrolments.length})`);
+  }
+  const e = enrolments[0];
+  if (e.assignee_type !== "user" || e.user_id !== call.user_id || e.course_id !== call.course_id) {
+    fail(`${name}: the enrolment is a user row for the call's learner and course`);
+  }
+  for (const col of ["id", "organization_id", "due_at"]) {
+    if (!(col in e)) fail(`${name}: the enrolment does not name ${col}`);
+  }
+  if (e.release_at !== undefined && e.release_at !== null) fail(`${name}: the enrolment is released (release_at null)`);
+  const due = typeof e.due_at === "string" ? Date.parse(e.due_at) : Number.NaN;
+  if (!Number.isFinite(due) || due > PAST) {
+    fail(`${name}: the enrolment carries no due date in the past (every individual case is due at or before 2001-01-01, so overdue shows done on the SQL side)`);
+  }
+  const want = c.expect;
+  if (typeof want.due_at !== "string" || Date.parse(want.due_at) !== due) {
+    fail(`${name}: expect.due_at and the enrolment's due_at differ`);
+  }
+  for (const r of [...(doc.world.course_attempts ?? []), ...(c.given.course_attempts ?? [])]) {
+    if ((r.completion_status === "completed" || r.success_status === "passed") && (r.completed_at === undefined || r.completed_at === null)) {
+      fail(`${name}: course_attempts row ${r.id} is completed and names no completed_at`);
+    }
+  }
+  if (!INDIVIDUAL_WORDS.includes(want.status)) {
+    fail(`${name}: expect.status ${JSON.stringify(want.status)} is not one of not_started, in_progress, completed, failed`);
+  }
+  for (const k of ["done", "passed", "overdue"]) {
+    if (typeof want[k] !== "boolean") fail(`${name}: expect.${k} is not a boolean`);
+  }
+  if ((doc.world.course_assignments ?? []).length > 0) fail("world: the individual pair's enrolments are per case");
 }
 
 /**
@@ -345,7 +437,7 @@ export function loadCases(file) {
       throw new ParityFixtureError(abs, `${name}: sides ${JSON.stringify(c0.sides)} (a non-empty subset of ts, sql)`);
     }
     if (c0.writer !== undefined && typeof c0.writer !== "boolean") throw new ParityFixtureError(abs, `${name}: writer is not a boolean`);
-    const known = new Set(["name", "$comment", "sides", "writer", "given", "call", "expect"]);
+    const known = new Set(["name", "$comment", "sides", "writer", "given", "call", "expect", "state"]);
     const unknown = Object.keys(c0).filter((k) => !known.has(k));
     if (unknown.length) throw new ParityFixtureError(abs, `${name}: unknown key ${unknown.join(", ")}`);
     if (!isObject(c0.call)) throw new ParityFixtureError(abs, `${name}: call is not an object`);
@@ -357,6 +449,9 @@ export function loadCases(file) {
       call: resolve(c0.call, raw.ids, abs, `${name}.call`),
       expect: resolve(c0.expect, raw.ids, abs, `${name}.expect`),
     };
+    // Pair 5 has no writer case. Refused here, before the expect check, which
+    // would otherwise refuse the case first for its missing expect.writer.
+    if (raw.pair === "individual" && c.writer) throw new ParityFixtureError(abs, `${name}: an individual case is no writer case`);
     if (c.writer && !c.sides.includes("sql")) throw new ParityFixtureError(abs, `${name}: a writer case runs on the SQL side`);
     if (c.sides.length === 1) {
       const allowed = ONE_SIDED[raw.pair]?.[name];
@@ -373,13 +468,23 @@ export function loadCases(file) {
       // instance_pass_required() answers expect's (contract 1.4)
       throw new ParityFixtureError(abs, `${name}: call.pass_required and expect.pass_required differ`);
     }
+    // the journey pair's state block (ADR 0024 phase 7): a journey case
+    // carries exactly its fields; no other pair carries the key
+    if (raw.pair === "journey") {
+      const bad = keyProblem(`${name}: state`, c0.state, FIELDS.journey.state);
+      if (bad) throw new ParityFixtureError(abs, bad);
+      c.state = resolve(c0.state, raw.ids, abs, `${name}.state`);
+    } else if (c0.state !== undefined) {
+      throw new ParityFixtureError(abs, `${name}: only a journey case carries state`);
+    }
     checkRows(c.given, abs, `${name}.given`);
     checkExpect(doc, c, abs);
+    if (raw.pair === "individual") individualProblems(doc, c, abs);
     doc.cases.push(c);
   }
   checkTimesAndIds(doc, abs);
   return doc;
 }
 
-/** The four files, in pair order, as expectations.json and the tests name them. */
+/** The five files, in pair order, as expectations.json and the tests name them. */
 export const CASE_FILES = PAIRS.map((p) => `fixtures/parity-${p}.cases.json`);

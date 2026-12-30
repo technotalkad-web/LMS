@@ -11,6 +11,7 @@
     "@C2": "00000000-0000-0000-0107-020000000002",
     "@V1": "00000000-0000-0000-0107-040000000001",
     "@V2": "00000000-0000-0000-0107-040000000002",
+    "@V3": "00000000-0000-0000-0107-040000000003",
     "@P1": "00000000-0000-0000-0107-050000000001",
     "@P2": "00000000-0000-0000-0107-050000000002",
     "@JP": "00000000-0000-0000-0107-0d0000000001",
@@ -458,6 +459,57 @@
         "attempt_count": 1, "live_attempt_count": 1, "pass_required": true,
         "status": "passed", "stored": true, "done": true, "live_retake": false, "unused_grant_id": null,
         "writer": { "official": true, "done": true, "passed_ever": null, "passed_by_rule": null, "path_completed": false, "attempt_number": 1, "fact_written": false }
+      }
+    },
+    {
+      "name": "official/an earlier completed Preview of the course is never counted: the learner's own first attempt is official, number 1",
+      "writer": true,
+      "given": {
+        "course_attempts": [
+          { "id": "@A1", "course_version_id": "@V1", "user_id": "@L1", "organization_id": "@ORG",
+            "context_kind": "individual", "context_key": "individual",
+            "status": "failed", "completion_status": "completed", "success_status": "failed", "score": 0.4,
+            "started_at": "2026-02-01T09:00:00Z", "completed_at": "2026-02-01T09:30:00Z", "is_revision": false },
+          { "id": "@A2", "course_version_id": "@V1", "user_id": "@L1", "organization_id": "@ORG",
+            "context_kind": "preview", "context_key": "preview", "is_preview": true, "preview_kind": "course",
+            "status": "passed", "completion_status": "completed", "success_status": "passed", "score": 0.95,
+            "started_at": "2026-01-15T09:00:00Z", "completed_at": "2026-01-15T09:30:00Z", "is_revision": false }
+        ]
+      },
+      "call": { "user_id": "@L1", "course_id": "@C1", "context_key": "individual", "pass_required": true, "writer_attempt_id": "@A1" },
+      "expect": {
+        "official_attempt_id": "@A1", "official_status": "failed", "official_score": 0.4,
+        "first_score": 0.4, "best_score": 0.4, "latest_score": 0.4,
+        "completed_attempts": 1, "scored_attempts": 1, "practice_attempts": 0,
+        "attempt_count": 1, "live_attempt_count": 1, "pass_required": true,
+        "status": "failed", "stored": true, "done": false, "live_retake": false, "unused_grant_id": null,
+        "writer": { "official": true, "attempt_number": 1, "done": false, "passed_ever": null, "passed_by_rule": null, "path_completed": false, "fact_written": false }
+      }
+    },
+    {
+      "name": "official/a second version of the course: the first attempt, on the earlier version, stays official; the later one is practice, number 2",
+      "writer": true,
+      "given": {
+        "course_versions": [{ "id": "@V3", "course_id": "@C1", "version_number": 2 }],
+        "course_attempts": [
+          { "id": "@A1", "course_version_id": "@V1", "user_id": "@L1", "organization_id": "@ORG",
+            "context_kind": "individual", "context_key": "individual",
+            "status": "failed", "completion_status": "completed", "success_status": "failed", "score": 0.4,
+            "started_at": "2026-02-01T09:00:00Z", "completed_at": "2026-02-01T09:30:00Z", "is_revision": false },
+          { "id": "@A2", "course_version_id": "@V3", "user_id": "@L1", "organization_id": "@ORG",
+            "context_kind": "individual", "context_key": "individual",
+            "status": "passed", "completion_status": "completed", "success_status": "passed", "score": 0.95,
+            "started_at": "2026-02-10T09:00:00Z", "completed_at": "2026-02-10T09:30:00Z", "is_revision": false }
+        ]
+      },
+      "call": { "user_id": "@L1", "course_id": "@C1", "context_key": "individual", "pass_required": true, "writer_attempt_id": "@A2" },
+      "expect": {
+        "official_attempt_id": "@A1", "official_status": "failed", "official_score": 0.4,
+        "first_score": 0.4, "best_score": 0.4, "latest_score": 0.4,
+        "completed_attempts": 2, "scored_attempts": 1, "practice_attempts": 1,
+        "attempt_count": 2, "live_attempt_count": 2, "pass_required": true,
+        "status": "failed", "stored": true, "done": false, "live_retake": false, "unused_grant_id": null,
+        "writer": { "official": false, "attempt_number": 2, "done": false, "passed_ever": null, "passed_by_rule": null, "path_completed": false, "fact_written": false }
       }
     },
     {
