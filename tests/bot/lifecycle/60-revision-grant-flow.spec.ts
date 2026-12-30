@@ -10,8 +10,10 @@
  *     is on the database (staging runs with ALDS_P4=on);
  *   - R-3: a statement on the retake's token naming attempt #1's
  *     registration answers 200 with its id and is stored on neither attempt;
- *   - the forced restart resets the running retake and re-issues its grant
- *     (`reissued_from`, source restart, unused);
+ *   - the forced restart resets the running retakes and re-issues each grant
+ *     (`reissued_from`, source restart, unused) in the product its retake ran
+ *     in: learner 1's in the Library, learner 4's in a learning path, whose
+ *     next launch uses it there (ADR 0024 step 38);
  *   - `stands`: a passed learner's grant without the post-pass confirmation
  *     expires at the launch, which is a revision visit;
  *   - fail closed: a launch whose kind the row disagrees with (here the
@@ -20,14 +22,14 @@
  *     failing grant read, the ADR's own example, cannot be induced on a
  *     deployed app; its unit proof is the source scan of the launch page.
  *
- * Needs 0103 on the target database: the probe FAILS the spec without it.
+ * Needs 0103 and 0107 on the target database: the spec FAILS without them.
  * By hand on staging, never while another harness runs.
  */
 import { test, expect, type APIRequestContext, type BrowserContext } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { addMember, createAuthUser, createOrg, svc } from "./data";
+import { addMember, createAuthUser, createOrg, rand, svc } from "./data";
 import { assignCourse, authedContext, grantDecidedAfter, uploadCourse } from "./helpers";
-import { authTokenFor, cmi5Zip, directUpload, fixtureAttemptContext, getNoFollow, VERB, XAPI_HEADERS } from "./p0-helpers";
+import { authTokenFor, cmi5Zip, directUpload, fixtureAttemptContext, getNoFollow, has0107, VERB, XAPI_HEADERS } from "./p0-helpers";
 
 type User = { id: string; email: string; password: string };
 const AU = "https://qa.bot/cmi5/au1";
@@ -79,12 +81,22 @@ test.describe.serial("ADR 0014 — the grant flow and the fail-closed launch (PR
     t1?: string;
     g1?: string;
     r1?: string;
+    /** A path on the course; learner 4 holds it there only. */
+    pathId?: string;
+    l4?: User;
+    l4Ctx?: BrowserContext;
+    /** Learner 4's failed attempt, its grant and the retake it opened, all in the path. */
+    a4?: string;
+    g4?: string;
+    r4?: string;
   } = {};
 
   test.beforeAll(async () => {
     await requires0103();
+    expect(await has0107(), "0107 is not applied on this database: a grant carries its product").toBe(true);
   });
   test.afterAll(async () => {
+    await s.l4Ctx?.close().catch(() => {});
     await s.l1Ctx?.close().catch(() => {});
     await s.adminCtx?.close().catch(() => {});
   });
@@ -161,7 +173,40 @@ test.describe.serial("ADR 0014 — the grant flow and the fail-closed launch (PR
     expect((await attemptsOf(s.l1!.id)).find((r) => r.id === s.r1)!.status, "the retake is still in progress").toBe("in_progress");
   });
 
-  test("the forced restart resets the running retake and re-issues its grant", async () => {
+  test("a grant in a learning path opens learner 4's retake there", async ({ browser, baseURL }) => {
+    const l4 = await createAuthUser({ profile: { first_name: "Grant", last_name: "Four", must_change_password: false } });
+    await addMember({ organizationId: s.org!.id, userId: l4.id, role: "member" });
+    s.l4 = l4;
+    const { data: p, error: pe } = await svc().from("learning_paths").insert({ organization_id: s.org!.id, name: "Grant Path", slug: `qa-rgf-${rand(6)}` }).select("id").single();
+    expect(pe, `path seed: ${pe?.message}`).toBeNull();
+    s.pathId = (p as { id: string }).id;
+    const { error: se } = await svc().from("learning_path_courses").insert({ path_id: s.pathId, course_id: s.courseId!, step_number: 1 });
+    expect(se, `path step: ${se?.message}`).toBeNull();
+    const { error: ae } = await svc().from("learning_path_assignments").insert({ organization_id: s.org!.id, path_id: s.pathId, assignee_type: "user", user_id: l4.id });
+    expect(ae, `path assignment: ${ae?.message}`).toBeNull();
+    s.l4Ctx = await authedContext(browser, baseURL!, l4.email, l4.password);
+    const url = `/${s.org!.slug}/courses/${s.courseId}/launch?lp=${s.pathId}`;
+    expect((await s.l4Ctx.request.get(url)).ok()).toBeTruthy();
+    const [a4] = await attemptsOf(l4.id);
+    s.a4 = a4.id;
+    await finishOfficial(s.l4Ctx.request, l4, a4.id, "failed");
+    const { data: g, error } = await svc()
+      .from("attempt_requests")
+      .insert({
+        organization_id: s.org!.id, course_id: s.courseId!, user_id: l4.id, status: "approved", source: "bulk",
+        decided_by: s.admin!.id, decided_at: await grantDecidedAfter(a4.id), context_kind: "path", learning_path_id: s.pathId,
+      })
+      .select("id")
+      .single();
+    expect(error, `path grant: ${error?.message}`).toBeNull();
+    s.g4 = (g as { id: string }).id;
+    expect((await s.l4Ctx.request.get(url)).ok()).toBeTruthy();
+    const r4 = (await attemptsOf(l4.id)).find((r) => r.id !== a4.id)!;
+    expect([r4.status, r4.is_revision, r4.context_key], "a retake in the path").toEqual(["in_progress", false, `path:${s.pathId}`]);
+    s.r4 = r4.id;
+  });
+
+  test("the forced restart resets the running retakes and re-issues each grant in its own product", async () => {
     const { data: pkg } = await svc().from("course_packages").select("id").eq("course_id", s.courseId!).single();
     const up = await directUpload(s.adminCtx!.request, {
       orgSlug: s.org!.slug,
@@ -174,12 +219,21 @@ test.describe.serial("ADR 0014 — the grant flow and the fail-closed launch (PR
     });
     expect(up.finalize?.status, `finalize → ${JSON.stringify(up.finalize?.body)}`).toBe(200);
     const restart = (up.finalize!.body.restart ?? {}) as { reissued?: number; restarted?: number };
-    expect([restart.restarted, restart.reissued], "one reset, one re-issue").toEqual([1, 1]);
+    expect([restart.restarted, restart.reissued], "two resets, two re-issues").toEqual([2, 2]);
     expect((await attemptsOf(s.l1!.id)).find((r) => r.id === s.r1)!.status).toBe("abandoned");
-    const { data: re } = await svc().from("attempt_requests").select("status, source, used_at, decision_note, reissued_from").eq("reissued_from", s.g1!);
-    expect(re).toEqual([
-      { status: "approved", source: "restart", used_at: null, decision_note: expect.stringMatching(/^re-issued by forced restart of version \d+$/), reissued_from: s.g1 },
-    ]);
+    expect((await attemptsOf(s.l4!.id)).find((r) => r.id === s.r4)!.status).toBe("abandoned");
+    const reissued = async (grantId: string) =>
+      (await svc().from("attempt_requests").select("status, source, used_at, decision_note, reissued_from, context_key").eq("reissued_from", grantId)).data;
+    const fresh = { status: "approved", source: "restart", used_at: null, decision_note: expect.stringMatching(/^re-issued by forced restart of version \d+$/) };
+    expect(await reissued(s.g1!), "learner 1's, in the Library").toEqual([{ ...fresh, reissued_from: s.g1, context_key: "individual" }]);
+    expect(await reissued(s.g4!), "learner 4's, in the path").toEqual([{ ...fresh, reissued_from: s.g4, context_key: `path:${s.pathId}` }]);
+
+    // The path's next launch uses it, on the new version and in the path again.
+    expect((await s.l4Ctx!.request.get(`/${s.org!.slug}/courses/${s.courseId}/launch?lp=${s.pathId}`)).ok()).toBeTruthy();
+    const again = (await attemptsOf(s.l4!.id)).filter((r) => r.id !== s.a4 && r.id !== s.r4);
+    expect(again.map((r) => [r.status, r.is_revision, r.context_key, r.course_version_id])).toEqual([["in_progress", false, `path:${s.pathId}`, up.versionId]]);
+    const { data: spent } = await svc().from("attempt_requests").select("used_attempt_id").eq("reissued_from", s.g4!).single();
+    expect((spent as { used_attempt_id: string }).used_attempt_id).toBe(again[0].id);
   });
 
   test("stands: a passed learner's grant without the confirmation expires; the launch is a revision visit", async ({ browser, baseURL }) => {

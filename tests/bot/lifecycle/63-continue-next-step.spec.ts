@@ -18,7 +18,9 @@
  *        step 3 (today's lock, unchanged);
  *   (e)  a failed result on the pass_required step 2: the failed banner with
  *        its words (ADR 0024 step 42), never step 3's launch, step 2 still
- *        current;
+ *        current; the step offers "Request another attempt", which it did
+ *        not in (d), and once the learner has asked, the request is shown
+ *        and the banner keeps its first sentence only (step 37);
  *   (e2) a failed result on step 1 (not pass_required): moves on to step 2;
  *   (k)  the live state on a cmi5 launch (ADR 0019, note of 2026-11-11): C's
  *        step 2 waits; once its pass is stored the status route answers
@@ -132,6 +134,10 @@ const statusUrl = (attemptId: string) => `/api/attempts/${attemptId}/result-stor
  * place the app writes them).
  */
 const PASSED_EARLIER = "Passed Earlier";
+/** The failed banner's two sentences and the step's button (ADR 0024 step 37). */
+const NEEDS_A_PASS = "This module needs a pass to complete this step.";
+const ASK_BELOW = "You can ask for another attempt below.";
+const ASK_BUTTON = "Request another attempt";
 const UNDER_EARLIER_RULE = "Completed Under the Earlier Rule";
 
 /**
@@ -438,6 +444,7 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     expect(redirectedExactly(r, pathUrl("?saving=1")), describe(r)).toBe(true);
     const lock = await noFollow(s.aCtx!.request, launchUrl(s.c3!));
     expect(redirectedExactly(lock, `/${slug()}/dashboard?locked=${s.c3}`), describe(lock)).toBe(true);
+    expect(await getOk(s.aCtx!, pathUrl()), "no failed result yet: no ask button").not.toContain(ASK_BUTTON);
   });
 
   test("(e) a failed result on the pass_required step 2: the failed banner, never step 3, step 2 still current", async () => {
@@ -449,10 +456,21 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     expect((await attemptsOn(s.a!.id, s.v3!)).length, "no attempt on step 3").toBe(0);
     const html = await getOk(s.aCtx!, pathUrl("?failed=1"));
     expect(html).toContain('data-testid="continue-failed-banner"');
-    expect(html, "the banner says what to do next").toContain("This module needs a pass to complete this step. You can ask for another attempt below.");
+    expect(html, "the banner says what to do next").toContain(`${NEEDS_A_PASS} ${ASK_BELOW}`);
+    expect(html, "the step's button").toContain(ASK_BUTTON);
     // Step 2 is current: its card launches it (a completed step links to the course page instead).
     expect(html).toContain(`href="${launchUrl(s.c2!)}"`);
     expect(html).not.toContain(`href="${launchUrl(s.c3!)}"`);
+    // Asked: the request is shown, and the banner no longer points to a button.
+    const asked = await s.aCtx!.request.post("/api/attempt-requests", {
+      data: { orgSlug: slug(), courseId: s.c2, reason: "Lifecycle: another attempt on step 2", context: { kind: "path", path_id: s.pathId } },
+    });
+    expect(asked.status(), await asked.text()).toBe(200);
+    const after = await getOk(s.aCtx!, pathUrl("?failed=1"));
+    expect(after, "the banner's first sentence").toContain(NEEDS_A_PASS);
+    expect(after, "and not its second").not.toContain(ASK_BELOW);
+    expect(after, "the request is shown").toContain("Your request for another attempt is under review.");
+    expect(after, "no second request").not.toContain(ASK_BUTTON);
   });
 
   test("(e2) a failed result on step 1, which is not pass_required, moves on to step 2", async () => {
