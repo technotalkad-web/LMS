@@ -9,11 +9,14 @@
  *     (readLang: en-US, hi, a single foreign key, the id fallback),
  *     truncateComment, feedbackCsvRow (raw cells: the route escapes them),
  *     exportRange (blank, date-only inclusive, invalid);
- *   - readFeedbackSummary: the RPC, the order, the page, `capped` at 1,000
- *     rows; `missing` on 42P01 and on a missing function; `failed` on any
- *     other error with one log line holding no row;
+ *   - readFeedbackSummary: the RPC (0109's form, then 0106's only when the
+ *     first is not there), the order, the page, `capped` at 1,000 rows;
+ *     `missing` on 42P01 and on a missing function; `failed` on any other
+ *     error with one log line holding no row;
  *   - readFeedbackComments and pageFeedbackRows: filters, order, pages, the
  *     20-page cap and its one-row probe.
+ * The section and the CSV route on both databases:
+ * tests/unit/feedback-products.test.ts.
  *
  * Run:  npx tsx tests/unit/feedback-summary.test.ts   (or npm run test:unit)
  * (No DB: a recording fake stands in for the supabase-js query builder.)
@@ -148,6 +151,8 @@ const SUMMARY: FeedbackSummaryRow[] = [
   sr({ interaction_id: `${AU}/s5`, interaction_type: "numeric", response: "9", learners: 2, responses: 3, question: null, question_name: null }),
 ];
 
+const SCOPE = { orgId: "org-1", courseId: "course-1" };
+
 async function main() {
   console.log("\nisStarScale / questionKind");
   {
@@ -233,9 +238,10 @@ async function main() {
   console.log("\nfeedbackCsvHeader / feedbackCsvRow (raw cells)");
   {
     const header = feedbackCsvHeader();
-    eq("16 columns in the ADR's order", header, [
+    eq("the ADR's 16 columns in its order, then the product and the path", header, [
       "Responded at (ISO)", "Stored at (ISO)", "Employee ID", "Email", "First name", "Last name", "Question", "Question id",
       "Type", "Response", "Response label", "Counted", "Version id", "Slot language", "Attempt id", "Statement id",
+      "Product", "Learning path",
     ]);
     const row: FeedbackResponseRow = {
       statement_row_id: "r1", statement_id: "st1", attempt_id: "at1", user_id: "u1", organization_id: "o1", course_id: "c1",
@@ -248,8 +254,13 @@ async function main() {
     const cells = feedbackCsvRow(row);
     eq("a likert row in header order", cells, [
       "2026-11-02T09:59:59.000Z", "2026-11-02T10:00:00.123Z", "EMP-1", "a@example.test", "Asha", "Rao", "Pace?", `${AU}/s1`,
-      "likert", "likert_3", "Agree", "yes", "v1", "hi", "at1", "st1",
+      "likert", "likert_3", "Agree", "yes", "v1", "hi", "at1", "st1", "", "",
     ]);
+    const product = (over: Partial<FeedbackResponseRow>) => feedbackCsvRow({ ...row, ...over }).slice(-2);
+    eq("Product: the Library, a path (its name is the route's to write), a journey, a kind this file does not know", [
+      product({ context_kind: "individual", learning_path_id: null }), product({ context_kind: "path", learning_path_id: "p-1" }),
+      product({ context_kind: "journey", learning_path_id: null }), product({ context_kind: "other" }),
+    ], [["Library", ""], ["Learning path", ""], ["Journey", ""], ["other", ""]]);
     eq("as many cells as the header", cells.length, header.length);
     const comment = feedbackCsvRow({ ...row, interaction_type: "long-fill-in", scale: null, response: "=SUM(1)+1 clear", is_latest: false });
     eq("a comment stays raw (=SUM(1) is escaped by the route), empty label, Counted no", [comment[9], comment[10], comment[11]], ["=SUM(1)+1 clear", "", "no"]);
@@ -280,7 +291,15 @@ async function main() {
   {
     const { client, queries } = fakeClient(() => ({ data: SUMMARY.map((r) => ({ ...r, learners: String(r.learners) })) }));
     const r = await readFeedbackSummary(client, "course-1");
-    eq("one RPC call with p_course_id", [queries.length, queries[0].rpc, queries[0].table, all(queries[0], "args")[0]], [1, true, "course_feedback_summary", [{ p_course_id: "course-1" }]]);
+    eq("one RPC call, the Individual product's", [queries.length, queries[0].rpc, queries[0].table, all(queries[0], "args")[0], r.lens], [1, true, "course_feedback_summary", [{ p_course_id: "course-1", p_context_kind: "individual", p_instance_id: null }], "individual"]);
+    const old = fakeClient((q) => ("p_context_kind" in (all(q, "args")[0][0] as object) ? { error: { code: "PGRST202", message: "Could not find the function" } } : { data: SUMMARY }));
+    const merged = await readFeedbackSummary(old.client, "course-1");
+    eq("without 0109: the one-argument form once, in the same order and page, and the answer says merged",
+      [old.queries.map((q) => all(q, "args")[0][0]), all(old.queries[1], "order"), arg(old.queries[1], "range"), merged.lens, merged.rows.length],
+      [[{ p_course_id: "course-1", p_context_kind: "individual", p_instance_id: null }, { p_course_id: "course-1" }], all(queries[0], "order"), [0, 999], "merged", SUMMARY.length]);
+    const late = fakeClient((q) => ("p_context_kind" in (all(q, "args")[0][0] as object) ? { error: { code: "PGRST202", message: "" } } : { error: { code: "57014", message: "timeout" } }));
+    const lateRead = await captureWarn(() => readFeedbackSummary(late.client, "course-1"));
+    eq("the one-argument form fails: failed, no third call, no lens", [lateRead.value.failed, late.queries.length, lateRead.value.lens], [true, 2, null]);
     eq("ordered by (interaction_id, response), nulls last", all(queries[0], "order"), [
       ["interaction_id", { ascending: true }],
       ["response", { ascending: true, nullsFirst: false }],
@@ -304,7 +323,7 @@ async function main() {
   {
     const rows = [{ statement_row_id: "r2", interaction_id: `${AU}/s4`, response: "Great" }];
     const { client, queries } = fakeClient(() => ({ data: rows }));
-    const r = await readFeedbackComments(client, "course-1");
+    const r = await readFeedbackComments(client, SCOPE);
     const q = queries[0];
     eq("reads the view", [q.rpc, q.table], [false, "v_course_feedback_responses"]);
     eq("the select names no statement JSON beyond the question", String(arg(q, "select")?.[0]).includes("raw"), false);
@@ -317,9 +336,14 @@ async function main() {
     eq("newest first", all(q, "order"), [["stored", { ascending: false }], ["statement_row_id", { ascending: false }]]);
     eq("the newest 50", [arg(q, "limit"), COMMENTS_SHOWN], [[50], 50]);
     eq("rows returned", [r.rows.length, r.missing, r.failed], [1, false, false]);
-    const missing = await readFeedbackComments(fakeClient(() => ({ error: { code: "PGRST205", message: "Could not find the table 'public.v_course_feedback_responses' in the schema cache" } })).client, "course-1");
+    eq("the organisation is named, and the Individual product asked for", [arg(q, "eq", "organization_id"), arg(q, "eq", "context_kind"), r.lens, queries.length], [["organization_id", "org-1"], ["context_kind", "individual"], "individual", 1]);
+    const old = fakeClient((x) => (arg(x, "eq", "context_kind") ? { error: { code: "42703", message: "column v_course_feedback_responses.context_kind does not exist" } } : { data: rows }));
+    const merged = await readFeedbackComments(old.client, SCOPE);
+    eq("without 0109: the same read once more without the product, and the answer says merged",
+      [merged.lens, merged.rows.length, old.queries[1].ops], ["merged", 1, q.ops.filter((o) => o.args[0] !== "context_kind")]);
+    const missing = await readFeedbackComments(fakeClient(() => ({ error: { code: "PGRST205", message: "Could not find the table 'public.v_course_feedback_responses' in the schema cache" } })).client, SCOPE);
     eq("a missing view → missing", [missing.missing, missing.failed], [true, false]);
-    const failed = await captureWarn(() => readFeedbackComments(fakeClient(() => ({ error: { code: "XX000", message: "boom" } })).client, "course-1"));
+    const failed = await captureWarn(() => readFeedbackComments(fakeClient(() => ({ error: { code: "XX000", message: "boom" } })).client, SCOPE));
     eq("any other error → failed with one log line", [failed.value.failed, failed.lines.length, failed.lines[0].includes("Great")], [true, 1, false]);
   }
 
@@ -333,17 +357,18 @@ async function main() {
       return { data: mk(Math.max(0, Math.min(to, total - 1) - from + 1)) };
     });
     const seen: number[] = [];
-    const r = await pageFeedbackRows(client, "course-1", { gte: "2026-11-01T00:00:00.000Z", lt: "2026-11-03T00:00:00.000Z" }, (rows) => seen.push(rows.length));
+    const r = await pageFeedbackRows(client, SCOPE, { gte: "2026-11-01T00:00:00.000Z", lt: "2026-11-03T00:00:00.000Z" }, (rows) => seen.push(rows.length));
     eq("three pages read and handed over", [queries.length, seen, r.rows, r.capped, r.failed, r.missing], [3, [1000, 1000, 500], 2500, false, false, false]);
     eq("the ranges", queries.map((q) => arg(q, "range")), [[0, 999], [1000, 1999], [2000, 2999]]);
-    eq("course and stored bounds", [arg(queries[0], "eq", "course_id"), arg(queries[0], "gte"), arg(queries[0], "lt")], [
+    eq("organisation, course and stored bounds", [arg(queries[0], "eq", "organization_id"), arg(queries[0], "eq", "course_id"), arg(queries[0], "gte"), arg(queries[0], "lt")], [
+      ["organization_id", "org-1"],
       ["course_id", "course-1"],
       ["stored", "2026-11-01T00:00:00.000Z"],
       ["stored", "2026-11-03T00:00:00.000Z"],
     ]);
     eq("ordered by (stored, statement_row_id)", all(queries[0], "order"), [["stored", { ascending: true }], ["statement_row_id", { ascending: true }]]);
     const noBounds = fakeClient(() => ({ data: [] }));
-    await pageFeedbackRows(noBounds.client, "course-1", {}, () => {});
+    await pageFeedbackRows(noBounds.client, SCOPE, {}, () => {});
     eq("no bounds → no gte or lt", [all(noBounds.queries[0], "gte").length, all(noBounds.queries[0], "lt").length, noBounds.queries.length], [0, 0, 1]);
     // exactly 20,000 rows: 20 full pages, the probe finds nothing → not capped
     total = 20000;
@@ -351,7 +376,7 @@ async function main() {
       const [from, to] = arg(q, "range") as [number, number];
       return { data: mk(Math.max(0, Math.min(to, total - 1) - from + 1)) };
     });
-    const e = await pageFeedbackRows(exact.client, "course-1", {}, () => {});
+    const e = await pageFeedbackRows(exact.client, SCOPE, {}, () => {});
     eq("exactly 20,000 rows: 20 pages and a one-row probe, not capped", [exact.queries.length, arg(exact.queries[20], "range"), e.rows, e.capped], [21, [20000, 20000], 20000, false]);
     // 20,001 rows: capped
     total = 20001;
@@ -359,11 +384,11 @@ async function main() {
       const [from, to] = arg(q, "range") as [number, number];
       return { data: mk(Math.max(0, Math.min(to, total - 1) - from + 1)) };
     });
-    const o = await pageFeedbackRows(over.client, "course-1", {}, () => {});
+    const o = await pageFeedbackRows(over.client, SCOPE, {}, () => {});
     eq(`more than ${FEEDBACK_EXPORT_MAX_PAGES} pages: capped after 21 reads`, [over.queries.length, o.capped], [21, true]);
-    const missing = await pageFeedbackRows(fakeClient(() => ({ error: { code: "42P01", message: "does not exist" } })).client, "course-1", {}, () => {});
+    const missing = await pageFeedbackRows(fakeClient(() => ({ error: { code: "42P01", message: "does not exist" } })).client, SCOPE, {}, () => {});
     eq("a missing view → missing", [missing.missing, missing.failed, missing.rows], [true, false, 0]);
-    const failed = await captureWarn(() => pageFeedbackRows(fakeClient(() => ({ error: { code: "57014", message: "timeout" } })).client, "course-1", {}, () => {}));
+    const failed = await captureWarn(() => pageFeedbackRows(fakeClient(() => ({ error: { code: "57014", message: "timeout" } })).client, SCOPE, {}, () => {}));
     eq("any other error → failed with one log line", [failed.value.failed, failed.lines.length], [true, 1]);
   }
 

@@ -30,6 +30,11 @@
  *   (f) admin of B: A's course → 404, B's own course → the header only;
  *   (g) the organisation Reports page as the analyst: no section.
  *
+ * Every answer here is given in the Library, so the figures are the same with
+ * and without 0109. The seed asks the database once which it is: with 0109
+ * the section says it shows the Library only and every CSV row says Library;
+ * without it the words are today's and the CSV's two product cells are empty.
+ *
  * Needs 0106 on the target database: the probe FAILS the spec without it.
  * By hand on staging after the code is deployed, never while another
  * lifecycle run is in progress (ADR 0021 H.3); after one green run it joins
@@ -55,6 +60,7 @@ const COMMENT_MARKUP = "<b>bold</b> & more";
 const CSV_HEADER = [
   "Responded at (ISO)", "Stored at (ISO)", "Employee ID", "Email", "First name", "Last name", "Question", "Question id",
   "Type", "Response", "Response label", "Counted", "Version id", "Slot language", "Attempt id", "Statement id",
+  "Product", "Learning path",
 ];
 
 const lang = (s: string) => ({ "en-US": s });
@@ -115,6 +121,14 @@ async function requires0106(): Promise<void> {
   if (error) throw new Error(`0106 is not applied on this database (a real select of v_course_feedback_responses failed: ${error.code ?? ""} ${error.message})`);
 }
 
+/** True with 0109 (a feedback row names its product), false when the view has no such column; any other error fails. */
+async function feedbackNamesProducts(): Promise<boolean> {
+  const { error } = await svc().from("v_course_feedback_responses").select("context_kind").limit(1);
+  if (!error) return true;
+  expect([error.code, error.message.includes("context_kind")], error.message).toEqual(["42703", true]);
+  return false;
+}
+
 function csvRows(text: string): string[][] {
   const body = text.replace(/^﻿/, "");
   const out: string[][] = [];
@@ -163,6 +177,7 @@ test.describe.serial("ADR 0021 — Learner Feedback section and CSV", () => {
     au?: string;
     lastDay?: string;
     nextDay?: string;
+    namesProducts?: boolean;
     ctx: Record<string, BrowserContext>;
   } = { ctx: {} };
 
@@ -172,6 +187,7 @@ test.describe.serial("ADR 0021 — Learner Feedback section and CSV", () => {
 
   test("seed: two organisations, five roles, attempts and responded statements", async ({ browser, baseURL }) => {
     await requires0106();
+    s.namesProducts = await feedbackNamesProducts();
     const orgA = await createOrg({ name: "QA Learner Feedback" });
     const orgB = await createOrg({ name: "QA Learner Feedback Other" });
     s.orgA = orgA;
@@ -272,6 +288,10 @@ test.describe.serial("ADR 0021 — Learner Feedback section and CSV", () => {
     expect(html).toContain('data-testid="feedback-section"');
     expect(html).toContain(S1_QUESTION);
     expect(html).not.toContain("EXCLUDED-");
+    // the words follow the database: Library only with 0109, every product as one list without it
+    expect(html).not.toContain("Learner feedback could not be read.");
+    expect(html.includes("Library only"), "the section says Library only").toBe(s.namesProducts);
+    expect(html.includes("Feedback given inside a learning path or a journey is not shown here."), "and where the rest is").toBe(s.namesProducts);
 
     // s2 stars: the average of the one counted rating
     const stars = questionCard(html, `${s.au}/s2`);
@@ -334,6 +354,8 @@ test.describe.serial("ADR 0021 — Learner Feedback section and CSV", () => {
     const blank = rows.find((r) => r[col("Question id")] === `${s.au}/s6`);
     expect([blank?.[col("Response")], blank?.[col("Response label")]]).toEqual(["", "No answer"]);
     expect(rows.slice(1).every((r) => r[col("Email")] !== "" && r[col("Version id")] === s.versionA)).toBe(true);
+    // every answer was given in the Library: said with 0109, two empty cells without it
+    expect(rows.slice(1).map((r) => [r[col("Product")], r[col("Learning path")]])).toEqual(Array.from({ length: 7 }, () => [s.namesProducts ? "Library" : "", ""]));
 
     // the audit row of this first file
     const first = await auditRows();
