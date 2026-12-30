@@ -3723,6 +3723,7 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
   const s: {
     org?: { id: string; slug: string };
     adminCtx?: BrowserContext;
+    adminId?: string;
     /** M: step 1 of both paths, which needs a pass there. N: step 2 of P. */
     m?: Course;
     n?: Course;
@@ -3799,6 +3800,7 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     const org = await createOrg({ name: "Lifecycle Attempt In A Path" });
     s.org = org;
     const admin = (await createAuthUser({ profile: { first_name: "Contexts", last_name: "Admin", must_change_password: false } })) as User;
+    s.adminId = admin.id;
     await addMember({ organizationId: org.id, userId: admin.id, role: "admin" });
     s.adminCtx = await authedContext(browser, baseURL!, admin.email, admin.password);
     const areq = s.adminCtx.request;
@@ -3984,7 +3986,7 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     expect(await requestsOf(u.id, s.m!.id), "nothing written").toEqual([]);
 
     // A grant nobody used by its end date: the step offers the request, and the request is taken.
-    const lapsed = await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: u.id, pathId: s.p!, decidedBy: s.admin!.id, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
+    const lapsed = await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: u.id, pathId: s.p!, decidedBy: s.adminId!, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
     const offered = await pathPage("two", s.p!);
     await expect(askButton(offered), "the grant lapsed: the learner may ask").toHaveCount(1);
     await expect(startGranted(offered)).toHaveCount(0);
@@ -4020,7 +4022,7 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     await take("four", undefined, "failed", 0.2);
     await take("three", s.p!, "failed", 0.4);
     // Learner two holds a lapsed grant again: the bulk grant closes it and grants anew.
-    await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: s.users.two!.id, pathId: s.p!, decidedBy: s.admin!.id, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
+    await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: s.users.two!.id, pathId: s.p!, decidedBy: s.adminId!, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
     const libraryBefore = await resultOf(libraryFail);
     const oneBefore = await requestsOf(s.users.one!.id, s.m!.id);
 
