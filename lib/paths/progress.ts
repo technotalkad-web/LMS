@@ -32,6 +32,9 @@
  *                     live retake (step 44)
  *   open_attempt      an official row of the context is in progress
  *   released          TypeScript only: release_at is null or not after now
+ *   grant_available, grant_expires_at   TypeScript only: an approved grant of
+ *                     the context itself, not used and not expired, and when
+ *                     it expires; another context's grant is not this step's
  *
  * The path's status, in N11's order: in_progress while some step's granted
  * retake is live (completed or not); completed when the completion row
@@ -134,6 +137,10 @@ export type PathStepStatus = {
   retake_live: boolean;
   failed: boolean;
   open_attempt: boolean;
+  /** TypeScript only: an extra attempt granted in this path waits to be started. */
+  grant_available: boolean;
+  /** TypeScript only: when that grant expires; null for never, and without a grant. */
+  grant_expires_at: string | null;
 };
 
 export type PathStatus = "not_started" | "in_progress" | "failed" | "completed";
@@ -208,6 +215,8 @@ function readStep(i: {
       retake_live: retakeLive,
       failed: !passedEver && latestResult === "failed" && !retakeLive,
       open_attempt: context.officialRows.some((a) => a.status === "in_progress"),
+      grant_available: context.unusedGrant !== null,
+      grant_expires_at: context.unusedGrant?.expires_at ?? null,
     },
   };
 }
@@ -383,6 +392,45 @@ export function pathDisplay(progress: PathProgress, activeCourseIds: Iterable<st
     });
   }
   return { steps, done: steps.filter((s) => s.done).length, total: steps.length };
+}
+
+/** The learner's newest request for another attempt on a step in its path, while it is pending or was declined. */
+export type StepRequest = { status: "pending" | "rejected"; note: string | null };
+
+/**
+ * What a step's card says about another attempt (ADR 0024 step 37): a
+ * granted retake is running, one is granted and waits, the request is under
+ * review, the learner may ask (again, after a request that was declined), or
+ * nothing.
+ */
+export type StepRetry =
+  | { kind: "none" | "running" | "pending" | "ask" }
+  | { kind: "granted"; expiresAt: string | null }
+  | { kind: "rejected"; note: string | null };
+
+/**
+ * The learner may ask for another attempt on this step, as far as its result
+ * goes: the standing result failed (a done step's failed retake included,
+ * D14), no granted retake runs, none waits, and the step can be started now.
+ * Only then does the page read the learner's requests.
+ */
+export function stepMayAsk(step: PathDisplayStep): boolean {
+  return (step.state === "current" || step.state === "completed") && step.latest_result === "failed" && !step.retake_live && !step.grant_available;
+}
+
+/**
+ * The step's StepRetry. `request` is the learner's newest request on it in
+ * this path, null for none, and "unread" when the requests could not be read
+ * (a database without 0107 included): the step then says nothing, for a
+ * request it cannot see may be open. Pure; a view-only entry never calls it.
+ */
+export function stepRetry(step: PathDisplayStep, request: StepRequest | null | "unread"): StepRetry {
+  if (step.state !== "current" && step.state !== "completed") return { kind: "none" };
+  if (step.retake_live) return { kind: "running" };
+  if (step.grant_available) return { kind: "granted", expiresAt: step.grant_expires_at };
+  if (!stepMayAsk(step) || request === "unread") return { kind: "none" };
+  if (request === null) return { kind: "ask" };
+  return request.status === "pending" ? { kind: "pending" } : { kind: "rejected", note: request.note };
 }
 
 /**

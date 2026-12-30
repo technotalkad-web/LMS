@@ -449,7 +449,7 @@ test.describe.serial("ADR 0019 — Continue to the next step of a Learning Path"
     expect((await attemptsOn(s.a!.id, s.v3!)).length, "no attempt on step 3").toBe(0);
     const html = await getOk(s.aCtx!, pathUrl("?failed=1"));
     expect(html).toContain('data-testid="continue-failed-banner"');
-    expect(html, "the banner says what to do next").toContain("This module needs a pass to complete this step. To try again, contact your administrator.");
+    expect(html, "the banner says what to do next").toContain("This module needs a pass to complete this step. You can ask for another attempt below.");
     // Step 2 is current: its card launches it (a completed step links to the course page instead).
     expect(html).toContain(`href="${launchUrl(s.c2!)}"`);
     expect(html).not.toContain(`href="${launchUrl(s.c3!)}"`);

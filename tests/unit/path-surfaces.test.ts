@@ -41,12 +41,18 @@
  *       official result, to that attempt's own page: a done step and one not
  *       passed; never for an open attempt alone, another context's or a
  *       revision visit's row, a step done by its fact only, a course that
- *       hides its attempts, or an unreadable page. No read more: (e).
+ *       hides its attempts, or an unreadable page. No read more: (e);
+ *   (h) step 37: another attempt on a step, asked for in this path only: the
+ *       six states with the course page's words, the banner that follows
+ *       them, no button in a view-only entry, on an unreadable page, beside
+ *       an open request or a live retake, or without 0107; one read more,
+ *       only when a step can ask.
  *
  * No database, no network.
  *
  * Run:  npx tsx tests/unit/path-surfaces.test.ts   (or npm run test:unit)
  */
+import { readFileSync } from "node:fs";
 import Module from "node:module";
 import React, { type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -85,7 +91,14 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
       headers: async () => new Headers({ host: "lms.test" }),
     };
   }
-  return load.call(this, request, ...rest);
+  const real = load.call(this, request, ...rest);
+  // The request button is a browser component: its router is never used while rendering.
+  if (request === "next/navigation") return { ...(real as Row), useRouter: () => ({ push() {}, replace() {}, refresh() {} }) };
+  if (request === "@/lib/auth/require-org-access") {
+    const gate = real as { requireOrgAccess: (slug: string) => Promise<Row> };
+    return { ...gate, requireOrgAccess: async (slug: string) => ({ ...(await gate.requireOrgAccess(slug)), ...(world.viewOnly ? { impersonation: { reason: "stub" } } : {}) }) };
+  }
+  return real;
 };
 
 type StepCfg = { course: string; n: number; active?: boolean; stepRule?: boolean | null; courseRule?: boolean; hidesAttempts?: boolean; releaseAt?: string | null };
@@ -109,11 +122,17 @@ type World = {
   direct: Array<{ course: string; releaseAt?: string | null; dueAt?: string | null }>;
   /** "Everyone" (org_public) courses. */
   everyone: string[];
+  /** The learner's requests for another attempt, any context and any status, newest first. */
+  asked: Row[];
+  /** The read of those requests (by context_key) answers an error. */
+  askedFails: boolean;
+  viewOnly: boolean;
 };
 const STEPS: StepCfg[] = [{ course: C1, n: 1 }, { course: C2, n: 2 }, { course: C3, n: 3 }];
 const fresh = (): World => ({
   pathActive: true, sequence: "strict", steps: STEPS, attempts: [], grants: [], facts: [], completion: null, terms: null,
   assignmentDue: null, no0107: false, failing: [], languages: {}, direct: [], everyone: [],
+  asked: [], askedFails: false, viewOnly: false,
 });
 let world: World = fresh();
 let requests: Req[] = [];
@@ -183,6 +202,11 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       return json(world.no0107 ? rows.map(strip) : rows);
     }
     case "/rest/v1/attempt_requests":
+      if (q.has("context_key")) {
+        if (world.no0107) return json({ code: "42703", message: "column attempt_requests.context_key does not exist" }, 400);
+        if (world.askedFails) return json(BOOM, 500);
+        return json(world.asked.filter((r) => `eq.${r.context_key}` === q.get("context_key") && q.get("user_id") === `eq.${USER.id}`));
+      }
       if (world.no0107 && select.includes("context_key")) return json({ code: "42703", message: "column attempt_requests.context_key does not exist" }, 400);
       return json(world.no0107 ? world.grants.map(strip) : world.grants);
     case "/rest/v1/learning_path_step_completions":
@@ -366,8 +390,95 @@ async function main() {
       const unread = await openPath({ attempts: failedStep, failing: ["course_attempts"] });
       eq("an unreadable page: none", [unread.html.includes("path-progress-unreadable"), answers(unread.html)], [true, []]);
       const banner = await openPath({ steps: mustPass, attempts: failedStep }, { failed: "1" });
-      eq("the banner after a step not passed names who can help, not the course page",
-        [banner.html.includes("This module needs a pass to complete this step. To try again, contact your administrator."), banner.html.includes("from the course page")], [true, false]);
+      eq("the banner after a step not passed points to the button below, not to the course page",
+        [banner.html.includes("This module needs a pass to complete this step. You can ask for another attempt below."), banner.html.includes("from the course page")], [true, false]);
+    }
+
+    console.log("\n(h) another attempt on a step, in this path only (step 37)");
+    {
+      const mustPass: StepCfg[] = [{ course: C1, n: 1 }, { course: C2, n: 2, courseRule: true }, { course: C3, n: 3 }];
+      const FAILED = [row("a1", C1, "passed", 1), row("a2", C2, "failed", 2)];
+      const START = `/courses/${C2}/launch?lp=${PATH}`;
+      const BUTTON = "Request another attempt", UNDER = "Your request for another attempt is under review.", GRANTED = "You've been granted another attempt. Launch the course to start fresh";
+      const DECLINED = "A previous attempt request was declined.", RUNNING = "Official retake in progress", GO = "Start granted attempt";
+      const LEAD = "This module needs a pass to complete this step.", ASK = " You can ask for another attempt below.", ADMIN = " To try again, contact your administrator.";
+      const count = (html: string, s: string) => html.split(s).length - 1;
+      /** What the page says about another attempt; the banner's second sentence. */
+      const says = (html: string) => [BUTTON, UNDER, GRANTED, DECLINED, RUNNING, GO, "Not passed"].filter((s) => html.includes(s));
+      const banner = (html: string) => (!html.includes(LEAD) ? "no banner" : html.includes(LEAD + ASK) ? "ask" : html.includes(LEAD + ADMIN) ? "administrator" : "lead only");
+      const asked = (status: string, o: Row = {}): Row => ({ course_id: C2, status, decision_note: null, context_key: PKEY, ...o });
+      const grant = (o: Row = {}): Row => ({ id: "g1", course_id: C2, used_attempt_id: null, used_at: null, expires_at: null, created_at: "2026-02-04T08:00:00Z", context_key: PKEY, ...o });
+      const see = async (w: Partial<World>) => {
+        const r = await openPath({ steps: mustPass, attempts: FAILED, ...w }, { failed: "1" });
+        return { says: says(r.html), banner: banner(r.html), html: r.html, events: r.events, all: r.all, reads: requests.filter((q) => q.path === "/rest/v1/attempt_requests" && q.query.has("context_key")) };
+      };
+
+      const ask = await see({});
+      eq("not passed, nothing asked: the button, once, and the banner points to it", [ask.says, count(ask.html, BUTTON), ask.banner], [[BUTTON, "Not passed"], 1, "ask"]);
+      eq("…from one read of the learner's own requests in this path, on their session, no fallback",
+        ask.reads.map((q) => [q.query.get("user_id"), q.query.get("context_key"), q.apikey === SERVICE_KEY]), [[`eq.${USER.id}`, `eq.${PKEY}`, false]]);
+      const pending = await see({ asked: [asked("rejected"), asked("pending")] });
+      eq("a request under review: its line, no button; the banner sends the learner nowhere else", [pending.says, pending.banner], [[UNDER, "Not passed"], "lead only"]);
+      const declined = await see({ asked: [asked("rejected", { decision_note: "Read chapter 2 first" }), asked("approved")] });
+      eq("the newest request declined: its line and note, and the button again", [declined.says, declined.html.includes("Note: Read chapter 2 first"), declined.banner], [[BUTTON, DECLINED, "Not passed"], true, "ask"]);
+      const older = await see({ asked: [asked("approved"), asked("rejected")] });
+      eq("…an older declined one says nothing", older.says, [BUTTON, "Not passed"]);
+      const elsewhere = await see({ asked: [asked("pending", { context_key: "individual" }), asked("pending", { context_key: "path:other" })] });
+      eq("a request under review for the course on its own or in another path is not this step's", elsewhere.says, [BUTTON, "Not passed"]);
+      const other = await see({ asked: [asked("pending", { course_id: C1 })] });
+      eq("…nor one on another step", other.says, [BUTTON, "Not passed"]);
+
+      const granted = await see({ grants: [grant({ expires_at: "2099-12-01T12:00:00Z" })] });
+      eq("granted: the course page's line with its date, the step starts the granted attempt in the path, no button, no read more",
+        [granted.says, granted.html.includes(`Use it before <strong>${new Date("2099-12-01T12:00:00Z").toLocaleDateString()}</strong>`), new RegExp(`href="[^"]*${START.replace("?", "\\?")}"[^>]*>(?:(?!</a>).)*${GO}`).test(granted.html), granted.banner, granted.reads.length],
+        [[GRANTED, GO, "Not passed"], true, true, "lead only", 0]);
+      const wrong = await see({ grants: [grant({ context_key: "individual" })] });
+      eq("a grant for the course on its own is not this step's: the learner may ask here", wrong.says, [BUTTON, "Not passed"]);
+      const expired = await see({ grants: [grant({ expires_at: "2026-02-05T00:00:00Z" })] });
+      eq("an expired grant: the learner may ask again", expired.says, [BUTTON, "Not passed"]);
+      const running = await see({ attempts: [...FAILED, row("a4", C2, "open", 5)], grants: [grant({ used_attempt_id: "a4", used_at: "2026-02-05T09:00:00Z" })] });
+      eq("a granted retake running: resumed in the path, no button, no read more", [running.says, running.html.includes("Resume"), running.html.includes(START), running.banner, running.reads.length], [[RUNNING], true, true, "lead only", 0]);
+
+      // D14: passed, then a failed granted retake. The step stays done.
+      const D14 = { attempts: [row("a1", C1, "passed", 1), row("a2", C2, "passed", 2), row("a3", C2, "failed", 4)], grants: [grant({ used_attempt_id: "a3", used_at: "2026-02-04T09:00:00Z" })] };
+      const d14 = await see(D14);
+      eq("a done step whose granted retake failed: done, and the learner may ask; the banner does not point to a step that needs no pass",
+        [d14.says, d14.html.includes("67% completed"), d14.html.includes("View details"), d14.banner], [[BUTTON], true, true, "administrator"]);
+      const again = await see({ ...D14, grants: [...D14.grants, grant({ id: "g2" })] });
+      eq("…granted again: started from the path, not from the course page", [again.says, again.html.includes(START), again.html.includes("67% completed")], [[GRANTED, GO], true, true]);
+      const live = await see({ attempts: [...D14.attempts, row("a5", C2, "open", 6)], grants: [...D14.grants, grant({ id: "g2", used_attempt_id: "a5", used_at: "2026-02-06T09:00:00Z" })] });
+      eq("…running: resumed from the path", [live.says, live.html.includes(START), live.html.includes("Resume")], [[RUNNING], true, true]);
+
+      const passed = await see({ attempts: IN_PROGRESS });
+      eq("a step passed or in progress: nothing to ask", [passed.says, passed.reads.length], [[], 0]);
+      const noVerdict = await see({ attempts: [row("a1", C1, "passed", 1), row("a2", C2, "completed", 2)] });
+      eq("a must-pass step completed with no verdict: no button (only after a failed result), the banner names the administrator", [noVerdict.says, noVerdict.banner], [[], "administrator"]);
+      const locked = await see({ attempts: [row("a2", C2, "failed", 2)] });
+      eq("a failed step behind a locked one: nothing until it can be started", locked.says, []);
+
+      const viewOnly = await see({ viewOnly: true });
+      eq("a view-only entry: no button and no read of requests; the banner as before", [viewOnly.says, viewOnly.banner, viewOnly.reads.length], [["Not passed"], "administrator", 0]);
+      const viewGranted = await see({ viewOnly: true, grants: [grant()] });
+      eq("…nor a granted attempt to start", viewGranted.says, ["Not passed"]);
+      const unread = await see({ failing: ["course_attempts"] });
+      eq("an unreadable page: no button, and no read of requests", [unread.says, unread.html.includes("path-progress-unreadable"), unread.reads.length], [[], true, 0]);
+      const askedFails = await see({ askedFails: true });
+      eq("the requests unreadable: no button, the page as before, one log line", [askedFails.says, askedFails.banner, askedFails.html.includes("33% completed"), askedFails.events], [["Not passed"], "administrator", true, ["path_requests_unreadable"]]);
+      const old = await see({ no0107: true });
+      eq("a database without 0107: no button (its route answers that it is not available yet)", [old.says, old.banner], [["Not passed"], "administrator"]);
+
+      // The dialog opens in a browser: what it sends and says is read from the source.
+      const button = readFileSync("app/[org]/(learner)/courses/[courseId]/request-attempt-button.tsx", "utf8");
+      const course = readFileSync("app/[org]/(learner)/courses/[courseId]/page.tsx", "utf8");
+      eq("the button sends its product on every request; the dialog says a path's request is for the path only; the course page's button is the course on its own", [
+        /body: JSON\.stringify\(\{ orgSlug, courseId, reason: trimmed, context: wireContextFor\(pathId\) \}\)/.test(button),
+        /\{pathId && <p [^>]*>This request is for this Learning Path only\.<\/p>\}/.test(button),
+        /<RequestAttemptButton [^>]*pathId/.test(course),
+      ], [true, true, false]);
+
+      const noneFailed = await openPath({ steps: mustPass, attempts: IN_PROGRESS });
+      const twoFailed = await see({ sequence: "random", steps: mustPass.map((s) => ({ ...s, courseRule: true })), attempts: [row("a1", C1, "failed", 1), row("a2", C2, "failed", 2), row("a3", C3, "failed", 3)] });
+      eq("one read more when a step can ask, the same for one and for three; without 0107: 19", [noneFailed.all, ask.all, twoFailed.all, count(twoFailed.html, BUTTON), old.all], [15, 16, 16, 3, 19]);
     }
 
     console.log("\n(b) O5-d and P2-Q1 on the path page");
