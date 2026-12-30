@@ -180,7 +180,13 @@ Each file's header is the full rule; this is the cross-file summary.
   once by hand (`node scripts/staging-cron-post.mjs refresh-report-views --once`)
   and check that all four parts answered: `ok=true`, `entries=12`,
   `entry_errors=0`, and `parts` among the keys (without it the route used the
-  single call).
+  single call). An entry with an error makes the call answer 500; `slow` among
+  the keys is a note about time, not a fault (`ops/RUNBOOK.md` 6.6).
+  By hand: never refresh `mv_product_dashboard` or
+  `mv_journey_enrollment_status` alone, because both read
+  `mv_journey_progress` and would put a new time on its old rows; run
+  `select public.refresh_report_views_part(4);` instead. A part called by hand
+  runs no completion sweep.
   Read before the production paste (read-only; the owner runs them, each
   explained first): `select pg_jit_available() as jit_can_run, current_setting('jit') as jit;`
   and the same statement limits as above, for `authenticator` and
