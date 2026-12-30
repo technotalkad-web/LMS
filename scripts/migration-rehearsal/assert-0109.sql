@@ -414,6 +414,14 @@
 --       do update, as postgres, service_role and an admin's session; the
 --       refusal is 22023 with a message that holds no value; every stored
 --       row passes; an update of another column does not run the guard
+--   (17) v_individual_enrollment_status reads its enrolments from
+--       v_course_enrollment_terms alone, so on every row of the database
+--       that view and v_course_enrollments_expanded hold the same (course,
+--       learner) pairs, each once, the status view one row for each, and no
+--       learner is null (the check of 0107's asserts, on the last schema).
+--       Three controls, each undone: the terms view without its Custom Group
+--       arm, the enrolment view without it, and a learner turned null in
+--       both
 -- The fixture rows have ids whose last group starts 000109; (5)'s and (12)'s
 -- rows are the parity files', ids 00000000-0000-0000-0107-... Every new
 -- attempt names its context_kind. The whole file is one transaction that
@@ -7791,5 +7799,76 @@ begin
 end
 $$;
 rollback to savepoint s16;
+
+-- ---------------------------------------------------------------------------
+-- (17) the enrolment view and its due dates view hold the same rows
+-- ---------------------------------------------------------------------------
+create function pg_temp.enrolment_rows_0109() returns text[] language plpgsql as $$
+declare
+  bad text[] := '{}';
+  n bigint;
+begin
+  select count(*) into n from (
+    (select course_id, user_id from public.v_course_enrollment_terms
+     except select course_id, user_id from public.v_course_enrollments_expanded)
+    union all
+    (select course_id, user_id from public.v_course_enrollments_expanded
+     except select course_id, user_id from public.v_course_enrollment_terms)) d;
+  if n <> 0 then bad := bad || 'pairs differ'::text; end if;
+  if (select count(*) - count(distinct (course_id, user_id)) from public.v_course_enrollment_terms) <> 0
+     or (select count(*) from public.v_individual_enrollment_status) <> (select count(*) from public.v_course_enrollment_terms) then
+    bad := bad || 'not one row per pair'::text;
+  end if;
+  if exists (select 1 from public.v_course_enrollment_terms where user_id is null)
+     or exists (select 1 from public.v_course_enrollments_expanded where user_id is null) then
+    bad := bad || 'a null learner'::text;
+  end if;
+  return bad;
+end
+$$;
+savepoint s17;
+do $$
+declare
+  bad text[] := '{}';
+  got text;
+  body text;
+  v text;
+begin
+  got := array_to_string(pg_temp.enrolment_rows_0109(), ', ');
+  if got <> '' then bad := bad || format('the two views: %s', got); end if;
+  if not exists (select 1 from public.course_assignments a cross join lateral public.group_member_ids(a.group_id) x where a.assignee_type = 'group') then
+    bad := bad || 'no Custom Group enrolment to check'::text;
+  end if;
+  -- controls: one arm gone from either view
+  foreach v in array array['v_course_enrollment_terms', 'v_course_enrollments_expanded'] loop
+    begin
+      body := pg_get_viewdef(('public.' || v)::regclass);
+      execute format('create or replace view public.%I as %s', v, replace(body, '''group''::', '''team''::'));
+      got := array_to_string(pg_temp.enrolment_rows_0109(), ', ');
+      raise exception using errcode = 'ZZ017', message = 'undo';
+    exception when sqlstate 'ZZ017' then null;
+    end;
+    if got not like 'pairs differ%' then bad := bad || format('the control: %s without its Custom Group arm reads "%s"', v, got); end if;
+  end loop;
+  -- control: one learner null in both
+  begin
+    foreach v in array array['v_course_enrollment_terms', 'v_course_enrollments_expanded'] loop
+      body := rtrim(pg_get_viewdef(('public.' || v)::regclass), ';');
+      execute format('create or replace view public.%I as select q.course_id, nullif(q.user_id, %L::uuid) as user_id%s from (%s) q', v,
+                     (select user_id from public.course_assignments where assignee_type = 'user' and release_at is null order by user_id limit 1),
+                     case when v = 'v_course_enrollment_terms' then ', q.organization_id, q.due_at, q.enrolled_at' else '' end, body);
+    end loop;
+    got := array_to_string(pg_temp.enrolment_rows_0109(), ', ');
+    raise exception using errcode = 'ZZ017', message = 'undo';
+  exception when sqlstate 'ZZ017' then null;
+  end;
+  if got <> 'a null learner' then bad := bad || format('the control: a null learner in both views reads "%s"', got); end if;
+  if array_length(pg_temp.enrolment_rows_0109(), 1) is not null then bad := bad || 'the controls were not undone'::text; end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (17) %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s17;
 
 rollback;

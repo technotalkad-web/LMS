@@ -154,6 +154,8 @@ Each file's header is the full rule; this is the cross-file summary.
   Before any paste: the timed run on Postgres 17 passes
   (`.github/workflows/report-timing.yml`, started by hand; the limits are in
   `scripts/refresh-timing/README.md`); its figures go into the file's header.
+  Paste it on production only with no learner active: path launches and
+  arriving results wait until it ends (its header, Locks).
   The reader code goes first, then this file (its header, ORDER). It needs
   0106, 0107, 0112, 0122 and 0108 and refuses without any of them, and while
   `gamification_settings` holds a time zone name the database does not know

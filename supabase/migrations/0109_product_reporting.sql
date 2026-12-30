@@ -373,7 +373,8 @@
 -- 2b takes ACCESS EXCLUSIVE on v_path_step_status until the commit and reads
 -- it and v_path_progress twice: a launch inside a learning path, a result
 -- that arrives and a change of a step's or a course's pass rule read this
--- view and wait until the paste ends. A second
+-- view and wait until the paste ends. So paste it on production only with no
+-- learner active. A second
 -- paste also takes ACCESS EXCLUSIVE briefly on report_refresh_log (row level
 -- security, the policy's drop and create) and on the view (create or replace
 -- view), both covered by the 5 s lock_timeout. Section 3 drops and creates two
@@ -978,8 +979,9 @@ grant select on public.v_individual_enrollment_status to authenticated, service_
 -- and any difference raises and rolls the whole file back. Both blocks stand
 -- in this transaction, so now() is the same in both. An attempt or an
 -- enrolment that another session commits between the two readings is a
--- difference too: nothing is wrong then, and the file is pasted again at a
--- quiet moment.
+-- difference too, and so is a row the 15-minute job writes: nothing is wrong
+-- then, and the file is pasted again at a quiet moment. Refused twice with no
+-- learner and no job running, it is not that: stop and report.
 do $$
 begin
   perform set_config('lms_0109.path_steps', (select count(*) || ':' || md5(coalesce(string_agg(x::text, ',' order by x::text), '')) from public.v_path_step_status x), true);
@@ -1073,7 +1075,7 @@ begin
   end if;
   if cardinality(v_changed) > 0 then
     raise exception '0109 refused: the rows of % changed when v_path_step_status was replaced. Nothing changed.', array_to_string(v_changed, ' and ')
-      using hint = 'A learner may have been active at that moment: paste the file again at a quiet moment. A second refusal is a defect of this file.';
+      using hint = 'A learner may have been active at that moment: paste the file again at a quiet moment. Refused twice with no learner and no job running: stop and report.';
   end if;
 end
 $$;

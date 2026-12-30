@@ -220,6 +220,11 @@
  *       (ADR 0024 step 9); v_individual_enrollment_status reads the course
  *       summary in that form, once, and keeps an enrolment without a result,
  *       and v_path_step_status the context summary, with its three keys;
+ *       the Individual status reads its enrolments from
+ *       v_course_enrollment_terms alone, which is right only while that view
+ *       and v_course_enrollments_expanded hold the same rows: the last
+ *       definition of each, over all migration files, is read, and both
+ *       must have the same four arms and nothing beside them;
  *       and the overdue count makes its list of overdue enrolments once
  *       (materialized);
  *   (v) ops/0107-reverse.sql asks for exactly the relations and functions
@@ -239,7 +244,8 @@
  *       option, comment, revoke and grant 0107's word for word; a guard
  *       compares every row of it and of v_path_progress before and after the
  *       replace, before the first matview is made, and raises on a
- *       difference; the reverse holds 0107's five statements without a
+ *       difference, with a hint that names the learner and the job; the
+ *       reverse holds 0107's five statements without a
  *       change.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
@@ -1805,10 +1811,43 @@ const enrolmentReads = (sql: string) => {
   const st = rawStatementAt(sql, /create\s+or\s+replace\s+view\s+public\.v_individual_enrollment_status\s/i);
   return st === null ? [] : [...collapse(st).matchAll(/\b(from|join) public\.(v_course_enrollment\w*)/g)].map((m) => `${m[1]} ${m[2]}`);
 };
-/** (u): the arms (from to the release date, the last condition of each) of an enrolment view of 0107. */
-const enrolmentArms = (sql: string, view: string) => {
-  const s = collapse(rawStatementAt(sql, new RegExp(`create\\s+or\\s+replace\\s+view\\s+public\\.${view}\\s`, "i")) ?? "");
-  return [...s.matchAll(/from public\.course_assignments ca .*?ca\.release_at <= now\(\)\)/g)].map((m) => m[0].trim());
+/** (u): every migration file, in order, as [name, text]. */
+const MIGRATIONS = fs.readdirSync(path.join(root, "supabase/migrations")).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort()
+  .map((f): [string, string] => [f, read(`supabase/migrations/${f}`)]);
+/** (u): the last definition of a view over the files: its file and its statement (null when the last word is a drop). */
+const lastView = (files: [string, string][], view: string) => {
+  const name = `(?:"?public"?\\s*\\.\\s*)?"?${view}"?(?![\\w"])`;
+  let last: { file: string; sql: string | null } | null = null;
+  for (const [file, text] of files) {
+    if (!text.includes(view)) continue;
+    for (const st of statements(text).map(collapse)) {
+      if (new RegExp(`^create (?:or replace )?(?:recursive )?(?:materialized )?view (?:if not exists )?${name}`, "i").test(st)) last = { file, sql: st };
+      else if (new RegExp(`^(?:drop (?:materialized )?view|alter view .* rename) .*?${name}`, "i").test(st)) last = { file, sql: null };
+    }
+  }
+  return last;
+};
+/** (u): the arms (from to the release date, the last condition of each) of an enrolment view, and the text around them without the column lists. */
+const ARM = /from public\.course_assignments ca .*?ca\.release_at <= now\(\)\)/g;
+const ARMS_AROUND: Record<string, string> = {
+  v_course_enrollments_expanded: "create or replace view public.v_course_enrollments_expanded with (security_invoker = on) as select e.course_id, e.user_id from ( "
+    + "select ca.course_id, ca.user_id ARM union select ca.course_id, tm.user_id ARM union select ca.course_id, om.user_id ARM union select ca.course_id, x.user_id ARM ) as e",
+  v_course_enrollment_terms: "create or replace view public.v_course_enrollment_terms with (security_invoker = on) as with reach as ( "
+    + ["ca", "tm", "om", "x"].map((t) => `select ca.course_id, ${t}.user_id, ca.assignee_type, ca.due_at, ca.assigned_at ARM`).join(" union all ")
+    + " ) select r.course_id, r.user_id, c.organization_id, case when bool_or(r.assignee_type = 'user') then max(r.due_at) filter (where r.assignee_type = 'user') "
+    + "else min(r.due_at) end as due_at, min(r.assigned_at) as enrolled_at from reach r join public.courses c on c.id = r.course_id group by r.course_id, r.user_id, c.organization_id",
+};
+/** (u): why the last definitions of the two enrolment views may no longer hold the same rows. */
+const enrolmentProblems = (files: [string, string][]) => {
+  const out: string[] = [];
+  const arms = Object.keys(ARMS_AROUND).map((view) => {
+    const last = lastView(files, view);
+    const s = last?.sql ?? "";
+    if (s.replace(ARM, "ARM") !== ARMS_AROUND[view]) out.push(`${view}, last defined in ${last?.file}, is not four arms and nothing beside them`);
+    return JSON.stringify(s.match(ARM));
+  });
+  if (arms[0] !== arms[1]) out.push("the arms of the two enrolment views differ");
+  return out;
 };
 /** (u): the list of overdue enrolments is made once, not once per member. */
 const overdueOnceProblems = (sql: string) => {
@@ -1837,12 +1876,20 @@ console.log("\n(u) the journey state and the status views read one learner's res
   eq("the enrolments and their due dates come from one view", enrolmentReads(mig), ["from v_course_enrollment_terms"]);
   eq("control: the due dates joined to the enrolments are caught", enrolmentReads(at("v_individual_enrollment_status", "from public.v_course_enrollment_terms e\n",
     "from public.v_course_enrollments_expanded e\nleft join public.v_course_enrollment_terms t on t.course_id = e.course_id and t.user_id = e.user_id\n")).length, 2);
-  const mig107 = read("supabase/migrations/0107_learning_contexts.sql");
-  const arms = enrolmentArms(mig107, "v_course_enrollments_expanded");
-  eq("0107's enrolment view and its due dates view hold the same four arms", [arms.length, enrolmentArms(mig107, "v_course_enrollment_terms")], [4, arms]);
-  const terms = mig107.indexOf("view public.v_course_enrollment_terms ");
-  eq("control: an arm changed in one of the two is caught", JSON.stringify(enrolmentArms(mig107.slice(0, terms)
-    + mig107.slice(terms).replace("and ca.group_id is not null", () => "and ca.group_id is null"), "v_course_enrollment_terms")) === JSON.stringify(arms), false);
+  eq("the last definitions of the enrolment view and of its due dates view hold the same four arms", enrolmentProblems(MIGRATIONS), []);
+  const later = (view: string, from: string, to: string): [string, string][] => {
+    const st = lastView(MIGRATIONS, view)?.sql ?? "";
+    if (!st.includes(from)) throw new Error(`the planted text was not found: ${from}`);
+    return [...MIGRATIONS, ["9999_planted.sql", `-- a later file\n${st.replace(from, () => to)};\n`]];
+  };
+  eq("control: a later file that states a view again without a change passes", enrolmentProblems(later("v_course_enrollment_terms", "", "")), []);
+  for (const view of Object.keys(ARMS_AROUND)) {
+    eq(`control: a later file with one arm of ${view} changed is caught`,
+      enrolmentProblems(later(view, "and ca.group_id is not null", "and ca.group_id is null")), ["the arms of the two enrolment views differ"]);
+  }
+  eq("control: a later file with an arm more is caught", enrolmentProblems(later("v_course_enrollments_expanded", " ) as e", " union select pe.path_id, pe.user_id from public.v_path_enrollments_expanded pe ) as e")).length, 1);
+  eq("control: a later file with a filter after the arms is caught", enrolmentProblems(later("v_course_enrollment_terms", " group by r.course_id", " where c.is_active group by r.course_id")).length, 1);
+  eq("control: a later file that drops one of the two is caught", enrolmentProblems([...MIGRATIONS, ["9999_planted.sql", "drop view if exists public.v_course_enrollment_terms cascade;"]]).length > 0, true);
   eq("the overdue list is made once", overdueOnceProblems(mig), []);
   eq("control: the list without materialized is caught", overdueOnceProblems(mig.replace("overdue as materialized (", () => "overdue as (")).length, 1);
 }
@@ -1970,6 +2017,8 @@ const stepsProblems = (sql: string) => {
   if (!flat.slice(0, at).some((s) => /^do\b/i.test(s) && reads(s) && s.split("set_config('lms_0109.").length === 3)) out.push("the rows are not taken before the replace");
   if (!flat.slice(at, first).some((s) => /^do\b/i.test(s) && reads(s) && s.split("is distinct from current_setting('lms_0109.").length === 3
     && s.includes("raise exception '0109 refused: the rows of %"))) out.push("the rows are not compared after the replace and before the first matview");
+  const hint = /changed when v_path_step_status was replaced\. Nothing changed\.', .*? using hint = '([^']*)'/.exec(flat.join("\n"))?.[1] ?? "";
+  if (!/quiet moment\. Refused twice with no learner and no job running: stop and report\.$/.test(hint)) out.push("the hint does not say what to do after a second refusal");
   return out;
 };
 console.log("\n(z) the path steps view keeps 0107's rows, and its reverse gives 0107's text back");
@@ -1985,6 +2034,7 @@ console.log("\n(z) the path steps view keeps 0107's rows, and its reverse gives 
   eq("control: another column is caught", stepsProblems(plant("  coalesce(a.open_attempt, false) as open_attempt,\n", "  false as open_attempt,\n")).length, 1);
   eq("control: another grant is caught", stepsProblems(`${mig}\ngrant select on public.v_path_step_status to anon;`).length, 1);
   eq("control: a guard that reads one view only is caught", stepsProblems(plant("from public.v_path_progress x)\n     is distinct", "from public.v_path_step_status x)\n     is distinct")).length, 1);
+  eq("control: a hint that forgets the job is caught", stepsProblems(plant("with no learner and no job running", "with no learner active")).length, 1);
   eq("control: a guard without its first reading is caught", stepsProblems(plant("  perform set_config('lms_0109.path_progress'", "  -- perform set_config('lms_0109.path_progress'")).length, 1);
   eq("control: a reverse with 0109's join is caught",
     JSON.stringify(stepsStatements(rev.replace("left join public.v_context_attempt_summary s\n  on s.course_id = lpc.course_id", () => "left join public.v_context_attempt_summary s\n  on s.course_id = c.id"))) === JSON.stringify(STEPS_0107), false);
