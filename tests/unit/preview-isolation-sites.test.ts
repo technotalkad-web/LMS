@@ -583,11 +583,9 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
     ["lib/courses/learner-history.ts :: countLearnerAttempts :: preview", "item 4: the record-protection count, by context_kind"],
     ["app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: POST :: preview", "item 4: the restart's classes, by context_kind"],
     // The P2-5 review (gate F2, writes F1): a Preview beside a real attempt.
-    ["app/api/attempt-requests/route.ts :: POST :: preview", "the request: the official result it checks and attempts_used (phase 4, step 37, moves it to readContextResult)"],
-    ["app/api/attempt-requests/[id]/route.ts :: PATCH :: preview", "the approval rule: whether the result stands (phase 4, step 37)"],
-    ["app/api/attempt-requests/bulk/route.ts :: POST :: preview", "the bulk grant: who failed, one decision for every page (phase 4, step 37)"],
-    ["lib/attempts/grant.ts :: grantExtraAttempts :: preview", "the ticket grant: who failed, one decision for every page (phase 4, step 37)"],
-    ["lib/attempts/force-restart.ts :: read :: preview", "the forced restart's 23505 path: whether the result stands, one decision per run (phase 4, step 37)"],
+    // Phase 4, step 37: one product context's rows, no longer every row but the previews.
+    ["app/api/attempt-requests/bulk/route.ts :: POST :: individual", "the bulk grant: who failed, one decision for every page (a path's rows by its key)"],
+    ["lib/attempts/grant.ts :: grantExtraAttempts :: individual", "the ticket grant: who failed the Individual course, one decision for every page"],
   ];
   const files = new Set(FIVE_B.map(([k]) => k.split(" :: ")[0]));
   const found = reads.filter((s) => files.has(s.file)).map(key);
@@ -598,17 +596,13 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   // (fetchAll by version: every open row is restarted, and the listed read
   // splits the classes), and officialFailedAttemptId, the attempt page's
   // ignored-pass remedy line (a learner's list on the course, read for an
-  // ignored pass the writer refused; the attempt page's phase moves it), and
-  // the forced restart's selection and its re-read by id (as the restart
-  // route's selection: every open row on the older versions is restarted;
-  // the re-read checks the selected ids). A new unfiltered read in these
-  // files fails here until it is decided.
+  // ignored pass the writer refused; the attempt page's phase moves it). A
+  // new unfiltered read in these files fails here until it is decided. The
+  // forced restart's own two reads are checked below.
   eq("…and the files' unfiltered reads are exactly the known single-row or selection reads", found.filter((k) => k.endsWith(":: none")).sort(), [
     "app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: select :: none",
     "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
     "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
-    "lib/attempts/force-restart.ts :: readSelection :: none",
-    "lib/attempts/force-restart.ts :: rereadShortfall :: none",
     "lib/scoring/attempt-kind.ts :: officialFailedAttemptId :: none",
     "lib/scoring/attempt-kind.ts :: readAttempt :: none",
   ]);
@@ -628,14 +622,24 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   eq("…and the status route's own read is the attempt by its id and the learner",
     /\.from\("course_attempts"\)\s*\.select\(columns\)\s*\.eq\("id", attemptId\)\s*\.eq\("user_id", user\.id\)\s*\.maybeSingle\(\)/.test(read(STATUS)), true);
 
-  // The grant sites decide once per request (or per forced-restart run): a
-  // fresh state inside the handler, never a module-level one ((d) holds that
-  // for every file); the forced restart hands the run's state to each 23505
-  // read.
-  const fr = read("lib/attempts/force-restart.ts");
-  eq("the forced restart: one state per re-issue run, handed to every 23505 read",
-    /const previews: ContextFilterState = \{ applies: null \};[\s\S]*?approvePendingRequest\(svc, args, link, note, expiresAt, previews\)/.test(fr) &&
-      /expiresAt: string \| null,\s*previews: ContextFilterState\s*\)/.test(fr), true);
+  // Step 37: the learner's request and its approval read one context's rows
+  // through readRecordsInContext, whose key is never a preview's
+  // (parseRequestContext and contextOfRow give none), so neither file has a
+  // course_attempts read of its own.
+  const ASK = "app/api/attempt-requests/route.ts";
+  const DECIDE = "app/api/attempt-requests/[id]/route.ts";
+  eq("step 37: the request and its approval read no course_attempts directly, and both read through readRecordsInContext",
+    [reads.filter((s) => s.file === ASK || s.file === DECIDE).map(key), [ASK, DECIDE].map((f) => /await readRecordsInContext\(s, \{/.test(read(f)))], [[], [true, true]]);
+
+  // Step 38: the forced restart reads course_attempts for its selection and
+  // its re-read by id only (every open row on the older versions is
+  // restarted, whatever its context; the re-read checks the selected ids).
+  // Whether a result stands is read through readRecordsInContext, in the
+  // reset attempt's context.
+  const RESTART = "lib/attempts/force-restart.ts";
+  eq("step 38: the forced restart's own reads are the selection and its re-read; the result is read through readRecordsInContext",
+    [reads.filter((s) => s.file === RESTART).map(key).sort(), /await readRecordsInContext\(svc, \{[^}]*key: stored\.key/.test(read(RESTART))],
+    [[`${RESTART} :: readSelection :: none`, `${RESTART} :: rereadShortfall :: none`], true]);
 
   // P2-9 (step 27): the language switch reads and abandons the open rows of
   // one context, by its key, with no fallback (A19). Its key is never a
