@@ -124,7 +124,10 @@ const inList = (q: Query, col: string) => (arg(q, "in", col)?.[1] ?? []) as stri
 
 /* ---------------- an in-memory course_attempts table ---------------- */
 
-type Row = { id: string; course_version_id: string; status: string; is_revision?: boolean };
+/** The context columns (0107) of a stored row; a row that names none is Individual, the database's default. */
+type ContextCols = { context_kind: string; learning_path_id: string | null; journey_enrollment_id: string | null; journey_day: number | null; journey_day_id: string | null };
+const INDIVIDUAL: ContextCols = { context_kind: "individual", learning_path_id: null, journey_enrollment_id: null, journey_day: null, journey_day_id: null };
+type Row = { id: string; course_version_id: string; status: string; is_revision?: boolean } & Partial<ContextCols>;
 const NEW = "v-new";
 const OLD1 = "v-old-1";
 const OLD2 = "v-old-2";
@@ -183,7 +186,7 @@ function attemptsWorld(
       const all = rows
         .filter((r) => vers.has(r.course_version_id) && r.status === status && (after === undefined || r.id > after))
         .sort((a, b) => (a.id < b.id ? -1 : 1))
-        .map((r) => ({ id: r.id, course_version_id: r.course_version_id, ...(String(sel(q)).includes("is_revision") ? { is_revision: r.is_revision ?? false } : {}) }));
+        .map((r) => ({ id: r.id, course_version_id: r.course_version_id, ...(String(sel(q)).includes("is_revision") ? { is_revision: r.is_revision ?? false } : {}), ...(String(sel(q)).includes("context_kind") ? contextColsOf(r) : {}) }));
       // Offsets are answered too, so the test can tell keyset from offset paging.
       return { data: range ? all.slice(range[0], range[1] + 1) : all.slice(0, limit) };
     }
@@ -205,8 +208,18 @@ function attemptsWorld(
 }
 const updatesOf = (qs: Query[]) => qs.filter((q) => q.table === "course_attempts" && has(q, "update"));
 const attemptQueries = (qs: Query[]) => qs.filter((q) => q.table === "course_attempts");
-/** R2, the selection read (ADR 0014 step 8: it names is_revision, dropped on a database without it). */
-const isR2 = (q: Query) => q.table === "course_attempts" && (sel(q) === "id, course_version_id" || sel(q) === "id, course_version_id, is_revision") && !has(q, "update");
+const contextColsOf = (r: Partial<ContextCols>): ContextCols => ({
+  context_kind: r.context_kind ?? INDIVIDUAL.context_kind, learning_path_id: r.learning_path_id ?? null,
+  journey_enrollment_id: r.journey_enrollment_id ?? null, journey_day: r.journey_day ?? null, journey_day_id: r.journey_day_id ?? null,
+});
+/**
+ * R2, the selection read (ADR 0014 step 8: it names is_revision; ADR 0024
+ * step 38: and the context columns; each dropped on a database without it).
+ */
+const R2_BASE = "id, course_version_id";
+const R2_CONTEXT = "context_kind, learning_path_id, journey_enrollment_id, journey_day, journey_day_id";
+const R2_SELECTS = [`${R2_BASE}, is_revision, ${R2_CONTEXT}`, `${R2_BASE}, ${R2_CONTEXT}`, `${R2_BASE}, is_revision`, R2_BASE];
+const isR2 = (q: Query) => q.table === "course_attempts" && R2_SELECTS.includes(String(sel(q))) && !has(q, "update");
 /** ADR 0014 step 8: what every forced restart now carries (the admin, the org, the course, the injected notifier). */
 type NotifyCall = { userId: string; approved: boolean; note: string | null | undefined; expiresAt: string | null | undefined; email: string };
 let notifyCalls: NotifyCall[] = [];
@@ -978,11 +991,18 @@ const regrantRows = (): Row[] => [
   { id: "rv", course_version_id: OLD2, status: "in_progress", is_revision: true },
 ];
 
+/** The attempts read of one context's official result (lib/scoring/context-read.ts), in any of its forms. */
+const isResultRead = (q: Query) => q.table === "course_attempts" && String(sel(q)).startsWith("id, course_version_id, status, completion_status");
+/** A stored row as that read answers it: the version, and the generated key when the select names it. */
+const resultRow = (r: Record<string, unknown>, q: Query, key = "individual") => ({
+  course_version_id: OLD1, ...r, ...(String(sel(q)).includes("context_key") ? { context_kind: key.split(":")[0], context_key: key } : {}),
+});
 /** The 23505 path's reads: the learner's attempts on the course, the strict snapshot, pass_required. */
 function pendingPath(o: { attempts?: Answer; passRequired?: Answer; snapshot?: Answer } = {}) {
   return (q: Query): Answer | undefined => {
-    if (q.table === "course_attempts" && String(sel(q)).startsWith("id, status, completion_status")) {
-      return o.attempts ?? { data: [{ id: "a0", status: "failed", completion_status: "completed", success_status: "failed", score: 0.4, started_at: "2026-10-01T09:00:00Z", completed_at: "2026-10-01T09:30:00Z" }] };
+    if (isResultRead(q)) {
+      const a = o.attempts ?? { data: [{ id: "a0", status: "failed", completion_status: "completed", success_status: "failed", score: 0.4, started_at: "2026-10-01T09:00:00Z", completed_at: "2026-10-01T09:30:00Z" }] };
+      return Array.isArray(a.data) ? { ...a, data: a.data.map((r) => resultRow(r as Record<string, unknown>, q)) } : a;
     }
     if (q.table === "courses" && sel(q) === "pass_required") return o.passRequired ?? { data: { pass_required: false } };
     if (q.table === "attempt_requests" && String(sel(q)).startsWith("id, used_attempt_id, used_at")) return o.snapshot ?? { data: [] };
@@ -1069,7 +1089,7 @@ async function regrant() {
     const linkSelects = queries.filter((q) => q.table === "attempt_requests" && !has(q, "insert")).map((q) => sel(q));
     eq("pre-0103: the link read retries without override_confirmed (attempts_used kept)",
       linkSelects, [LINK_SELECT, "id, user_id, course_id, used_attempt_id, expires_at, attempts_used"]);
-    eq("…the selection retries without is_revision", queries.filter((q) => isR2(q)).map((q) => sel(q)), ["id, course_version_id, is_revision", "id, course_version_id"]);
+    eq("…the selection retries without is_revision", queries.filter((q) => isR2(q)).map((q) => sel(q)), [R2_SELECTS[0], R2_SELECTS[1]]);
     eq("…the restart still resets everyone; the re-issue counts as failed and inserts nothing",
       [r.restarted, r.reissue_failed, inserts(queries).length, notifyCalls.length], [3, 1, 0, 0]);
     eq("…rule (g): failed, with the ADR's message (kept verbatim)", [r.status, r.message], ["failed",
@@ -1108,7 +1128,7 @@ async function regrant() {
       Object.keys(fields).sort(), ["decided_at", "decided_by", "decision_note", "expires_at", "reissued_from", "status"]);
     eq("…approved by the admin, the same note and expiry, reissued_from the old grant",
       [fields.status, fields.decided_by, fields.decision_note, near(fields.expires_at, 30 * DAY), fields.reissued_from], ["approved", "admin-1", "re-issued by forced restart of version 3", true, "g1"]);
-    eq("…only that learner's pending request on the course", [arg(up, "eq", "user_id"), arg(up, "eq", "course_id"), arg(up, "eq", "status")], [["user_id", "u1"], ["course_id", "c1"], ["status", "pending"]]);
+    eq("…only that learner's pending request on the course, in the attempt's context", [arg(up, "eq", "user_id"), arg(up, "eq", "course_id"), arg(up, "eq", "status"), arg(up, "eq", "context_key")], [["user_id", "u1"], ["course_id", "c1"], ["status", "pending"], ["context_key", "individual"]]);
     eq("…the learner is notified", notifyCalls.map((c) => [c.userId, c.approved]), [["u1", true]]);
   }
   {
@@ -1120,18 +1140,18 @@ async function regrant() {
       links: () => ({ data: [linkRow()] }),
       requests: (q) => (has(q, "insert") ? dup : has(q, "update") ? { data: [{ id: "p1" }] } : undefined),
       other: (q) => {
-        if (q.table === "course_attempts" && String(sel(q)).startsWith("id, status, completion_status")) {
+        if (isResultRead(q)) {
           selects.push(String(sel(q)));
           return String(sel(q)).includes("is_revision")
             ? { error: { code: "42703", message: "column course_attempts.is_revision does not exist" } }
-            : { data: [failedRow] };
+            : { data: [resultRow(failedRow, q)] };
         }
         return pendingPath()(q);
       },
     });
     const r = await forceRestartOlderVersions(client, runArgs());
     eq("23505 and a client rejecting is_revision: the attempts are re-read without it, the request approved",
-      [selects.map((x) => x.includes("is_revision")), r.reissued, r.reissue_failed], [[true, false], 1, 0]);
+      [selects.map((x) => [x.includes("context_key"), x.includes("is_revision")]), r.reissued, r.reissue_failed], [[[true, true], [false, true], [false, false]], 1, 0]);
   }
   {
     notifyCalls = [];
@@ -1180,24 +1200,25 @@ async function regrant() {
     const r = await forceRestartOlderVersions(client, runArgs());
     eq("23505, the approval matches zero rows → a failure (rule (g))", [r.status, r.reissue_failed], ["failed", 1]);
   }
-  // ADR 0024 P2-5: the 23505 path's official result is the real attempts
-  // only. The read drops `context_kind = 'preview'` rows, one decision of
-  // the filter per run; on a database without 0107 it reads as today.
+  // ADR 0024 step 38: the 23505 path's official result is the reset
+  // attempt's own context's. Its rows are read by their key, so a Preview or
+  // another product's row is never in it; on a database without 0107 it
+  // reads as before.
   {
     const done = (id: string, user: string, ss: "passed" | "failed", day: number, kind?: string) => ({
       id, user_id: user, status: ss, completion_status: "completed", success_status: ss, score: ss === "passed" ? 0.9 : 0.4,
-      started_at: `2026-10-0${day}T09:00:00Z`, completed_at: `2026-10-0${day}T09:30:00Z`, ...(kind === undefined ? {} : { context_kind: kind }),
+      started_at: `2026-10-0${day}T09:00:00Z`, completed_at: `2026-10-0${day}T09:30:00Z`, course_version_id: OLD1, ...(kind === undefined ? {} : { context_kind: kind.split(":")[0], context_key: kind }),
     });
     const NO_CONTEXT = { code: "42703", message: "column course_attempts.context_kind does not exist" };
-    /** The 23505 path's attempts read over `rows`, honouring the preview filter; `log` records each read's filter. */
+    /** The 23505 path's attempts read over `rows`, honouring the key's filter; `log` records each read's key. */
     const withContext = (rows: Array<Record<string, unknown>>, o: { no0107?: boolean; filteredError?: unknown; log: Array<string | null> }) => (q: Query): Answer | undefined => {
-      if (q.table === "course_attempts" && String(sel(q)).startsWith("id, status, completion_status")) {
-        const f = arg(q, "neq", "context_kind")?.[1] as string | undefined;
+      if (isResultRead(q)) {
+        const f = arg(q, "eq", "context_key")?.[1] as string | undefined;
         o.log.push(f ?? null);
         if (f !== undefined && o.no0107) return { error: NO_CONTEXT };
         if (f !== undefined && o.filteredError) return { error: o.filteredError };
         const user = arg(q, "eq", "user_id")?.[1];
-        return { data: rows.filter((x) => x.user_id === user && (f === undefined || x.context_kind !== f)) };
+        return { data: rows.filter((x) => x.user_id === user && (f === undefined || x.context_key === f)) };
       }
       return pendingPath()(q);
     };
@@ -1212,7 +1233,7 @@ async function regrant() {
       const r = await forceRestartOlderVersions(client, runArgs());
       eq("23505, an earlier passed Preview beside a later failed real attempt: the real result does not stand, the request is approved",
         [r.status, r.reissued, r.reissue_pending, requestUpdates(queries).length], ["ok", 1, 0, 1]);
-      eq("…the attempts read names context_kind neq preview, once", log, ["preview"]);
+      eq("…one attempts read, the Individual course's rows by their key", log, ["individual"]);
     }
     {
       const log: Array<string | null> = [];
@@ -1238,7 +1259,7 @@ async function regrant() {
       });
       const r = await forceRestartOlderVersions(client, runArgs());
       eq("23505, a passed Preview the only completed row: no official result, so it does not stand and the request is approved (not kept pending as a pass)",
-        [r.status, r.reissued, r.reissue_pending, requestUpdates(queries).length, log], ["ok", 1, 0, 1, ["preview"]]);
+        [r.status, r.reissued, r.reissue_pending, requestUpdates(queries).length, log], ["ok", 1, 0, 1, ["individual"]]);
     }
     {
       const log: Array<string | null> = [];
@@ -1248,7 +1269,7 @@ async function regrant() {
         other: withContext([done("pv", "u1", "passed", 1), done("real", "u1", "failed", 2)], { no0107: true, log }),
       });
       const r = await forceRestartOlderVersions(client, runArgs());
-      eq("without 0107: the filter's 42703, then today's read once without it", log, ["preview", null]);
+      eq("without 0107: the filter's 42703, then today's read once without it", log, ["individual", null]);
       eq("…today's outcome: the earlier passed row is the official result, so the request stays pending",
         [r.status, r.reissue_pending, requestUpdates(queries).length], ["ok", 1, 0]);
     }
@@ -1265,17 +1286,93 @@ async function regrant() {
     }
     {
       // Two reset retakes of two learners, each with a pending request, on a
-      // database without 0107: the run decides the filter once.
+      // database without 0107: each learner's result is one readContextResult,
+      // which decides for itself.
       const log: Array<string | null> = [];
-      const { client } = attemptsWorld(regrantRows(), {
+      const { client, queries } = attemptsWorld(regrantRows(), {
         links: () => ({ data: [linkRow(), linkRow({ id: "g2", user_id: "u2", used_attempt_id: "a2" })] }),
         requests: approveOrPending,
         other: withContext([done("x1", "u1", "failed", 1), done("x2", "u2", "failed", 1)], { no0107: true, log }),
       });
       const r = await forceRestartOlderVersions(client, runArgs());
-      eq("two learners' 23505 reads on a database without 0107: one failed read for the run, then today's reads",
-        [r.reissued, log], [2, ["preview", null, null]]);
+      eq("two learners' 23505 reads on a database without 0107: each a failed read, then today's read; both approved",
+        [r.reissued, log], [2, ["individual", null, "individual", null]]);
+      eq("…and no approval names a context column there", requestUpdates(queries).map((q) => arg(q, "eq", "context_key") ?? null), [null, null]);
     }
+
+    console.log("\n(ix) ADR 0024 step 38: the re-issue stays in the reset attempt's context");
+    const PATH = "20000000-0000-4000-8000-00000000000a";
+    const ENROL = "40000000-0000-4000-8000-000000000001";
+    const DAY_ID = "50000000-0000-4000-8000-000000000001";
+    const KEY = `path:${PATH}`;
+    const CONTEXT_COLS = Object.keys(INDIVIDUAL);
+    /** regrantRows with a1, the granted retake, in another context. */
+    const retakeIn = (over: Partial<ContextCols>): Row[] => regrantRows().map((r) => (r.id === "a1" ? { ...r, ...over } : r));
+    const IN_PATH = { context_kind: "path", learning_path_id: PATH };
+    const IN_JOURNEY = { context_kind: "journey", journey_enrollment_id: ENROL, journey_day: 2, journey_day_id: DAY_ID };
+    /** The path, its step and its rule, beside another reader. */
+    const withPath = (step: { active?: boolean; rule?: boolean | null; error?: unknown }, next: (q: Query) => Answer | undefined) => (q: Query): Answer | undefined => {
+      if (q.table === "learning_paths") {
+        const own = arg(q, "eq", "id")?.[1] === PATH && arg(q, "eq", "organization_id")?.[1] === "org1";
+        return step.error ? { error: step.error } : { data: own ? { id: PATH, is_active: step.active ?? true } : null };
+      }
+      if (q.table === "learning_path_courses") return { data: { course_id: "c1", pass_required: step.rule ?? null } };
+      return next(q);
+    };
+    for (const [what, over, tags] of [
+      ["a learning path", IN_PATH, { context_kind: "path", learning_path_id: PATH }],
+      ["a journey day", IN_JOURNEY, IN_JOURNEY],
+      ["the Individual course", {}, {}],
+    ] as Array<[string, Partial<ContextCols>, Record<string, unknown>]>) {
+      const { client, queries } = attemptsWorld(retakeIn(over), { links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }) });
+      const r = await forceRestartOlderVersions(client, runArgs());
+      const row = inserts(queries)[0] ?? {};
+      eq(`a retake reset in ${what}: the new grant carries exactly its context`,
+        [r.reissued, Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith("context") || CONTEXT_COLS.includes(k)))], [1, tags]);
+    }
+    {
+      // The grant of a retake that ran in a path before 0107 is labelled
+      // Individual (note N9): the attempt's row decides, not the grant's.
+      const { client, queries } = attemptsWorld(retakeIn(IN_PATH), {
+        links: () => ({ data: [linkRow({ context_kind: "individual", context_key: "individual" })] }), requests: () => ({ data: null, error: null }),
+      });
+      await forceRestartOlderVersions(client, runArgs());
+      eq("…also when the superseded grant is labelled Individual", inserts(queries).map((x) => [x.context_kind, x.learning_path_id]), [["path", PATH]]);
+    }
+    for (const [what, over] of [["a Preview", { context_kind: "preview" }], ["a path with no path id", { context_kind: "path" }]] as Array<[string, Partial<ContextCols>]>) {
+      const { client, queries } = attemptsWorld(retakeIn(over), { links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }) });
+      const r = await forceRestartOlderVersions(client, runArgs());
+      eq(`…${what}: no grant is written, never an Individual one; counted as failed`, [r.status, r.restarted, r.reissue_failed, inserts(queries).length], ["failed", 3, 1, 0]);
+    }
+    {
+      const { client, queries } = attemptsWorld(regrantRows(), {
+        links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }),
+        selection: (q) => (String(sel(q)).includes("context_kind") ? { error: NO_CONTEXT } : undefined),
+      });
+      const r = await forceRestartOlderVersions(client, runArgs());
+      eq("without 0107: the selection is read again without the context columns, revision visits still counted",
+        [queries.filter(isR2).map((q) => sel(q)), r.revision_closed], [[R2_SELECTS[0], R2_SELECTS[2]], 1]);
+      eq("…the new grant names no context column", [r.reissued, Object.keys(inserts(queries)[0] ?? {}).filter((k) => CONTEXT_COLS.includes(k))], [1, []]);
+    }
+    const LIBRARY_PASS = done("lib", "u1", "passed", 1, "individual");
+    const PATH_FAIL = done("p1", "u1", "failed", 2, KEY);
+    const conflict = async (over: Partial<ContextCols>, rows: Array<Record<string, unknown>>, step: Parameters<typeof withPath>[0] = {}) => {
+      const log: Array<string | null> = [];
+      const { client, queries } = attemptsWorld(retakeIn(over), { links: () => ({ data: [linkRow()] }), requests: approveOrPending, other: withPath(step, withContext(rows, { log })) });
+      const r = await forceRestartOlderVersions(client, runArgs());
+      return { got: [r.reissued, r.reissue_pending, r.reissue_failed], keys: requestUpdates(queries).map((q) => arg(q, "eq", "context_key")?.[1] ?? null), log };
+    };
+    eq("23505 in a path, failed there and passed in the Library: only the path's pending request is approved",
+      await conflict(IN_PATH, [LIBRARY_PASS, PATH_FAIL]), { got: [1, 0, 0], keys: [KEY], log: [KEY] });
+    eq("23505 in the Library, passed there and failed in the path: its request stays pending, the path's is not touched",
+      await conflict({}, [LIBRARY_PASS, PATH_FAIL]), { got: [0, 1, 0], keys: [], log: ["individual"] });
+    const COMPLETED = { ...PATH_FAIL, status: "completed", success_status: "unknown" };
+    eq("23505 in a path, completed without a pass, a step that needs one on a course that does not: approved",
+      (await conflict(IN_PATH, [COMPLETED], { rule: true })).got, [1, 0, 0]);
+    eq("…a step that needs none: it stands, the request stays pending", (await conflict(IN_PATH, [COMPLETED], { rule: false })).got, [0, 1, 0]);
+    eq("23505 in an inactive path: not approved, a failure that names the queue", await conflict(IN_PATH, [PATH_FAIL], { active: false }), { got: [0, 0, 1], keys: [], log: [] });
+    eq("…the step's rule unreadable: the same", await conflict(IN_PATH, [PATH_FAIL], { error: { code: "57014", message: "timeout" } }), { got: [0, 0, 1], keys: [], log: [] });
+    eq("23505 on a journey day: not approved, no rule is guessed", await conflict(IN_JOURNEY, [PATH_FAIL]), { got: [0, 0, 1], keys: [], log: [] });
   }
   {
     notifyCalls = [];

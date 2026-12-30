@@ -187,8 +187,9 @@ async function main() {
 
   console.log("\nANSWERED_VERBS: the spellings the matview counts");
   {
-    const sql = read("supabase/migrations/0031_reports_foundation.sql");
-    const breakdown = sql.slice(sql.indexOf("mv_course_interaction_breakdown as"));
+    const sql = read("supabase/migrations/0109_product_reporting.sql");
+    const from = sql.indexOf("create materialized view public.mv_course_interaction_breakdown as");
+    const breakdown = from < 0 ? "" : sql.slice(from, sql.indexOf("group by", from));
     eq("both spellings", [...ANSWERED_VERBS], [ANSWERED_IRI, "answered"]);
     for (const v of ANSWERED_VERBS) eq(`'${v}' is in the matview's filter`, breakdown.includes(`'${v}'`), true);
   }

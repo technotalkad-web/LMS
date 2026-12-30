@@ -493,6 +493,8 @@ How the counts hold this. Section 6's counts of active keys and of webhook addre
 
 What this note does not change. The six answers of 2026-11-25. No role or permission. No production action is approved by it. The pilot's tag needs the webhook row as well; until then "the CRM is off" rests, for the webhook, on the count of addresses. Owed before the CRM is switched on, as release 2 work with a design of its own: the return address of the embedded mode must be one the LMS can trust. Nothing of that design is built now.
 
+**Note 2026-12-29 (the owner's answer on a manager's ticket: a retry for the Library course only).** In the pilot a manager's ticket gives an extra attempt for the Library course only, never for a step of a Learning Path; the owner answered yes on 2026-12-29, as relayed to the architect. The build, the two answers on the path page given with it, and what is still to come are in ADR 0024's note of 2026-12-29 on phases 4 and 5 (point 1). No earlier text of this record is edited, and no production action is approved by this line.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

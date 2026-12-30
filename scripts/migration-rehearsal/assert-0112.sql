@@ -30,7 +30,9 @@
 --   (5) a row whose writer call raises 55P03 (a lock wait past the 1 s
 --       lock_timeout) is counted in failed with that code, stays a
 --       candidate, and the rows after it are still handled
---   (6) both refresh functions answer seven and three entries, every view
+--   (6) both refresh functions answer seven and three entries (twelve and
+--       three once 0109 is there: its four matviews and its daily snapshot
+--       join the nightly run), every view
 --       entry refreshed with its error null, the five-key completion_sweep
 --       entry last, its sweep the six-key answer; with a writer that sleeps
 --       200 ms and at least 10 rows queued before each call, each refresh's
@@ -444,7 +446,8 @@ begin
     perform pg_temp.queue_rows12(2, case fn when 'refresh_report_views' then 1 else 3 end);
     execute format('select public.%I()', fn) into res;
     v_sw := res -> (jsonb_array_length(res) - 1);
-    if jsonb_array_length(res) <> (case fn when 'refresh_report_views' then 7 else 3 end)
+    if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'
@@ -538,7 +541,9 @@ declare
   res  jsonb;
   v_sw jsonb;
   fn   text;
-  msg  constant text := 'assert-0112 (7): the sweep raised on purpose';
+  -- 0109's functions put the error's code before its message
+  msg  constant text := case when to_regclass('public.report_refresh_log') is null then '' else 'P0001 ' end
+                        || 'assert-0112 (7): the sweep raised on purpose';
 begin
   foreach fn in array array['refresh_report_views', 'refresh_gamification_views'] loop
     execute format('select public.%I()', fn) into res;
@@ -549,7 +554,8 @@ begin
       bad := bad || format('%s() answered the sweep entry %s (expected exactly view, ms, rows, error and sweep; '
                            || 'error "%s"; rows and sweep null)', fn, v_sw, msg);
     end if;
-    if jsonb_array_length(res) <> (case fn when 'refresh_report_views' then 7 else 3 end)
+    if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'

@@ -35,11 +35,17 @@
  * request is approved instead, only when the learner's official result does
  * not stand; when it stands it stays pending for the queue's confirmation
  * box. On a database without 0103 every re-issue fails closed. The learner
- * is notified of each re-issue through the injected notifier. ADR 0024 P2-5:
- * that official result is the learner's real attempts only; the read drops
- * `context_kind = 'preview'` rows (readWithContextFilter and withoutPreviews,
- * one decision for the run's re-issues), and on a database without 0107 the
- * filter's missing-column error reads today's select once.
+ * is notified of each re-issue through the injected notifier.
+ *
+ * ADR 0024 step 38: the re-issue stays in the product context of the reset
+ * attempt (the Individual course, a learning path, a journey day), read from
+ * the attempt's own row as part of the selection. It is not the superseded
+ * grant's context: 0107 labels every earlier grant Individual, also one whose
+ * retake ran in a path (note N9). The fresh grant carries the attempt's
+ * tags; on 23505 the pending request approved is the one of that context,
+ * judged by that context's official result and pass rule. The selection of
+ * the rows to restart is every context's, unchanged. On a database without
+ * 0107 no context column is named and every row is Individual.
  *
  * Classification (classifyForceRestart, ADR 0011 step 4, ADR 0014 step 8):
  *   (a) selection failed                    → failed, expected unknown
@@ -65,9 +71,17 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { expireLaunchTokens } from "@/lib/attempts/abandon";
 import { enqueueAbandonedStatements } from "@/lib/lrs/abandoned";
 import { DEFAULT_GRANT_EXPIRY_DAYS } from "@/lib/attempts/constants";
-import { computeScoring, DEFAULT_POLICY, officialDone, type ScorableAttempt } from "@/lib/scoring/policy";
-import { grantSnapshotFor, isMissingColumn, isSchemaMissing } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import {
+  ROW_CONTEXT_COLUMNS,
+  contextOfRow,
+  readPathStepRule,
+  readRecordsInContext,
+  type ContextRow,
+  type StoredContext,
+} from "@/lib/attempts/request-context";
+import { resultStands } from "@/lib/attempts/request-decision";
+import { isMissingColumn, isSchemaMissing } from "@/lib/scoring/attempt-kind";
+import { isMissingContextColumn } from "@/lib/scoring/context-read";
 import { countingMemberIds } from "@/lib/auth/org-membership";
 
 /**
@@ -110,7 +124,8 @@ export type ForceRestartRun = ForceRestartOutcome & { restartedIds: string[]; to
 /** What a response may carry: the outcome without the attempt ids. */
 export type ForceRestartReport = ForceRestartOutcome & { tokensExpired: boolean };
 
-export type SelectedAttempt = { id: string; course_version_id: string; is_revision?: boolean | null };
+/** A selected attempt. Its context columns (0107) are absent on a database without them. */
+export type SelectedAttempt = { id: string; course_version_id: string; is_revision?: boolean | null } & ContextRow;
 export type RereadAttempt = { id: string; status: string | null; course_version_id: string | null };
 
 export type ForceRestartFacts = {
@@ -366,21 +381,26 @@ async function readSelection(
   // and the next page would skip one: that learner is never selected, and
   // the run would report ok. A cursor never skips a row that stays in
   // progress while the pages are read. `is_revision` (0103) only counts the
-  // revision visits closed; it is dropped on a database without it.
-  let columns = "id, course_version_id, is_revision";
+  // revision visits closed; it is dropped on a database without it. The
+  // context columns (0107) say where a reset retake's grant is re-issued;
+  // read here, a failure to read them resets nothing (rule (a)).
+  let optional = ["is_revision", ROW_CONTEXT_COLUMNS];
   const byId = new Map<string, SelectedAttempt>();
   for (const part of chunks(older, FORCE_RESTART_CHUNK)) {
     let after: string | null = null;
     for (;;) {
       let q = svc
         .from("course_attempts")
-        .select(columns)
+        .select(["id, course_version_id", ...optional].join(", "))
         .in("course_version_id", part)
         .eq("status", "in_progress");
       if (after !== null) q = q.gt("id", after);
       const { data, error } = await q.order("id").limit(FORCE_RESTART_PAGE);
-      if (error && columns.includes("is_revision") && isMissingColumn(error, "is_revision")) {
-        columns = "id, course_version_id";
+      const drop = error
+        ? optional.find((c) => (c === ROW_CONTEXT_COLUMNS ? isMissingContextColumn(error) : isMissingColumn(error, c)))
+        : undefined;
+      if (drop) {
+        optional = optional.filter((c) => c !== drop);
         continue;
       }
       if (error) throw new StepError("selection", codeOf(error));
@@ -531,48 +551,41 @@ export type ForceRestartArgs = {
 
 type Regrant = { reissued: number; reissueFailed: number; reissuePending: number; notices: Array<{ userId: string; note: string; expiresAt: string | null }> };
 
-const ATTEMPT_RESULT_COLUMNS = "id, status, completion_status, success_status, score, started_at, completed_at";
-
 /**
- * The 23505 path (ADR 0014 step 8): the learner has a pending request. Approve
- * it only when their official result does not stand, decided from
- * error-checked reads (an unreadable result counts as standing: the request
- * stays pending and the failure names the queue). A Preview is never that
- * result (ADR 0024 P2-5): the attempts read drops `context_kind = 'preview'`
- * rows through `previews`, the run's one decision of the filter (the header).
+ * The 23505 path (ADR 0014 step 8): the learner has a pending request in the
+ * reset attempt's context. Approve it only when their official result there
+ * does not stand, decided from error-checked reads by that context's pass
+ * rule: the course's, or the path step's (ADR 0024 step 38). When the result
+ * or the rule cannot be read, or the path or the step is gone, nothing is
+ * approved: the request stays pending and the failure names the queue. So
+ * too on a journey day, where no request can be made yet and no rule is read
+ * here. A pending request in another context is never touched.
  */
 async function approvePendingRequest(
   svc: SupabaseClient,
   args: ForceRestartArgs,
   link: GrantLink,
+  stored: StoredContext,
   note: string,
-  expiresAt: string | null,
-  previews: ContextFilterState
+  expiresAt: string | null
 ): Promise<"approved" | "pending" | "failed"> {
   try {
-    const { data: vers, error: versErr } = await svc.from("course_versions").select("id").eq("course_id", link.course_id);
-    if (versErr || vers == null) return "failed";
-    const verIds = (vers as Array<{ id: string }>).map((v) => v.id);
-    let attempts: ScorableAttempt[] = [];
-    if (verIds.length > 0) {
-      const read = (columns: string) =>
-        readWithContextFilter(previews, (apply) =>
-          withoutPreviews(svc.from("course_attempts").select(columns).eq("user_id", link.user_id).in("course_version_id", verIds), apply)
-        );
-      let { data: rows, error: rowsErr } = await read(`${ATTEMPT_RESULT_COLUMNS}, is_revision`);
-      if (rowsErr && isMissingColumn(rowsErr, "is_revision")) ({ data: rows, error: rowsErr } = await read(ATTEMPT_RESULT_COLUMNS));
-      if (rowsErr || rows == null) return "failed";
-      attempts = rows as unknown as ScorableAttempt[];
+    if (!stored.context) return "failed";
+    let passRequired: boolean;
+    if (stored.context.kind === "path") {
+      const rule = await readPathStepRule(svc, args.org.id, stored.context.pathId, link.course_id);
+      if (!rule.ok) return "failed";
+      passRequired = rule.passRequired;
+    } else {
+      const { data: courseRow, error: courseErr } = await svc.from("courses").select("pass_required").eq("id", link.course_id).maybeSingle();
+      if (courseErr || !courseRow) return "failed";
+      passRequired = (courseRow as { pass_required?: boolean | null }).pass_required === true;
     }
-    const snapshot = await grantSnapshotFor(svc, link.user_id, link.course_id);
-    const { data: courseRow, error: courseErr } = await svc.from("courses").select("pass_required").eq("id", link.course_id).maybeSingle();
-    if (courseErr || !courseRow) return "failed";
-    const passRequired = (courseRow as { pass_required?: boolean | null }).pass_required === true;
-    // The clamp makes every policy the default (ADR 0014 step 6).
-    const scoring = computeScoring(attempts, DEFAULT_POLICY, snapshot.retakeIds);
-    const stands = officialDone(scoring, passRequired) && scoring.officialStatus !== "failed";
+    const records = await readRecordsInContext(svc, { userId: link.user_id, courseId: link.course_id, key: stored.key, passRequired });
+    if (!records.ok) return "failed";
+    const stands = resultStands(records.result.scoring, passRequired);
     if (stands) return "pending";
-    const { data: approved, error: apErr } = await svc
+    const update = svc
       .from("attempt_requests")
       .update({
         status: "approved",
@@ -584,12 +597,13 @@ async function approvePendingRequest(
       })
       .eq("user_id", link.user_id)
       .eq("course_id", link.course_id)
-      .eq("status", "pending")
-      .select("id");
+      .eq("status", "pending");
+    // Without 0107 there is no context to name, and every row is Individual.
+    const { data: approved, error: apErr } = await (records.contextColumns ? update.eq("context_key", stored.key) : update).select("id");
     if (apErr || !approved || (approved as unknown[]).length === 0) return "failed";
     return "approved";
   } catch {
-    // grantSnapshotFor's GrantReadError, or a throwing client.
+    // A throwing client.
     return "failed";
   }
 }
@@ -601,12 +615,20 @@ async function approvePendingRequest(
  * without it), or the 23505 path. On a database without 0103 nothing is
  * inserted and every re-issue fails closed (an approved grant without its
  * link and marker would misread a post-pass re-issue once 0103 lands).
+ * The grant is written in the reset attempt's own context (ADR 0024 step
+ * 38); an attempt whose context no grant can carry gets none, and is counted
+ * as failed, never as an Individual grant.
  */
-async function reissueGrants(svc: SupabaseClient, args: ForceRestartArgs, resetIds: string[], links: GrantLinks): Promise<Regrant> {
+async function reissueGrants(
+  svc: SupabaseClient,
+  args: ForceRestartArgs,
+  resetIds: string[],
+  links: GrantLinks,
+  selected: SelectedAttempt[]
+): Promise<Regrant> {
   const out: Regrant = { reissued: 0, reissueFailed: 0, reissuePending: 0, notices: [] };
   const note = `re-issued by forced restart of version ${args.versionNumber}`;
-  // The preview filter's one decision for this run's 23505 reads (never kept between runs).
-  const previews: ContextFilterState = { applies: null };
+  const attemptOf = new Map(selected.map((r) => [r.id, r]));
   for (const id of resetIds) {
     const link = links.byAttempt.get(id);
     if (!link) continue;
@@ -615,6 +637,13 @@ async function reissueGrants(svc: SupabaseClient, args: ForceRestartArgs, resetI
     if (!links.withOverride) {
       out.reissueFailed++;
       console.warn(`[force-restart] package ${args.packageId}: re-issue skipped (schema_missing)`);
+      continue;
+    }
+    const attempt = attemptOf.get(id);
+    const stored = attempt ? contextOfRow(attempt) : null;
+    if (!stored) {
+      out.reissueFailed++;
+      console.warn(`[force-restart] package ${args.packageId}: re-issue skipped (context)`);
       continue;
     }
     let row: Record<string, unknown> = {
@@ -630,6 +659,7 @@ async function reissueGrants(svc: SupabaseClient, args: ForceRestartArgs, resetI
       override_confirmed: link.override_confirmed === true,
       expires_at: expiresAt,
       ...(links.withAttemptsUsed ? { attempts_used: link.attempts_used ?? null } : {}),
+      ...stored.tags,
     };
     let { error } = await svc.from("attempt_requests").insert(row);
     for (let i = 0; error && i < 2; i++) {
@@ -650,7 +680,7 @@ async function reissueGrants(svc: SupabaseClient, args: ForceRestartArgs, resetI
     }
     const code = codeOf(error);
     if (code === "23505") {
-      const r = await approvePendingRequest(svc, args, link, note, expiresAt, previews);
+      const r = await approvePendingRequest(svc, args, link, stored, note, expiresAt);
       if (r === "approved") {
         out.reissued++;
         out.notices.push({ userId: link.user_id, note, expiresAt });
@@ -769,7 +799,7 @@ async function runSteps(
     // It resolves on every error already; belt and braces.
   }
   // ADR 0014 step 8: re-issue the grants of the reset retakes.
-  const regrant = await reissueGrants(svc, args, restartedIds, links);
+  const regrant = await reissueGrants(svc, args, restartedIds, links, facts.selected);
   facts.reissued = regrant.reissued;
   facts.reissueFailed = regrant.reissueFailed;
   facts.reissuePending = regrant.reissuePending;

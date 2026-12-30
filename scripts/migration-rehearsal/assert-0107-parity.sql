@@ -66,7 +66,7 @@ create function pg_temp.par_defaults(p_table text, r jsonb) returns jsonb langua
     when 'course_versions' then jsonb_build_object(
       'version_number', 1, 'manifest_type', 'scorm12', 'launch_url', 'index.html',
       'storage_prefix', 'parity/' || (r ->> 'id') || '/', 'manifest_data', '{}'::jsonb,
-      'package_id', md5((r ->> 'id') || 'pkg')::uuid)
+      'package_id', md5((r ->> 'course_id') || 'pkg')::uuid)
     when 'learning_paths' then jsonb_build_object('name', 'parity', 'slug', 'parity-' || (r ->> 'id'))
     when 'journey_programs' then jsonb_build_object('name', 'parity-' || (r ->> 'id'))
     when 'journey_versions' then jsonb_build_object('name', 'parity', 'completion_title', 'parity',
@@ -99,8 +99,9 @@ begin
     return;
   end if;
   if p_table = 'course_versions' then
+    -- one package a course: a second version of the course is of the same one
     insert into public.course_packages (id, course_id)
-    values (md5((r ->> 'id') || 'pkg')::uuid, (r ->> 'course_id')::uuid)
+    values (md5((r ->> 'course_id') || 'pkg')::uuid, (r ->> 'course_id')::uuid)
     on conflict (id) do nothing;
   end if;
   if p_table = 'gamification_settings' then
@@ -465,8 +466,8 @@ begin
     raise exception 'assert-0107: (P0) cases run on the SQL side: % (the files give %)', ran, want;
   end if;
   -- H1: the both-sided counts, pinned (parity-cases.mjs BOTH_SIDED)
-  if ran is distinct from 'journey=17 launch=37 official=17 path=27' then
-    raise exception 'assert-0107: (P0) cases run on the SQL side: % (pinned: journey=17 launch=37 official=17 path=27)', ran;
+  if ran is distinct from 'journey=17 launch=37 official=19 path=27' then
+    raise exception 'assert-0107: (P0) cases run on the SQL side: % (pinned: journey=17 launch=37 official=19 path=27)', ran;
   end if;
   raise notice 'assert-0107: parity, the SQL side: % cases agree (%)', (select count(*) from pg_temp.r0107_parity), ran;
 end

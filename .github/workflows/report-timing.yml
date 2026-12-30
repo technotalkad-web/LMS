@@ -1,0 +1,117 @@
+# Report timing — the timed runs of ADR 0024 steps 9 and 71 on Postgres 17.
+#
+# Started by hand only (Actions, "Run workflow"); GitHub offers that button once
+# this file is on the default branch. It decides whether migration 0109 may be
+# pasted: every limit of scripts/refresh-timing (--gate) from 1,000 to 60,000
+# attempts, and at 1,000, 4,000 and 20,000 with many course or path enrolments;
+# and those of scripts/scoring-timing at 1,000, 20,000 and 60,000, without and
+# with 0109. A step that fails does not stop the next one. One job, one step at
+# a time: nothing else may run while a time is taken.
+#
+# Public repository: no secret, no staging, no production. The database is the
+# job's own service container, reached on 127.0.0.1 and gone with the job; its
+# password below opens nothing else. scripts/refresh-timing/local-db.mjs refuses
+# any other server. The rows are synthetic. The `pg` client is installed
+# outside the checkout; package.json is not involved.
+name: Report timing
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: report-timing
+  cancel-in-progress: false
+
+jobs:
+  timing:
+    name: the limits from 1,000 to 60,000 attempts (Postgres 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: throwaway
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --shm-size=1g
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PGPORT: "5432"
+      PGPASSWORD: throwaway
+      PG_CLIENT_DIR: ${{ github.workspace }}/../pg-client
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the pg client outside the checkout
+        run: npm install --prefix "$PG_CLIENT_DIR" --no-audit --no-fund --no-package-lock --ignore-scripts pg@8.16.3
+
+      - name: The gate with 0109, 1,000 attempts
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 2,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 2000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 4,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 8,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 8000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 20,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 60,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 60000 --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 1,000 attempts and many course enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --wide courses --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 4,000 attempts and many course enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --wide courses --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 20,000 attempts and many course enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide courses --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 1,000 attempts and many path enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --wide paths --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 4,000 attempts and many path enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --wide paths --label "Postgres 17, CI"
+
+      - name: The gate with 0109, 20,000 attempts and many path enrolments
+        if: ${{ !cancelled() }}
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide paths --label "Postgres 17, CI"
+
+      - name: Scoring views, 0107 against 0122
+        if: ${{ !cancelled() }}
+        run: node scripts/scoring-timing/run.mjs --server
+
+      - name: Scoring views with 0109
+        if: ${{ !cancelled() }}
+        run: node scripts/scoring-timing/run.mjs --server --with-0109

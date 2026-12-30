@@ -35,8 +35,8 @@
 --   Enrolments: a user assignment for every (learner, course) of an
 --   Individual row, a third of them due in the past; one org-wide assignment
 --   per organisation on its first course; a path assignment for every
---   (learner, path) of a path row; a journey enrolment for every (learner,
---   program) of a journey row.
+--   (learner, path) of a path row, a third of them due too; a journey
+--   enrolment for every (learner, program) of a journey row.
 --   Points: one course_completed event per completed official row (not a
 --   preview, not a revision row), and a user_gamification row per learner.
 
@@ -261,8 +261,9 @@ select c.id, o.id, 'org', null, null
 from rt_courses c join rt_orgs o on o.o = c.o
 where c.k = 0
 on conflict do nothing;
-insert into public.learning_path_assignments (path_id, organization_id, assignee_type, user_id)
-select d.path_id, o.id, 'user', d.user_id
+insert into public.learning_path_assignments (path_id, organization_id, assignee_type, user_id, due_at)
+select d.path_id, o.id, 'user', d.user_id,
+       case when abs(hashtext(d.user_id::text || d.path_id::text)) % 3 = 0 then now() - interval '30 days' end
 from (select distinct path_id, user_id, o from rt_rows where kind = 'path') d
 join rt_orgs o on o.o = d.o;
 
@@ -317,4 +318,5 @@ select o.id, l.id,
        coalesce((select count(*) from public.xp_events e where e.user_id = l.id), 0)
 from rt_learners l join rt_orgs o on o.o = l.o;
 
-analyze;
+-- no analyze here: the timer takes the statistics, because it also measures a
+-- database that has none

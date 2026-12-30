@@ -1,0 +1,137 @@
+/**
+ * The manual timing job (.github/workflows/report-timing.yml, ADR 0024 steps
+ * 9 and 71) and the throwaway database it uses
+ * (scripts/refresh-timing/local-db.mjs), read from the files:
+ *   (a) the job starts by hand only, may only read the repository, names no
+ *       secret, no hosted address and no Supabase tool, and runs Postgres 17
+ *       with both timers: the gate from 1,000 to 60,000 attempts and on the
+ *       seeds with many enrolments, the scoring views without and with 0109,
+ *       each run alone (one job, no matrix, nothing in the background);
+ *   (b) the timers' real-server path connects to 127.0.0.1 only, reads no
+ *       connection string, and refuses a hosted server or one that holds a
+ *       database of its own;
+ *   (c) the gate's limits, by scale, are the ones written in the folder's
+ *       README, and the overdue count is read five times;
+ *   (d) the reads a person waits for run without statistics, with fresh and
+ *       with old ones, under a normal and a generic plan, with their limits
+ *       and the cap of 60 s; the seed takes no statistics itself.
+ *
+ * No database.
+ *
+ * Run:  npx tsx tests/unit/report-timing.test.ts   (or npm run test:unit)
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+let pass = 0, fail = 0;
+const eq = (n: string, got: unknown, want: unknown) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (ok) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ ${n} — got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); }
+};
+const root = path.resolve(__dirname, "../..");
+const read = (rel: string) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
+const code = (yml: string) => yml.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+
+const jobProblems = (yml: string) => {
+  const out: string[] = [];
+  const s = code(yml);
+  const on = /^on:\n((?: {2}.*\n)+)/m.exec(s)?.[1].trim();
+  if (on !== "workflow_dispatch: {}") out.push(`it starts on ${on}`);
+  if (/^permissions:\n((?: {2}.*\n)+)/m.exec(s)?.[1].trim() !== "contents: read") out.push("its permissions are not contents: read");
+  for (const x of ["secrets.", "vars.", "supabase", "https://", "DATABASE_URL"]) if (s.toLowerCase().includes(x.toLowerCase())) out.push(`it holds "${x}"`);
+  if (!s.includes("image: postgres:17\n")) out.push("its database is not postgres:17");
+  const runs = [...s.matchAll(/run: node (.+)$/gm)].map((m) => m[1].replace(/ --label "[^"]*"/, ""));
+  const want = [...[1000, 2000, 4000, 8000, 20000, 60000].map(String), ...["courses", "paths"].flatMap((w) => [1000, 4000, 20000].map((n) => `${n} --wide ${w}`))]
+    .map((x) => `scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale ${x}`)
+    .concat("scripts/scoring-timing/run.mjs --server", "scripts/scoring-timing/run.mjs --server --with-0109");
+  if (JSON.stringify(runs) !== JSON.stringify(want)) out.push(`it runs ${JSON.stringify(runs)}`);
+  const jobs = [...(/^jobs:\n([\s\S]*)$/m.exec(s)?.[1] ?? "").matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
+  if (jobs.length !== 1 || /^\s*(strategy|matrix):/m.test(s) || /^\s*run:.*(?<![&>])&(?!&)/m.test(s)) out.push("its runs are not taken alone");
+  return out;
+};
+
+/** The gate's limits in ms, by scale; null is recorded only. */
+const LIMITS = {
+  refresh_report_views: [500, 3000, null], refresh_gamification_views: [500, 1000, 3000], v_journey_progress: [null, 500, 1500],
+  learning_path_complete_finished: [200, 500, 1500], attention_overdue_count: [250, 250, 500],
+};
+const limitsOf = (src: string) => Object.fromEntries([...(/const LIMITS = \{\n([\s\S]*?)\n\};/.exec(src)?.[1] ?? "")
+  .matchAll(/^ {2}(\w+): \{ 1000: (\w+), 20000: (\w+), 60000: (\w+) \},$/gm)].map((m) => [m[1], m.slice(2, 5).map((x) => (x === "null" ? null : Number(x)))]));
+const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| (.*?) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \|$/gm)]
+  .map((m) => [/`(\w+)/.exec(m[1])?.[1] ?? m[1], m.slice(2, 5).map((x) => (x === "recorded" ? null : Math.round(parseFloat(x) * 1000)))]));
+
+/** The reads' limits in ms at 1,000, 2,000, 4,000, 8,000, 20,000 and 60,000 attempts, then on the seeds with many enrolments. */
+const COUNT = [250, 250, 250, 250, 250, 500, 500], TRIGGER = [200, 200, 200, 200, 500, 1500];
+const READ_LIMITS = { overdue_count: COUNT, overdue_count_small: COUNT, step_delete: TRIGGER, course_rule: TRIGGER };
+const SIZES = ["1000", "2000", "4000", "8000", "20000", "60000", "wide"];
+/** The order in run.mjs: a matrix before any statistics, one after them, one with old ones; and the seeds take none. */
+const orderProblems = (timer: string, seeds: string[]) => {
+  const at = ['readMatrix(db, { state: "none"', 'await db.exec("analyze")', 'readMatrix(db, { state: "fresh"', "await makeStale(db, who.org)", 'readMatrix(db, { state: "stale"'].map((x) => timer.indexOf(x));
+  const out = at.every((x, i) => x > (i ? at[i - 1] : 0)) ? [] : [`the states run in the order ${at.join(", ")}`];
+  if (seeds.some((s) => /^\s*analyze\b/im.test(s))) out.push("a seed takes statistics");
+  if (!timer.includes("c.over60 || (limit !== null && c.ms > limit)")) out.push("a read over 60 s, or over its limit in one cell, is not a failure");
+  return out;
+};
+
+async function main() {
+  console.log("\n(a) the job");
+  const yml = read(".github/workflows/report-timing.yml");
+  eq("by hand only, read only, no secret, Postgres 17, both timers", jobProblems(yml), []);
+  eq("control: a push trigger is caught", jobProblems(yml.replace("  workflow_dispatch: {}\n", "  workflow_dispatch: {}\n  push: {}\n")).length, 1);
+  eq("control: a size left out is caught", jobProblems(yml.replace(/^.*--scale 4000 --wide paths.*\n/m, "")).length, 1);
+  eq("control: a second job, a matrix or a run in the background is caught", [`${yml}\n  more:\n    runs-on: ubuntu-latest\n`,
+    yml.replace("    timeout-minutes:", "    strategy:\n      matrix: { n: [1, 2] }\n    timeout-minutes:"), yml.replace("scripts/scoring-timing/run.mjs --server\n", "scripts/scoring-timing/run.mjs --server &\n")]
+    .map((y) => jobProblems(y).includes("its runs are not taken alone")), [true, true, true]);
+  eq("control: a secret is caught", jobProblems(yml.replace("PGPASSWORD: throwaway", "PGPASSWORD: ${{ secrets.X }}")), ['it holds "secrets."']);
+
+  console.log("\n(b) the throwaway database");
+  const src = read("scripts/refresh-timing/local-db.mjs");
+  const env = [...new Set([...src.matchAll(/process\.env\.(\w+)/g)].map((m) => m[1]))].sort();
+  eq("the environment it reads", env, ["PGLITE_DIR", "PGPASSWORD", "PGPORT", "PG_CLIENT_DIR"]);
+  eq("the only host", [...src.matchAll(/\bhost: (\w+)/g)].map((m) => m[1]).concat(/const HOST = "([^"]+)"/.exec(src)?.[1] ?? ""), ["HOST", "127.0.0.1"]);
+  const { refusal, SHIM_ROLES } = (await import(pathToFileURL(path.join(root, "scripts/refresh-timing/local-db.mjs")).href)) as {
+    refusal: (names: string[], address: string | null, hosted: boolean) => string | null; SHIM_ROLES: string[];
+  };
+  const fresh = ["postgres", "template0", "template1"];
+  eq("an empty server on this machine or in its container is taken",
+    ["127.0.0.1/32", "172.18.0.2/16", "::1", null].map((a) => refusal(fresh, a, false)), [null, null, null, null]);
+  eq("a server elsewhere is refused", ["10.0.1.5", "172.32.0.1", "2406:da1a::1"].map((a) => refusal(fresh, a, false) === null), [false, false, false]);
+  eq("a server with a database of its own is refused", refusal([...fresh, "app"], "127.0.0.1", false) === null, false);
+  eq("a hosted project's database is refused", refusal(fresh, "127.0.0.1", true) === null, false);
+  const made = [...read("scripts/migration-rehearsal/shim.sql").matchAll(/^create role (\w+)/gm), ...read("scripts/migration-rehearsal/shim-dashboard.sql").matchAll(/^create role (\w+)/gm)].map((m) => m[1]).sort();
+  eq("it removes exactly the roles the rehearsal's shim creates", [...SHIM_ROLES].sort(), made);
+
+  console.log("\n(c) the gate's limits");
+  const timer = read("scripts/refresh-timing/run.mjs");
+  eq("the five limits", limitsOf(timer), LIMITS);
+  eq("the README's table says the same", tableOf(read("scripts/refresh-timing/README.md")), LIMITS);
+  eq("the overdue count is read five times", /^const OVERDUE_READS = (\d+);$/m.exec(timer)?.[1], "5");
+  eq("control: another limit is caught", JSON.stringify(limitsOf(timer.replace("20000: 250", "20000: 2500"))) === JSON.stringify(LIMITS), false);
+
+  console.log("\n(d) the reads a person waits for");
+  type Read = { key: string; noted?: boolean };
+  const reads = (await import(pathToFileURL(path.join(root, "scripts/refresh-timing/reads.mjs")).href)) as {
+    STATES: string[]; PLANS: string[]; CAP_MS: number; READ_LIMITS: Record<string, Record<string, number>>; READS: Read[];
+    readsOf: (o: { with0109: boolean; noted: boolean }) => Read[];
+  };
+  eq("three states, two plans, a cap of 60 s", [reads.STATES, reads.PLANS, reads.CAP_MS], [["none", "fresh", "stale"], ["normal", "generic"], 60000]);
+  eq("the limits at every size", Object.fromEntries(Object.entries(reads.READ_LIMITS).map(([k, v]) => [k, SIZES.filter((s) => s in v).map((s) => v[s])])), READ_LIMITS);
+  eq("a limit belongs to a read that runs", Object.keys(READ_LIMITS).filter((k) => !reads.readsOf({ with0109: true, noted: false }).some((r) => r.key === k)), []);
+  eq("only the two reads no page makes are left out, and --noted runs them",
+    [reads.READS.filter((r) => r.noted).map((r) => r.key), reads.readsOf({ with0109: true, noted: true }).length - reads.readsOf({ with0109: true, noted: false }).length],
+    [["path_org_overdue", "products_org_overdue"], 2]);
+  eq("the README's second table says the same", /\n {2}\| Every cell .*\n.*\n(.*)\n(.*)\n/.exec(read("scripts/refresh-timing/README.md"))?.slice(1).map((l) => [...l.matchAll(/([\d,]+) ms/g)].map((m) => Number(m[1].replace(",", "")))),
+    [[250, 250, 500, 500], [200, 500, 1500]]);
+  const wideOf = (s: string) => /^const WIDE_LIMITS = (.*);$/m.exec(s)?.[1];
+  eq("many enrolments: 3 s for the nightly run, 500 ms for the count", wideOf(timer), "{ refresh_report_views: 3000, attention_overdue_count: 500 }");
+  const seeds = ["seed.sql", "seed-wide.sql", "seed-0109.sql"].map((f) => read(`scripts/refresh-timing/${f}`));
+  eq("the states run in order, on seeds without statistics", orderProblems(timer, seeds), []);
+  eq("control: a seed that takes statistics is caught", orderProblems(timer, [`${seeds[0]}\nanalyze;\n`]).length, 1);
+  eq("control: statistics before the first state are caught", orderProblems(timer.replace("await keepStatistics(db);", 'await db.exec("analyze");'), seeds).length, 1);
+  eq("control: a read over 60 s let through is caught", orderProblems(timer.replace("c.over60 || ", ""), seeds).length, 1);
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  if (fail) process.exit(1);
+}
+void main();

@@ -163,8 +163,8 @@ declare
   v_n       bigint;
   v_names   text;
 begin
-  -- 0109 (ADR 0024 step 21): any object it creates. Re-check this list
-  -- against 0109 when that file is written.
+  -- 0109 (ADR 0024 step 21): any object it creates, the whole list of its
+  -- nine relations and eight functions (tests/unit/migration-0109.test.ts).
   select string_agg(x, ', ' order by x) into v_names
     from (
       select r as x
@@ -179,7 +179,8 @@ begin
         from unnest(array[
           'public.snapshot_product_metrics()', 'public.journey_enrollment_state(uuid)',
           'public.overview_unique_learners(uuid)', 'public.journey_day_funnel_svc(uuid, uuid)',
-          'public.course_feedback_summary(uuid, text, uuid)']) f
+          'public.course_feedback_summary(uuid, text, uuid)', 'public.product_metrics_daily_append_only()',
+          'public.learning_path_complete_finished(uuid)', 'public.gamification_settings_timezone_guard()']) f
        where to_regprocedure(f) is not null
     ) s;
   if v_names is not null then
