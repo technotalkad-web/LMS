@@ -9,16 +9,21 @@
 //   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5 --runs 1 [--server]
 //   node scripts/scoring-timing/run.mjs --with-0109               0122's bodies only, on the schema with 0109
 //
-// A run builds every database again. The limits are judged on the middle one
-// of the runs (three by default).
+// A run builds every database again. The limits (limits.mjs) are judged on the
+// middle one of the runs (three by default), once with the server's own
+// just-in-time setting and once with jit off in the same database: a hosted
+// database without the compiler gives the second figure.
 //
 // Exit code: 0 the rows are equal, the filter is in the plan and every
-// measured limit holds; 1 one of them does not; 2 the run could not start.
+// measured limit holds, under both settings; 1 one of them does not; 2 the run
+// could not start. The line "method of record" reports and never changes the
+// exit code: the RESULT line repeats what it missed.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "../refresh-timing/local-db.mjs";
+import { judge, measures, median, ofRecord, OWN, PER_STEP } from "./limits.mjs";
 import { explain, hashRows, SCORING_VIEWS, scoringScans, viewStatement } from "../migration-rehearsal/one-pass-oracle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -35,12 +40,13 @@ const opt = (name, dflt) => {
 const SCALES = opt("scales", "1000,20000,60000").split(",").map(Number);
 const ROUNDS = Number(opt("rounds", "5"));
 const RUNS = Number(opt("runs", "3"));
-/** The attempts the path subject's learner holds, at every size: a limit that is a multiple of the 1,000 figure compares the same learner. */
-const OWN = 200;
 const SERVER = argv.includes("--server");
 /** 0109 replaces v_path_step_status, which the writer, the launch and the step trigger read: the fixed limits, on 0122's bodies alone. */
 const WITH_0109 = argv.includes("--with-0109");
 const COMPARED = WITH_0109 ? ["new"] : ["old", "new"];
+const MEASURES = measures(WITH_0109);
+/** The two passes over one database, one after the other. */
+const SETTINGS = ["server", "off"];
 function setupError(text) {
   console.log(`SETUP ERROR: ${text}`);
   process.exit(2);
@@ -61,48 +67,38 @@ const BODIES = {
   old: SCORING_VIEWS.map((v) => viewStatement(read(path.join(MIG, byNum(107))), v)).join("\n"),
   new: SCORING_VIEWS.map((v) => viewStatement(read(path.join(MIG, byNum(122))), v)).join("\n"),
 };
-const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
-
-/** The measures. `limit(scale, old, first)`: the limit in ms (old = the old body's figure at that scale, first = the new body's figure at the first scale). */
-const CALL = (cap, times = 2) => (scale, _old, first) => Math.min(cap, scale >= 60000 && first !== undefined ? Math.max(times * first, 1) : cap);
-const MEASURES = [
-  { key: "official", reps: 3, name: "one official_attempt_in_context call", limit: CALL(10) },
-  { key: "writeIndividual", name: "writer call, Individual row", limit: CALL(60) },
-  { key: "writePath", name: "writer call, path row", limit: CALL(100, 3) },
-  { key: "writeCompleting", name: "writer call, completing path row", limit: CALL(100, 3) },
-  { key: "launch", name: "launch_context with a path", limit: CALL(60) },
-  { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limit: (_s, old) => (old === undefined ? null : old * 1.1) },
-  { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limit: (_s, old) => (old === undefined ? null : old * 1.1) },
-  { key: "stepDelete", name: "delete of one path step (the trigger)", limit: (s) => (s >= 60000 ? 1500 : s >= 20000 ? 500 : 200) },
-  { key: "nightly", name: `refresh_report_views() ${WITH_0109 ? "with" : "without"} 0109`, limit: () => null },
-  { key: "quarter", name: `refresh_gamification_views() ${WITH_0109 ? "with" : "without"} 0109`, limit: (s) => (s >= 60000 ? 3000 : s >= 20000 ? 1000 : 500) },
-];
 
 /**
  * The seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000
  * and above, and a writer call reads the learner's own rows. So the path
- * subject gets closed, settled attempts up to OWN, three in five Individual
- * ones over the organisation's courses, the others repeats of path steps the
- * learner has done (no official result changes: the caller compares).
+ * subject gets closed, settled attempts up to OWN: two in five repeat a path
+ * step the learner has done, at most PER_STEP a step, and the others are
+ * Individual ones over the organisation's courses. No step's result changes:
+ * the caller compares.
  */
 const topUp = (db, who) => db.query(`with own as (
     select count(*) as n, max(greatest(started_at, completed_at)) as last from public.course_attempts where user_id = $1),
   slots as (
-    select 0 as grp, c.current_version_id as ver, null::uuid as path_id, row_number() over (order by c.id) - 1 as k, count(*) over () as n
+    select false as on_path, c.current_version_id as ver, null::uuid as path_id, row_number() over (order by c.id) - 1 as k, count(*) over () as n
       from public.courses c where c.organization_id = $2
     union all
-    select 1, c.current_version_id, st.path_id, row_number() over (order by st.path_id, st.course_id) - 1, count(*) over ()
+    select true, c.current_version_id, st.path_id, row_number() over (order by st.path_id, st.course_id) - 1, count(*) over ()
       from public.v_path_step_status st join public.courses c on c.id = st.course_id where st.user_id = $1 and st.done),
+  wanted as (
+    select i, i % 5 >= 3 and row_number() over (partition by i % 5 >= 3 order by i) <= ${PER_STEP} * (select count(*) from slots where on_path) as on_path
+      from own cross join generate_series(1, ${OWN} - own.n::int) i),
+  placed as (select i, on_path, row_number() over (partition by on_path order by i) - 1 as k from wanted),
   added as (
     insert into public.course_attempts (course_version_id, user_id, organization_id, status, completion_status, success_status, score,
         started_at, completed_at, last_activity_at, context_kind, learning_path_id)
     select s.ver, $1, $2, (array['passed', 'failed', 'completed'])[i % 3 + 1], 'completed', (array['passed', 'failed', 'unknown'])[i % 3 + 1],
            case when i % 3 < 2 then 0.5 end, own.last + i * interval '1 second', own.last + i * interval '1 second',
            own.last + i * interval '1 second', case when s.path_id is null then 'individual' else 'path' end, s.path_id
-      from own cross join generate_series(1, ${OWN} - own.n::int) i
-      join slots s on s.grp = case when i % 5 < 3 then 0 else 1 end and s.k = i % s.n
-    returning id)
-  select count(*)::int as n from added`, [who.user_id, who.org]);
+      from own cross join placed p join slots s on s.on_path = p.on_path and s.k = p.k % s.n
+    returning course_version_id, learning_path_id)
+  select coalesce(sum(n), 0)::int as n, coalesce(sum(n) filter (where learning_path_id is not null), 0)::int as on_steps,
+         coalesce(max(n) filter (where learning_path_id is not null), 0)::int as most
+    from (select learning_path_id, course_version_id, count(*) as n from added group by 1, 2) x`, [who.user_id, who.org]);
 
 const perRun = [];
 let engine = "";
@@ -127,24 +123,15 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   // unfinished path, and that learner and path for the completing call
   const one = async (sql, params) => (await db.query(sql, params)).rows[0] ?? setupError(`no subject for: ${sql.slice(0, 80)}`);
   const ind = await one(`select s.official_attempt_id as id from public.v_context_attempt_scoring s where s.context_key = 'individual' and s.official_status = 'passed' order by 1 limit 1`);
-  const pat = await one(`with own as (select user_id, count(*)::int as n from public.course_attempts group by 1)
-    select s.official_attempt_id as id, s.user_id, s.course_id, s.context_key, st.path_id, lp.organization_id as org
+  const pathSubject = (which) => one(`with own as (select user_id, count(*)::int as n from public.course_attempts group by 1)
+    select s.official_attempt_id as id, s.user_id, s.course_id, s.context_key, st.path_id, lp.organization_id as org, own.n as own
     from public.v_path_step_status st join public.v_context_attempt_scoring s
       on s.user_id = st.user_id and s.course_id = st.course_id and s.context_key = 'path:' || st.path_id::text
     join public.learning_paths lp on lp.id = st.path_id
     join public.v_path_progress p on p.path_id = st.path_id and p.user_id = st.user_id
     join own on own.user_id = st.user_id
-   where s.official_status = 'passed' and p.steps_done < p.steps_total and own.n <= ${OWN} order by own.n desc, 1 limit 1`);
-  const steps = async () => JSON.stringify((await db.query("select * from public.v_path_step_status where user_id = $1 order by path_id, step_number", [pat.user_id])).rows);
-  const before = await steps();
-  const added = (await topUp(db, pat)).rows[0].n;
-  await run("the added rows settled", "update public.course_attempts set side_effects_sig = settle_sig, side_effects_at = coalesce(completed_at, started_at) where completion_status = 'completed' and side_effects_sig is distinct from settle_sig");
-  await run("the statistics", "analyze");
-  if ((await steps()) !== before) setupError("the added attempts changed a path step of the subject");
-
-  const own = (await db.query("select count(*)::int as n from public.course_attempts where user_id = $1", [pat.user_id])).rows[0].n;
-  if (own !== OWN) setupError(`the path subject's learner holds ${own} attempts, not ${OWN}`);
-  console.log(`     the path subject's learner holds ${own} attempts, ${added} of them added`);
+   where s.official_status = 'passed' and p.steps_done < p.steps_total ${which} limit 1`);
+  const pat = await pathSubject(`and own.n <= ${OWN} order by own.n desc, 1`);
 
   const timed = async (sql, params) => {
     const t0 = performance.now();
@@ -169,7 +156,7 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   const WRITE = "select public.record_learning_activity($1::uuid) as r";
   const wrote = (path_completed) => ({ r }) =>
     r.official === true && r.done !== null && r.path_completed === path_completed ? "" : JSON.stringify(r).slice(0, 200);
-  const measure = {
+  const measureOf = (pat) => ({
     official: async () => (await timed("select public.official_attempt_in_context($1, $2, $3) as r", [pat.user_id, pat.course_id, pat.context_key])).ms,
     writeIndividual: () => inRollback(() => unsettle(ind.id).then(() => null), WRITE, [ind.id], wrote(false)),
     writePath: () => inRollback(() => unsettle(pat.id).then(() => null), WRITE, [pat.id], wrote(false)),
@@ -188,7 +175,7 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
       [pat.path_id, pat.course_id], ({ n }) => (n === 1 ? "" : `${n} rows deleted`)),
     nightly: async () => refresh("refresh_report_views"),
     quarter: async () => refresh("refresh_gamification_views"),
-  };
+  });
   const refresh = async (fn) => {
     const t = await timed(`select public.${fn}() as r`);
     const bad = t.row.r.filter((e) => e.error != null);
@@ -196,16 +183,72 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
     return t.ms;
   };
 
-  const times = { old: {}, new: {} };
-  const hashes = {};
-  for (let round = 0; round <= ROUNDS; round += 1) {
-    for (const body of COMPARED) {
-      if (!WITH_0109) await db.exec(BODIES[body]);
-      if (round === 0 && !WITH_0109) hashes[body] = await hashRows(db);
-      for (const m of MEASURES) {
-        for (let i = 0; i < (m.reps ?? 1); i += 1) {
+  // The just-in-time setting of this session, and every function as a new
+  // session finds it. A function plans a statement again at each of its first
+  // five calls and may keep one plan after that, so a pass that follows
+  // another would read faster than the first. An ALTER that changes nothing
+  // makes the server forget what it kept of a function.
+  const newSession = async (setting) => {
+    await db.exec(setting === "off" ? "set jit = off" : "reset jit");
+    await db.exec("discard plans");
+    await db.exec(`do $$ declare r record; begin
+      for r in select oid::regprocedure as f, procost from pg_proc where pronamespace = 'public'::regnamespace and prokind = 'f' loop
+        execute format('alter function %s cost %s', r.f, r.procost);
+      end loop; end $$`);
+    const now = (await db.query("select current_setting('jit') as jit")).rows[0].jit;
+    if (setting === "off" && now !== "off") setupError(`jit is ${now}, not off`);
+    return now;
+  };
+  const empty = () => Object.fromEntries(SETTINGS.map((s) => [s, { old: {}, new: {} }]));
+
+  // the method of record: the path calls of a learner as the seed made it,
+  // chosen as the record's own runs did, before a row is added
+  const natural = Object.fromEntries(SETTINGS.map((s) => [s, {}]));
+  if (scale === 1000) {
+    const nat = await pathSubject("order by 1");
+    const measure = measureOf(nat);
+    for (const setting of SETTINGS) {
+      await newSession(setting);
+      const seen = {};
+      for (let round = 0; round <= ROUNDS; round += 1) {
+        if (!WITH_0109) await db.exec(BODIES.new); // as in the rounds below: a body put back makes the server plan again
+        for (const m of MEASURES.filter((x) => x.record)) {
           const ms = await measure[m.key]();
-          if (round > 0) (times[body][m.key] ??= []).push(ms); // round 0 warms up
+          if (round > 0) (seen[m.key] ??= []).push(ms);
+        }
+      }
+      for (const [k, v] of Object.entries(seen)) natural[setting][k] = median(v);
+    }
+    console.log(`     the method of record's learner holds ${nat.own} attempts, none added`);
+  }
+
+  const steps = async () => JSON.stringify((await db.query("select * from public.v_path_step_status where user_id = $1 order by path_id, step_number", [pat.user_id])).rows);
+  const before = await steps();
+  const added = (await topUp(db, pat)).rows[0];
+  await run("the added rows settled", "update public.course_attempts set side_effects_sig = settle_sig, side_effects_at = coalesce(completed_at, started_at) where completion_status = 'completed' and side_effects_sig is distinct from settle_sig");
+  await run("the statistics", "analyze");
+  if ((await steps()) !== before) setupError("the added attempts changed a path step of the subject");
+  if (added.most > PER_STEP) setupError(`one path step holds ${added.most} added attempts, more than ${PER_STEP}`);
+  const held = (await db.query(`select count(*)::int as own, count(*) filter (where a.learning_path_id = $2 and v.course_id = $3)::int as step
+    from public.course_attempts a join public.course_versions v on v.id = a.course_version_id where a.user_id = $1`, [pat.user_id, pat.path_id, pat.course_id])).rows[0];
+  if (held.own !== OWN) setupError(`the path subject's learner holds ${held.own} attempts, not ${OWN}`);
+  console.log(`     the path subject's learner holds ${held.own} attempts, ${held.step} on the measured step; ${added.n} of them added, ${added.on_steps} on path steps (at most ${added.most} a step), the others Individual`);
+
+  const measure = measureOf(pat);
+  const times = empty();
+  const hashes = {};
+  const seenJit = {};
+  for (const setting of SETTINGS) {
+    seenJit[setting] = await newSession(setting);
+    for (let round = 0; round <= ROUNDS; round += 1) {
+      for (const body of COMPARED) {
+        if (!WITH_0109) await db.exec(BODIES[body]);
+        if (setting === SETTINGS[0] && round === 0 && !WITH_0109) hashes[body] = await hashRows(db);
+        for (const m of MEASURES) {
+          for (let i = 0; i < (m.reps ?? 1); i += 1) {
+            const ms = await measure[m.key]();
+            if (round > 0) (times[setting][body][m.key] ??= []).push(ms); // round 0 warms up
+          }
         }
       }
     }
@@ -221,44 +264,54 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   const stepScans = scoringScans(await explain(db, `select * from public.v_path_step_status where path_id = '${pat.path_id}' and user_id = '${pat.user_id}'`));
   check(has(stepScans, WITH_0109 ? "user_id = " : pat.user_id), "explain, v_path_step_status for one path and learner: the learner on that scan");
 
-  const row = { run: runNo, scale, old: {}, new: {} };
-  for (const m of MEASURES) for (const body of COMPARED) row[body][m.key] = median(times[body][m.key]);
+  const row = { run: runNo, scale, seenJit, natural, figures: empty() };
+  for (const s of SETTINGS) for (const m of MEASURES) for (const body of COMPARED) row.figures[s][body][m.key] = median(times[s][body][m.key]);
   perRun.push(row);
   await db.close();
 }
 
-/** One row per size: of each measure the middle one of the runs, and every run's figure of the new body. */
-const results = SCALES.map((scale) => {
-  const rows = perRun.filter((r) => r.scale === scale);
-  const row = { scale, old: {}, new: {}, all: {} };
-  for (const m of MEASURES) {
-    for (const body of COMPARED) row[body][m.key] = median(rows.map((r) => r[body][m.key]));
-    row.all[m.key] = rows.map((r) => r.new[m.key]);
-  }
-  return row;
-});
-
-console.log(`\nms, the middle one of ${RUNS} run(s) [each run], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (limit), Postgres ${engine}`);
 const f = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
-for (const m of MEASURES) {
-  const cells = results.map((r) => {
-    const limit = m.limit(r.scale, r.old[m.key], results[0].scale < r.scale ? results[0].new[m.key] : undefined);
-    const over = limit !== null && r.new[m.key] > limit;
-    if (over) failures += 1;
-    return `${r.scale}: ${WITH_0109 ? "" : `${f(r.old[m.key])} -> `}${f(r.new[m.key])}${RUNS > 1 ? ` [${r.all[m.key].map(f).join(" ")}]` : ""} (${limit === null ? "recorded" : `${f(limit)}${over ? " OVER" : ""}`})`;
-  });
-  console.log(`  ${m.name.padEnd(44)} ${cells.join(" | ")}`);
-}
-// the control: 0107's body, judged by the same limits against its own 1,000 figure, is over them
-if (!WITH_0109) {
-  for (const r of results.filter((x) => x.scale >= 20000)) {
-    check(r.old.official > 5 * r.new.official, `the control at ${r.scale}: 0107's body is the slow one (${f(r.old.official)} ms a call against ${f(r.new.official)} ms)`);
-    const path = MEASURES.find((m) => m.key === "writePath");
-    const limit = path.limit(r.scale, r.old.writePath, results[0].scale < r.scale ? results[0].old.writePath : undefined);
-    check(r.old.writePath > limit, `the control at ${r.scale}: 0107's body is over the path writer's limit (${f(r.old.writePath)} ms, limit ${f(limit)})`);
+/** Of one setting, body, size and measure: every run's figure, and the middle one. */
+const each = (setting, scale, body, key) => perRun.filter((r) => r.scale === scale).map((r) => r.figures[setting][body][key]);
+const middle = (setting, scale, body, key) => (SCALES.includes(scale) && COMPARED.includes(body) ? median(each(setting, scale, body, key)) : undefined);
+const missedByRecord = [];
+for (const setting of SETTINGS) {
+  const own = perRun[0].seenJit[setting];
+  const label = setting === "off" ? "jit off for the session" : `the server's own setting (jit ${own})`;
+  console.log(`\n${label}: ms, the middle one of ${RUNS} run(s) [each run], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (smallest limit), Postgres ${engine}`);
+  for (const m of MEASURES) {
+    const cells = SCALES.map((scale) => {
+      const old = middle(setting, scale, "old", m.key), figure = middle(setting, scale, "new", m.key);
+      const { limit, over } = judge(m, scale, figure, (n) => middle(setting, n, "new", m.key), old);
+      if (over.length) failures += 1;
+      const runs = RUNS > 1 ? ` [${each(setting, scale, "new", m.key).map(f).join(" ")}]` : "";
+      return `${scale}: ${WITH_0109 ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
+    });
+    console.log(`  ${m.name.padEnd(44)} ${cells.join(" | ")}`);
+  }
+  // reported only: no line here touches `failures`
+  for (const m of MEASURES.filter((x) => x.record && SCALES.includes(1000))) {
+    const natural = median(perRun.filter((r) => r.scale === 1000).map((r) => r.natural[setting][m.key]));
+    const cells = SCALES.filter((s) => s >= 20000).map((scale) => {
+      const figure = middle(setting, scale, "new", m.key), r = ofRecord(figure, natural);
+      if (r.missed) missedByRecord.push(`${m.name}, ${scale}, ${setting === "off" ? "jit off" : `the server's own jit ${own}`}`);
+      return `${scale}: ${f(figure)} (${f(r.limit)}) ${r.text}`;
+    });
+    console.log(`  method of record, ${m.name}: a natural learner at 1000 ${f(natural)}; ${cells.join(" | ") || "no larger size taken"}`);
+  }
+  // the control: 0107's body, judged by the same limits against its own figures, is over them
+  if (!WITH_0109) {
+    for (const scale of SCALES.filter((s) => s >= 20000)) {
+      const old = (key) => middle(setting, scale, "old", key), slow = old("official"), fast = middle(setting, scale, "new", "official");
+      check(slow > 5 * fast, `the control at ${scale}: 0107's body is the slow one (${f(slow)} ms a call against ${f(fast)} ms)`);
+      const writer = MEASURES.find((m) => m.key === "writePath");
+      const { limit, over } = judge(writer, scale, old("writePath"), (n) => middle(setting, n, "old", "writePath"));
+      check(over.length > 0, `the control at ${scale}: 0107's body is over the path writer's limit (${f(old("writePath"))} ms, smallest limit ${f(limit)}: ${over.join(", ") || "none missed"})`);
+    }
   }
 }
 if (!WITH_0109) console.log("  not on this schema (they arrive with 0109): v_journey_progress, the function that completes a path after a step is removed, the nightly function with 0109's views");
 if (!engine.startsWith("17")) console.log(`  Postgres ${engine} is not the hosted version (17): these figures and plans are a smoke run and do not prove a limit`);
-console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}`);
+if (missedByRecord.length) console.log(`\nmissed by the method of record (reported, not a failure of this run): ${missedByRecord.join("; ")}`);
+console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}${missedByRecord.length ? `, ${missedByRecord.length} figure(s) missed by the method of record` : ""}`);
 process.exitCode = failures === 0 ? 0 : 1;

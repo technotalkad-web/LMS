@@ -37,7 +37,7 @@ export function refusal(names, address, hosted) {
   return other.length ? `the server holds ${other.length} database(s) of its own` : null;
 }
 
-/** The server's own just-in-time settings, printed with every result: no timer changes them (0109 turns jit off on its own functions). */
+/** The server's own just-in-time settings, printed with every result (0109 turns jit off on its own functions; the scoring timer takes a second pass with jit off for its session). */
 async function jitOf(query) {
   const j = (await query("select current_setting('jit') as jit, current_setting('jit_above_cost') as cost, pg_jit_available() as available")).rows[0];
   return `jit ${j.jit}, jit_above_cost ${j.cost}, pg_jit_available ${j.available}`;

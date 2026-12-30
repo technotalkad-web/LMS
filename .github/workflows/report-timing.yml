@@ -5,7 +5,8 @@
 # pasted: every limit of scripts/refresh-timing (--gate) from 1,000 to 60,000
 # attempts, and at 1,000, 4,000 and 20,000 with many course or path enrolments;
 # and those of scripts/scoring-timing at 1,000, 20,000 and 60,000, without and
-# with 0109. A step that fails does not stop the next one. One job, one step at
+# with 0109, each under the server's own just-in-time setting and then with jit
+# off in the same database (the script does both). A step that fails does not stop the next one. One job, one step at
 # a time: nothing else may run while a time is taken.
 #
 # Public repository: no secret, no staging, no production. The database is the

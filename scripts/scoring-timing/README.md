@@ -16,7 +16,9 @@ For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's 
 
 The whole is done three times (`--runs`), each time on new databases, and the middle figure of the three counts.
 
-A writer call reads the learner's own attempts, and the seed gives a learner about 20 at 1,000 and about 200 at 20,000 and above. A limit that is a multiple of the 1,000 figure would then compare a light learner with a heavy one. So the learner of the path calls holds 200 attempts at every size: the timer takes one with 200 or fewer and adds closed, settled ones (three in five Individual ones, the others repeats of path steps already done), checks that no path step of the learner changed, and takes the statistics after that. At 1,000 it adds about 180 rows.
+A writer call reads the learner's own attempts, and the seed gives a learner about 20 at 1,000 and about 200 at 20,000 and above. A limit that is a multiple of the 1,000 figure would then compare a light learner with a heavy one. So the learner of the path calls holds 200 attempts at every size: the timer takes one with 200 or fewer and adds closed, settled ones. At most four of them stand on any one path step, the measured one included, because a learner of the 20,000 seed holds about that many on a step and a heavier learner at 1,000 would loosen the limit; the others are Individual. The timer checks that no path step of the learner changed, and takes the statistics after that. At 1,000 it adds about 180 rows; the counts are printed.
+
+Everything is measured twice in each database, one pass after the other: with the server's own just-in-time setting (printed) and with `jit` off for the session. A database without that compiler gives the second figure. Every limit is judged under both. Each pass starts with the functions as a new session finds them, or the second would read faster only because the first had left its plans behind.
 
 0109 replaces `v_path_step_status`, which the writer call, the launch and the step trigger read. `--with-0109` measures them on the schema with it (0122, 0108 and 0109 after 0112): 0122's bodies only, so the comparison of the two bodies, the control and the limits that are a multiple of 0107's time do not apply; the plans and the fixed limits do.
 
@@ -31,17 +33,23 @@ The writer calls work on a row whose settled mark is taken off first, in a trans
 
 ## The limits (0122)
 
+They stand in `limits.mjs`; `tests/unit/report-timing.test.ts` compares them with this table.
+
 | Measure | 1,000 | 20,000 | 60,000 |
 |---|---|---|---|
 | One `official_attempt_in_context` call | 10 ms | 10 ms | 10 ms, and at most twice the 1,000 figure |
 | One writer call, Individual row; one `launch_context` with a path | 60 ms | 60 ms | 60 ms, and at most twice the 1,000 figure |
-| One writer call, path row; the row that completes a path | 100 ms | 100 ms | 100 ms, and at most three times the 1,000 figure |
+| One writer call, path row; the row that completes a path | 100 ms | 100 ms, and at most twice the 1,000 figure | 100 ms, and at most twice the 1,000 figure and twice the 20,000 figure |
 | Full read of each summary | at most 1.1 times 0107's body | the same | the same |
 | Delete of one path step (the trigger) | 0.2 s | 0.5 s | 1.5 s |
 | `refresh_gamification_views()` | 0.5 s | 1.0 s | 3.0 s |
 | `refresh_report_views()` | recorded | recorded | recorded |
 
-The machine must be idle. "Twice" and "three times the 1,000 figure" have a floor of 1 ms, below which the clock decides. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+The machine must be idle. "Twice" has a floor of 1 ms, below which the clock decides. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+
+**The method of record** for the path row and the row that completes a path was at most 100 ms and at most three times the 1,000 figure, on a learner as the seed made it (about 20 attempts). The timer takes that figure at 1,000 before it adds a row and prints the larger sizes against it. A figure over it reads "missed by the method of record", also in the RESULT line. This reports; it does not fail the run.
+
+What one weight of learner no longer shows is the growth of a call with the learner's own attempts. Only the 100 ms hold that.
 
 ## What a result means
 

@@ -276,8 +276,9 @@
 -- function, whoever calls it, so a read of v_journey_progress is covered. A
 -- direct read of another view is not: the steps of one path took 92 to 102
 -- ms with jit and 8 to 9 without. No page makes such a read today. The
--- hosted database has no JIT compiler (read 2026-12-30): there the figures
+-- staging database has no JIT compiler (read 2026-12-30): there the figures
 -- without jit are the ones that count, and the setting changes nothing.
+-- Production's own setting is read, read-only, before this file is pasted there.
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the

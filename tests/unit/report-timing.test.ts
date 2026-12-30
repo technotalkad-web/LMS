@@ -15,10 +15,13 @@
  *   (d) the reads a person waits for run without statistics, with fresh and
  *       with old ones, under a normal and a generic plan, with their limits
  *       and the cap of 60 s; the seed takes no statistics itself;
- *   (e) both timers run at the server's own just-in-time settings: they print
- *       them and set none, and neither does the job;
- *   (f) the scoring timer takes the middle one of three runs, and its path
- *       subject holds the same number of attempts at every size.
+ *   (e) both timers run at the server's own just-in-time settings and print
+ *       them; the scoring timer alone takes a second pass with jit off for its
+ *       session, and neither the gate, a seed nor the job sets one;
+ *   (f) the scoring timer takes the middle one of three runs; its path subject
+ *       holds the same number of attempts at every size, at most four added
+ *       ones on a path step; its limits are the README's, each limit of the
+ *       path writer can fail, and the method of record reports only.
  *
  * No database.
  *
@@ -141,7 +144,10 @@ async function main() {
   console.log("\n(e) the server's own just-in-time settings");
   const parts = ["scripts/refresh-timing/run.mjs", "scripts/refresh-timing/reads.mjs", "scripts/refresh-timing/local-db.mjs", "scripts/scoring-timing/run.mjs",
     "scripts/refresh-timing/seed.sql", "scripts/refresh-timing/seed-wide.sql", "scripts/refresh-timing/seed-0109.sql"].map((f) => [f, read(f)]).concat([["the job", code(yml)]]);
-  eq("no timer, seed or job sets one", parts.filter(([, s]) => SETS_JIT.test(s)).map(([f]) => f), []);
+  const SECOND_PASS = 'await db.exec(setting === "off" ? "set jit = off" : "reset jit");';
+  eq("no gate, seed or job sets one; the scoring timer once, for its second pass", [parts.filter(([, s]) => SETS_JIT.test(s.replace(SECOND_PASS, ""))).map(([f]) => f),
+    parts.filter(([, s]) => s.includes(SECOND_PASS)).map(([f]) => f)], [[], ["scripts/scoring-timing/run.mjs"]]);
+  eq("the server's own setting comes first", read("scripts/scoring-timing/run.mjs").includes('const SETTINGS = ["server", "off"];'), true);
   eq("both engines read the three", [src.split("await jitOf(").length - 1, ["current_setting('jit')", "current_setting('jit_above_cost')", "pg_jit_available()"].filter((x) => !src.includes(x))], [2, []]);
   eq("both timers print the engine", [timer, read("scripts/scoring-timing/run.mjs")].map((s) => /console\.log\(`[^`]*\$\{db\.engine\}/.test(s)), [true, true]);
   eq("control: a timer or a server that turns it off is caught",
@@ -149,13 +155,45 @@ async function main() {
 
   console.log("\n(f) the scoring timer's runs and its path subject");
   const scoring = read("scripts/scoring-timing/run.mjs");
-  const subjectProblems = (s: string) => ['const RUNS = Number(opt("runs", "3"));', "const OWN = 200;", "if (own !== OWN) setupError(", "row[body][m.key] = median(rows.map((r) => r[body][m.key]))",
-    'if ((await steps()) !== before) setupError(', "check(r.old.writePath > limit,"].filter((x) => !s.includes(x));
-  eq("three runs, the middle one; 200 attempts at every size, checked; 0107's body over the path writer's limit", subjectProblems(scoring), []);
-  eq("the README says so", ["each time on new databases, and the middle figure of the three counts", "holds 200 attempts at every size"]
-    .filter((x) => !read("scripts/scoring-timing/README.md").includes(x)), []);
+  const subjectProblems = (s: string) => ['const RUNS = Number(opt("runs", "3"));', "if (held.own !== OWN) setupError(", "if (added.most > PER_STEP) setupError(", "median(each(setting, scale, body, key))",
+    'if ((await steps()) !== before) setupError(', "check(over.length > 0, `the control at"].filter((x) => !s.includes(x));
+  eq("three runs, the middle one; the weight and the rows a step checked; 0107's body over the path writer's limit", subjectProblems(scoring), []);
+  const readme = read("scripts/scoring-timing/README.md");
+  eq("the README says so", ["each time on new databases, and the middle figure of the three counts", "holds 200 attempts at every size", "At most four of them stand on any one path step"]
+    .filter((x) => !readme.includes(x)), []);
+  type Measure = { key: string; record?: boolean; limits: (scale: number, at: (n: number) => number | undefined, old?: number) => { ms: number; name: string }[] };
+  const lim = (await import(pathToFileURL(path.join(root, "scripts/scoring-timing/limits.mjs")).href)) as {
+    OWN: number; PER_STEP: number; median: (a: number[]) => number; measures: (with0109: boolean) => Measure[];
+    judge: (m: Measure, scale: number, figure: number, at: (n: number) => number | undefined, old?: number) => { limit: number | null; over: string[] };
+    ofRecord: (figure: number, natural: number) => { limit: number; missed: boolean; text: string };
+  };
+  eq("200 attempts, four a step, the middle of three", [lim.OWN, lim.PER_STEP, lim.median([9, 1, 5])], [200, 4, 5]);
+  const by = Object.fromEntries(lim.measures(true).map((m) => [m.key, m]));
+  const path20 = "100 ms, and at most twice the 1,000 figure", call60 = (ms: number) => [ms, ms, `${ms} ms, and at most twice the 1,000 figure`].map((x) => (typeof x === "number" ? `${x} ms` : x));
+  const rows = [...readme.matchAll(/^\| (.*?) \| (.*?) \| (.*?) \| (.*?) \|$/gm)].map((m) => m.slice(1, 5));
+  const cellsOf = (start: string) => rows.find((r) => r[0].startsWith(start))?.slice(1);
+  eq("the README's table: the calls", [cellsOf("One `official_attempt_in_context` call"), cellsOf("One writer call, Individual row"), cellsOf("One writer call, path row")],
+    [call60(10), call60(60), ["100 ms", path20, `${path20} and twice the 20,000 figure`]]);
+  // figures of one learner's call: 20 ms at 1,000 and 30 at 20,000, unless said otherwise
+  const at = (first: number | undefined, second: number | undefined) => (n: number) => (n === 1000 ? first : n === 20000 ? second : undefined);
+  const over = (key: string, scale: number, figure: number, first: number | undefined = 20, second: number | undefined = 30) => lim.judge(by[key], scale, figure, at(first, second)).over;
+  for (const key of ["writePath", "writeCompleting"]) {
+    eq(`${key}: at its limits it passes`, [over(key, 1000, 100), over(key, 20000, 40), over(key, 60000, 40)], [[], [], []]);
+    eq(`${key}: planted, over the cap at each size`, [over(key, 1000, 100.1), over(key, 20000, 100.1, 60), over(key, 60000, 100.1, 60, 60)], [["the cap"], ["the cap"], ["the cap"]]);
+    eq(`${key}: planted, over twice the 1,000 figure at 20,000 and at 60,000`, [over(key, 20000, 40.1), over(key, 60000, 40.1)], [["twice the 1,000 figure"], ["twice the 1,000 figure"]]);
+    eq(`${key}: planted, over twice the 20,000 figure alone`, over(key, 60000, 30, 20, 14.9), ["twice the 20,000 figure"]);
+  }
+  eq("0107's body on Postgres 17, against its own 1,000 figure, is over the limit at 20,000 and at 60,000", [over("writePath", 20000, 1352, 91.9, 1352), over("writePath", 60000, 4163, 91.9, 1352)],
+    [["the cap", "twice the 1,000 figure"], ["the cap", "twice the 1,000 figure", "twice the 20,000 figure"]]);
+  eq("the other calls keep their limits: a multiple at 60,000 only", [over("writeIndividual", 20000, 50), over("writeIndividual", 60000, 50)], [[], ["twice the 1,000 figure"]]);
+  eq("the method of record: three times a natural learner's figure, and 100 ms", [[24.9, 6.5], [19.5, 6.5], [100.1, 40]].map(([x, n]) => lim.ofRecord(x, n).text),
+    ["missed by the method of record", "within the method of record", "missed by the method of record"]);
+  eq("it is taken before a row is added", scoring.indexOf('await pathSubject("order by 1")') > 0 && scoring.indexOf('await pathSubject("order by 1")') < scoring.indexOf("await topUp(db, pat)"), true);
+  const recordLoop = /reported only: no line here touches[^\n]*\n([\s\S]*?)\n {2}\/\/ the control/.exec(scoring)?.[1] ?? "failures";
+  eq("it reports and does not fail the run", /failures|check\(/.test(recordLoop), false);
   eq("the job runs it with its own number of runs", /scoring-timing[^\n]*--runs/.test(yml), false);
-  eq("control: a subject of any weight is caught", subjectProblems(scoring.replace("if (own !== OWN) setupError(", "if (own < 1) setupError(")).length, 1);
+  eq("control: a subject of any weight, or a step with more rows, is caught", [["if (held.own !== OWN) setupError(", "if (held.own < 1) setupError("], ["if (added.most > PER_STEP) setupError(", "if (added.most > 99) setupError("]]
+    .map(([a, b]) => subjectProblems(scoring.replace(a, b)).length), [1, 1]);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail) process.exit(1);
