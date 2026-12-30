@@ -410,7 +410,26 @@ export function effectiveMilestones(overrides: unknown, daysTotal: number): Mile
     .sort((a, b) => a.day - b.day);
 }
 
-/** Today's date string in a timezone (YYYY-MM-DD). */
+/**
+ * Whether `tz` can be an organisation's timezone: a name that starts with a
+ * letter and that Intl knows, in any letter case. An offset ("+05:30"), which
+ * Intl takes and Postgres reads the other way round, is not one. todayStr
+ * throws on a name Intl does not know, so the settings route refuses it and
+ * the reminder job leaves its program. Intl also knows some old short names
+ * ("IST") that are not in Postgres's pg_timezone_names; the settings route
+ * refuses those itself.
+ */
+export function isTimezoneName(tz: unknown): tz is string {
+  if (typeof tz !== "string" || !/^[A-Za-z]/.test(tz)) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Today's date string in a timezone (YYYY-MM-DD). An unknown timezone throws. */
 export function todayStr(tz: string = DEFAULT_JOURNEY_TZ): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
 }
