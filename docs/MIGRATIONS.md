@@ -68,8 +68,9 @@ cron jobs and matview readers use `service_role`. When in doubt, grant
 
 Each file's header is the full rule; this is the cross-file summary.
 
-- Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2,
-  recommended and awaiting the owner's answer): 0105, 0106,
+- Production sitting (ADR 0024 step 74, with the note of 2026-11-16, D-S2;
+  the order is the owner's yes of 2026-12-30, each paste its own yes on the
+  day): 0105, 0106,
   `0107_learning_contexts.sql`, `0112_sweep_time_box.sql`,
   `0122_scoring_one_pass.sql` (its place: the owner's yes, 2026-12-29),
   the release tag, `0108_drop_context_derive.sql`,
@@ -92,9 +93,9 @@ Each file's header is the full rule; this is the cross-file summary.
   ran green by hand on staging that day with 0112 pasted
   (`scripts/lifecycle-nightly.sh`, pull request 273); the paste date was not
   recorded here. **Not yet pasted on production** (2026-11-16). The
-  production paste: recommended in the owner's sitting of step 74, directly
-  after 0107 (the note's D-S2; the owner's answer pending, ADR 0033
-  section 4), with the read-only reads before and after that 0112's header
+  production paste: in the owner's sitting of step 74, directly
+  after 0107 (the note's D-S2; ADR 0033 section 4; the owner's yes of
+  2026-12-30 to the place, the paste itself its own yes on the day), with the read-only reads before and after that 0112's header
   lists; record the date here.
   Reverse: `ops/0112-reverse.sql`, staging only (`ops/0107-reverse.sql`
   drops 0112's two functions too); if the staging job of the note's D-S3 was
@@ -107,14 +108,17 @@ Each file's header is the full rule; this is the cross-file summary.
   relation, no row write): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-0112-then-0122` and
   `0121-then-0105-0107-0112-0122-0108`; the times, `scripts/scoring-timing`).
-  **On staging** since 2026-12-29, owner-run in the SQL editor: the file's own
-  guard passed, both views in place, the learner's key on the scan of
-  `course_attempts` in 1 of 1 and 2 of 3 reads, one official result 67 ms
-  before and 2.3 ms after, one learner's path steps 73 ms before and 8 ms
-  after (Postgres 17.6, 1,487 attempts). **Not pasted on production.** The
-  file compares both views' rows
-  before and after itself and changes nothing if one differs; an attempt
-  written meanwhile can cause that, so paste it again once. Staging
+  **On staging** since 2026-12-29, between 17:24 and 17:28 UTC: the owner
+  pasted it in the SQL editor on Postgres 17.6 with 1,487 attempts; its own
+  guard passed. Read-only reads before and after: the keyed read of one
+  official result shows the learner on 0 of 1 scans of `course_attempts`
+  before and 1 of 1 after, a learner's path steps on 1 of 3 and 2 of 3; the
+  official call took about 67 ms before and 2.2 ms after, the path view's
+  read about 73 ms and 8 ms. One nightly run green is still to be recorded.
+  Spec 78 was changed for the faster sweep. **Not pasted on production.**
+  The file compares both views' rows before and after itself and changes
+  nothing if one differs; an attempt written meanwhile can cause that, so
+  paste it again once. Staging
   first, after 0112 and before 0109. Before the production paste, on staging
   (Postgres 17): the file's own guard passed, the plans of the two keyed
   reads show the key on the scan of `course_attempts`, the times of the

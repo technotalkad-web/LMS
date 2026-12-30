@@ -295,14 +295,14 @@
 -- journey_day_funnel(uuid) of 0059 is not touched.
 --
 -- Who the Overview counts: the enrolments of active members. When a person
--- leaves (the membership row is removed, or set to inactive) their courses,
+-- leaves (the membership row is removed, or is not active) their courses,
 -- paths and journeys, completed ones too, leave every count and the unique
 -- learners from the next nightly run and stand in not_active, so enrolled
 -- plus not_active is every enrolment; they count again if the person returns.
--- A stored day keeps the counts of its day. STILL TO BE SETTLED: whether a
--- person who left is no longer counted is the owner's answer, and it has not
--- been given. It must be before the production paste of this file, because a
--- stored day is never corrected. The rule is one predicate in two readers,
+-- A stored day keeps the counts of its day. The owner confirmed this rule on
+-- 2026-12-30, for people removed, inactive or suspended. A stored day is
+-- never corrected, so a change after the production paste is a new migration
+-- and leaves the days before it as they are. The rule is one predicate in two readers,
 -- "(d.member_active)" in mv_product_dashboard_agg and in
 -- overview_unique_learners (section 9). For the other answer both become
 -- "(true)" and the prose about active members changes with them: every
@@ -336,9 +336,9 @@
 --   roll-up. The feedback view is the second reason the order is strict.
 --   Production: in the owner's sitting of step 74, this file last, after the
 --   release tag and 0108. Planned list: 0105, 0107, 0112, 0122, the release
---   tag, 0108, this file; 0106 is pasted already. 0112's place and the
---   production paste of 0122 still await the owner's yes. Every paste is
---   owner-run.
+--   tag, 0108, this file; 0106 is pasted already. The order is the owner's
+--   yes of 2026-12-30; every paste is owner-run and has its own yes on the
+--   day.
 --
 -- REQUIRES 0107 whole, 0112, 0122, and 0108's end state (and 0106's feedback
 -- view and function). The DO block of section 0 refuses without any of them.

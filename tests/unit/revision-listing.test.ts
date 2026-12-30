@@ -156,11 +156,10 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "lib/attempts/force-restart.ts": {
-    calls: ["computeScoring(attempts)"],
+    calls: [],
     feeds: [
-      ["ATTEMPT_RESULT_COLUMNS names status", /const ATTEMPT_RESULT_COLUMNS = "[^"]*\bstatus\b[^"]*";/],
-      ["the read adds is_revision with the fallback", /read\(`\$\{ATTEMPT_RESULT_COLUMNS\}, is_revision`\);\s*if \(rowsErr && isMissingColumn\(rowsErr, "is_revision"\)\)/],
-      ["computeScoring gets those rows", /attempts = rows as unknown as ScorableAttempt\[\];[\s\S]*?computeScoring\(attempts, DEFAULT_POLICY, snapshot\.retakeIds\)/],
+      ["ADR 0024 step 38: the 23505 path's rows are read and scored in the reset attempt's context through readRecordsInContext",
+        /readRecordsInContext\(svc, \{[^}]*key: stored\.key, passRequired \}\)/],
     ],
   },
   "app/[org]/(learner)/courses/[courseId]/page.tsx": {
@@ -227,16 +226,20 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
     ],
   },
   "app/api/attempt-requests/[id]/route.ts": {
-    calls: ["computeScoring(attempts)"],
-    feeds: columnsFeeds(),
+    calls: [],
+    feeds: [
+      ["ADR 0024 step 37: the rows are read and scored in one context through readRecordsInContext", /readRecordsInContext\(s, \{[^}]*key: stored\.key, passRequired \}\)/],
+    ],
   },
   "app/api/attempt-requests/bulk/route.ts": {
     calls: ["computeScoring(list)"],
     feeds: [...columnsFeeds(), pagedFeed(/readPagedWithOptionalColumn<Att>\(\s*"is_revision",[\s\S]{0,600}?ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\)/)],
   },
   "app/api/attempt-requests/route.ts": {
-    calls: ["computeScoring(attempts)"],
-    feeds: columnsFeeds(),
+    calls: [],
+    feeds: [
+      ["ADR 0024 step 37: the rows are read and scored in one context through readRecordsInContext", /readRecordsInContext\(s, \{[^}]*key: contextKeyOf\(context\), passRequired \}\)/],
+    ],
   },
   "app/api/courses/[courseId]/learners/export/route.ts": {
     calls: ["officialHistory(attempts.filter)", "officialRetakeState(history)"],
@@ -360,8 +363,10 @@ console.log("\n(i) every scoring helper's call site reads status and is_revision
   // The floor is the count of SCOPED files that still call a helper: 22
   // before ADR 0024 P2-7, 19 since it moved the continue page, the path
   // page and the status route onto readContextResult and pathProgress (each
-  // stays listed with calls: []).
-  eq("non-vacuous: the scan finds the listed callers (19 since P2-7)", callers.filter((f) => f in SCOPED).length >= 19, true);
+  // stays listed with calls: []), 17 since step 37 moved the learner's
+  // request and its approval the same way, 16 since step 38 moved the
+  // forced restart.
+  eq("non-vacuous: the scan finds the listed callers (16 since step 38)", callers.filter((f) => f in SCOPED).length >= 16, true);
   // The paged fallback's callers are listed too (the eight paged
   // attempts reads and attempt-kind.ts's paged grant reader), each in SCOPED
   // with its pagedFeed, so a new paged read cannot slip in unlisted.
@@ -581,11 +586,12 @@ const PENDING_0024: string[] = [
   "app/[org]/(learner)/courses/[courseId]/page.tsx",
   "app/[org]/(learner)/courses/page.tsx",
   "app/[org]/(learner)/dashboard/page.tsx",
-  "app/api/attempt-requests/[id]/route.ts",
+  // The learner's request and its approval left with ADR 0024 step 37, the
+  // forced restart with step 38: each reads through readRecordsInContext
+  // (readContextResult). The bulk and the named grants stay: they score many
+  // learners from one paged read of one context's rows.
   "app/api/attempt-requests/bulk/route.ts",
-  "app/api/attempt-requests/route.ts",
   "app/api/integrations/learner-summary/route.ts",
-  "lib/attempts/force-restart.ts",
   "lib/attempts/grant.ts",
   "lib/integrations/progress.ts",
   "lib/manager/insights.ts",
@@ -608,10 +614,11 @@ console.log("\n(vii) ADR 0024 step 41: computeScoring is called by contextResult
   // The bound is the list's length after the last slice that removed a file
   // (20 on 2026-11-14; 19 since P2-6 took the launch page off on
   // 2026-11-15; 16 since P2-7 took the continue page, the path page and the
-  // status route off). Each later slice that removes a file lowers it to the
+  // status route off; 14 since step 37 took the learner's request and its
+  // approval off; 13 since step 38 took the forced restart off). Each later slice that removes a file lowers it to the
   // new length in the same pull request, so a new direct caller cannot take
   // a removed file's place on the list.
-  eq("PENDING_0024 never grows: at most its 16 files since P2-7", PENDING_0024.length <= 16, true);
+  eq("PENDING_0024 never grows: at most its 13 files since step 38", PENDING_0024.length <= 13, true);
 
   // H3 (the ADR's note of 2026-11-14): the forms that call computeScoring
   // under another name, which the scan by name above cannot see, are refused
