@@ -162,7 +162,7 @@ Each file's header is the full rule; this is the cross-file summary.
   attempts: the slowest of the four nightly parts 0.74 s and 2.2 s (limits
   1.25 s and 3.75 s), the four together 2.4 s and 6.8 s, the 15-minute refresh
   0.58 s and 1.7 s, the overdue count at most 58 ms and 151 ms. The file's
-  header holds the figures. A change to its statements needs a new run.
+  header holds the figures.
   The nightly refresh in four calls: `refresh_report_views_part(1)` to `(4)`
   hold the eleven nightly matviews and the day's snapshot, because the Data
   API cancels a statement at 8 s and the whole takes longer at 60,000
