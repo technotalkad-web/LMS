@@ -52,7 +52,13 @@ test.afterAll(async () => {
   for (const id of created.announcements) await s.from("org_announcements").delete().eq("id", id);
   for (const id of created.versions) await s.from("course_versions").delete().eq("id", id);
   for (const id of created.courses) await s.from("courses").delete().eq("id", id);
-  for (const id of created.paths) await s.from("learning_paths").delete().eq("id", id);
+  // An attempt with the path's tag refuses its delete (0107): this test's own go first. A path that a
+  // completion (of the path or of a step), a request or a test run names stays until the organisation's own delete.
+  for (const id of created.paths) {
+    await s.from("course_attempts").delete().eq("learning_path_id", id);
+    const { error } = await s.from("learning_paths").delete().eq("id", id);
+    if (error) console.warn("[20-admin-writes] path not deleted:", error.message);
+  }
   for (const id of created.teams) await s.from("teams").delete().eq("id", id); // cascades team_members
   await adminCtx?.close();
   await learnerCtx?.close();
