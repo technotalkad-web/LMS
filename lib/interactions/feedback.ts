@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isSchemaMissing, type PgError } from "@/lib/scoring/attempt-kind";
+import { isSchemaMissing, readWithOptionalFilter, type OptionalFilterState, type PgError } from "@/lib/scoring/attempt-kind";
 import { readLang } from "./extract-xapi";
 
 /**
@@ -10,16 +10,24 @@ import { readLang } from "./extract-xapi";
  * K-15). Migration 0106 holds the one eligibility rule, in the view
  * `v_course_feedback_responses` (no staff preview, no revision visit, no
  * reset attempt; `is_latest` marks a learner's newest response to a
- * question), and aggregates it in `course_feedback_summary(uuid)`. Both are
+ * question), and aggregates it in `course_feedback_summary`. Both are
  * granted to `service_role` only, so every reader here takes the service
  * client, and every caller sits behind `canManage` with a course id the
  * caller's own client has confirmed belongs to the organisation (ADR 0021
- * section A).
+ * section A). The view reads name the organisation as well.
+ *
+ * With and without migration 0109 (ADR 0024 step 50; docs/ARCHITECTURE.md
+ * principle 6): with it a row names its product (context_kind) and
+ * `is_latest` marks the newest answer per product; without it every product
+ * is one list. The section reads the Individual product (the Library) where
+ * there is one to read, else the merged list, and each of its two reads
+ * answers which it was (FeedbackLens). The caller compares the two, because
+ * comments of one kind under the other's total would be wrong.
  *
  * Fail rules, the lib/attempts/revision-visits.ts form: a database without
- * 0106 (isSchemaMissing) answers `missing: true`; any other error answers
- * `failed: true` and writes one JSON log line with the course id and the
- * error code, never a row, a name or a comment.
+ * 0106 answers `missing: true`; any other error answers `failed: true` and
+ * writes one JSON log line with the course id and the error code, never a
+ * row, a name or a comment.
  *
  * Type-only Supabase import and no next/* import, so unit tests load this file.
  */
@@ -46,7 +54,16 @@ export const COMMENTS_SHOWN = 50;
 /** Display cap of one comment on the page (owner decision 6); the CSV has the full text. */
 export const COMMENT_DISPLAY_CAP = 1000;
 
-/** One row of course_feedback_summary(uuid): a (question, bucket) pair. */
+/**
+ * What a feedback read counted: the Individual product only (with 0109), or
+ * every product as one list (without it). Null when the read gave no answer.
+ */
+export type FeedbackLens = "individual" | "merged";
+
+/** The course a view read is pinned to, and the organisation it was checked in. */
+export type FeedbackScope = { orgId: string; courseId: string };
+
+/** One row of course_feedback_summary: a (question, bucket) pair. */
 export type FeedbackSummaryRow = {
   interaction_id: string;
   interaction_type: string;
@@ -92,6 +109,10 @@ export type FeedbackResponseRow = {
   response: string | null;
   unanswered: boolean;
   is_latest: boolean;
+  /** The product, individual, path or journey; no such key on a database without 0109. */
+  context_kind?: string;
+  /** The learning path of a path's row; no such key on a database without 0109. */
+  learning_path_id?: string | null;
 };
 
 /** The columns the comment list reads. */
@@ -328,9 +349,14 @@ const CSV_HEADER = [
   "Slot language",
   "Attempt id",
   "Statement id",
+  "Product",
+  "Learning path",
 ];
 
-/** The CSV header (ADR 0021 E.4), raw cells. */
+/** The products as the CSV names them. */
+const PRODUCT_NAMES: Record<string, string> = { individual: "Library", path: "Learning path", journey: "Journey" };
+
+/** The CSV header (ADR 0021 E.4; Product and Learning path, ADR 0024 step 50), raw cells. */
 export function feedbackCsvHeader(): string[] {
   return [...CSV_HEADER];
 }
@@ -342,6 +368,9 @@ export function feedbackCsvHeader(): string[] {
  * left blank (no response) has an empty Response and the label "No answer",
  * the summary's rule (ADR 0021 C.5): a row that carries a response is labelled
  * by it even when the unanswered extension is set. A comment's label is empty.
+ * Product is empty on a database without 0109, where a row does not name its
+ * product. Learning path, the last cell, is left empty here: the route writes
+ * it from one read of the names after the last page (readFeedbackPathNames).
  */
 export function feedbackCsvRow(row: FeedbackResponseRow): string[] {
   const kind = questionKind(row.interaction_type, row.scale);
@@ -368,6 +397,8 @@ export function feedbackCsvRow(row: FeedbackResponseRow): string[] {
     row.slot_language ?? "",
     row.attempt_id,
     row.statement_id,
+    row.context_kind === undefined ? "" : (PRODUCT_NAMES[row.context_kind] ?? row.context_kind),
+    "",
   ];
 }
 
@@ -408,38 +439,55 @@ export function exportRange(
 
 type ReadState = { missing: boolean; failed: boolean };
 
-function logFailure(courseId: string, error: unknown): void {
+/** The one log line of a feedback read that gave no answer to show: the course id and a code, nothing else. */
+export function logFailure(courseId: string, error: unknown): void {
   const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code ?? null : null;
   console.warn(JSON.stringify({ event: "feedback_read_failed", course_id: courseId, code: typeof code === "string" ? code : null }));
 }
 
-function outcome(courseId: string, error: PgError | unknown): ReadState {
-  if (isSchemaMissing(error as PgError)) return { missing: true, failed: false };
+/** 0106 creates the view and its function whole, so an error about one column is a failure and never "0106 is not there". */
+function outcome(courseId: string, error: PgError): ReadState {
+  if (isSchemaMissing(error) && error?.code !== "42703" && error?.code !== "PGRST204") return { missing: true, failed: false };
   logFailure(courseId, error);
   return { missing: false, failed: true };
 }
 
 /**
- * The section's figures: one call of course_feedback_summary, ordered by
- * (interaction_id, response), inside one PostgREST page. `capped` when the
- * page is full: the page then says the list is cut off.
+ * The section's figures, ordered by (interaction_id, response), inside one
+ * PostgREST page. `capped` when the page is full: the page then says the
+ * list is cut off.
+ *
+ * Asks 0109's form for the Individual product. Only when PostgREST knows no
+ * such function (PGRST202) does it ask 0106's one-argument form, once, which
+ * merges every product: the answer's `lens` says which. Any other error is
+ * returned as it is. After 0109 is pasted and before PostgREST has read the
+ * new schema, the one-argument form answers the Individual product under the
+ * lens `merged`; the comments then answer `individual`, and the caller sees
+ * the two differ.
  */
 export async function readFeedbackSummary(
   svc: SupabaseClient,
   courseId: string
-): Promise<ReadState & { rows: FeedbackSummaryRow[]; capped: boolean }> {
-  try {
-    const { data, error } = (await svc
-      .rpc("course_feedback_summary", { p_course_id: courseId })
+): Promise<ReadState & { rows: FeedbackSummaryRow[]; capped: boolean; lens: FeedbackLens | null }> {
+  const call = async (args: Record<string, string | null>) =>
+    (await svc
+      .rpc("course_feedback_summary", args)
       .order("interaction_id", { ascending: true })
       .order("response", { ascending: true, nullsFirst: false })
       .range(0, FEEDBACK_PAGE - 1)) as { data: FeedbackSummaryRow[] | null; error: PgError };
-    if (error) return { rows: [], capped: false, ...outcome(courseId, error) };
-    const rows = (data ?? []).map((r) => ({ ...r, learners: Number(r.learners) || 0, responses: Number(r.responses) || 0 }));
-    return { rows, capped: rows.length >= FEEDBACK_PAGE, missing: false, failed: false };
+  try {
+    let lens: FeedbackLens = "individual";
+    let res = await call({ p_course_id: courseId, p_context_kind: "individual", p_instance_id: null });
+    if (res.error?.code === "PGRST202") {
+      lens = "merged";
+      res = await call({ p_course_id: courseId });
+    }
+    if (res.error) return { rows: [], capped: false, lens: null, ...outcome(courseId, res.error) };
+    const rows = (res.data ?? []).map((r) => ({ ...r, learners: Number(r.learners) || 0, responses: Number(r.responses) || 0 }));
+    return { rows, capped: rows.length >= FEEDBACK_PAGE, lens, missing: false, failed: false };
   } catch (e) {
     logFailure(courseId, e);
-    return { rows: [], capped: false, missing: false, failed: true };
+    return { rows: [], capped: false, lens: null, missing: false, failed: true };
   }
 }
 
@@ -448,47 +496,70 @@ const COMMENT_COLUMNS =
 
 /**
  * The newest counted comments of the course (is_latest rows only, so the list
- * matches the counted figure), newest first.
+ * matches the counted figure), newest first: the Individual product's where
+ * the view names the product, else every product's, as `lens` says.
+ *
+ * The read without the filter asks for every column, so its rows tell when
+ * 0109 was committed between the refused read and this one: they would hold
+ * every product beside a Library figure, so that answer is a failure. Only the
+ * named columns leave this function.
  */
 export async function readFeedbackComments(
   svc: SupabaseClient,
-  courseId: string,
+  { orgId, courseId }: FeedbackScope,
   limit = COMMENTS_SHOWN
-): Promise<ReadState & { rows: FeedbackCommentRow[] }> {
+): Promise<ReadState & { rows: FeedbackCommentRow[]; lens: FeedbackLens | null }> {
+  const state: OptionalFilterState = { applies: null };
   try {
-    const { data, error } = (await svc
-      .from("v_course_feedback_responses")
-      .select(COMMENT_COLUMNS)
-      .eq("course_id", courseId)
-      .in("interaction_type", [...COMMENT_TYPES])
-      .not("response", "is", null)
-      .eq("is_latest", true)
-      .order("stored", { ascending: false })
-      .order("statement_row_id", { ascending: false })
-      .limit(limit)) as { data: FeedbackCommentRow[] | null; error: PgError };
-    if (error) return { rows: [], ...outcome(courseId, error) };
-    return { rows: data ?? [], missing: false, failed: false };
+    const { data, error } = await readWithOptionalFilter("context_kind", state, async (apply) => {
+      let q = svc.from("v_course_feedback_responses").select(apply ? COMMENT_COLUMNS : "*").eq("organization_id", orgId).eq("course_id", courseId);
+      if (apply) q = q.eq("context_kind", "individual");
+      return (await q
+        .in("interaction_type", [...COMMENT_TYPES])
+        .not("response", "is", null)
+        .eq("is_latest", true)
+        .order("stored", { ascending: false })
+        .order("statement_row_id", { ascending: false })
+        .limit(limit)) as { data: FeedbackCommentRow[] | null; error: PgError };
+    });
+    if (error) return { rows: [], lens: null, ...outcome(courseId, error) };
+    if (!state.applies) {
+      if ((data ?? []).some((r) => (r as { context_kind?: unknown }).context_kind !== undefined)) {
+        logFailure(courseId, { code: "lens_changed" });
+        return { rows: [], lens: null, missing: false, failed: true };
+      }
+      const names = COMMENT_COLUMNS.split(", ") as Array<keyof FeedbackCommentRow>;
+      const rows = (data ?? []).map((r) => Object.fromEntries(names.map((n) => [n, r[n]])) as unknown as FeedbackCommentRow);
+      return { rows, lens: "merged", missing: false, failed: false };
+    }
+    return { rows: data ?? [], lens: "individual", missing: false, failed: false };
   } catch (e) {
     logFailure(courseId, e);
-    return { rows: [], missing: false, failed: true };
+    return { rows: [], lens: null, missing: false, failed: true };
   }
 }
 
 /**
- * Every eligible row of the course for the CSV, in pages of 1,000 ordered by
- * (stored, statement_row_id), within the optional `stored` bounds, each page
- * handed to `onPage`. Past `maxPages` full pages one more row is probed:
- * when it exists the reader stops with `capped: true` (the route answers 413).
+ * Every eligible row of the course for the CSV, every product, in pages of
+ * 1,000 ordered by (stored, statement_row_id), within the optional `stored`
+ * bounds, each page handed to `onPage`. Past `maxPages` full pages one more
+ * row is probed: when it exists the reader stops with `capped: true` (the
+ * route answers 413).
+ *
+ * The first row decides whether this database names the product. A later row
+ * that disagrees (0109 pasted or taken back between two pages) answers
+ * `failed`, because `is_latest` counts differently on the two and one file
+ * must not hold both.
  */
 export async function pageFeedbackRows(
   svc: SupabaseClient,
-  courseId: string,
+  { orgId, courseId }: FeedbackScope,
   bounds: { gte?: string | null; lt?: string | null },
   onPage: (rows: FeedbackResponseRow[]) => void,
   maxPages = FEEDBACK_EXPORT_MAX_PAGES
 ): Promise<ReadState & { rows: number; capped: boolean }> {
   const query = (from: number, to: number) => {
-    let q = svc.from("v_course_feedback_responses").select("*").eq("course_id", courseId);
+    let q = svc.from("v_course_feedback_responses").select("*").eq("organization_id", orgId).eq("course_id", courseId);
     if (bounds.gte) q = q.gte("stored", bounds.gte);
     if (bounds.lt) q = q.lt("stored", bounds.lt);
     return q
@@ -497,11 +568,16 @@ export async function pageFeedbackRows(
       .range(from, to) as unknown as Promise<{ data: FeedbackResponseRow[] | null; error: PgError }>;
   };
   let total = 0;
+  let named: boolean | null = null;
   try {
     for (let page = 0; page < maxPages; page++) {
       const { data, error } = await query(page * FEEDBACK_PAGE, page * FEEDBACK_PAGE + FEEDBACK_PAGE - 1);
       if (error) return { rows: 0, capped: false, ...outcome(courseId, error) };
       const rows = data ?? [];
+      for (const r of rows) {
+        named ??= r.context_kind !== undefined;
+        if (named !== (r.context_kind !== undefined)) return { rows: 0, capped: false, ...outcome(courseId, { code: "product_columns_changed" }) };
+      }
       total += rows.length;
       onPage(rows);
       if (rows.length < FEEDBACK_PAGE) return { rows: total, capped: false, missing: false, failed: false };
@@ -514,4 +590,27 @@ export async function pageFeedbackRows(
     logFailure(courseId, e);
     return { rows: 0, capped: false, missing: false, failed: true };
   }
+}
+
+/**
+ * The names of the learning paths a file's rows were answered in, of this
+ * organisation only, by id: one read, none when no row names a path. Null when the
+ * names could not be read (one log line with the code): the caller writes no
+ * file, because a path without its name would read as a path that has none.
+ */
+export async function readFeedbackPathNames(
+  svc: SupabaseClient,
+  { orgId, courseId }: FeedbackScope,
+  pathIds: readonly (string | null | undefined)[]
+): Promise<Map<string, string> | null> {
+  const ids = [...new Set(pathIds.filter((id): id is string => !!id))];
+  if (ids.length === 0) return new Map();
+  try {
+    const { data, error } = await svc.from("learning_paths").select("id, name").eq("organization_id", orgId).in("id", ids);
+    if (!error) return new Map(((data ?? []) as Array<{ id: string; name: string }>).map((p) => [p.id, p.name]));
+    logFailure(courseId, error);
+  } catch (e) {
+    logFailure(courseId, e);
+  }
+  return null;
 }

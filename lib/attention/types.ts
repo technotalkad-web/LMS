@@ -104,7 +104,7 @@ export const ATTENTION_PROVIDERS: AttentionProviderMeta[] = [
   {
     type: "overdue",
     label: "Overdue learners",
-    description: "Learners past a course due date who haven't completed it.",
+    description: "A learner is past a due date and has not finished.",
     defaultEnabled: true,
     defaultPriority: "normal",
     configurablePriority: true,
