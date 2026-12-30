@@ -245,7 +245,7 @@ function ItemRow({
         <div className="text-xs text-muted mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
           {it.who && <span className="truncate">{it.who}</span>}
           {it.who && it.context && <span aria-hidden>·</span>}
-          {it.context && <span className="truncate">{it.context}</span>}
+          {it.context && <span className="min-w-0 break-words">{it.context}</span>}
           <span aria-hidden>·</span>
           <LocalDateTime iso={it.occurredAt} />
         </div>
