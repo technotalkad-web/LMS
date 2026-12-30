@@ -16,7 +16,9 @@
  *       with old ones, under a normal and a generic plan, with their limits
  *       and the cap of 60 s; the seed takes no statistics itself;
  *   (e) both timers run at the server's own just-in-time settings: they print
- *       them and set none, and neither does the job.
+ *       them and set none, and neither does the job;
+ *   (f) the scoring timer takes the middle one of three runs, and its path
+ *       subject holds the same number of attempts at every size.
  *
  * No database.
  *
@@ -144,6 +146,16 @@ async function main() {
   eq("both timers print the engine", [timer, read("scripts/scoring-timing/run.mjs")].map((s) => /console\.log\(`[^`]*\$\{db\.engine\}/.test(s)), [true, true]);
   eq("control: a timer or a server that turns it off is caught",
     ["set jit = off", "set local jit to off", "select set_config('jit', 'off', false)", "options: --shm-size=1g -c jit=off"].map((s) => SETS_JIT.test(s)), [true, true, true, true]);
+
+  console.log("\n(f) the scoring timer's runs and its path subject");
+  const scoring = read("scripts/scoring-timing/run.mjs");
+  const subjectProblems = (s: string) => ['const RUNS = Number(opt("runs", "3"));', "const OWN = 200;", "if (own !== OWN) setupError(", "row[body][m.key] = median(rows.map((r) => r[body][m.key]))",
+    'if ((await steps()) !== before) setupError(', "check(r.old.writePath > limit,"].filter((x) => !s.includes(x));
+  eq("three runs, the middle one; 200 attempts at every size, checked; 0107's body over the path writer's limit", subjectProblems(scoring), []);
+  eq("the README says so", ["each time on new databases, and the middle figure of the three counts", "holds 200 attempts at every size"]
+    .filter((x) => !read("scripts/scoring-timing/README.md").includes(x)), []);
+  eq("the job runs it with its own number of runs", /scoring-timing[^\n]*--runs/.test(yml), false);
+  eq("control: a subject of any weight is caught", subjectProblems(scoring.replace("if (own !== OWN) setupError(", "if (own < 1) setupError(")).length, 1);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail) process.exit(1);

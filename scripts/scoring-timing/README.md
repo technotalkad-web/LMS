@@ -3,8 +3,8 @@
 A local harness that puts 0107's two scoring views and 0122's one-pass bodies side by side in one database: the same rows, the plan, and the time of every read that meets them. **It never runs on staging or production.** It builds its own throwaway databases, in memory or (with `--server`) on an empty Postgres on this machine (`scripts/refresh-timing/local-db.mjs`: always 127.0.0.1, any other server refused). It reads no `.env` file and needs no credential.
 
 ```bash
-node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds
-node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 7
+node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds, three runs
+node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 7 --runs 1
 node scripts/scoring-timing/run.mjs --with-0109                      # 0122's bodies only, on the schema with 0109
 ```
 
@@ -14,13 +14,17 @@ PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehear
 
 For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71); then `analyze`, then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
 
+The whole is done three times (`--runs`), each time on new databases, and the middle figure of the three counts.
+
+A writer call reads the learner's own attempts, and the seed gives a learner about 20 at 1,000 and about 200 at 20,000 and above. A limit that is a multiple of the 1,000 figure would then compare a light learner with a heavy one. So the learner of the path calls holds 200 attempts at every size: the timer takes one with 200 or fewer and adds closed, settled ones (three in five Individual ones, the others repeats of path steps already done), checks that no path step of the learner changed, and takes the statistics after that. At 1,000 it adds about 180 rows.
+
 0109 replaces `v_path_step_status`, which the writer call, the launch and the step trigger read. `--with-0109` measures them on the schema with it (0122, 0108 and 0109 after 0112): 0122's bodies only, so the comparison of the two bodies, the control and the limits that are a multiple of 0107's time do not apply; the plans and the fixed limits do.
 
 It fails (exit 1) when:
 
 - the md5 of every row of the two scoring views, the two summaries, `v_path_step_status` or `v_path_progress` differs between the bodies;
 - the plan of a read of one context does not hold the learner and the context on the scan of `course_attempts` inside the scoring subquery, or that of one path and learner of `v_path_step_status` does not hold the learner there;
-- 0107's body is not the slow one at 20,000 attempts and above (the control: the measure would be empty);
+- 0107's body is not the slow one at 20,000 attempts and above, or keeps the path writer's limit there (the controls: the measure would be empty);
 - a measured time is over its limit in the table.
 
 The writer calls work on a row whose settled mark is taken off first, in a transaction that is rolled back, and each answer is checked (official, and the path completed or not), so a call that returns early is an error and not a good time.
@@ -37,7 +41,7 @@ The writer calls work on a row whose settled mark is taken off first, in a trans
 | `refresh_gamification_views()` | 0.5 s | 1.0 s | 3.0 s |
 | `refresh_report_views()` | recorded | recorded | recorded |
 
-The limits are judged on three runs on an idle machine; the middle one counts. "Twice" and "three times the 1,000 figure" have a floor of 1 ms, below which the clock decides. The seed gives a learner about 20 attempts at 1,000 and about 200 at 20,000 and above (the count is printed), so the 1,000 figure is that of a lighter learner. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
+The machine must be idle. "Twice" and "three times the 1,000 figure" have a floor of 1 ms, below which the clock decides. `refresh_report_views()` is measured without 0109's views; its limits (0.5 s and 3.0 s), those of `v_journey_progress` (0.5 s and 1.5 s) and those of the function that completes a path after a step is removed are for the schema with 0109.
 
 ## What a result means
 
