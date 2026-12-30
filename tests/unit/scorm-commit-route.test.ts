@@ -34,7 +34,7 @@
  *
  * No database, no network.
  *
- * Run:  npx tsx tests/unit/scorm-commit-route.test.ts   (or npm run test:unit)
+ * Run:  node scripts/run-unit-tests.mjs scorm-commit-route   (or npm run test:unit)
  */
 import fs from "node:fs";
 import Module from "node:module";

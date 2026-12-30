@@ -1,6 +1,7 @@
 import { createHmac } from "crypto";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { fetchReferenceCodes } from "@/lib/reference-codes";
+import { crmEnabled } from "./flag";
 import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/scoring/attempt-kind";
 
 /**
@@ -61,6 +62,12 @@ import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/sco
  * latch is taken whether or not the organisation has a webhook URL, so a null
  * latch without a marker keeps meaning "the decision to fire was never taken"
  * and an organisation without a URL is not re-swept.
+ *
+ * The CRM switch (ADR 0033 step 3; lib/integrations/flag.ts) is read in the one
+ * function that sends, after the latch. Off therefore behaves as an
+ * organisation without a URL does: the completion takes its latch or its
+ * marker, no request leaves, no row waits for the sweep, and turning the
+ * switch on later sends nothing for it.
  */
 
 export type CompletionWebhookPayload = {
@@ -342,8 +349,9 @@ export async function fireCompletionWebhookForAttempt(
   }
 }
 
-/** The POST itself. `cfg` is the organisation's settings row as the caller read it; null when it has none. */
+/** The POST itself; nothing while the CRM is switched off. `cfg` is the organisation's settings row as the caller read it; null when it has none. */
 async function fireCompletionWebhook(payload: CompletionWebhookPayload, cfg: WebhookSettings | null): Promise<void> {
+  if (!crmEnabled()) return;
   try {
     const url = cfg?.webhook_url?.trim();
     // https only — except loopback, so integration tests can run a local
