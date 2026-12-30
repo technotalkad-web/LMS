@@ -15,9 +15,10 @@
  *   (vi)  a database without 0107: today's reads and today's payload;
  *   (vii) the call counts the header of lib/integrations/webhook-hold.ts uses;
  *   (viii) the CRM switched off (ADR 0033 step 3): the same reads, latch and
- *         marker, no request, and none later when it is switched on. The other
- *         parts run with it on. The sweep with it off is
- *         webhook-hold-route.test.ts's (vii).
+ *         marker, no request, and none later, when it is switched on, for
+ *         what was latched or marked meanwhile. A row that took neither is
+ *         still held, and is sent then. The other parts run with it on. The
+ *         sweep with it off is webhook-hold-route.test.ts's (vii).
  *
  * The timing rules (first fire, re-fire, the latch's error branches) are
  * webhook-hold-route.test.ts's. No database, no network.
@@ -331,6 +332,10 @@ async function main() {
     reset();
     failing = { profile: TIMEOUT };
     eq("a failed read before the latch: as with the switch on, the row stays for the sweep", [await off(() => fireCompletionWebhookForAttempt("a1", 1)), row.completion_webhook_at, count("POST")], [false, null, 0]);
+    failing = {};
+    eq("…and it is sent once the switch is on", [await fireCompletionWebhookForAttempt("a1", 1), typeof row.completion_webhook_at, count("POST")], [true, "string", 1]);
+    reset(INDIVIDUAL, "individual", { completion_webhook_at: T1 });
+    eq("an attempt latched while it was off that passes once it is on: its second message is sent", [await fireCompletionWebhookForAttempt("a1", 1, { refireFrom: T1 }), count("POST")], [true, 1]);
 
     console.log("\nthe stub");
     eq("every request was one the stub knows", unmatched, []);

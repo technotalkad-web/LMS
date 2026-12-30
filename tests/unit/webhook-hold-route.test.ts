@@ -34,8 +34,10 @@
  *         caps are at or below HELD_PAGE_SIZE, so this is the only proof of how
  *         supabase-js encodes it;
  *   (vii) the CRM switched off (ADR 0033 step 3): a completion is latched and
- *         not sent, the sweep empties its list without a request, and the
- *         Attention item is not raised. The other parts run with it on.
+ *         not sent, the sweep empties its list without a request, a few rows a
+ *         run, and the Attention item is not raised. What the sweep has latched
+ *         is not sent when the switch goes on; what it has not reached is. The
+ *         other parts run with it on.
  *
  * "No latch PATCH" means no PATCH whose body carries completion_webhook_at, as
  * revision-gate.test.ts counts them; processStatement's own PATCHes are expected
@@ -1254,6 +1256,16 @@ async function main() {
       process.env.CRM_INTEGRATION = "on";
       const on = await cronBody(await cronPost());
       eq("switched on later: the sweep finds none of them, no CRM POST", [on.webhook_sweep.scanned, on.webhook_sweep.fired, crm().length], [0, [], 0]);
+
+      reset(...ids.map((id) => heldRow(id)));
+      held = [...ids];
+      delete process.env.CRM_INTEGRATION;
+      const before = await cronBody(await cronPost());
+      const none = crm().length;
+      process.env.CRM_INTEGRATION = "on";
+      const during = await cronBody(await cronPost());
+      eq("switched on while rows are still held: those latched before are not sent, the next two are", [before.webhook_sweep.fired.length, none, during.webhook_sweep.fired.length, crm().length], [2, 0, 2, 2]);
+      eq("…and none is both", during.webhook_sweep.fired.filter((id: string) => before.webhook_sweep.fired.includes(id)), []);
     }
 
     console.log("\nthe stub");

@@ -10,6 +10,8 @@
  * It closes entry points, and the send of the completion webhook
  * (lib/integrations/webhook.ts), only (ADR 0033 step 3); step 5 lists the
  * files that never read it.
+ * Before it goes on, no completion may still be held for the webhook's sweep:
+ * held rows are sent once it is on (the header of webhook.ts has the count).
  */
 export const CRM_INTEGRATION_ENV = "CRM_INTEGRATION" as const;
 /** True only when CRM_INTEGRATION is "on", "1" or "true" (trimmed, any case). */

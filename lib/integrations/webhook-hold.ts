@@ -39,6 +39,11 @@
  * update answers a missing column and would fire on every later `terminated`
  * of an unscored module.
  *
+ * The CRM switch (lib/integrations/flag.ts) is not read here. Switched off,
+ * rows are held and swept as ever, at SWEEP_MAX_FIRES a run, and the fire
+ * function latches them without a request; a row still held when the switch
+ * goes on is sent (the header of webhook.ts).
+ *
  * The start date. WEBHOOK_HOLD_SWEEP_FROM bounds the sweep and the provider
  * from below: rows completed before it were handled under the old rule and
  * are never touched, whatever their latch (the CRM reconciles them through
