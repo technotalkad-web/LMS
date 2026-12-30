@@ -490,7 +490,7 @@ console.log("\nthe eight paged attempts reads use readPagedWithOptionalColumn, e
     "app/[org]/(admin)/attempt-requests/page.tsx": [
       // ADR 0024 P2-3: the preview filter inside, one decision for every page.
       ["the call: the requests' versions and learners, in id order, an empty answer an error, previews dropped",
-        /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(svc\.from\("course_attempts"\)\.select\(cols\)\.in\("course_version_id", verIds\)\.in\("user_id", userIds\), apply\)\s*\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/],
+        /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(\s*svc\s*\.from\("course_attempts"\)\s*\.select\(apply \? `\$\{cols\}, context_kind, context_key` : cols\)\s*\.in\("course_version_id", verIds\)\s*\.in\("user_id", userIds\),\s*apply\s*\)\s*\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/],
       ["the error rule: the rows read so far, and the history unavailable", /if \(attemptsRead\.error\) \{\s*historyUnavailable = true;/],
     ],
     "lib/attempts/grant.ts": [

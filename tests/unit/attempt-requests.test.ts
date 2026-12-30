@@ -265,7 +265,7 @@ console.log("\nThe Attempt Requests page: the strict chain read, the request-tim
   eq("the attempts select names status and adds is_revision through readPagedWithOptionalColumn (the first page decides)",
     /const ATTEMPT_COLUMNS = "[^"]*\bstatus\b[^"]*";/.test(src) &&
       // ADR 0024 P2-3: the query sits in the preview filter.
-      /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(svc\s*\.from\("course_attempts"\)\s*\.select\(cols\)[\s\S]*?\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/.test(src) &&
+      /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(\s*svc\s*\.from\("course_attempts"\)\s*\.select\(apply \? `\$\{cols\}, context_kind, context_key` : cols\)[\s\S]*?\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/.test(src) &&
       !/= usedColumns;|readWithOptionalColumn\b/.test(src), true);
   eq("…an attempts page with neither rows nor an error is an error, so it too sets historyUnavailable (nullIsError)",
     /ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);\s*if \(attemptsRead\.error\) \{\s*historyUnavailable = true;/.test(src), true);
@@ -278,13 +278,13 @@ console.log("\nThe Attempt Requests page: the strict chain read, the request-tim
   eq("…the rows read so far are still grouped (the live figures), the old silent break is gone", [/for \(const a of attemptsRead\.data\) \{/.test(src), /if \(res\.error\) break;/.test(src)], [true, false]);
   eq("the grant links: grantSnapshotForUsers in a try whose catch sets historyUnavailable; the fail-soft read is gone",
     [/try \{\s*snapshots = await grantSnapshotForUsers\(svc, org\.id, courseIds, userIds\);\s*\} catch \(e\) \{\s*historyUnavailable = true;/.test(src), /fetchGrantRetakeIdsForUsers/.test(src)], [true, false]);
-  eq("the chain per (learner, course): officialHistory over the snapshot's rows; none while unavailable",
+  eq("the chain per (learner, course, context): officialHistory over the snapshot's rows; none while unavailable",
     /history: historyUnavailable \? null : officialHistory\(list, snap\?\.rows \?\? \[\]\),/.test(src), true);
   eq("a decided row's result is the chain at the request's created_at", /r\.status !== "pending" && cur\.history \? officialResultAt\(cur\.history, r\.created_at\) : null/.test(src), true);
-  eq("result_stands: resultStands over pass_required, pending rows only, false while unavailable",
-    /stands: !historyUnavailable && resultStands\(sc, passRequired\.has\(r\.course_id\)\),/.test(src) && /result_stands: r\.status === "pending" && cur\.stands,/.test(src), true);
+  eq("result_stands: resultStands over the row's own rule, pending rows only, false while unavailable",
+    /stands: !historyUnavailable && rule !== null && resultStands\(sc, rule\),/.test(src) && /result_stands: r\.status === "pending" && cur\.stands,/.test(src), true);
   eq("the row carries request_time_result, history_unavailable and opened_retake (used grants only)",
-    [/request_time_result: atRequest \?/.test(src), /history_unavailable: historyUnavailable,/.test(src), /opened_retake: r\.status === "approved" && r\.used_attempt_id \? openedRetake\(found, r\.used_attempt_id\) : null,/.test(src)], [true, true, true]);
+    [/request_time_result: atRequest \?/.test(src), /history_unavailable: historyUnavailable \|\| /.test(src), /opened_retake: r\.status === "approved" && r\.used_attempt_id \? openedRetake\(r\.used_attempt_id\) : null,/.test(src)], [true, true, true]);
   eq("the source type admits restart", /source: "request" \| "bulk" \| "manager" \| "ticket" \| "restart";/.test(src), true);
 }
 

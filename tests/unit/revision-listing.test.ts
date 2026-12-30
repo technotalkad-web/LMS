@@ -105,7 +105,7 @@ const DEFINITIONS = ["lib/scoring/policy.ts", "lib/scoring/official-history.ts",
  * the same words.
  */
 const FALLBACK_RE = /read(?:Paged)?WithOptionalColumn<[^>]*>\(\s*"is_revision",/;
-const DYNAMIC_SELECT_RE = /\.from\(\s*"course_attempts"\s*\)\s*\.select\(\s*(?:columns|cols)\s*\)|fetchByIds<AttemptRow>\(\s*svc,\s*"course_attempts",\s*columns,/;
+const DYNAMIC_SELECT_RE = /\.from\(\s*"course_attempts"\s*\)\s*\.select\(\s*(?:apply \? `\$\{cols\}, [a-z_, ]+` : )?(?:columns|cols)\s*\)|fetchByIds<AttemptRow>\(\s*svc,\s*"course_attempts",\s*columns,/;
 const STAR_SELECT_RE = /\.from\(\s*"course_attempts"\s*\)\s*\.select\(\s*"\*"\s*\)/;
 const selectsFlag = (src: string) => (FALLBACK_RE.test(src) && DYNAMIC_SELECT_RE.test(src)) || STAR_SELECT_RE.test(src);
 

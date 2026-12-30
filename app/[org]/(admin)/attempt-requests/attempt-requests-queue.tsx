@@ -26,9 +26,16 @@ import {
   StatusPill,
 } from "@/components/admin";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
+import { placeLabel, type ContextPlace } from "@/lib/attempts/request-decision";
 
 export type AttemptRequestRow = {
   id: string;
+  /**
+   * The product the row belongs to (ADR 0024 step 37): its figures, its
+   * confirmation box and the attempt it grants are that product's alone.
+   * Null on a database whose rows carry no context: no chip.
+   */
+  place: ContextPlace | null;
   status: "pending" | "approved" | "rejected" | "expired";
   /** "restart": re-issued by a forced restart (ADR 0014 step 8). */
   source: "request" | "bulk" | "manager" | "ticket" | "restart";
@@ -63,7 +70,13 @@ export type AttemptRequestRow = {
   opened_retake: { attempt_id: string; status: string | null; score: number | null } | null;
 };
 
-export type BulkCourse = { id: string; title: string; code: string | null };
+export type BulkCourse = {
+  id: string;
+  title: string;
+  code: string | null;
+  /** The active learning paths that hold the course; null when they could not be read or grants have no context yet. */
+  paths: Array<{ id: string; name: string }> | null;
+};
 
 type Filter = "pending" | "approved" | "rejected" | "all";
 
@@ -347,6 +360,11 @@ function RequestCard({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <StatusBadge row={r} />
+            {r.place && (
+              <span className="text-[11px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-full px-2 py-0.5 max-w-full truncate">
+                {placeLabel(r.place)}
+              </span>
+            )}
             {r.source !== "request" && (
               <span className="text-[10px] uppercase tracking-wider font-semibold text-muted border border-line rounded-full px-2 py-0.5">
                 {r.source === "manager"
@@ -411,6 +429,11 @@ function RequestCard({
               </label>
             </div>
           ) : null}
+          {r.place?.kind === "path" && (
+            <p className="text-xs text-muted">
+              This attempt can be used only inside {r.place.path_name ?? "this Learning Path"}.
+            </p>
+          )}
           <textarea
             value={note}
             onChange={(e) => setNote(e.target.value)}

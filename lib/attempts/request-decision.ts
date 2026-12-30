@@ -55,6 +55,23 @@ export function resultStands(scoring: ScoringResult, passRequired: boolean): boo
   return officialDone(scoring, passRequired) && scoring.officialStatus !== "failed";
 }
 
+/**
+ * A request's product context as the routes take it and answer it (ADR 0024
+ * step 37): the wire form of RequestContext (lib/attempts/request-context.ts).
+ * It sits here so the learner's button and the administrator's queue, which
+ * run in the browser, share it.
+ */
+export type WireContext = { kind: "individual" } | { kind: "path"; path_id: string };
+
+/** The context a request or a grant belongs to, for the administrator's screens. */
+export type ContextPlace = { kind: "individual" | "path" | "journey"; path_name: string | null };
+
+/** The product's name on an administrator's screen: "Library" or "Learning Path: <name>". */
+export function placeLabel(place: ContextPlace): string {
+  if (place.kind === "path") return place.path_name ? `Learning Path: ${place.path_name}` : "Learning Path";
+  return place.kind === "journey" ? "Journey" : "Library";
+}
+
 export type RequestDecision = "ok" | "no_official_result" | "retake_live";
 
 /**
