@@ -74,7 +74,9 @@ export const dynamic = "force-dynamic";
  * heartbeats there are naturally stale and must not page anyone). A stale job
  * of SUBDAILY_STALE_WARN reads WARN instead, up to SUBDAILY_STALE_DEGRADED_MIN;
  * a job never seen reads DEGRADED; a job of ERRORED_WARN whose last run errored
- * reads WARN (lib/ops/health-status.ts).
+ * reads WARN, and so does a job of SLOW_WARN whose last good run was slow
+ * (lib/ops/health-status.ts). Slow is read from last_detail, so only a caller
+ * with the secret sees it: the watchdog and the digest have it.
  */
 
 type Check = { status: CheckStatus; latency_ms?: number; detail?: unknown };
@@ -134,6 +136,13 @@ const SUBDAILY_STALE_DEGRADED_MIN = 26 * 60;
  * heartbeat rule. tests/unit/cron-cadence.test.ts checks the list.
  */
 const ERRORED_WARN = ["lrs-forward", "reminders", "journey-nudges", "refresh-report-views"];
+
+/**
+ * The jobs whose last good run reads "warn" when its detail names slow steps
+ * (slowSteps): the nightly refresh, before a step reaches the limit it is
+ * held to (app/api/cron/refresh-report-views/route.ts).
+ */
+const SLOW_WARN = ["refresh-report-views"];
 
 const OUTBOX_BACKLOG_WARN = 50; // overdue-but-undelivered statements
 const EMAIL_FAILURES_WARN = 5; // failed sends in the last 24h
@@ -219,7 +228,8 @@ async function checkCrons(
       staleWarnOnly: SUBDAILY_STALE_WARN,
       staleDegradedAfterMin: SUBDAILY_STALE_DEGRADED_MIN,
       erroredWarn: ERRORED_WARN,
-      rows: rows.map((r) => ({ name: r.name, last_run_at: r.last_run_at, last_status: r.last_status })),
+      slowWarn: SLOW_WARN,
+      rows,
       nowMs: Date.now(),
       expectCrons,
     });

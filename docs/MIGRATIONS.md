@@ -181,7 +181,7 @@ Each file's header is the full rule; this is the cross-file summary.
   and check that all four parts answered: `ok=true`, `entries=12`,
   `entry_errors=0`, and `parts` among the keys (without it the route used the
   single call). An entry with an error makes the call answer 500; `slow` among
-  the keys is a note about time, not a fault (`ops/RUNBOOK.md` 6.6).
+  the keys is a warning about time, not a fault (`ops/RUNBOOK.md` 6.6).
   By hand: never refresh `mv_product_dashboard` or
   `mv_journey_enrollment_status` alone, because both read
   `mv_journey_progress` and would put a new time on its old rows; run

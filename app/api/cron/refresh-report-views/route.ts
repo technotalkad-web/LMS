@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient as createServiceClient, type SupabaseClient } from "@supabase/supabase-js";
 import { recordHeartbeat } from "@/lib/ops/heartbeat";
+import { SLOW_STEPS_KEY, type SlowStep } from "@/lib/ops/health-status";
 import {
   NO_FUNCTION,
   REPORT_DRAIN_MAX_CALLS,
@@ -55,7 +56,8 @@ import {
  * sum of its entries' times, and SLOW_SINGLE_CALL_MS for the single call, by
  * the time of the call. It is a warning: the answer stays 200 and the
  * heartbeat "ok", with `slow` in its detail (last_status takes only "ok" and
- * "error", migration 0050). A run that reads red has no `slow`.
+ * "error", migration 0050). Health reads "warn" from it (SLOW_STEPS_KEY). A
+ * run that reads red has no `slow`.
  *
  * Subrequests: at most REPORT_DRAIN_MAX_CALLS (8) drain calls, four part
  * calls (or the first and the fall-back) and the heartbeat, 13.
@@ -107,7 +109,6 @@ const UNEXPECTED_SHAPE = "answered an unexpected shape";
 
 const SLOW_PART_MS = 1875;
 const SLOW_SINGLE_CALL_MS = 1500;
-type SlowStep = { step: string; ms: number };
 
 /** The time the database spent on these entries: the sum of their own times. */
 function entriesMs(entries: readonly unknown[]): number {
@@ -186,7 +187,7 @@ async function run() {
     ...entries,
     parts,
     completion_sweep_drain,
-    ...(failures.length > 0 ? { error: failures.join("; ") } : slow.length > 0 ? { slow } : {}),
+    ...(failures.length > 0 ? { error: failures.join("; ") } : slow.length > 0 ? { [SLOW_STEPS_KEY]: slow } : {}),
   };
 }
 
@@ -221,7 +222,7 @@ async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
     ...(failures.length > 0
       ? { error: failures.join("; ") }
       : total_ms >= SLOW_SINGLE_CALL_MS
-        ? { slow: [{ step: "single call", ms: total_ms }] satisfies SlowStep[] }
+        ? { [SLOW_STEPS_KEY]: [{ step: "single call", ms: total_ms }] satisfies SlowStep[] }
         : {}),
   };
 }

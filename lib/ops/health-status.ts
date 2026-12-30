@@ -21,6 +21,12 @@
  * production only. Staleness is read first and keeps its rules. Any other
  * job's errored last run still reads "ok"; its state says last-run-errored.
  *
+ * A slow last run (ADR 0024 phase 7): a job in `slowWarn`
+ * (refresh-report-views) whose last run was good, whose heartbeat is not
+ * stale and whose last_detail names slow steps (slowSteps) reads "warn", on
+ * production only; its state stays "ok" with `slow` beside it. last_status
+ * cannot say it: the table takes "ok" and "error" only (migration 0050).
+ *
  * Email (ADR 0029 section H, decision 5):
  *   - the `email` check counts failed notification_log rows of every event
  *     but password_reset and magic_link (EMAIL_CHECK_IGNORED_EVENTS), the
@@ -105,9 +111,29 @@ export function classifyPlatformEmail(input: {
   return { status, reasons: [...fails, ...warns] };
 }
 
-export type HeartbeatRow = { name: string; last_run_at: string; last_status: string };
+/** The key of a good run's detail that names its slow steps: the nightly route writes it, slowSteps reads it. */
+export const SLOW_STEPS_KEY = "slow";
+export type SlowStep = { step: string; ms: number };
+
+/**
+ * The slow steps a heartbeat's detail names, or none. Only the exact shape
+ * counts, a list whose every item is {step, ms}: a detail that is missing,
+ * cut, of an older run or of another shape reads as not slow. Never throws.
+ */
+export function slowSteps(detail: unknown): SlowStep[] {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return [];
+  const list = (detail as Record<string, unknown>)[SLOW_STEPS_KEY];
+  if (!Array.isArray(list)) return [];
+  const isStep = (s: unknown) =>
+    !!s && typeof s === "object" && typeof (s as SlowStep).step === "string" && Number.isFinite((s as SlowStep).ms);
+  return list.every(isStep) ? (list as SlowStep[]) : [];
+}
+
+export type HeartbeatRow = { name: string; last_run_at: string; last_status: string; last_detail?: unknown };
 export type CronJobState = {
   status: "ok" | "stale" | "never-seen" | "last-run-errored";
+  /** The last run was good and slow (`slowWarn` jobs only). */
+  slow?: true;
   last_run_at?: string;
   age_min?: number;
 };
@@ -122,6 +148,7 @@ export function classifyCrons(input: {
   staleWarnOnly: readonly string[];
   staleDegradedAfterMin: number;
   erroredWarn: readonly string[];
+  slowWarn?: readonly string[];
   rows: HeartbeatRow[];
   nowMs: number;
   expectCrons: boolean;
@@ -129,6 +156,7 @@ export function classifyCrons(input: {
   const byName = new Map(input.rows.map((r) => [r.name, r]));
   const warnOnly = new Set(input.staleWarnOnly);
   const erroredWarn = new Set(input.erroredWarn);
+  const slowWarn = new Set(input.slowWarn ?? []);
   const jobs: Record<string, CronJobState> = {};
   const levels: Record<string, "ok" | "warn" | "fail"> = {};
   for (const [name, cadence] of Object.entries(input.cadenceMin)) {
@@ -141,14 +169,16 @@ export function classifyCrons(input: {
     }
     const ageMin = Math.round((input.nowMs - new Date(row.last_run_at).getTime()) / 60_000);
     const isStale = ageMin > cadence;
+    const slow = !isStale && row.last_status === "ok" && slowWarn.has(name) && slowSteps(row.last_detail).length > 0;
     jobs[name] = {
       status: isStale ? "stale" : row.last_status === "ok" ? "ok" : "last-run-errored",
       last_run_at: row.last_run_at,
       age_min: ageMin,
+      ...(slow ? { slow: true as const } : {}),
     };
     if (!input.expectCrons) continue;
     if (!isStale) {
-      if (erroredWarn.has(name) && row.last_status !== "ok") levels[name] = "warn";
+      if (slow || (erroredWarn.has(name) && row.last_status !== "ok")) levels[name] = "warn";
       continue;
     }
     levels[name] = warnOnly.has(name) && ageMin <= input.staleDegradedAfterMin ? "warn" : "fail";
