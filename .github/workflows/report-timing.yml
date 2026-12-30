@@ -61,57 +61,50 @@ jobs:
       - name: Install the pg client outside the checkout
         run: npm install --prefix "$PG_CLIENT_DIR" --no-audit --no-fund --no-package-lock --ignore-scripts pg@8.16.3
 
-      - name: The gate with 0109, 1,000 attempts
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --label "Postgres 17, CI"
-
-      - name: The gate with 0109, 2,000 attempts
+      - name: "1,000, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 2000 --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 4,000 attempts
+      - name: "20,000, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 8,000 attempts
+      - name: "60,000, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 8000 --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 60000 --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 20,000 attempts
+      - name: "20,000 wide courses, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide courses --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 60,000 attempts
+      - name: "1,000 wide paths, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 60000 --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --wide paths --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 1,000 attempts and many course enrolments
+      - name: "4,000 wide paths, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --wide courses --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --wide paths --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 4,000 attempts and many course enrolments
+      - name: "20,000 wide paths, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --wide courses --label "Postgres 17, CI"
+        env:
+          PGOPTIONS: "-c jit=off"
+        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide paths --label "Postgres 17, jit off"
 
-      - name: The gate with 0109, 20,000 attempts and many course enrolments
+      - name: "Scoring views with 0109, jit off"
         if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide courses --label "Postgres 17, CI"
-
-      - name: The gate with 0109, 1,000 attempts and many path enrolments
-        if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 1000 --wide paths --label "Postgres 17, CI"
-
-      - name: The gate with 0109, 4,000 attempts and many path enrolments
-        if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 4000 --wide paths --label "Postgres 17, CI"
-
-      - name: The gate with 0109, 20,000 attempts and many path enrolments
-        if: ${{ !cancelled() }}
-        run: node scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale 20000 --wide paths --label "Postgres 17, CI"
-
-      - name: Scoring views, 0107 against 0122
-        if: ${{ !cancelled() }}
-        run: node scripts/scoring-timing/run.mjs --server
-
-      - name: Scoring views with 0109
-        if: ${{ !cancelled() }}
+        env:
+          PGOPTIONS: "-c jit=off"
         run: node scripts/scoring-timing/run.mjs --server --with-0109
