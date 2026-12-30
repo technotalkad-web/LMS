@@ -43,7 +43,12 @@
  *         empty answer is an error; an entry's own error, "not run" and
  *         report_refresh_log included, reads red; a fall-back whose answer holds the
  *         matview only 0109 adds reads red; so does a drain that is not
- *         found beside parts that are. The request count is held to 13.
+ *         found beside parts that are. The request count is held to 13;
+ *   (vi)  a slow run: a part whose entries add up to 1,875 ms, or a single
+ *         call of 1,500 ms, is named in `slow`, 200 and a heartbeat "ok"
+ *         with it in the detail; an error wins and leaves `slow` out. Every
+ *         heartbeat of this file has a last_status that migration 0050's
+ *         check takes: the stub answers 201 to any word, the database does not.
  *
  * No database, no network.
  *
@@ -76,6 +81,12 @@ let partScript: Record<number, PartAnswer> | null = null;
 const PART_ABSENT: PartAnswer = { error: { code: "PGRST202", message: "Could not find the function public.refresh_report_views_part(p_part) in the schema cache" }, status: 404 };
 const PART_CANCELLED: PartAnswer = { error: { code: "57014", message: "canceling statement due to statement timeout" }, status: 500 };
 const unmatched: string[] = [];
+/** The clock: real time plus what the stubbed single call is said to have taken. */
+const realNow = Date.now;
+let clockAhead = 0;
+let singleCallMs = 0;
+/** Every last_status the route wrote. */
+const statuses = new Set<string>();
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -96,6 +107,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return "error" in a ? json(a.error, a.status) : json(a.body);
   }
   if (url.pathname === "/rest/v1/rpc/refresh_report_views") {
+    clockAhead += singleCallMs;
     return "error" in answer ? json(answer.error, 500) : json(answer.body);
   }
   if (url.pathname === "/rest/v1/rpc/refresh_report_views_part" && method === "POST") {
@@ -148,6 +160,7 @@ async function main() {
   process.env.CRON_SECRET = SECRET;
   const realFetch = globalThis.fetch;
   globalThis.fetch = stub as typeof fetch;
+  Date.now = () => realNow() + clockAhead;
   try {
     const route = await import("../../app/api/cron/refresh-report-views/route");
     const call = async (secret: string | null = SECRET, method: "POST" | "GET" = "POST") => {
@@ -159,6 +172,7 @@ async function main() {
       }));
       const body = (await res.json()) as Body;
       const beats = requests.filter((r) => r.path === "/rest/v1/ops_heartbeats" && r.method === "POST").map((r) => JSON.parse(r.body) as Heartbeat);
+      for (const b of beats) statuses.add(b.last_status);
       const rpcs = requests.filter((r) => r.path === "/rest/v1/rpc/refresh_report_views").length;
       const drains = requests.filter((r) => r.path === "/rest/v1/rpc/sweep_completion_side_effects_timed").length;
       const order = requests.map((r) =>
@@ -437,9 +451,34 @@ async function main() {
       console.log(`  measured: the longest run (${REPORT_DRAIN_MAX_CALLS} drain calls, four parts) makes ${r.count} subrequests`);
       eq("the request count, measured, is held to 13", [r.count <= 13, r.status], [true, 200]);
     }
+
+    console.log("\n(vi) a slow run");
+    {
+      const timed = (names: string[], times: number[]) => ({ body: names.map((v, i) => ({ ...view(v), ms: times[i] })) });
+      drainScript = [];
+      partScript = { ...goodParts(), 1: timed(PART_VIEWS[1], [1000, 874]), 3: timed(PART_VIEWS[3], [900.4, 900.3, 74.3]) };
+      const r = await call();
+      eq("a part whose entries add up to 1,875 ms: 200, ok, named in slow; 1,874 ms is not", [r.status, r.body.ok, r.body.slow, "error" in r.body], [200, true, [{ step: "part 3", ms: 1875 }], false]);
+      eq("…the heartbeat reads ok, with slow in its detail", r.beats.map((b) => [b.last_status, b.last_detail?.slow]), [["ok", [{ step: "part 3", ms: 1875 }]]]);
+      partScript = { ...goodParts(), 2: PART_CANCELLED, 3: timed(PART_VIEWS[3], [3000, 0, 0]) };
+      const both = await call();
+      eq("slow and cancelled: red, and no slow", [both.status, both.beats.map((b) => b.last_status), "slow" in both.body], [500, ["error"], false]);
+      partScript = null;
+      answer = { body: VIEWS };
+      singleCallMs = 1500;
+      const single = await call();
+      eq("a single call of 1,500 ms: 200, heartbeat ok, named in slow", [single.status, single.beats.map((b) => b.last_status), (single.body.slow as { step: string; ms: number }[])?.map((s) => [s.step, s.ms >= 1500])],
+        [200, ["ok"], [["single call", true]]]);
+      singleCallMs = 0;
+      eq("a quick one has no slow", "slow" in (await call()).body, false);
+      const check = /last_status\s+text[^\n]*check \(last_status in \(([^)]*)\)\)/.exec(fs.readFileSync(path.resolve(__dirname, "../../supabase/migrations/0050_ops_heartbeats.sql"), "utf8"));
+      const allowed = (check?.[1] ?? "").split(",").map((s) => s.trim().replace(/'/g, ""));
+      eq("every heartbeat of this file has a last_status the table takes", [[...statuses].sort(), [...statuses].filter((s) => !allowed.includes(s))], [["error", "ok"], []]);
+    }
     eq("every request the route made was stubbed", unmatched, []);
   } finally {
     globalThis.fetch = realFetch;
+    Date.now = realNow;
   }
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail > 0) process.exit(1);

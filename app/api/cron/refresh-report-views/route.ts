@@ -50,6 +50,13 @@ import {
  * single call: 500, a heartbeat that reads "error", and the view named in
  * `error`. The views without an error are refreshed all the same.
  *
+ * A good run that took long says so in `slow`, {step, ms} for each step past
+ * its line, half of what the step is held to: SLOW_PART_MS for a part, by the
+ * sum of its entries' times, and SLOW_SINGLE_CALL_MS for the single call, by
+ * the time of the call. It is a warning: the answer stays 200 and the
+ * heartbeat "ok", with `slow` in its detail (last_status takes only "ok" and
+ * "error", migration 0050). A run that reads red has no `slow`.
+ *
  * Subrequests: at most REPORT_DRAIN_MAX_CALLS (8) drain calls, four part
  * calls (or the first and the fall-back) and the heartbeat, 13.
  *
@@ -98,6 +105,15 @@ const ONLY_0109 = "mv_journey_progress";
 /** An answer without entries cannot say that a view was refreshed, so it never reads green. */
 const UNEXPECTED_SHAPE = "answered an unexpected shape";
 
+const SLOW_PART_MS = 1875;
+const SLOW_SINGLE_CALL_MS = 1500;
+type SlowStep = { step: string; ms: number };
+
+/** The time the database spent on these entries: the sum of their own times. */
+function entriesMs(entries: readonly unknown[]): number {
+  return Math.round(entries.reduce<number>((sum, e) => sum + (Number((e as { ms?: unknown } | null)?.ms) || 0), 0));
+}
+
 type PartRun = { part: number; ms: number; error: string | null };
 type RpcError = { code?: string; message: string };
 
@@ -142,6 +158,7 @@ async function run() {
 
   const entries: unknown[] = [];
   const parts: PartRun[] = [];
+  const slow: SlowStep[] = [];
   for (const part of PARTS) {
     const t0 = Date.now();
     const { data, error } = await svc.rpc("refresh_report_views_part", { p_part: part });
@@ -154,6 +171,8 @@ async function run() {
     } else {
       parts.push({ part, ms, error: null });
       entries.push(...data);
+      const spent = entriesMs(data);
+      if (spent >= SLOW_PART_MS) slow.push({ step: `part ${part}`, ms: spent });
     }
   }
 
@@ -167,7 +186,7 @@ async function run() {
     ...entries,
     parts,
     completion_sweep_drain,
-    ...(failures.length === 0 ? {} : { error: failures.join("; ") }),
+    ...(failures.length > 0 ? { error: failures.join("; ") } : slow.length > 0 ? { slow } : {}),
   };
 }
 
@@ -199,7 +218,11 @@ async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
     total_ms,
     ...entries,
     completion_sweep_drain,
-    ...(failures.length === 0 ? {} : { error: failures.join("; ") }),
+    ...(failures.length > 0
+      ? { error: failures.join("; ") }
+      : total_ms >= SLOW_SINGLE_CALL_MS
+        ? { slow: [{ step: "single call", ms: total_ms }] satisfies SlowStep[] }
+        : {}),
   };
 }
 
