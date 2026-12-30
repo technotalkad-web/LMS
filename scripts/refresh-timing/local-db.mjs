@@ -37,7 +37,13 @@ export function refusal(names, address, hosted) {
   return other.length ? `the server holds ${other.length} database(s) of its own` : null;
 }
 
-async function openPglite() {
+/** The server's own just-in-time settings, printed with every result (0109 turns jit off on its own functions; the scoring timer takes a second pass with jit off for its session). */
+async function jitOf(query) {
+  const j = (await query("select current_setting('jit') as jit, current_setting('jit_above_cost') as cost, pg_jit_available() as available")).rows[0];
+  return `jit ${j.jit}, jit_above_cost ${j.cost}, pg_jit_available ${j.available}`;
+}
+
+async function openPglite(plans) {
   const dir = process.env.PGLITE_DIR
     ? path.resolve(process.env.PGLITE_DIR)
     : path.join(os.tmpdir(), `lms-migration-rehearsal-pglite-${PGLITE_VERSION}`);
@@ -54,13 +60,18 @@ async function openPglite() {
   const dot = pkg.exports?.["."];
   const entry = (typeof dot === "string" ? dot : dot?.import?.default ?? dot?.import) ?? pkg.module ?? pkg.main;
   const { PGlite } = await import(pathToFileURL(path.join(pkgDir, entry)).href);
-  const db = await PGlite.create();
+  // auto_explain comes with PGlite; it is loaded for --plans of the scoring timer only
+  const extensions = plans ? { auto_explain: (await import(pathToFileURL(path.join(pkgDir, "dist", "contrib", "auto_explain.js")).href)).auto_explain } : {};
+  const db = await PGlite.create({ extensions });
+  const heard = { onNotice: (n) => listener?.(n.message) };
+  let listener = null;
   const version = (await db.query("show server_version")).rows[0].server_version;
   return {
     version,
-    engine: `PGlite ${PGLITE_VERSION} (Postgres ${version})`,
-    exec: (sql) => db.exec(sql),
-    query: (sql, params) => db.query(sql, params),
+    engine: `PGlite ${PGLITE_VERSION} (Postgres ${version}; ${await jitOf((sql) => db.query(sql))})`,
+    exec: (sql) => db.exec(sql, heard),
+    query: (sql, params) => db.query(sql, params, heard),
+    onNotice: (fn) => { listener = fn; },
     close: () => db.close(),
   };
 }
@@ -95,9 +106,10 @@ async function openServer() {
   const version = (await db.query("show server_version")).rows[0].server_version;
   return {
     version,
-    engine: `Postgres ${version} (a server on this machine)`,
+    engine: `Postgres ${version} (a server on this machine; ${await jitOf((sql) => db.query(sql))})`,
     exec: (sql) => db.query(sql),
     query: (sql, params) => db.query(sql, params),
+    onNotice: (fn) => { db.removeAllListeners("notice"); if (fn) db.on("notice", (n) => fn(n.message)); },
     close: async () => {
       await db.end();
       await drop(admin);
@@ -106,5 +118,5 @@ async function openServer() {
   };
 }
 
-/** One empty database: {version, engine, exec(sql), query(sql, params), close()}. */
-export const openDatabase = ({ server = false } = {}) => (server ? openServer() : openPglite());
+/** One empty database: {version, engine, exec(sql), query(sql, params), onNotice(fn(text)), close()}. `plans`: auto_explain can be loaded (a server has it already). */
+export const openDatabase = ({ server = false, plans = false } = {}) => (server ? openServer() : openPglite(plans));

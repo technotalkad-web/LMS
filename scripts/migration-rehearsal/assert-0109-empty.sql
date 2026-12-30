@@ -48,7 +48,7 @@ begin
   -- rows the run stores
   got := pg_temp.nightly();
   got := got || '; ' || pg_temp.daily() || '; aggregate ' || (select count(*) from public.mv_product_dashboard_agg);
-  if got is distinct from '12 entries, 0 with an error, snapshot 0; 0 rows, 0 organisations, kinds -, sum 0, 0 of another day, '
+  if got is distinct from '13 entries, 0 with an error, snapshot 0; 0 rows, 0 organisations, kinds -, sum 0, 0 of another day, '
                           || '0 of another instance; aggregate 0' then
     bad := bad || format('(1) %s', got);
   end if;
@@ -59,7 +59,7 @@ begin
     ('00000000-0000-0000-0000-000109b00002', 'EB (0109)', 'eb-0109');
   got := pg_temp.nightly();
   got := got || '; ' || pg_temp.daily();
-  if got is distinct from '12 entries, 0 with an error, snapshot 8; 8 rows, 2 organisations, kinds all,individual,journey,path, '
+  if got is distinct from '13 entries, 0 with an error, snapshot 8; 8 rows, 2 organisations, kinds all,individual,journey,path, '
                           || 'sum 0, 0 of another day, 0 of another instance' then
     bad := bad || format('(2) %s', got);
   end if;
@@ -70,7 +70,7 @@ begin
   -- (3)
   got := pg_temp.nightly();
   got := got || '; ' || pg_temp.daily();
-  if got is distinct from '12 entries, 0 with an error, snapshot 0; 8 rows, 2 organisations, kinds all,individual,journey,path, '
+  if got is distinct from '13 entries, 0 with an error, snapshot 0; 8 rows, 2 organisations, kinds all,individual,journey,path, '
                           || 'sum 0, 0 of another day, 0 of another instance' then
     bad := bad || format('(3) %s', got);
   end if;

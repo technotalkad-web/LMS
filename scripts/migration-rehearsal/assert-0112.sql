@@ -30,8 +30,8 @@
 --   (5) a row whose writer call raises 55P03 (a lock wait past the 1 s
 --       lock_timeout) is counted in failed with that code, stays a
 --       candidate, and the rows after it are still handled
---   (6) both refresh functions answer seven and three entries (twelve and
---       three once 0109 is there: its four matviews and its daily snapshot
+--   (6) both refresh functions answer seven and three entries (thirteen and
+--       three once 0109 is there: its five matviews and its daily snapshot
 --       join the nightly run), every view
 --       entry refreshed with its error null, the five-key completion_sweep
 --       entry last, its sweep the six-key answer; with a writer that sleeps
@@ -178,7 +178,10 @@ begin
       continue;
     end if;
     if g.args <> r.args or g.ret <> 'jsonb' or g.lang <> r.lang or g.vol <> r.vol or not g.prosecdef
-       or g.proconfig is distinct from r.cfg or g.cmt is null then
+       -- 0109 turns jit off on the two refresh functions
+       or g.proconfig is distinct from (r.cfg || case when r.fn like 'public.refresh\_%' and to_regclass('public.report_refresh_log') is not null
+                                                      then array['jit=off'] else '{}'::text[] end)
+       or g.cmt is null then
       bad := bad || format('%s: (%s) %s %s %s definer %s config %s comment %s', r.fn, g.args, g.ret, g.lang, g.vol,
                            g.prosecdef, g.proconfig, g.cmt is not null);
     end if;
@@ -447,7 +450,7 @@ begin
     execute format('select public.%I()', fn) into res;
     v_sw := res -> (jsonb_array_length(res) - 1);
     if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
-                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 13 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'
@@ -555,7 +558,7 @@ begin
                            || 'error "%s"; rows and sweep null)', fn, v_sw, msg);
     end if;
     if jsonb_array_length(res) <> (case when fn <> 'refresh_report_views' then 3
-                                           when to_regclass('public.product_metrics_daily') is null then 7 else 12 end)
+                                           when to_regclass('public.product_metrics_daily') is null then 7 else 13 end)
        or exists (select 1 from jsonb_array_elements(res) with ordinality as e(v, i)
                    where i < jsonb_array_length(res)
                      and (pg_temp.keys(v) <> 'error,ms,rows,view' or jsonb_typeof(v -> 'error') <> 'null'

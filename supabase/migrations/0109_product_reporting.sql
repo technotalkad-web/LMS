@@ -20,7 +20,7 @@
 --      the refresh functions (section 10) write its code and the start of
 --      its message up to the first double quote. Row level security on with
 --      one deny-all policy; service_role reads it; no API role writes it
---      (only the two refresh functions do, as security definer).
+--      (only the refresh functions of section 10 do, as security definer).
 --   2. public.v_individual_enrollment_status, new, security_invoker: one row
 --      per (course, learner) of v_course_enrollments_expanded, with the
 --      Individual status in four words (not_started, in_progress, completed,
@@ -37,10 +37,10 @@
 --      Every count is read in the path's context, 'path:' || path_id: a
 --      step's done is v_path_step_status.done (passed_ever, step 44);
 --      completed and total_completed count the learners whose every current
---      step is done (v_path_progress.steps_done); in_progress and
+--      step is done; in_progress and
 --      not_started read the live attempts of the path's key
 --      (v_context_attempt_summary.live_attempt_count); total_failed reads
---      v_path_step_status.failed. No count reads v_path_progress.status.
+--      v_path_step_status.failed. Neither reads v_path_progress.
 --      One row per path with at least one step, as before; same names,
 --      columns, column order, types and unique indexes. Select for
 --      service_role only.
@@ -85,8 +85,9 @@
 --      (v_path_progress.overdue), or an active journey enrolment past its
 --      program's live deadline (decision D17), read in the organisation's
 --      timezone, when the program is the organisation's own; latest_due is the latest due moment among them. It reads
---      no attempt row itself. The same signature, columns, attributes and
---      grants as 0087 (execute for service_role only).
+--      no attempt row itself. The same signature, columns and grants as 0087
+--      (execute for service_role only), and its attributes with one more,
+--      `set jit = off` (TIME, below).
 --   8. public.v_course_feedback_responses, last defined in 0106 (ADR 0021),
 --      replaced in place (steps 21 and 50, decision D12): is_latest marks a
 --      learner's newest response to a question within one product context
@@ -115,14 +116,17 @@
 --      deadline (decision D17), overdue and the status in four words.
 --      public.v_journey_progress, security_invoker: one row per enrolment
 --      that is not reset, with organization_id, a plain projection of the
---      function. public.mv_journey_enrollment_status: per program and pinned
+--      function. public.mv_journey_progress: that view as of its refresh,
+--      unique on enrollment_id, so a night works each journey out once; the
+--      next one and the Overview's dashboard read it.
+--      public.mv_journey_enrollment_status: per program and pinned
 --      version, the enrolments split once by the view's status, with
 --      overdue, behind, late days, legacy credits in their own count (step
 --      45) and the mean journey score. public.journey_day_funnel_svc(uuid,
 --      uuid): the learners credited per day of a program's current version,
 --      by day id, one row more for credits on days no longer in it, reset
 --      enrolments left out. Select or execute for service_role only on all
---      four. An enrolment whose organisation is not its program's has no
+--      five. An enrolment whose organisation is not its program's has no
 --      state and no row: no organisation's report counts it.
 --  10. The Overview objects (steps 21, 49 and 52), new.
 --      public.v_product_enrollments, security_invoker: one row per enrolment
@@ -136,8 +140,9 @@
 --      union of the three views with one column of its own, member_active:
 --      whether the learner has an active membership of that organisation. It
 --      drops no row.
---      public.mv_product_dashboard: the view as of its refresh, one row per
---      enrolment, unique on (organization_id, product_kind, instance_id,
+--      public.mv_product_dashboard: the rows of the view, the journeys taken
+--      from mv_journey_progress, as of its refresh, one row per enrolment,
+--      unique on (organization_id, product_kind, instance_id,
 --      user_id, enrollment_id), for the Overview's counts and its drill-down.
 --      public.mv_product_dashboard_agg: per organisation, product kind and
 --      instance, the enrolments of active members in mv_product_dashboard
@@ -162,26 +167,35 @@
 --      the dashboard before the aggregate, and calls the snapshot after
 --      both. The paste writes no row to product_metrics_daily. Select or execute for service_role only on
 --      all seven.
---  11. The two refresh functions (steps 21 and 71), recreated from 0112.
---      public.refresh_report_views(), the nightly run: 0112's six matviews
---      in 0112's order, then mv_journey_enrollment_status,
---      mv_product_leaderboard, mv_product_dashboard and
+--  11. The refresh functions (steps 21 and 71).
+--      public.refresh_report_views_part(integer), new, security definer: one
+--      part of the nightly run, called by the nightly route as a statement of
+--      its own. Part 1: mv_course_enrollment_status, mv_course_performance.
+--      Part 2: mv_path_enrollment_status, mv_path_performance. Part 3:
+--      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
+--      mv_product_leaderboard. Part 4: mv_journey_progress,
+--      mv_journey_enrollment_status, mv_product_dashboard,
 --      mv_product_dashboard_agg (the aggregate reads the dashboard, so it is
---      refreshed after it), each in its own exception block; then
---      snapshot_product_metrics() in a block of its own, answered as the
---      entry product_metrics_snapshot with the rows it inserted. The
+--      refreshed after it), then snapshot_product_metrics() in a block of its
+--      own, answered as the
+--      entry product_metrics_snapshot with the rows it inserted. Any other
+--      number raises 22023. Each matview is in its own exception block. The
 --      snapshot runs only when both Overview matviews refreshed in the same
---      run: an aggregate over an empty dashboard is stamped with the time of
+--      call: an aggregate over an empty dashboard is stamped with the time of
 --      its refresh, so on a database whose dashboard is still empty a failed
 --      dashboard refresh would otherwise store a day of zeros for ever.
---      public.refresh_gamification_views(), every 15 minutes: the same two
---      matviews as before. Each function then writes one row per entry to
+--      public.refresh_report_views(), recreated from 0112: the sweep, then the
+--      four parts in one statement. It holds no list of views.
+--      public.refresh_gamification_views(), recreated from 0112, every 15
+--      minutes: the same two
+--      matviews as before. A part, and this one, then write one row per entry to
 --      report_refresh_log, the snapshot's among them and the sweep's not (it
 --      is no view, and its answer names attempts), in a block of its own: a
 --      log that cannot be written undoes no refresh and is answered as one
 --      more entry, report_refresh_log, with its error. completion_sweep
---      stays the last entry, and both bodies call
---      sweep_completion_side_effects_timed(200, 1500), as 0112's do. A
+--      stays the last entry of the two of 0112, and both bodies call
+--      sweep_completion_side_effects_timed(200, 1500), as 0112's do; a part
+--      does not. A
 --      duration is the whole elapsed time: 0112 read the seconds field of
 --      the interval, which loses every full minute. Execute for service_role
 --      only.
@@ -212,12 +226,13 @@
 --      more, for a row written while this file ran; one found rolls the file
 --      back.
 --  14. After-checks, in this file (section 13): they read the catalog only
---      and compare no row. They cover sixteen relations and twelve functions:
+--      and compare no row. They cover seventeen relations and thirteen functions:
 --      attention_overdue_count(uuid), the two forms of
 --      course_feedback_summary, journey_enrollment_state(uuid),
 --      journey_day_funnel_svc(uuid, uuid), overview_unique_learners(uuid),
 --      snapshot_product_metrics(), product_metrics_daily_append_only(),
---      refresh_report_views(), refresh_gamification_views(),
+--      refresh_report_views_part(integer), refresh_report_views(),
+--      refresh_gamification_views(),
 --      learning_path_complete_finished(uuid) and
 --      gamification_settings_timezone_guard(), with its trigger.
 --      The relations: report_refresh_log, v_individual_enrollment_status,
@@ -225,11 +240,11 @@
 --      mv_course_interaction_breakdown, mv_course_interaction_top_wrong,
 --      mv_leaderboard, mv_learner_metrics, mv_product_leaderboard,
 --      v_course_feedback_responses, v_journey_progress,
---      mv_journey_enrollment_status, product_metrics_daily,
+--      mv_journey_progress, mv_journey_enrollment_status, product_metrics_daily,
 --      v_product_enrollments, mv_product_dashboard and
 --      mv_product_dashboard_agg. They also check that journey_day_funnel(uuid)
 --      is still present. The last one
---      reads the privileges of all twenty-eight in one matrix. They raise on any failure, which rolls the whole
+--      reads the privileges of all thirty in one matrix. They raise on any failure, which rolls the whole
 --      file back.
 --
 -- completed in mv_path_enrollment_status (and total_completed in
@@ -242,27 +257,53 @@
 -- (user_gamification) and does not change.
 -- mv_learner_metrics.courses_completed is the one this file moves.
 --
--- mv_product_leaderboard, mv_journey_enrollment_status,
+-- mv_product_leaderboard, mv_journey_progress, mv_journey_enrollment_status,
 -- mv_product_dashboard and mv_product_dashboard_agg are refreshed by the
 -- nightly run only. Until the first run after the paste their rows are those
 -- of the paste, and product_metrics_daily holds no row.
 --
--- TIME. The nightly run is one statement: a caller whose statement timeout
--- ends it gets no refresh, no log row and no daily row; the 15-minute run
--- likewise. So this file is pasted only when the timed run of step 71 has
+-- TIME. A caller whose statement timeout ends a refresh gets no refresh, no
+-- log row and no daily row from that statement. The Data API's role cancels a
+-- statement at 8 s (read on the staging database 2026-12-30), and the nightly
+-- work took 9.5 s at 60,000 attempts in one call: so the nightly route makes
+-- four calls, one for each part of refresh_report_views_part. This file is
+-- pasted only when the timed run of step 71 has
 -- passed on Postgres 17 (scripts/refresh-timing, --gate; the manual job
--- .github/workflows/report-timing.yml): the 15-minute run within 3.0 s at
--- 60,000 attempts, the nightly run within 3.0 s at 20,000 and recorded at
--- 60,000, and the overdue count of the largest organisation, which the
+-- .github/workflows/report-timing.yml): each part alone within 3.75 s at
+-- 60,000 attempts and within 1.25 s at 20,000, the four together within 0.5 s
+-- at 1,000; the nightly run in one call within 0.5 s at 1,000 (its
+-- 3.0 s at 20,000 is printed and decides nothing); the 15-minute run within 3.0 s at 60,000;
+-- and the overdue count of the largest organisation, which the
 -- Attention Center reads while a person waits, within 250 ms from 1,000 to
 -- 20,000 and 500 ms at 60,000, without statistics, with fresh ones and with old
--- ones, under a normal and a generic plan. That job has not run yet: its
--- figures and the time of the paste itself are written here, with the date,
--- before the first paste.
+-- ones, under a normal and a generic plan. The figures of the run that passes
+-- and the time of the paste itself are written here, with the date, before
+-- the first paste.
+-- The first run (30 December 2026, Postgres 17.12) did not pass. The server
+-- compiles a costly query to machine code before it runs it (jit, on by
+-- default), and it compiles a function's query again at every call: with one
+-- call for each journey enrolment the nightly run took 10.2 s at 1,000
+-- attempts and 27.3 s at 20,000, and 0.5 s and 3.1 s with jit off for the
+-- session. So the six functions here that read a scoring or progress view
+-- or refresh a matview carry `set jit = off`: attention_overdue_count,
+-- journey_enrollment_state, refresh_report_views_part, refresh_report_views
+-- (which calls it), refresh_gamification_views
+-- and learning_path_complete_finished. It holds for every query inside the
+-- function, whoever calls it, so a read of v_journey_progress is covered. A
+-- direct read of another view is not: the steps of one path took 92 to 102
+-- ms with jit and 8 to 9 without. No page makes such a read today. The
+-- staging database has no JIT compiler (read 2026-12-30): there the figures
+-- without jit are the ones that count, and the setting changes nothing.
+-- Production's own setting is read, read-only, before this file is pasted there.
+-- The second run (30 December 2026, with the setting) took 0.5 s at 1,000
+-- attempts, 3.3 s at 20,000 and 9.5 s at 60,000 for the nightly run in one
+-- call. No view leads, so the work was cut into the four parts.
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the
 -- two matviews that read v_journey_progress took minutes at 20,000 attempts.
+-- They read mv_journey_progress now, so the nightly run works each journey
+-- out once and not twice.
 -- v_individual_enrollment_status (section 2) reads the course summary in the
 -- same form, for the same reason: with a filter on the organisation and on
 -- overdue the planner expected one enrolment and scored the whole database
@@ -358,8 +399,8 @@
 -- exists` before `create trigger`, `create or replace view`, `create or
 -- replace function`, and the revoke and grant repeat cleanly; a second paste
 -- changes nothing and keeps every row of report_refresh_log and of
--- product_metrics_daily. The ten matviews (the two path, the two question
--- and the three leaderboard matviews, the journey matview and the two
+-- product_metrics_daily. The eleven matviews (the two path, the two question
+-- and the three leaderboard matviews, the two journey matviews and the two
 -- Overview matviews) are dropped and created again, so a second paste
 -- rebuilds their rows (the same rows, a new refreshed_at) and changes
 -- nothing else.
@@ -370,7 +411,7 @@
 -- nothing: a view cannot lose columns.
 --
 -- Row writes at paste: none in any table (no row is written to
--- product_metrics_daily); the ten matviews are filled at the paste (derived
+-- product_metrics_daily); the eleven matviews are filled at the paste (derived
 -- rows).
 --
 -- Locks: sections 1 and 2 create one table, its index and one view; creating the view takes ACCESS SHARE on the relations it reads
@@ -404,21 +445,21 @@
 -- view and one function in place and creates one function. It takes ACCESS
 -- EXCLUSIVE on v_course_feedback_responses for the replace and reads no
 -- row; a read of the Learner feedback section waits until the commit.
--- Section 8 creates two functions, one view and one materialized view.
--- Creating the matview runs journey_enrollment_state once per enrolment that
--- is not reset; a database with no journey enrolment runs none. No page
--- reads these objects.
+-- Section 8 creates two functions, one view and two materialized views.
+-- Creating mv_journey_progress runs journey_enrollment_state once per
+-- enrolment that is not reset; a database with no journey enrolment runs
+-- none. The second matview reads the first. No page reads these objects.
 -- Section 9 creates one table with its trigger, one view, two materialized
 -- views and three functions. The table's foreign key takes SHARE ROW
 -- EXCLUSIVE on public.organizations until the commit, under the 5 s
 -- lock_timeout: a read of an organisation does not wait, a write to one
--- does. Creating mv_product_dashboard reads the three product views once,
--- so the journey state runs once more per enrolment that is not reset; the
+-- does. Creating mv_product_dashboard reads the Individual and the path view
+-- once and the journeys from mv_journey_progress; the
 -- aggregate reads the dashboard and public.organizations. No page reads
 -- these objects.
--- Section 10 replaces the two refresh functions in place and locks no table. A
+-- Section 10 creates one function, replaces two in place and locks no table. A
 -- run that began before the commit ends on the earlier body. From then on
--- the nightly run refreshes four matviews more and writes two tables.
+-- the nightly run refreshes five matviews more and writes two tables.
 -- Section 11 creates one function and locks no table.
 -- Section 12 creates one function and one trigger. The trigger takes SHARE
 -- ROW EXCLUSIVE on public.gamification_settings until the commit, under the
@@ -453,7 +494,8 @@
 -- restated). journey_enrollment_state(uuid) and
 -- journey_day_funnel_svc(uuid, uuid): every privilege revoked from public,
 -- anon, authenticated and service_role, then execute granted to
--- service_role. v_journey_progress and mv_journey_enrollment_status: every
+-- service_role. v_journey_progress, mv_journey_progress (a row per learner
+-- and journey) and mv_journey_enrollment_status: every
 -- privilege revoked from public, anon, authenticated and service_role, then
 -- select granted to service_role. product_metrics_daily,
 -- v_product_enrollments, mv_product_dashboard and mv_product_dashboard_agg:
@@ -463,9 +505,9 @@
 -- overview_unique_learners(uuid), snapshot_product_metrics() and
 -- product_metrics_daily_append_only(): every privilege revoked from public,
 -- anon, authenticated and service_role, then execute granted to
--- service_role. refresh_report_views() and refresh_gamification_views():
--- execute revoked from public, anon and authenticated and granted to
--- service_role, 0112's statements restated.
+-- service_role. refresh_report_views_part(integer), refresh_report_views()
+-- and refresh_gamification_views(): execute revoked from public, anon and authenticated and granted to
+-- service_role, for the last two 0112's statements restated.
 -- learning_path_complete_finished(uuid): every privilege revoked from public,
 -- anon, authenticated and service_role, then execute granted to
 -- service_role. gamification_settings_timezone_guard(): every privilege
@@ -473,7 +515,7 @@
 -- granted (a trigger's function needs no privilege of the writer).
 --
 -- RETENTION: report_refresh_log grows by about 200 rows a day (two for each
--- 15-minute run, eleven for the nightly one). Its rows are kept 90 days. The
+-- 15-minute run, twelve for the nightly one). Its rows are kept 90 days. The
 -- owner removes
 -- older rows with one statement, in the SQL editor with the role selector on
 -- postgres (monthly is enough):
@@ -628,7 +670,9 @@
 --   select * from public.mv_journey_enrollment_status order by program_id, version_id;
 --   select coalesce(sum(total_enrolled), 0) from public.mv_journey_enrollment_status;
 --   (equals the view's count)
---   select r.rol, has_table_privilege(r.rol, 'public.v_journey_progress', 'select') as on_view, has_table_privilege(r.rol, 'public.mv_journey_enrollment_status', 'select') as on_matview, has_function_privilege(r.rol, 'public.journey_enrollment_state(uuid)', 'execute') as on_state, has_function_privilege(r.rol, 'public.journey_day_funnel_svc(uuid, uuid)', 'execute') as on_funnel from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   select (select count(*) from public.mv_journey_progress) as kept, (select count(*) from (select * from public.mv_journey_progress except select * from public.v_journey_progress) x) as differ;
+--   (kept equals the view's count and differ is 0, right after the paste)
+--   select r.rol, has_table_privilege(r.rol, 'public.v_journey_progress', 'select') as on_view, has_table_privilege(r.rol, 'public.mv_journey_progress', 'select') as on_progress, has_table_privilege(r.rol, 'public.mv_journey_enrollment_status', 'select') as on_matview, has_function_privilege(r.rol, 'public.journey_enrollment_state(uuid)', 'execute') as on_state, has_function_privilege(r.rol, 'public.journey_day_funnel_svc(uuid, uuid)', 'execute') as on_funnel from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
 --   select (select count(*) from public.v_individual_enrollment_status) as individual, (select count(*) from public.v_path_progress) as path, (select count(*) from public.v_journey_progress) as journey, (select count(*) from public.mv_product_dashboard) as dashboard;
 --   (dashboard equals the sum of the other three, right after the paste)
@@ -637,11 +681,11 @@
 --   all row equals the sum of the other three kinds in each column)
 --   select count(*) from public.product_metrics_daily;
 --   (expected: 0 after the first paste; the paste writes no row)
---   select r.rol, has_function_privilege(r.rol, 'public.refresh_report_views()', 'execute') as on_nightly, has_function_privilege(r.rol, 'public.refresh_gamification_views()', 'execute') as on_quarter_hour from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
+--   select r.rol, has_function_privilege(r.rol, 'public.refresh_report_views()', 'execute') as on_nightly, has_function_privilege(r.rol, 'public.refresh_report_views_part(integer)', 'execute') as on_part, has_function_privilege(r.rol, 'public.refresh_gamification_views()', 'execute') as on_quarter_hour from (values ('anon'), ('authenticated'), ('service_role')) as r(rol);
 --   (true only for service_role)
 --   after the first nightly run (it refreshes; the paste does not):
 --   select view_name, refreshed_at, duration_ms, rows, error from public.report_refresh_log order by refreshed_at desc, view_name limit 30;
---   (the nightly run writes eleven rows, product_metrics_snapshot among them,
+--   (the nightly run writes twelve rows, product_metrics_snapshot among them,
 --   the 15-minute run two; error null on each)
 --   select snapshot_date, count(*) as rows, count(distinct organization_id) as organisations from public.product_metrics_daily group by 1 order by 1 desc limit 5;
 --   (one new day per night, with the rows the run log gives for
@@ -688,13 +732,14 @@
 -- drops course_feedback_summary(uuid, text, uuid). It restores
 -- refresh_report_views() and refresh_gamification_views() from 0112, each
 -- statement, comment and grant copied without a change, before the matviews
--- and the function they name are dropped. It drops the time zone guard's
+-- and the function they name are dropped, and drops
+-- refresh_report_views_part(integer). It drops the time zone guard's
 -- trigger and function (every stored value stays as it is),
 -- learning_path_complete_finished(uuid) (the completions and claims it wrote
 -- stay: a path completion is never undone), snapshot_product_metrics(), overview_unique_learners(uuid),
 -- mv_product_dashboard_agg, mv_product_dashboard, v_product_enrollments,
 -- product_metrics_daily and product_metrics_daily_append_only(), then
--- mv_journey_enrollment_status, v_journey_progress,
+-- mv_journey_enrollment_status, mv_journey_progress, v_journey_progress,
 -- journey_enrollment_state(uuid) and journey_day_funnel_svc(uuid, uuid), then
 -- mv_product_leaderboard, v_individual_enrollment_status and
 -- report_refresh_log; save the rows of report_refresh_log and of
@@ -1096,13 +1141,12 @@ $$;
 -- recreated with the same names, columns, column order, types and unique
 -- indexes, and every count is read in the path's own context,
 -- 'path:' || path_id:
---   total_enrolled           the path's enrolled learners (v_path_progress,
---                            resp. v_path_step_status; both are driven by
+--   total_enrolled           the path's enrolled learners
+--                            (v_path_step_status, which is driven by
 --                            v_path_enrollments_expanded)
 --   completed,               the learners whose every current step is done:
 --   total_completed,         a step's done is v_path_step_status.done
---   completion_rate          (passed_ever, step 44), counted by
---                            v_path_progress.steps_done
+--   completion_rate          (passed_ever, step 44)
 --   in_progress              a live attempt of the path's key on a current
 --                            step (v_context_attempt_summary.live_attempt_count
 --                            above 0, the 0099 meaning) and not every step
@@ -1120,8 +1164,12 @@ $$;
 --                            the path's key; 0090's expression)
 --   overall_rating,          ratings given on the path, as before
 --   rating_count
--- No count reads v_path_progress.status or its completed column, and
--- neither matview holds a pass rule of its own. A path with no step has no
+-- Both first make one row per path and learner of v_path_step_status with
+-- the summary of its steps, and count those. Neither reads v_path_progress,
+-- whose status and completed are other things (header) and which reads the
+-- summary and the attempts a second time: the count of a night with many
+-- path enrolments took most of its time there. Neither holds a pass rule of
+-- its own. A path with no step has no
 -- row, as before. A materialized view cannot be replaced in place, so each
 -- is dropped and created again; nothing depends on either, and no
 -- application code reads them (the refresh functions name them in dynamic
@@ -1131,31 +1179,31 @@ $$;
 -- views they read are the Individual product's (step 59).
 drop materialized view if exists public.mv_path_enrollment_status;
 create materialized view public.mv_path_enrollment_status as
-with live as (
+with path_user_summary as (
   select
-    lpc.path_id,
-    s.user_id,
-    bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt
-  from public.learning_path_courses lpc
-  join public.v_context_attempt_summary s
-    on s.course_id = lpc.course_id
-   and s.context_key = 'path:' || lpc.path_id::text
-  group by lpc.path_id, s.user_id
+    st.path_id,
+    st.user_id,
+    bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt,
+    count(*) filter (where st.done) as completed_courses,
+    count(*) as total_courses
+  from public.v_path_step_status st
+  left join public.v_context_attempt_summary s
+    on s.course_id = st.course_id
+   and s.user_id = st.user_id
+   and s.context_key = 'path:' || st.path_id::text
+  group by st.path_id, st.user_id
 )
 select
-  p.path_id,
-  count(distinct p.user_id) as total_enrolled,
-  count(distinct p.user_id) filter (where p.steps_done >= p.steps_total) as completed,
-  count(distinct p.user_id) filter (
-    where coalesce(lv.any_attempt, false) and p.steps_done < p.steps_total
+  pus.path_id,
+  count(distinct pus.user_id) as total_enrolled,
+  count(distinct pus.user_id) filter (where pus.completed_courses >= pus.total_courses) as completed,
+  count(distinct pus.user_id) filter (
+    where pus.any_attempt and pus.completed_courses < pus.total_courses
   ) as in_progress,
-  count(distinct p.user_id) filter (where not coalesce(lv.any_attempt, false)) as not_started,
+  count(distinct pus.user_id) filter (where not pus.any_attempt) as not_started,
   now() as refreshed_at
-from public.v_path_progress p
-left join live lv
-  on lv.path_id = p.path_id and lv.user_id = p.user_id
-where p.steps_total > 0
-group by p.path_id;
+from path_user_summary pus
+group by pus.path_id;
 create unique index mv_path_enrollment_status_idx
   on public.mv_path_enrollment_status (path_id);
 comment on materialized view public.mv_path_enrollment_status is
@@ -1577,8 +1625,9 @@ grant select on public.mv_product_leaderboard to service_role;
 -- due moment among the counted rows: the due date of a course or a path,
 -- and for a journey the end of its deadline day in the organisation's
 -- timezone. The membership test is 0087's (the same organisation, status
--- 'active'). The function reads no attempt row itself. Its signature,
--- attributes and grants are 0087's; it is replaced in place, so its oid and
+-- 'active'). The function reads no attempt row itself. Its signature and
+-- grants are 0087's, and so are its attributes but for `set jit = off`
+-- (TIME, in the header); it is replaced in place, so its oid and
 -- privileges stay. It comes after section 2, because a SQL function's body
 -- is checked when it is created. The body holds no comment (the catalog
 -- keeps the body's text).
@@ -1588,6 +1637,7 @@ language sql
 stable
 security definer
 set search_path = public
+set jit = off
 as $$
   with z as (
     select coalesce((select gs.timezone
@@ -1898,9 +1948,14 @@ grant execute on function public.course_feedback_summary(uuid) to service_role;
 -- enrolment that is not reset, with organization_id, program_id, version_id
 -- and user_id, then the columns of journey_enrollment_state. A plain
 -- projection: it holds no rule of its own.
+-- public.mv_journey_progress, new: every row and column of that view as of its
+-- refresh. The state function runs once per enrolment when it is read, and
+-- two matviews need its answer each night, so the nightly run makes it once,
+-- here, and refreshes the two after it. It has no refreshed_at: the run log
+-- holds the time. It holds rows per learner, for service_role only.
 -- public.mv_journey_enrollment_status, new: one row per program and pinned
 -- version, with organization_id. It counts enrolments, not learners: the
--- enrolments of v_journey_progress split once by its four words, the
+-- enrolments of mv_journey_progress split once by its four words, the
 -- overdue ones, the active unfinished ones behind the calendar, the sum of
 -- late days, the legacy_cross_context credit rows in their own count (step
 -- 45) and the mean journey score.
@@ -1911,7 +1966,7 @@ grant execute on function public.course_feedback_summary(uuid) to service_role;
 -- day_number null) for the credits on days not in that version.
 -- legacy_learners is step 45's separate count; reset enrolments are left
 -- out.
--- All four are for service_role only. journey_day_funnel(uuid) of 0059 is not
+-- All five are for service_role only. journey_day_funnel(uuid) of 0059 is not
 -- touched. A sql body is checked when it is created, so the state function
 -- comes first, then the view, the matview and the funnel. The bodies hold no
 -- comment (the catalog keeps the body's text). The program is joined on its id
@@ -1930,6 +1985,7 @@ language sql
 stable
 security invoker
 set search_path = pg_catalog, public
+set jit = off
 as $$
   with e as (
     select en.id, en.user_id, en.status, en.start_date,
@@ -2141,7 +2197,21 @@ comment on view public.v_journey_progress is
 revoke all on public.v_journey_progress from public, anon, authenticated, service_role;
 grant select on public.v_journey_progress to service_role;
 
+-- on a second paste the matview after this one and the two of section 9 are
+-- there and depend on it, so they go first
+drop materialized view if exists public.mv_product_dashboard_agg;
+drop materialized view if exists public.mv_product_dashboard;
 drop materialized view if exists public.mv_journey_enrollment_status;
+drop materialized view if exists public.mv_journey_progress;
+create materialized view public.mv_journey_progress as
+select * from public.v_journey_progress;
+create unique index mv_journey_progress_idx
+  on public.mv_journey_progress (enrollment_id);
+comment on materialized view public.mv_journey_progress is
+  'v_journey_progress as of its last refresh (ADR 0024 step 21): one row per journey enrolment that is not reset, with the same columns. The nightly run makes it once, before mv_journey_enrollment_status and mv_product_dashboard, which read it. Rows per learner: service role only, and every reader names organization_id.';
+revoke all on public.mv_journey_progress from public, anon, authenticated, service_role;
+grant select on public.mv_journey_progress to service_role;
+
 create materialized view public.mv_journey_enrollment_status as
 with legacy as (
   select p.enrollment_id, count(*) as legacy_credits
@@ -2164,13 +2234,13 @@ select
   coalesce(sum(l.legacy_credits), 0)::bigint as legacy_credits,
   avg(jp.journey_score)::numeric(5,4) as average_score,
   now() as refreshed_at
-from public.v_journey_progress jp
+from public.mv_journey_progress jp
 left join legacy l on l.enrollment_id = jp.enrollment_id
 group by jp.organization_id, jp.program_id, jp.version_id;
 create unique index mv_journey_enrollment_status_idx
   on public.mv_journey_enrollment_status (program_id, version_id);
 comment on materialized view public.mv_journey_enrollment_status is
-  'Per journey program and pinned version (ADR 0024 steps 21, 45 and 52), with organization_id: the enrolments that are not reset, split once by the four words of v_journey_progress (not_started, in_progress, completed, failed), with overdue, behind, the sum of late days, legacy_cross_context credits in their own count and the mean journey score. It counts enrolments, not learners. Service role only.';
+  'Per journey program and pinned version (ADR 0024 steps 21, 45 and 52), with organization_id: the enrolments that are not reset, split once by the four words of mv_journey_progress (not_started, in_progress, completed, failed), with overdue, behind, the sum of late days, legacy_cross_context credits in their own count and the mean journey score. It counts enrolments, not learners. Service role only.';
 revoke all on public.mv_journey_enrollment_status from public, anon, authenticated, service_role;
 grant select on public.mv_journey_enrollment_status to service_role;
 
@@ -2244,8 +2314,11 @@ grant execute on function public.journey_day_funnel_svc(uuid, uuid) to service_r
 -- course, the path or the journey program; enrollment_id is the journey
 -- enrolment (a learner can hold a completed and an active enrolment on one
 -- program) and the zero uuid for the other two.
--- public.mv_product_dashboard: the view as of its refresh, one row per
--- enrolment. public.mv_product_dashboard_agg: built from the dashboard, so
+-- public.mv_product_dashboard: the rows of the view as of its refresh, one per
+-- enrolment. Its Individual and path rows are the view's. Its journey rows are
+-- the view's third arm over mv_journey_progress, which the nightly run
+-- refreshed just before, so no journey is worked out a second time (the view
+-- itself stays live). public.mv_product_dashboard_agg: built from the dashboard, so
 -- the product views run once per refresh; the dashboard is refreshed before
 -- the aggregate, whose refreshed_at is the dashboard's fill time (now() when
 -- the dashboard is empty). Every count is of enrolments; unique_learners
@@ -2365,18 +2438,31 @@ comment on view public.v_product_enrollments is
 revoke all on public.v_product_enrollments from public, anon, authenticated, service_role;
 grant select on public.v_product_enrollments to service_role;
 
-drop materialized view if exists public.mv_product_dashboard_agg;
-drop materialized view if exists public.mv_product_dashboard;
+-- both matviews were dropped in section 8
 create materialized view public.mv_product_dashboard as
 select
   e.organization_id, e.product_kind, e.instance_id, e.user_id, e.enrollment_id,
   e.status, e.overdue, e.behind, e.due_at, e.started_at, e.completed_at,
   e.member_active, now() as refreshed_at
-from public.v_product_enrollments e;
+from public.v_product_enrollments e
+where e.product_kind <> 'journey'
+union all
+select
+  j.organization_id, 'journey'::text, j.program_id, j.user_id, j.enrollment_id,
+  j.status, j.overdue,
+  (j.enrollment_status = 'active' and not j.finished and j.behind_days > 0),
+  j.deadline_at, j.started_at, j.completed_at,
+  exists (select 1
+            from public.organization_members m
+           where m.organization_id = j.organization_id
+             and m.user_id = j.user_id
+             and m.status = 'active'),
+  now()
+from public.mv_journey_progress j;
 create unique index mv_product_dashboard_idx
   on public.mv_product_dashboard (organization_id, product_kind, instance_id, user_id, enrollment_id);
 comment on materialized view public.mv_product_dashboard is
-  'v_product_enrollments as of refreshed_at (ADR 0024 step 21): one row per enrolment, for the Overview''s counts and its paged drill-down. A reader that lists or counts learners tests member_active as mv_product_dashboard_agg does. Service role only; every reader names organization_id.';
+  'v_product_enrollments as of refreshed_at (ADR 0024 step 21), its journeys read from mv_journey_progress: one row per enrolment, for the Overview''s counts and its paged drill-down. A reader that lists or counts learners tests member_active as mv_product_dashboard_agg does. Service role only; every reader names organization_id.';
 revoke all on public.mv_product_dashboard from public, anon, authenticated, service_role;
 grant select on public.mv_product_dashboard to service_role;
 
@@ -2487,70 +2573,88 @@ revoke all on function public.snapshot_product_metrics() from public, anon, auth
 grant execute on function public.snapshot_product_metrics() to service_role;
 
 -- ---------------------------------------------------------------------------
--- 10. The two refresh functions (steps 21 and 71)
+-- 10. The refresh functions (steps 21 and 71)
 -- ---------------------------------------------------------------------------
--- Recreated from 0112. The completion sweep still runs first, with its
--- 1500 ms box, and its answer stays the last entry, completion_sweep. Each
--- matview is refreshed concurrently in its own exception block, so one that
--- fails leaves the others refreshed and its entry carries the error.
+-- The nightly work stands once, in refresh_report_views_part(p_part): four
+-- parts, each called as one statement of its own by the nightly route, because
+-- the Data API cancels a statement at 8 s and the whole takes more than that
+-- at 60,000 attempts. Each matview is refreshed concurrently in its own
+-- exception block, so one that fails leaves the others refreshed and its entry
+-- carries the error. Parts 1 to 3 read no other matview. Every rule that links
+-- two views is inside part 4:
 -- mv_product_dashboard comes before mv_product_dashboard_agg, which reads it.
--- What is new: the four matviews at the end of the nightly list; the daily
--- snapshot; one row per entry in report_refresh_log; the durations, which are
+-- mv_journey_progress comes before the two that read it,
+-- mv_journey_enrollment_status and mv_product_dashboard. When its own refresh
+-- fails the two are not refreshed: they would put a new time on the journeys
+-- of the run before. Each keeps its rows and its refreshed_at whole, and its
+-- entry reads "not run". The aggregate then repeats the dashboard's old time,
+-- and the snapshot is not run, so that day has no row: the same as when the
+-- dashboard itself fails.
+-- Each part writes one row per entry to report_refresh_log before it answers.
+-- A part that is cancelled (57014, which "when others" does not catch) rolls
+-- back whole: its views keep the rows and the refreshed_at of the night
+-- before and no log row is written. That is intended; its caller reads the
+-- error.
+-- refresh_report_views() is recreated from 0112: the completion sweep still
+-- runs first, with its 1500 ms box, then the four parts in order inside the
+-- one statement, and the sweep's answer stays the last entry,
+-- completion_sweep. The database's own scheduler and the route of before call
+-- it. No part runs the sweep.
+-- What is new against 0112: the five matviews of parts 3 and 4; the daily
+-- snapshot; the run log; the durations, which are
 -- whole elapsed times (extract(milliseconds ...) reads the seconds field only,
 -- so 75 seconds read as 15). An error is kept as its code and the first 120
 -- characters of its message up to the first double quote, one expression in
 -- every handler: Postgres quotes a stored value there, and the log and the
 -- answer hold no learner data. The detail is never read. For the whole text,
 -- run that one refresh by hand in the SQL editor.
-create or replace function public.refresh_report_views()
+create or replace function public.refresh_report_views_part(p_part integer)
 returns jsonb
 language plpgsql
 security definer
 set search_path = pg_catalog, public
+set jit = off
 as $$
 declare
   result jsonb := '[]'::jsonb;
+  views text[];
   view_name text;
   t0 timestamptz;
   rowcount bigint;
   ms numeric;
   err text;
-  sweep jsonb;
-  sweep_ms numeric;
-  sweep_err text;
+  journeys_failed boolean := false;
 begin
-  -- the completion sweep first (step 16)
-  t0 := clock_timestamp();
-  begin
-    sweep := public.sweep_completion_side_effects_timed(200, 1500);
-  exception when others then
-    sweep_err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
+  -- the one list of the nightly matviews. The order matters in part 4: the
+  -- journey matview and the dashboard read mv_journey_progress, and the
+  -- aggregate reads the dashboard
+  views := case p_part
+    when 1 then array['mv_course_enrollment_status', 'mv_course_performance']
+    when 2 then array['mv_path_enrollment_status', 'mv_path_performance']
+    when 3 then array['mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong', 'mv_product_leaderboard']
+    when 4 then array['mv_journey_progress', 'mv_journey_enrollment_status', 'mv_product_dashboard', 'mv_product_dashboard_agg']
   end;
-  sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+  if views is null then
+    raise exception 'refresh_report_views_part: p_part must be 1, 2, 3 or 4 (ADR 0024)'
+      using errcode = '22023';
+  end if;
 
-  -- the order matters at the end: the aggregate reads the dashboard
-  foreach view_name in array array[
-    'mv_course_enrollment_status',
-    'mv_path_enrollment_status',
-    'mv_course_performance',
-    'mv_path_performance',
-    'mv_course_interaction_breakdown',
-    'mv_course_interaction_top_wrong',
-    'mv_journey_enrollment_status',
-    'mv_product_leaderboard',
-    'mv_product_dashboard',
-    'mv_product_dashboard_agg'
-  ]
+  foreach view_name in array views
   loop
     t0 := clock_timestamp();
     err := null;
     rowcount := null;
-    begin
-      execute format('refresh materialized view concurrently public.%I', view_name);
-      execute format('select count(*) from public.%I', view_name) into rowcount;
-    exception when others then
-      err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
-    end;
+    if journeys_failed and view_name in ('mv_journey_enrollment_status', 'mv_product_dashboard') then
+      err := 'not run: mv_journey_progress did not refresh';
+    else
+      begin
+        execute format('refresh materialized view concurrently public.%I', view_name);
+        execute format('select count(*) from public.%I', view_name) into rowcount;
+      exception when others then
+        err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
+        journeys_failed := journeys_failed or view_name = 'mv_journey_progress';
+      end;
+    end if;
     ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
     result := result || jsonb_build_object(
       'view', view_name,
@@ -2560,29 +2664,31 @@ begin
     );
   end loop;
 
-  -- the day's snapshot, from an aggregate this run refreshed over a dashboard
-  -- this run refreshed, or not at all: a day is stored once and never changed
-  t0 := clock_timestamp();
-  err := null;
-  rowcount := null;
-  if (select count(*) from jsonb_array_elements(result) e
-       where e ->> 'view' in ('mv_product_dashboard', 'mv_product_dashboard_agg')
-         and e ->> 'error' is null) = 2 then
-    begin
-      rowcount := public.snapshot_product_metrics();
-    exception when others then
-      err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
-    end;
-  else
-    err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh';
+  -- the day's snapshot, from an aggregate this call refreshed over a dashboard
+  -- this call refreshed, or not at all: a day is stored once and never changed
+  if p_part = 4 then
+    t0 := clock_timestamp();
+    err := null;
+    rowcount := null;
+    if (select count(*) from jsonb_array_elements(result) e
+         where e ->> 'view' in ('mv_product_dashboard', 'mv_product_dashboard_agg')
+           and e ->> 'error' is null) = 2 then
+      begin
+        rowcount := public.snapshot_product_metrics();
+      exception when others then
+        err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
+      end;
+    else
+      err := 'not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh';
+    end if;
+    ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+    result := result || jsonb_build_object(
+      'view', 'product_metrics_snapshot',
+      'ms', ms,
+      'rows', rowcount,
+      'error', err
+    );
   end if;
-  ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
-  result := result || jsonb_build_object(
-    'view', 'product_metrics_snapshot',
-    'ms', ms,
-    'rows', rowcount,
-    'error', err
-  );
 
   -- the run log: one row per entry so far, the snapshot's among them
   t0 := clock_timestamp();
@@ -2599,6 +2705,44 @@ begin
     );
   end;
 
+  return result;
+end;
+$$;
+
+comment on function public.refresh_report_views_part(integer) is
+  'One part of the nightly refresh, called as a statement of its own (ADR 0024 steps 21 and 71). Part 1: the two course matviews; part 2: the two path matviews; part 3: the two question matviews and mv_product_leaderboard; part 4: mv_journey_progress, mv_journey_enrollment_status, mv_product_dashboard, mv_product_dashboard_agg, then snapshot_product_metrics(). Any other number raises 22023. Each matview has its own exception block. In part 4 the two that read mv_journey_progress are not run when that one did not refresh, and the snapshot runs only when the dashboard and the aggregate refreshed in this call; its entry is product_metrics_snapshot with the rows it inserted. Then one row per entry goes to report_refresh_log. Returns a jsonb array of {view, ms, rows, error}; a log that could not be written adds the entry report_refresh_log. It does not run the completion sweep. Service role only.';
+
+revoke execute on function public.refresh_report_views_part(integer) from public, anon, authenticated;
+grant execute on function public.refresh_report_views_part(integer) to service_role;
+
+create or replace function public.refresh_report_views()
+returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+set jit = off
+as $$
+declare
+  result jsonb := '[]'::jsonb;
+  t0 timestamptz;
+  sweep jsonb;
+  sweep_ms numeric;
+  sweep_err text;
+begin
+  -- the completion sweep first (step 16)
+  t0 := clock_timestamp();
+  begin
+    sweep := public.sweep_completion_side_effects_timed(200, 1500);
+  exception when others then
+    sweep_err := sqlstate || ' ' || left(btrim(split_part(sqlerrm, '"', 1)), 120);
+  end;
+  sweep_ms := round(extract(epoch from (clock_timestamp() - t0)) * 1000, 3);
+
+  -- the four parts, in order: the list of views stands in the part function
+  for p in 1 .. 4 loop
+    result := result || public.refresh_report_views_part(p);
+  end loop;
+
   -- the sweep's entry, last
   result := result || jsonb_build_object(
     'view', 'completion_sweep',
@@ -2612,14 +2756,14 @@ end;
 $$;
 
 comment on function public.refresh_report_views() is
-  'The nightly refresh (ADR 0024 steps 16, 21 and 71). After one run of the completion sweep with a 1500 ms box it refreshes ten report matviews, each in its own exception block, mv_product_dashboard before mv_product_dashboard_agg; then it calls snapshot_product_metrics(), only when both of those refreshed in this run, and answers it as the entry product_metrics_snapshot with the rows it inserted; then it writes one row per entry to report_refresh_log. Returns a jsonb array of {view, ms, rows, error}; a log that could not be written adds the entry report_refresh_log; the sweep''s answer is the last entry, completion_sweep. Service role only.';
+  'The nightly refresh in one call (ADR 0024 steps 16, 21 and 71). After one run of the completion sweep with a 1500 ms box it calls refresh_report_views_part() for parts 1 to 4 in order, inside this one statement, and answers their entries one after another: a jsonb array of {view, ms, rows, error}, the sweep''s answer last, completion_sweep. The nightly route calls the four parts as statements of their own instead, because one statement holds the whole work under one cancel. Service role only.';
 
 revoke execute on function public.refresh_report_views() from public, anon, authenticated;
 grant execute on function public.refresh_report_views() to service_role;
 
 create or replace function public.refresh_gamification_views()
 returns jsonb
-language plpgsql security definer set search_path = pg_catalog, public as $$
+language plpgsql security definer set search_path = pg_catalog, public set jit = off as $$
 declare
   view_name text;
   t0 timestamptz;
@@ -2710,6 +2854,7 @@ language sql
 volatile
 security definer
 set search_path = pg_catalog, public
+set jit = off
 as $$
   with done as (
     select st.organization_id, st.path_id, st.user_id,
@@ -2891,7 +3036,7 @@ begin
   -- check must never refuse the paste.
   for m in
     select * from (values
-      ('mv_path_enrollment_status', 'v_path_progress',
+      ('mv_path_enrollment_status', 'v_path_step_status',
        'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
        || 'refreshed_at timestamp with time zone'),
       ('mv_path_performance', 'v_path_step_status',
@@ -2936,7 +3081,7 @@ begin
     if not (reads @> array[m.path_view, 'v_context_attempt_summary']) then
       bad := bad || format('public.%s does not read %s and v_context_attempt_summary', m.name, m.path_view);
     end if;
-    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'v_path_enrollments_expanded', 'courses'] then
+    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'v_path_enrollments_expanded', 'v_path_progress', 'courses'] then
       bad := bad || format('public.%s still reads an earlier source (it reads %s)', m.name, array_to_string(reads, ', '));
     end if;
 
@@ -3125,7 +3270,7 @@ begin
     end if;
   end loop;
 
-  -- the privileges of the ten matviews: the matrix, each privilege
+  -- the privileges of the eleven matviews: the matrix, each privilege
   -- tested, true only for service_role select; and from the ACL, by grantee
   -- (privilege names as text): nothing for PUBLIC, anon or authenticated,
   -- and exactly SELECT for service_role. Only these four grantees are judged.
@@ -3134,7 +3279,8 @@ begin
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
                  ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
                  ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard'),
-                 ('public.mv_journey_enrollment_status'), ('public.mv_product_dashboard'),
+                 ('public.mv_journey_progress'), ('public.mv_journey_enrollment_status'),
+                 ('public.mv_product_dashboard'),
                  ('public.mv_product_dashboard_agg')) as o(obj)
     cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rol)
     cross join (values ('select'), ('insert'), ('update'), ('delete'), ('truncate'), ('references'), ('trigger')) as p(priv)
@@ -3153,7 +3299,8 @@ begin
     from (values ('public.mv_path_enrollment_status'), ('public.mv_path_performance'),
                  ('public.mv_course_interaction_breakdown'), ('public.mv_course_interaction_top_wrong'),
                  ('public.mv_leaderboard'), ('public.mv_learner_metrics'), ('public.mv_product_leaderboard'),
-                 ('public.mv_journey_enrollment_status'), ('public.mv_product_dashboard'),
+                 ('public.mv_journey_progress'), ('public.mv_journey_enrollment_status'),
+                 ('public.mv_product_dashboard'),
                  ('public.mv_product_dashboard_agg')) as o(obj)
     cross join (values ('PUBLIC'), ('anon'), ('authenticated'), ('service_role')) as g(who)
     where to_regclass(o.obj) is not null
@@ -3181,8 +3328,8 @@ begin
       from pg_proc p
       join pg_language l on l.oid = p.prolang
      where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
-    if v is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public' then
-      bad := bad || format('public.attention_overdue_count reads %s, not the signature and attributes of 0087', coalesce(v, 'none'));
+    if v is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public,jit=off' then
+      bad := bad || format('public.attention_overdue_count reads %s, not the signature and attributes of 0087 with jit off', coalesce(v, 'none'));
     end if;
     select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
       from pg_proc p where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
@@ -3525,10 +3672,50 @@ begin
     end loop;
   end if;
 
+  -- the journey rows kept each night (section 8): one relation of that name,
+  -- a filled materialized view; the view's columns with their types, in
+  -- order; exactly one index, unique, valid, on enrollment_id alone; it reads
+  -- exactly v_journey_progress. Its privileges are judged with the other
+  -- matviews above. No row is compared.
+  select count(*) into n from pg_class c
+   where c.relnamespace = 'public'::regnamespace and c.relname = 'mv_journey_progress';
+  if n <> 1 or not exists (select 1 from pg_class c
+                            where c.oid = to_regclass('public.mv_journey_progress')
+                              and c.relkind = 'm' and c.relispopulated) then
+    bad := bad || format('public.mv_journey_progress: %s relation(s) of that name, not one filled materialized view', n);
+  else
+    select (string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum)
+              filter (where a.attrelid = to_regclass('public.mv_journey_progress'))
+            is distinct from
+            string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), ', ' order by a.attnum)
+              filter (where a.attrelid = to_regclass('public.v_journey_progress')))::text
+      into v
+      from pg_attribute a
+     where a.attrelid in (to_regclass('public.mv_journey_progress'), to_regclass('public.v_journey_progress'))
+       and a.attnum > 0 and not a.attisdropped;
+    if v <> 'false' then
+      bad := bad || 'public.mv_journey_progress does not have the columns of v_journey_progress'::text;
+    end if;
+    select string_agg(pg_get_indexdef(i.indexrelid) || ' ' || i.indisvalid::text, '; ') into v
+      from pg_index i where i.indrelid = to_regclass('public.mv_journey_progress');
+    if v is distinct from 'CREATE UNIQUE INDEX mv_journey_progress_idx ON public.mv_journey_progress USING btree (enrollment_id) true' then
+      bad := bad || format('public.mv_journey_progress: its indexes read %s, not the one unique index on enrollment_id', coalesce(v, 'none'));
+    end if;
+    select coalesce(array_agg(distinct rc.relname::text order by rc.relname::text), '{}') into reads
+      from pg_rewrite w
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = w.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
+      join pg_class rc on rc.oid = d.refobjid
+     where w.ev_class = to_regclass('public.mv_journey_progress');
+    if reads is distinct from array['v_journey_progress'] then
+      bad := bad || format('public.mv_journey_progress reads %s, not exactly v_journey_progress', array_to_string(reads, ', '));
+    end if;
+  end if;
+
   -- the journey matview (section 8): one relation of that name, a filled
   -- materialized view; its columns and types; exactly one index, unique,
   -- valid, on plain columns, keyed program_id and version_id; of the
-  -- relations it reads exactly journey_day_progress and v_journey_progress.
+  -- relations it reads exactly journey_day_progress and mv_journey_progress.
   -- Its privileges are judged with the other matviews above. No row is
   -- compared.
   select count(*) into n from pg_class c
@@ -3564,8 +3751,8 @@ begin
                       and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.ev_class
       join pg_class rc on rc.oid = d.refobjid
      where w.ev_class = to_regclass('public.mv_journey_enrollment_status');
-    if reads is distinct from array['journey_day_progress', 'v_journey_progress'] then
-      bad := bad || format('public.mv_journey_enrollment_status reads %s, not exactly journey_day_progress and v_journey_progress',
+    if reads is distinct from array['journey_day_progress', 'mv_journey_progress'] then
+      bad := bad || format('public.mv_journey_enrollment_status reads %s, not exactly journey_day_progress and mv_journey_progress',
                            array_to_string(reads, ', '));
     end if;
   end if;
@@ -3695,7 +3882,8 @@ begin
   -- materialized view; its thirteen columns and types; exactly one index,
   -- unique, valid, on plain columns, whose key columns are the ones listed;
   -- of the relations it reads exactly the ones listed (the dashboard the
-  -- view, the aggregate the dashboard and organizations). Their privileges
+  -- view, the kept journey rows and the memberships; the aggregate the
+  -- dashboard and organizations). Their privileges
   -- are judged with the other matviews above. No row is compared.
   for m in
     select * from (values
@@ -3704,7 +3892,7 @@ begin
        || 'overdue boolean, behind boolean, due_at timestamp with time zone, started_at timestamp with time zone, '
        || 'completed_at timestamp with time zone, member_active boolean, refreshed_at timestamp with time zone',
        'organization_id,product_kind,instance_id,user_id,enrollment_id',
-       array['v_product_enrollments']),
+       array['mv_journey_progress', 'organization_members', 'v_product_enrollments']),
       ('mv_product_dashboard_agg',
        'organization_id uuid, product_kind text, instance_id uuid, enrolled bigint, not_started bigint, '
        || 'in_progress bigint, completed bigint, failed bigint, overdue bigint, behind bigint, unique_learners bigint, '
@@ -3801,21 +3989,27 @@ begin
     end loop;
   end loop;
 
-  -- the two refresh functions (section 10): one function of each name, with
+  -- the refresh functions (section 10): one function of each name, with
   -- its result, language, volatility, security definer and search_path;
-  -- execute for service_role only; each calls the timed sweep with its
-  -- 1500 ms box and not the unboxed one; the matviews each refreshes, in
-  -- order; the snapshot is called by the nightly one only; both write the
-  -- run log. No call: a call would refresh and write rows.
+  -- execute for service_role only; the two of 0112 call the timed sweep with
+  -- its 1500 ms box and not the unboxed one, and the part function calls
+  -- none; the matviews each refreshes, in order, each of the eleven nightly
+  -- ones in one part; the single nightly call refreshes nothing itself and
+  -- calls the four parts; the snapshot is called by part 4 only; the part
+  -- function and the 15-minute one write the run log. No call: a call would
+  -- refresh and write rows.
   for m in
     select * from (values
-      ('refresh_report_views', 'public.refresh_report_views()',
-       'mv_course_enrollment_status,mv_path_enrollment_status,mv_course_performance,mv_path_performance,'
-       || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_journey_enrollment_status,'
-       || 'mv_product_leaderboard,mv_product_dashboard,mv_product_dashboard_agg', true),
+      ('refresh_report_views_part', 'public.refresh_report_views_part(integer)',
+       'when1thenarray[mv_course_enrollment_status,mv_course_performance]'
+       || 'when2thenarray[mv_path_enrollment_status,mv_path_performance]'
+       || 'when3thenarray[mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_product_leaderboard]'
+       || 'when4thenarray[mv_journey_progress,mv_journey_enrollment_status,mv_product_dashboard,mv_product_dashboard_agg]',
+       false, true, true),
+      ('refresh_report_views', 'public.refresh_report_views()', '', true, false, false),
       ('refresh_gamification_views', 'public.refresh_gamification_views()',
-       'mv_leaderboard,mv_learner_metrics', false)
-    ) as t(name, sig, views, snapshots)
+       'mv_leaderboard,mv_learner_metrics', true, false, true)
+    ) as t(name, sig, views, sweeps, snapshots, logs)
   loop
     select count(*) into n from pg_proc p
      where p.pronamespace = 'public'::regnamespace and p.proname = m.name;
@@ -3843,19 +4037,27 @@ begin
       bad := bad || format('%s: PUBLIC holds a privilege', m.sig);
     end if;
     select p.prosrc into v from pg_proc p where p.oid = to_regprocedure(m.sig);
-    if position('sweep_completion_side_effects_timed(200, 1500)' in v) = 0
-       or position('sweep_completion_side_effects(' in v) > 0 then
-      bad := bad || format('%s does not call sweep_completion_side_effects_timed(200, 1500) alone', m.sig);
+    if (position('sweep_completion_side_effects_timed(200, 1500)' in v) > 0) is distinct from m.sweeps
+       or position('sweep_completion_side_effects(' in v) > 0
+       or (not m.sweeps and position('sweep_completion_side_effects' in v) > 0) then
+      bad := bad || case when m.sweeps then format('%s does not call sweep_completion_side_effects_timed(200, 1500) alone', m.sig)
+                         else format('%s runs the completion sweep', m.sig) end;
     end if;
-    if regexp_replace(coalesce(substring(v from 'foreach view_name in array array\[([^]]*)\]'), ''), '[''[:space:]]', '', 'g')
+    if regexp_replace(coalesce(substring(v from 'views := case p_part(.*?)\mend;'),
+                               substring(v from 'foreach view_name in array array\[([^]]*)\]'), ''), '[''[:space:]]', '', 'g')
        is distinct from m.views then
-      bad := bad || format('%s does not refresh exactly %s, in that order', m.sig, m.views);
+      bad := bad || format('%s does not refresh exactly %s, in that order', m.sig, coalesce(nullif(m.views, ''), 'nothing'));
+    end if;
+    if m.name = 'refresh_report_views'
+       and (v ~ 'refresh materialized view' or v ~ '\mmv_'
+            or v !~ 'for p in 1 \.\. 4 loop\s+result := result \|\| public\.refresh_report_views_part\(p\);\s+end loop;') then
+      bad := bad || format('%s refreshes a matview itself or does not call the four parts in order', m.sig);
     end if;
     if (position('public.snapshot_product_metrics()' in v) > 0) is distinct from m.snapshots then
       bad := bad || format('%s: the call of snapshot_product_metrics() differs from the expectation', m.sig);
     end if;
-    if position('insert into public.report_refresh_log' in v) = 0 then
-      bad := bad || format('%s does not write report_refresh_log', m.sig);
+    if (position('insert into public.report_refresh_log' in v) > 0) is distinct from m.logs then
+      bad := bad || format('%s: the write of report_refresh_log differs from the expectation', m.sig);
     end if;
   end loop;
 
@@ -3905,6 +4107,18 @@ begin
     end if;
   end if;
 
+  -- the functions that read a scoring or progress view or refresh a matview
+  -- run without just-in-time compilation (TIME, in the header)
+  select string_agg(f.sig, ', ') into v
+    from unnest(array['public.attention_overdue_count(uuid)', 'public.journey_enrollment_state(uuid)',
+                      'public.refresh_report_views_part(integer)', 'public.refresh_report_views()',
+                      'public.refresh_gamification_views()', 'public.learning_path_complete_finished(uuid)']) as f(sig)
+   where not exists (select 1 from pg_proc p
+                      where p.oid = to_regprocedure(f.sig) and 'jit=off' = any(p.proconfig));
+  if v is not null then
+    bad := bad || format('without set jit = off: %s', v);
+  end if;
+
   -- the time zone guard (section 12): one function of that name with its
   -- form, and one trigger that calls it: before insert or update, for each
   -- row, enabled, on the one column timezone. No row is read.
@@ -3930,11 +4144,11 @@ begin
   end if;
 
   -- the whole of the file in one matrix, from the ACL alone (every privilege
-  -- of the server's version, maintain included): each of the sixteen
+  -- of the server's version, maintain included): each of the seventeen
   -- relations gives SELECT to service_role, v_individual_enrollment_status to
-  -- authenticated as well, each of twelve functions EXECUTE to service_role
+  -- authenticated as well, each of thirteen functions EXECUTE to service_role
   -- but the time zone guard, which nobody holds, and PUBLIC and anon hold
-  -- nothing. The two refresh functions,
+  -- nothing. The two refresh functions of 0112,
   -- the overdue count and the one-argument feedback summary are judged as 0112,
   -- 0087 and 0106 left them. A missing object is a fault of its own
   for m in
@@ -3942,14 +4156,14 @@ begin
       select 'public.' || x, 'r' from unnest(array[
         'report_refresh_log', 'v_individual_enrollment_status', 'mv_path_enrollment_status', 'mv_path_performance',
         'mv_course_interaction_breakdown', 'mv_course_interaction_top_wrong', 'mv_leaderboard', 'mv_learner_metrics',
-        'mv_product_leaderboard', 'v_course_feedback_responses', 'v_journey_progress', 'mv_journey_enrollment_status',
-        'product_metrics_daily', 'v_product_enrollments', 'mv_product_dashboard', 'mv_product_dashboard_agg']) x
+        'mv_product_leaderboard', 'v_course_feedback_responses', 'v_journey_progress', 'mv_journey_progress',
+        'mv_journey_enrollment_status', 'product_metrics_daily', 'v_product_enrollments', 'mv_product_dashboard', 'mv_product_dashboard_agg']) x
       union all
       select 'public.' || x, 'f' from unnest(array[
         'attention_overdue_count(uuid)', 'course_feedback_summary(uuid,text,uuid)', 'course_feedback_summary(uuid)',
         'journey_enrollment_state(uuid)', 'journey_day_funnel_svc(uuid,uuid)', 'product_metrics_daily_append_only()',
-        'overview_unique_learners(uuid)', 'snapshot_product_metrics()', 'refresh_report_views()',
-        'refresh_gamification_views()', 'learning_path_complete_finished(uuid)',
+        'overview_unique_learners(uuid)', 'snapshot_product_metrics()', 'refresh_report_views_part(integer)',
+        'refresh_report_views()', 'refresh_gamification_views()', 'learning_path_complete_finished(uuid)',
         'gamification_settings_timezone_guard()']) x
     ),
     a as (

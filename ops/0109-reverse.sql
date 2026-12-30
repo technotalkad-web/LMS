@@ -34,9 +34,10 @@
 --       definition v_course_feedback_responses
 --       holds (0109's when it has a column context_kind, else the earlier
 --       one), which definition each refresh function holds (0109's when its
---       body writes report_refresh_log, else the earlier one), and whether
---       course_feedback_summary(uuid, text, uuid) is present. The journey SQL's four objects (journey_enrollment_state,
---       v_journey_progress, mv_journey_enrollment_status and
+--       body writes report_refresh_log or calls refresh_report_views_part,
+--       else the earlier one), and whether
+--       course_feedback_summary(uuid, text, uuid) is present. The journey SQL's five objects (journey_enrollment_state,
+--       v_journey_progress, mv_journey_progress, mv_journey_enrollment_status and
 --       journey_day_funnel_svc) and the seven Overview objects
 --       (product_metrics_daily, v_product_enrollments, mv_product_dashboard,
 --       mv_product_dashboard_agg, overview_unique_learners,
@@ -60,7 +61,8 @@
 --       refresh_report_views() and refresh_gamification_views() from 0112
 --       (never 0107's bodies, never older ones), each statement, comment and
 --       grant copied without a change, before part (3) drops the matviews,
---       the snapshot and the run log the 0109 bodies name. So every object
+--       the snapshot, the run log and refresh_report_views_part(integer),
+--       which the 0109 bodies name. So every object
 --       0109 recreates ends with the definition it had on a database at
 --       0107 + 0112 + 0108.
 --   (3) Drops every object 0109 creates, each `if exists`, none with
@@ -68,13 +70,13 @@
 --       trigger and then its function (every stored value stays), and
 --       learning_path_complete_finished(uuid) (the path
 --       completions and claims it wrote stay, as ADR 0024 step 14 never
---       undoes a completion); then the Overview objects, in the order their dependants
+--       undoes a completion), and refresh_report_views_part(integer); then the Overview objects, in the order their dependants
 --       require (snapshot_product_metrics(), overview_unique_learners(uuid),
 --       mv_product_dashboard_agg, mv_product_dashboard,
 --       v_product_enrollments, product_metrics_daily, whose drop takes its
 --       trigger, its access rule, its constraints and its index, and
 --       product_metrics_daily_append_only()); then the journey SQL, in the
---       order its dependants require (mv_journey_enrollment_status,
+--       order its dependants require (mv_journey_enrollment_status, mv_journey_progress,
 --       v_journey_progress, journey_enrollment_state(uuid),
 --       journey_day_funnel_svc(uuid, uuid)); then
 --       course_feedback_summary(uuid, text, uuid), mv_product_leaderboard,
@@ -90,8 +92,9 @@
 -- creates v_course_feedback_responses again and
 -- replaces course_feedback_summary(uuid) again with the same statements,
 -- comments and grants. It replaces the two refresh functions again with the
--- same statements, comments and grants. The seven Overview drops and the
--- journey SQL's four find nothing the second time.
+-- same statements, comments and grants. The seven Overview drops, the
+-- journey SQL's five and the drop of refresh_report_views_part(integer) find
+-- nothing the second time.
 --
 -- Row writes: none but the rows of report_refresh_log and of
 -- product_metrics_daily, which go with their tables (save them first,
@@ -150,7 +153,8 @@
 -- refresh_report_views() and refresh_gamification_views() end with execute
 -- for service_role and nothing for public, anon or authenticated, which is
 -- what 0112 states.
--- The journey SQL's four objects, the seven Overview objects and
+-- The journey SQL's five objects, the seven Overview objects,
+-- refresh_report_views_part(integer) and
 -- learning_path_complete_finished(uuid) take their grants with them.
 
 begin;
@@ -180,12 +184,14 @@ begin
     from unnest(array['public.report_refresh_log', 'public.v_individual_enrollment_status',
                       'public.mv_product_leaderboard', 'public.course_feedback_summary(uuid, text, uuid)',
                       'public.journey_enrollment_state(uuid)', 'public.v_journey_progress',
+                      'public.mv_journey_progress',
                       'public.mv_journey_enrollment_status', 'public.journey_day_funnel_svc(uuid, uuid)',
                       'public.product_metrics_daily', 'public.v_product_enrollments',
                       'public.mv_product_dashboard', 'public.mv_product_dashboard_agg',
                       'public.overview_unique_learners(uuid)', 'public.snapshot_product_metrics()',
                       'public.product_metrics_daily_append_only()',
                       'public.learning_path_complete_finished(uuid)',
+                      'public.refresh_report_views_part(integer)',
                       'public.gamification_settings_timezone_guard()']) r
    where case when r like '%(%' then to_regprocedure(r) is not null else to_regclass(r) is not null end;
   -- the daily counts go with the table: say how many (dynamic SQL, so the
@@ -273,7 +279,7 @@ begin
                                                  then 'no definition (absent)'
                                                when exists (select 1 from pg_proc p
                                                              where p.oid = to_regprocedure('public.' || m.name || '()')
-                                                               and position('report_refresh_log' in p.prosrc) > 0)
+                                                               and p.prosrc ~ '(report_refresh_log|refresh_report_views_part)')
                                                  then '0109''s definition'
                                                else 'the earlier definition'
                                              end), '; ' order by m.name)
@@ -1010,10 +1016,12 @@ grant execute on function public.refresh_gamification_views() to service_role;
 -- trigger, its access rule, its constraints and its index; its trigger
 -- function goes after it. learning_path_complete_finished is read by nothing;
 -- the completions and claims it wrote stay. The time zone guard's trigger goes
--- before its function.
+-- before its function. refresh_report_views_part names the matviews and the
+-- snapshot; since part 2 nothing calls it.
 drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings;
 drop function if exists public.gamification_settings_timezone_guard();
 drop function if exists public.learning_path_complete_finished(uuid);
+drop function if exists public.refresh_report_views_part(integer);
 drop function if exists public.snapshot_product_metrics();
 drop function if exists public.overview_unique_learners(uuid);
 drop materialized view if exists public.mv_product_dashboard_agg;
@@ -1022,6 +1030,7 @@ drop view if exists public.v_product_enrollments;
 drop table if exists public.product_metrics_daily;
 drop function if exists public.product_metrics_daily_append_only();
 drop materialized view if exists public.mv_journey_enrollment_status;
+drop materialized view if exists public.mv_journey_progress;
 drop view if exists public.v_journey_progress;
 drop function if exists public.journey_enrollment_state(uuid);
 drop function if exists public.journey_day_funnel_svc(uuid, uuid);
@@ -1049,14 +1058,18 @@ begin
   if to_regprocedure('public.learning_path_complete_finished(uuid)') is not null then
     bad := bad || 'public.learning_path_complete_finished(uuid) of 0109 is still present'::text;
   end if;
+  if to_regprocedure('public.refresh_report_views_part(integer)') is not null then
+    bad := bad || 'public.refresh_report_views_part(integer) of 0109 is still present'::text;
+  end if;
   if to_regprocedure('public.gamification_settings_timezone_guard()') is not null then
     bad := bad || 'public.gamification_settings_timezone_guard() of 0109 is still present'::text;
   end if;
 
-  -- the journey SQL's four objects are absent; journey_day_funnel(uuid) of
+  -- the journey SQL's five objects are absent; journey_day_funnel(uuid) of
   -- 0059 is present
   if to_regprocedure('public.journey_enrollment_state(uuid)') is not null
      or to_regclass('public.v_journey_progress') is not null
+     or to_regclass('public.mv_journey_progress') is not null
      or to_regclass('public.mv_journey_enrollment_status') is not null
      or to_regprocedure('public.journey_day_funnel_svc(uuid, uuid)') is not null then
     bad := bad || 'an object of the journey SQL of 0109 is still present'::text;
@@ -1298,7 +1311,7 @@ begin
     end if;
     select p.prosrc into v from pg_proc p where p.oid = to_regprocedure(m.sig);
     if position('sweep_completion_side_effects_timed(200, 1500)' in v) = 0
-       or v ~ '(report_refresh_log|snapshot_product_metrics|mv_product_|mv_journey_enrollment_status)' then
+       or v ~ '(report_refresh_log|refresh_report_views_part|snapshot_product_metrics|mv_product_|mv_journey_)' then
       bad := bad || format('%s does not hold the earlier definition', m.sig);
     end if;
     if not (select p.prosecdef from pg_proc p where p.oid = to_regprocedure(m.sig)) then

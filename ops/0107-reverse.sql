@@ -164,14 +164,14 @@ declare
   v_names   text;
 begin
   -- 0109 (ADR 0024 step 21): any object it creates, the whole list of its
-  -- nine relations and eight functions (tests/unit/migration-0109.test.ts).
+  -- ten relations and nine functions (tests/unit/migration-0109.test.ts).
   select string_agg(x, ', ' order by x) into v_names
     from (
       select r as x
         from unnest(array[
           'public.product_metrics_daily', 'public.report_refresh_log', 'public.mv_product_dashboard',
           'public.mv_product_dashboard_agg', 'public.mv_product_leaderboard',
-          'public.mv_journey_enrollment_status', 'public.v_product_enrollments',
+          'public.mv_journey_progress', 'public.mv_journey_enrollment_status', 'public.v_product_enrollments',
           'public.v_individual_enrollment_status', 'public.v_journey_progress']) r
        where to_regclass(r) is not null
       union all
@@ -180,7 +180,8 @@ begin
           'public.snapshot_product_metrics()', 'public.journey_enrollment_state(uuid)',
           'public.overview_unique_learners(uuid)', 'public.journey_day_funnel_svc(uuid, uuid)',
           'public.course_feedback_summary(uuid, text, uuid)', 'public.product_metrics_daily_append_only()',
-          'public.learning_path_complete_finished(uuid)', 'public.gamification_settings_timezone_guard()']) f
+          'public.learning_path_complete_finished(uuid)', 'public.gamification_settings_timezone_guard()',
+          'public.refresh_report_views_part(integer)']) f
        where to_regprocedure(f) is not null
     ) s;
   if v_names is not null then

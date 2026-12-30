@@ -148,7 +148,7 @@ Each file's header is the full rule; this is the cross-file summary.
   the Individual status view, the path, question and leaderboard matviews on
   each product's own results, the overdue count, learner feedback per
   product, the journey SQL, the Overview's counts with one stored day per
-  night, both refresh functions, and the function that completes a path after
+  night, the refresh functions, and the function that completes a path after
   an admin removed its last open step; it also replaces `v_path_step_status`
   of 0107 in place, same rows, for the time of its readers, and refuses when a
   row differs): written and rehearsed
@@ -159,6 +159,33 @@ Each file's header is the full rule; this is the cross-file summary.
   Before any paste: the timed run on Postgres 17 passes
   (`.github/workflows/report-timing.yml`, started by hand; the limits are in
   `scripts/refresh-timing/README.md`); its figures go into the file's header.
+  The nightly refresh in four calls: `refresh_report_views_part(1)` to `(4)`
+  hold the eleven nightly matviews and the day's snapshot, because the Data
+  API cancels a statement at 8 s and the whole takes longer at 60,000
+  attempts. The nightly route (`/api/cron/refresh-report-views`) calls them
+  in order, each a statement of its own; on a database without this file it
+  calls `refresh_report_views()` once, as before. That function stays for the
+  database's own scheduler and for a run by hand: the sweep, then the four
+  parts in one statement. So the code that calls the parts is live before the
+  paste, on each database.
+  Read before the staging paste (read-only, in the SQL editor), and record:
+  what the scheduler's refresh job calls and as which role,
+  `select jobname, schedule, command, username, active from cron.job order by jobname;`,
+  and the statement limit of that role and of the Data API's roles,
+  `select coalesce(r.rolname, '(every role)') as role, coalesce(d.datname, '(every database)') as database, c as setting from pg_db_role_setting s left join pg_roles r on r.oid = s.setrole left join pg_database d on d.oid = s.setdatabase cross join lateral unnest(s.setconfig) as c where c like 'statement_timeout=%' or c like 'jit%' order by 1, 2;`,
+  with `select current_setting('statement_timeout');` beside it: a role with no
+  row has no limit of its own and takes the server's.
+  After the staging paste and the deploy: the staging database refreshes from
+  its own scheduler, so its nights never make the four calls. Call the route
+  once by hand (`node scripts/staging-cron-post.mjs refresh-report-views --once`)
+  and check that all four parts answered: `ok=true`, `entries=12`,
+  `entry_errors=0`, and `parts` among the keys (without it the route used the
+  single call).
+  Read before the production paste (read-only; the owner runs them, each
+  explained first): `select pg_jit_available() as jit_can_run, current_setting('jit') as jit;`
+  and the same statement limits as above, for `authenticator` and
+  `service_role`. If the compiler can run there, or the limit is not 8 s, stop
+  and decide before the paste: the times were judged under these two.
   Paste it on production only with no learner active: path launches and
   arriving results wait until it ends (its header, Locks).
   The reader code goes first, then this file (its header, ORDER). It needs

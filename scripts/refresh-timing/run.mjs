@@ -16,7 +16,8 @@
 // production order of the sitting, without 0109 unless --with-0109 is
 // given); runs seed.sql at the scale asked for (and, with --with-0109,
 // seed-0109.sql: a year of daily counts); then calls
-// refresh_report_views() and refresh_gamification_views() and prints, for
+// refresh_report_views(), with 0109 also its four parts, each in a statement
+// of its own, and refresh_gamification_views() and prints, for
 // each entry of their answers, the milliseconds and rows the function
 // measured, every error, and the wall time of each call, with the engine
 // and its version, the scale and the row counts; then the size on disk of
@@ -37,6 +38,12 @@
 // times, because the Attention Center calls it while a person waits. On an
 // engine other than Postgres 17 the figures are printed and prove nothing.
 //
+// The nightly work is judged part by part (parts.mjs): each part alone, on a
+// session with the Data API's 8 s cancel, and the four together at 1,000. The
+// single call stays timed, without that cancel. At 60,000 the single call must
+// be cancelled under it and change nothing, and the four parts must then all
+// refresh; PGlite cannot cancel a statement, so there the proof is not run.
+//
 // --reads (part of --gate): the reads a person waits for (reads.mjs), without
 // statistics, with fresh and with old ones, under a normal and a generic plan;
 // scales 1000, 2000, 4000, 8000, 20000 and 60000. --noted adds the slow reads no
@@ -50,6 +57,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./local-db.mjs";
+import { CANCEL, cancelProof, judgeCall, judgeParts, PARTS, PROOF_SCALE } from "./parts.mjs";
 import { CAP_MS, countScans, keepStatistics, makeStale, READ_LIMITS, readMatrix, readsOf, subjects } from "./reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -79,8 +87,10 @@ const LIMITS = {
   learning_path_complete_finished: { 1000: 200, 20000: 500, 60000: 1500 },
   attention_overdue_count: { 1000: 250, 20000: 250, 60000: 500 },
 };
-/** The limit at this scale. The seeds with many enrolments: 3 s for the nightly run and 500 ms for the overdue count, at any scale. */
+/** The limit at this scale. The seeds with many enrolments: 3 s for the nightly run in one call and 500 ms for the overdue count, at any scale. */
 const WIDE_LIMITS = { refresh_report_views: 3000, attention_overdue_count: 500 };
+/** The nightly run in one call: its 3 s (above 1,000 attempts, and on the seeds with many enrolments) is printed as met or missed and fails nothing, because the route calls the parts, which are judged. With true a miss fails the run. Its 500 ms at 1,000 always does. */
+const SINGLE_CALL_GATES = false;
 const limitOf = (key, byScale) => (WIDE && key in WIDE_LIMITS ? WIDE_LIMITS[key] : byScale[SCALE] ?? null);
 /** How often the overdue count is read; the middle one counts. */
 const OVERDUE_READS = 5;
@@ -181,20 +191,29 @@ const wallOf = async (key, call) => {
   (walls[key] ??= []).push(performance.now() - t0);
   return rows;
 };
+const partWalls = {};
+const CALLS = [
+  { fn: "refresh_report_views", args: "" },
+  ...(WITH_0109 ? PARTS.map((part) => ({ fn: "refresh_report_views_part", args: String(part), part })) : []),
+  { fn: "refresh_gamification_views", args: "" },
+];
 for (let run = 1; run <= (WITH_READS && !GATE ? 0 : RUNS); run += 1) {
-  for (const fn of ["refresh_report_views", "refresh_gamification_views"]) {
+  for (const { fn, args, part } of CALLS) {
+    if (part) await db.exec(`set statement_timeout = '${CANCEL}'`);
     const t0 = performance.now();
     let entries;
     try {
-      entries = (await db.query(`select public.${fn}() as r`)).rows[0].r;
+      entries = (await db.query(`select public.${fn}(${args}) as r`)).rows[0].r;
     } catch (e) {
       errors += 1;
-      console.log(`\n${fn}() run ${run}: FAILED ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
+      console.log(`\n${fn}(${args}) run ${run}: FAILED ${e?.code ?? ""} ${String(e?.message ?? e).split("\n")[0]}`);
       continue;
+    } finally {
+      if (part) await db.exec("reset statement_timeout");
     }
     const wall = performance.now() - t0;
-    (walls[fn] ??= []).push(wall);
-    console.log(`\n${fn}() run ${run}: ${wall.toFixed(0)} ms wall`);
+    (part ? partWalls[part] ??= [] : walls[fn] ??= []).push(wall);
+    console.log(`\n${fn}(${args}) run ${run}: ${wall.toFixed(0)} ms wall`);
     console.log(`  ${"entry".padEnd(34)} ${"ms".padStart(10)} ${"rows".padStart(10)}  error`);
     for (const e of entries) {
       if (e.error != null) errors += 1;
@@ -204,6 +223,13 @@ for (let run = 1; run <= (WITH_READS && !GATE ? 0 : RUNS); run += 1) {
   }
 }
 let over = 0;
+if (WITH_0109 && (GATE || !WITH_READS)) {
+  console.log(`\nthe nightly run's four parts at ${SCALE} attempts${WIDE ? `, many ${WIDE} enrolments` : ""}, each alone under the ${CANCEL} cancel; the middle one of ${RUNS} runs, ms`);
+  for (const r of judgeParts(partWalls, { scale: SCALE, wide: WIDE, times: RUNS })) {
+    if (GATE && r.over) over += 1;
+    console.log(`  ${r.name.padEnd(34)} ${(r.mid ?? NaN).toFixed(0).padStart(7)}  (${r.all.map((x) => x.toFixed(0)).join(", ")})  limit ${r.limit ?? "none, recorded"}${r.over ? "  OVER" : ""}`);
+  }
+}
 if (GATE) {
   try {
     // the path with the most learners, and its last step
@@ -236,11 +262,19 @@ if (GATE) {
       const all = walls[key] ?? [];
       const mid = [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
       const limit = limitOf(key, byScale);
-      const bad = mid === undefined || (limit !== null && mid > limit);
-      if (bad) over += 1;
-      console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${bad ? "  OVER" : ""}`);
+      const { red, words } = judgeCall(key, mid, limit, { scale: SCALE, wide: WIDE, gates: SINGLE_CALL_GATES });
+      if (red) over += 1;
+      console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${words}`);
     }
     console.log(`  the completion call completed ${completed} learner(s); the overdue count, of an organisation of ${o.n} active members, reads ${overdue}`);
+    if (SCALE === PROOF_SCALE && !WIDE) {
+      if (SERVER) {
+        const single = [...(walls.refresh_report_views ?? [])].sort((x, y) => x - y);
+        const proof = await cancelProof(db, single[Math.floor(single.length / 2)]);
+        over += proof.wrong.length;
+        console.log(`  ${proof.text}${proof.wrong.map((w) => `\n    OVER: ${w}`).join("")}`);
+      } else console.log("  the proof of the cancel is not run: PGlite cannot cancel a statement");
+    }
     if (!db.version.startsWith("17")) console.log(`  Postgres ${db.version} is not the hosted version (17): a smoke run, which proves no limit`);
   } catch (e) {
     errors += 1;
