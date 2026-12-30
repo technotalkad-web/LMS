@@ -375,6 +375,7 @@ async function main() {
       eq("a step failed in the path: the request is made with the path's tags, for the session's learner",
         [r.status, inserted().map((x) => [x.user_id, x.organization_id, x.course_id, x.status, x.context_kind, x.learning_path_id])], [200, [[ME.id, ORG, COURSE, "pending", "path", PATH]]]);
       eq("…the generated key is never written", inserted().some((x) => "context_key" in x), false);
+      eq("…the answer says the context decided, in the body's own form", r.body.context, onPath.context);
       eq("…one launch_context call, for the session's learner, the organisation, the course and the path",
         requests.filter((q) => q.path === "/rest/v1/rpc/launch_context").map((q) => q.body), [{ p_user: ME.id, p_org: ORG, p_course: COURSE, p_path: PATH, p_enrollment: null, p_day_id: null, p_day: null }]);
       eq("…the path's rows by their key, and attempts_used from them (1)",
@@ -383,6 +384,8 @@ async function main() {
       const own = await ask({ rows: [done("i1", ME.id, "failed", 1, "individual")] });
       eq("the Individual insert names no context column (0107 labels the row)", [own.status, Object.keys(inserted()[0] ?? {}).filter((k) => NO_0107_COLUMNS.test(k))], [200, []]);
       eq("…the calls of an Individual request, the same way: 13", requests.length + MIDDLEWARE, 13);
+      const misnamed = await ask({ rows: [done("i1", ME.id, "failed", 1, "individual")], path: {}, body: { path_id: PATH, Context: onPath.context } });
+      eq("…the answer says Individual, so a body that misnames its context is seen", [own.body.context, misnamed.body.context], [{ kind: "individual" }, { kind: "individual" }]);
       const named = await ask({ rows: FAILED_IN_PATH, path: {}, body: { ...onPath, userId: "u-other", user_id: "u-other", organization_id: "o2" } });
       eq("a learner or an organisation named in the body is not read", [named.status, inserted().map((x) => [x.user_id, x.organization_id])], [200, [[ME.id, ORG]]]);
 
@@ -518,6 +521,11 @@ async function main() {
       const must = await bulk({ rows: DONE, path: { rule: true }, body: onPath });
       const need = await bulk({ rows: DONE, path: { rule: false }, body: onPath });
       eq("the step's rule decides who did not pass, not the course's", [must.body.granted, need.body.granted], [1, 0]);
+      const nobody = await bulk({ rows: [], path: {}, body: onPath });
+      const allOpen = await bulk({ rows: ROWS.slice(0, 1), path: {}, body: onPath, openRequests: [{ ...OPEN(KEY), user_id: "u-path-only" }] });
+      eq("every 200 says the context decided: granted, no attempt at all, nobody failed, everybody open already; and the Library's",
+        [onP, nobody, need, allOpen, lib].map((x) => [x.status, x.body.granted, x.body.context]),
+        [[200, 2, onPath.context], [200, 0, onPath.context], [200, 0, onPath.context], [200, 0, onPath.context], [200, 2, { kind: "individual" }]]);
       for (const [what, path] of [["another organisation's path", { org: "o2" }], ["an inactive path", { active: false }], ["a path the course is not a step of", { step: false }]] as Array<[string, Partial<PathWorld>]>) {
         const f = await bulk({ rows: ROWS, path, body: onPath });
         eq(`${what}: 404, no attempt read, nothing inserted`, [f.status, f.body.error, attemptReads().length, inserted().length], [404, CONTEXT_MESSAGES.not_a_step, 0, 0]);

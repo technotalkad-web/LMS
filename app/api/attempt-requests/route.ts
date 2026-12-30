@@ -13,6 +13,7 @@ import {
   parseRequestContext,
   readPathStepRule,
   readRecordsInContext,
+  wireContext,
 } from "@/lib/attempts/request-context";
 import { contextEntitlement, type LaunchContextFacts } from "@/lib/attempts/launch-context";
 import { isSchemaMissing } from "@/lib/scoring/attempt-kind";
@@ -44,7 +45,8 @@ import { MIDDLEWARE_CALLS, countCalls, requestBudget, spendCalls } from "@/lib/n
  * launch_context call. Then the official result is that context's alone
  * (readRecordsInContext), so a result in one product never opens or closes a
  * request in another, and a Preview is never one. A journey day or a Preview
- * is refused before anything is read. On a database without 0107 the
+ * is refused before anything is read. The answer says the context decided, in
+ * the body's own form (wireContext), as the bulk grant's does. On a database without 0107 the
  * Individual request works as before (its insert names no context column)
  * and a path request answers 503 and writes nothing.
  *
@@ -236,5 +238,5 @@ export async function POST(request: Request) {
     budget,
   });
 
-  return NextResponse.json({ ok: true, id: inserted?.id ?? null });
+  return NextResponse.json({ ok: true, id: inserted?.id ?? null, context: wireContext(context) });
 }

@@ -37,6 +37,7 @@
  * with a stub client (tests/unit/request-context.test.ts).
  */
 import { parseSwitchContext } from "@/lib/courses/slot-routing";
+import type { WireContext } from "@/lib/attempts/request-decision";
 import { resolvedStepRule } from "@/lib/paths/progress";
 import { isSchemaMissing, type PgError } from "@/lib/scoring/attempt-kind";
 import { contextKeyOf, type ContextResult } from "@/lib/scoring/context";
@@ -86,6 +87,15 @@ export function parseRequestContext(raw: unknown): RequestContextParse {
   if (!parsed.ok) return parsed;
   if (parsed.context.kind === "journey") return { ok: false, reason: "journey" };
   return { ok: true, context: parsed.context };
+}
+
+/**
+ * The context a request or a grant was decided in, as the routes answer it
+ * and in the form their body takes it: a caller that misnames the field, so
+ * that it reads as absent, sees "individual" come back.
+ */
+export function wireContext(context: RequestContext): WireContext {
+  return context.kind === "path" ? { kind: "path", path_id: context.pathId } : { kind: "individual" };
 }
 
 /** The context columns of an attempt_requests insert (0107 section 1m). Individual names none. */

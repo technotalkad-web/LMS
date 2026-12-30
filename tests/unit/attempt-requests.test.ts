@@ -254,6 +254,8 @@ console.log("\nPOST /api/attempt-requests/bulk: fail closed, skip a live retake 
     inOrder(src, ['return unreadable("versions")', 'return unreadable("attempts")', 'return unreadable("grants")', 'return unreadable("open requests")', ".insert(rows)"]), true);
   eq("unreadable answers 503 records_unreadable", /const unreadable = \(read: string\) => \{[\s\S]*?\{ error: "records_unreadable" \}, \{ status: 503 \}/.test(src), true);
   eq("no .insert( before the last 503", src.indexOf(".insert(") > src.lastIndexOf('return unreadable("'), true);
+  eq("every success answer, the one of a course with no version included, says the context decided",
+    [(src.match(/\bok: true,/g) ?? []).length, (src.match(/\bok: true,\s*context: wireContext\(context\),/g) ?? []).length], [5, 5]);
   // ADR 0029 rule T4: the answer also carries the grants' mail outcome, when a grant was made.
   eq("the answer carries skipped_live_retake (and the mail's outcome after it)", /skipped_live_retake: skippedLiveRetake,\s*failed_total: failedUserIds\.length,\s*\.\.\.\(email \? \{ email \} : \{\}\),\s*\}\);\s*\}\s*$/.test(src), true);
 }

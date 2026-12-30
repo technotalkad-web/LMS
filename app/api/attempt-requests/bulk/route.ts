@@ -15,7 +15,7 @@ import {
 } from "@/lib/scoring/attempt-kind";
 import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
 import { bulkEligibility } from "@/lib/attempts/request-decision";
-import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, type RequestPlace } from "@/lib/attempts/request-context";
+import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, wireContext, type RequestPlace } from "@/lib/attempts/request-context";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { MIDDLEWARE_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls } from "@/lib/notifications/smtp-state";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, type MailCounts, type MailOutcome } from "@/lib/notifications/send";
@@ -148,7 +148,7 @@ export async function POST(request: Request) {
   if (verErr || !verRows) return unreadable("versions");
   const verIds = (verRows as Array<{ id: string }>).map((v) => v.id);
   if (verIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
   }
 
   // Every attempt on those versions, paginated, grouped by learner. The rows
@@ -178,7 +178,7 @@ export async function POST(request: Request) {
   for (const a of attempts) byUser.set(a.user_id, [...(byUser.get(a.user_id) ?? []), a]);
   const userIds = [...byUser.keys()];
   if (userIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
   }
 
   // One call each: the policy of one course, and its pass mark (a path's step has its own, above).
@@ -212,7 +212,7 @@ export async function POST(request: Request) {
     usedByUser.set(uid, sc.scoredAttempts);
   }
   if (failedUserIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: skippedLiveRetake, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: skippedLiveRetake, failed_total: 0 });
   }
 
   // Skip learners who already hold an OPEN row (pending, or approved+unused)
@@ -235,6 +235,7 @@ export async function POST(request: Request) {
   if (grantTo.length === 0) {
     return NextResponse.json({
       ok: true,
+      context: wireContext(context),
       granted: 0,
       skipped: failedUserIds.length,
       skipped_live_retake: skippedLiveRetake,
@@ -322,6 +323,7 @@ export async function POST(request: Request) {
 
   return NextResponse.json({
     ok: true,
+    context: wireContext(context),
     granted: grantedIds.length,
     skipped: failedUserIds.length - grantedIds.length,
     skipped_live_retake: skippedLiveRetake,
