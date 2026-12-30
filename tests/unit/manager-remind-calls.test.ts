@@ -10,7 +10,9 @@
  * the rest is answered as not sent for room ("try again"). With no room
  * left after the reads for the run's first send (its opening, its
  * template, one send and its group's tail), the run is not opened and
- * every learner due is answered as left for room.
+ * every learner due is answered as left for room, in words that do not say
+ * "try again": the next press would read the same. A request stopped there by
+ * its clock still says it.
  *
  * ADR 0029, note of 2026-11-25, part 1: a course target decided who is due
  * with the Report Card's reader (computeLearnerInsights), which reads for
@@ -35,6 +37,9 @@
  * through its fallback) answer. A direct call with a budget of the test's
  * own checks that the budget's count is the calls really made, in every
  * world, so a read left uncounted shows.
+ *
+ * Inactive content reminds nobody (ADR 0024 O5-f (2)): an inactive course,
+ * and a course opened only in an inactive path, whatever was opened there.
  *
  * A journey target does not use that read: 33 calls and 9 emailed, in
  * every world, as before. With Journeys switched off (ADR 0033) it answers a
@@ -70,6 +75,8 @@ const learner = (i: number) => `0b000000-0000-4000-8000-${String(i).padStart(12,
 const enrolment = (i: number) => `0e400000-0000-4000-8000-${String(i).padStart(12, "0")}`;
 /** The words of a reminder the request had no room for. */
 const NO_ROOM = "not sent: the request had no room left; try again";
+/** The same when the reads alone used the room, which no second press changes. */
+const TOO_MUCH = "not sent: there is too much to check in one go, so trying again will not help. Please tell your administrator";
 /** The words of a failed read of the reminder's (ADR 0029, note of 2026-11-25, part 1, point 9). */
 const UNREADABLE = "The learners' assignments could not be read. Nothing was sent; try again.";
 
@@ -266,8 +273,8 @@ async function main() {
       return { status: res.status, body: (await res.json()) as Row };
     };
     /** authorizeManager and sendReminders called with a budget of the test's own, which holds the middleware's call. */
-    const direct = async (body: Row) => {
-      const budget = requestBudget({ spent: MIDDLEWARE_CALLS });
+    const direct = async (body: Row, now?: () => number) => {
+      const budget = requestBudget({ spent: MIDDLEWARE_CALLS, now });
       const a = await actions.authorizeManager("tenant-a", budget);
       if (actions.isActionError(a)) return { budget, results: [] as Row[], error: a.error };
       const r = await actions.sendReminders(a, body as Parameters<typeof actions.sendReminders>[1]);
@@ -364,11 +371,61 @@ async function main() {
       const r = await remind(bodyFor("course", team));
       const o = outcome((r.body.results as Row[] | undefined) ?? []);
       const m = measure();
-      eq(`200; the read 13 calls, ${before} before the run, within 40; ${mailed ? "the run opened and somebody emailed" : "the run not opened: nobody emailed, all 11 due left for room"}`,
+      eq(`200; the read 13 calls, ${before} before the run, within 40; ${mailed ? "the run opened and somebody emailed" : "the run not opened: nobody emailed, all 11 due told that trying again will not help"}`,
         [r.status, m.reader, m.beforeRun, o.total <= 40, opened(), o.sent > 0, o.sent + o.left, o.other],
-        [200, 13, before, true, mailed, mailed, 11, ["1 skipped: already completed", "8 skipped: not assigned this course"]]);
-      if (!mailed) eq("…the whole request is its reads: no send, no log row, no state written", [o.total, ...nothingDone()], [before, 0, 0, 0, false]);
+        [200, 13, before, true, mailed, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "8 skipped: not assigned this course"]]);
+      if (!mailed) {
+        eq("…the whole request is its reads: no send, no log row, no state written", [o.total, ...nothingDone()], [before, 0, 0, 0, false]);
+        const again = await remind(bodyFor("course", team));
+        eq("…and a second press does end the same", outcome((again.body.results as Row[] | undefined) ?? []).other, o.other);
+      }
       else eq("…measured: 1 emailed, 38 calls in all", [o.sent, o.total], [1, 38]);
+    }
+
+    // The read's most calls: every step, and one learner whose only row was made in an inactive path (its path is one read more).
+    for (const [pages, others, before, mailed] of [[1, 0, 26, true], [5, 4_500, 30, true], [6, 5_500, 31, false]] as const) {
+      console.log(`\nPOST /api/manager/remind, a course target, every step and a row of an inactive path, a team of 50, ${pages} page(s) of members`);
+      const team = seed(50, { kind: "every", others });
+      const gone = "0e600000-0000-4000-8000-000000000001";
+      world.tables.learning_paths.push({ id: gone, organization_id: ORG, name: "Path Gone", is_active: false });
+      world.tables.course_attempts.push({ ...world.tables.course_attempts[0], id: "0e600000-0000-4000-8000-000000000002", user_id: team[49], completion_status: "incomplete", success_status: "unknown", status: "in_progress", completed_at: null, context_kind: "path", learning_path_id: gone });
+      const r = await remind(bodyFor("course", team));
+      const o = outcome((r.body.results as Row[] | undefined) ?? []);
+      const m = measure();
+      eq(`200; the read 14 calls, ${before} before the run, within 40; ${mailed ? "somebody emailed" : "nobody emailed, all 11 due told that trying again will not help"}; the learner of the inactive path skipped with the unassigned`,
+        [r.status, m.reader, m.beforeRun, o.total <= 40, o.sent > 0, o.sent + o.left, o.other],
+        [200, 14, before, true, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "38 skipped: not assigned this course"]]);
+    }
+
+    {
+      // The same stop by the clock, with calls to spare: the next press may be faster.
+      console.log("\nauthorizeManager and sendReminders, a course target, a team of 5: the request's time is over once its reads are made");
+      const team = seed(5);
+      const { results, budget } = await direct(bodyFor("course", team), () => (calls.some((c) => c.table === "reminder_state") ? 3_600_000 : 0));
+      const o = outcome(results);
+      eq("nobody emailed, all 5 told to try again, no run opened, with room for calls", [o.sent, o.left, o.other, opened(), budget.calls + 10 <= budget.callLimit], [0, 5, [], false, true]);
+    }
+
+    console.log("\nPOST /api/manager/remind, a course target: inactive content reminds nobody");
+    for (const [name, arrange, reason] of [
+      ["an inactive course each has opened", () => { world.tables.courses.find((c) => c.id === COURSE)!.is_active = false; }, "course inactive"],
+      ["a course each has opened in an inactive path, their only way to it", () => {
+        world.tables.course_assignments = [];
+        world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: false }];
+        world.tables.learning_path_courses = [{ path_id: PATH, course_id: COURSE, step_number: 1, release_at: null }];
+        world.tables.learning_path_assignments = [{ id: "0e500000-0000-4000-8000-000000000001", organization_id: ORG, path_id: PATH, assignee_type: "org", user_id: null, team_id: null, group_id: null }];
+        for (const r of world.tables.course_attempts) Object.assign(r, { context_kind: "path", learning_path_id: PATH });
+      }, "not assigned this course"],
+    ] as const) {
+      const team = seed(5, { kind: "opened" });
+      arrange();
+      const r = await remind(bodyFor("course", team));
+      eq(`${name}: 200, everybody skipped, "${reason}"; nothing sent, no log row, no state written, no run opened`,
+        [r.status, outcome((r.body.results as Row[] | undefined) ?? []).other, ...nothingDone()], [200, [`5 skipped: ${reason}`], 0, 0, 0, false]);
+      world.tables.courses.find((c) => c.id === COURSE)!.is_active = true;
+      for (const p of world.tables.learning_paths) p.is_active = true;
+      const again = await remind(bodyFor("course", team));
+      eq("…made active again: everybody is emailed", outcome((again.body.results as Row[] | undefined) ?? []).sent, 5);
     }
 
     console.log("\nPOST /api/manager/remind, a course target: a failed read of the reminder's, step by step (part 1, point 9)");

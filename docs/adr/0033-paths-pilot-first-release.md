@@ -545,6 +545,48 @@ What this note does not change. The six answers of 2026-11-25. No role or permis
 
 **Note 2026-12-29 (the owner's answer on a manager's ticket: a retry for the Library course only).** In the pilot a manager's ticket gives an extra attempt for the Library course only, never for a step of a Learning Path; the owner answered yes on 2026-12-29, as relayed to the architect. The build, the two answers on the path page given with it, and what is still to come are in ADR 0024's note of 2026-12-29 on phases 4 and 5 (point 1). No earlier text of this record is edited, and no production action is approved by this line.
 
+**Note 2026-12-30 (step 3's webhook row as built, and a correction: in two cases a pilot completion can still be sent by webhook after the CRM is turned on).**
+
+The architect's note for the build of the last row of step 3. No earlier text of this record is edited. This note is the current text where it restates one of these sentences: part 1, "So no webhook message is ever sent for a pilot completion, also after the CRM is turned on"; the Consequences, "Pilot completions are never sent to the CRM by webhook"; section 8, item 3, "were never sent by webhook"; and the note of 2026-12-29 on step 3, "Not built: the webhook row". It states the two cases and puts them to the owner. It accepts neither, and it is no owner approval. The build is on a branch that is not merged on this date. As reported to the architect, one independent review read it and found the two cases. The architect read the code and the test headers named below and ran nothing. Nothing of it has run on staging or on production. No migration, table, policy or grant.
+
+What is built. `fireCompletionWebhook` in `lib/integrations/webhook.ts`, the one function that sends, returns at its first line while `crmEnabled()` (`lib/integrations/flag.ts`) reads off. Its caller, `fireCompletionWebhookForAttempt`, has by then taken the latch, or has written the `out_of_scope` marker and stopped. So with the switch off a completion that reaches the fire function is marked exactly as with it on, and no request leaves. Tests: `tests/unit/webhook-context.test.ts`, part (viii); `tests/unit/webhook-hold-route.test.ts`, part (vii); the scan `tests/unit/release-switch-sites.test.ts` holds the file as closed, with the fire function listed as the one that stays open and its two writes (the latch and the marker); `tests/unit/release-switches.test.ts` names the file among the readers of the switch. Step 10's spec is not built.
+
+The correction. The switch is read only where a message is sent. Which completion is marked, and when, is decided before that, by rules that read no switch. A message leaves only with the switch on and an address saved. Once both hold, two kinds of pilot completion can still be sent:
+
+1. **A completion that carries neither latch nor marker at that moment.** A completion without a result is held with no latch (ADR 0015). So is one whose writer call, whose read or whose latch write failed. The sweep (`lib/integrations/webhook-hold.ts`) marks held rows from 15 minutes of age, newest first, with at most 2 fire calls and 3 rows scanned a run (`SWEEP_MAX_FIRES`, `SWEEP_MAX_SCANNED`), and it runs every 15 minutes (`.github/workflows/cron.yml`): at most 8 fire calls an hour. A row that gets no classification is retried at the front of every run. So a backlog can stand far longer than 15 minutes. As the review reports, a simulation of 40 held completions an hour for 6 hours left 194 without a latch, and the longest wait was 30 hours. A row the sweep has not reached is sent by the sweep afterwards. Part (vii) of the test pins this: "switched on while rows are still held: those latched before are not sent, the next two are". A later request of the learner on a held row can release it in the same way. The pilot is far smaller than the simulation (about 6,000 attempts in all, ADR 0024's note of 2026-12-29 on migration 0122); the condition below does not rest on that.
+2. **An attempt that is complete and not passed, carries a latch, and becomes passed afterwards.** This is the re-fire of ADR 0015, inside one attempt; section 7's "A final fail never becomes a pass" is unchanged. Rule (b) of `decideCompletionWebhook`: such an attempt gets one second message, `passed: true`. The rule reads the latch, not whether a first message left. So a pilot attempt that was latched with the switch off, and passes after the switch is on, sends that one message. It states a true official result; the CRM holds no first message for it. No count shows it beforehand. Test: `tests/unit/webhook-context.test.ts`, "an attempt latched while it was off that passes once it is on: its second message is sent".
+
+What stays true. While the switch is off nothing is sent, whatever is held. Every other pilot completion is marked when it happens and is not sent later (part (vii): "switched on later: the sweep finds none of them, no CRM POST"). The CRM catches up through the feeds, as part 1 says.
+
+For the owner; not answered, and nothing before the pilot waits for it. Part 1 named "the lasting effect" as its cost, so the choice is the owner's. It belongs to the later record that turns the CRM on (section 8, items 6 and 7). Either a few pilot completions may reach the CRM by webhook in these two cases, or none may ever. "None ever" needs a change in the sender, built and tested before the switch: a bound that refuses every completion from before the switch-on. The count below cannot give it, because of case 2. The architect recommends the first. Both messages are correct results of official attempts, and they go to a destination the owner has approved by then. The written line of section 8, item 3 would then say that pilot completions are read from the feeds and that a few may also arrive by webhook after the switch-on.
+
+A condition for that record, whichever answer is given. The settings route refuses an address while the switch is off, so through the route the first address comes after the switch; an address written straight to the database is what section 6's count of addresses watches, and that count reads 0 when the switch goes on. With the switch on and no address the sweep goes on marking rows, and nothing is sent. Directly before the first webhook address is saved on production, the owner reads the two figures below there, and both read 0.
+
+- `held` is the sweep's own candidate rule (`heldWebhookPage`), without its 15-minute age: complete, not abandoned, not a Preview, no latch, no marker, stamped by the completion writer, one of the three content types, and completed from the sweep's start date (a SCORM 1.2 row from its own). So the count and the sweep cannot disagree: what the count holds is what the sweep would fire.
+- `not_stamped` is the same rule for rows the writer has not stamped, without revision visits. The writer skips a revision visit, a Preview and an abandoned row for good; such rows keep the latch and the marker empty and are never sent. Any other complete row without a stamp is one whose writer call failed. The completion sweep still owes it, and once stamped it is a candidate.
+
+Rows completed before the start dates keep both fields empty too; the sweep never selects them, and they are not counted. The two dates are `WEBHOOK_HOLD_SWEEP_FROM` and `SCORM_LATCH_FROM` as the code holds them on that day. The statement is read-only. It has been run on no database; it is rehearsed on staging with that record, where its `held` figure is compared with the sweep's own page.
+
+```sql
+select count(*) filter (where a.side_effects_at is not null) as held,
+       count(*) filter (where a.side_effects_at is null and not a.is_revision) as not_stamped
+  from public.course_attempts a
+  join public.course_versions v on v.id = a.course_version_id
+ where (a.completion_status = 'completed' or a.success_status = 'passed')
+   and a.status <> 'abandoned'
+   and a.context_kind <> 'preview'
+   and a.completion_webhook_at is null
+   and a.webhook_skip_reason is null
+   and v.manifest_type in ('cmi5', 'xapi', 'scorm12')
+   and a.completed_at >= case when v.manifest_type = 'scorm12'
+                              then timestamptz '2026-12-30 10:00:00+00'
+                              else timestamptz '2026-11-05 00:00:00+00' end;
+```
+
+A figure above 0 means waiting, with no address saved, while the sweep makes its two fire calls a run and the completion sweep drains, and reading again. A row that stays goes to the owner before anything is changed. Nothing is repaired by hand. A completion that becomes held in the minutes between the count and the saved address is the remainder; the owner is told of it with the answer.
+
+What this note does not change. The six answers of 2026-11-25. No role or permission. No production action is approved by it. With this row every row of step 3 is built; the pilot's tag needs the branch merged, and step 10's spec is still owed.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

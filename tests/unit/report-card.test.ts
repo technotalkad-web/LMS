@@ -21,7 +21,8 @@
  * note (a person's, a team's, a group's and the organisation's rows, the
  * paths, an inactive course, every kind of attempt, a stored rule that is
  * not the default), it answers what computeLearnerInsights answers with the
- * course's lens, learner by learner: a line or none, and its status. Its
+ * course's lens, learner by learner: a line or none, and its status, but for
+ * inactive content, which gives no line (ADR 0024 O5-f (2)). Its
  * calls are pinned for each world of the note's sums, for 5 and 50 learners
  * in an organisation of 100 and of 2,500, and every read is strict (the
  * strict cases of stage 2 moved here from computeLearnerInsights's option).
@@ -696,7 +697,8 @@ async function bothReaders(users: string[], db: ReturnType<typeof fakeDb>, cours
 
 async function reminderReadCases() {
   console.log("\nADR 0029 (note of 2026-11-25, part 1) — the reminder's read answers what the Report Card answers, learner by learner");
-  type World = { label: string; users: string[]; patch: (t: Tables) => void; card: Array<string | null>; courseActive?: boolean };
+  /** `reader`: the reminder's lines where inactive content parts them from the Report Card's (ADR 0024 O5-f (2)). */
+  type World = { label: string; users: string[]; patch: (t: Tables) => void; card: Array<string | null>; courseActive?: boolean; reader?: Array<string | null> };
   const worlds: World[] = [
     { label: "a row of their own: released, not yet released, released in the past", users: usersOf(3),
       patch: (t) => t.course_assignments.push(ownRow("u1"), ownRow("u2", { release_at: FUTURE }), ownRow("u3", { release_at: PAST })),
@@ -755,7 +757,7 @@ async function reminderReadCases() {
         t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: PAST });
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "org" }));
       }, card: ["not_started", "not_started"] },
-    { label: "an inactive course: its own row, a team's row and a path give nothing; rows still give a line", users: usersOf(5), courseActive: false,
+    { label: "an inactive course: its own row, a team's row and a path give nothing; an opened one keeps its line on the Report Card, and none is reminded", users: usersOf(5), courseActive: false,
       patch: (t) => {
         t.courses = t.courses.map((c) => (c.id === "c1" ? { ...c, is_active: false } : c));
         t.course_assignments.push(ownRow("u1"), courseRow({ assignee_type: "team", team_id: "t1" }));
@@ -764,7 +766,25 @@ async function reminderReadCases() {
         t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true });
         t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: null });
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "user", user_id: "u5" }));
-      }, card: [null, "in_progress", "passed", null, null] },
+      }, card: [null, "in_progress", "passed", null, null], reader: [null, null, null, null, null] },
+    // u1 has opened the course in the inactive path only; u2 has finished it there; u3 in the active path; u4 in both;
+    // u5 in the inactive path, and holds the course directly; u6 in the inactive path and once in the Library; u7 is only assigned the inactive path;
+    // u8's only row names an active path of another organisation, which is not read as this one's.
+    { label: "an inactive path: what was opened only there reminds nobody; another row, an active path or a direct assignment still does; another organisation's active path does not", users: usersOf(8),
+      patch: (t) => {
+        t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true }, { id: "p3", organization_id: "org1", name: "P3", is_active: false }, { id: "p9", organization_id: "org2", name: "P9", is_active: true });
+        t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: null }, { path_id: "p3", course_id: "c1", step_number: 1, release_at: null });
+        const inPath = (p: string): Row => ({ ...inProgress, context_kind: "path", learning_path_id: p });
+        t.course_attempts.push(
+          att("u1", inPath("p3")), att("u2", { context_kind: "path", learning_path_id: "p3" }), att("u3", inPath("p1")),
+          att("u4", inPath("p3")), att("u4", { ...inPath("p1"), started_at: iso("2026-10-20T09:00:00Z") }),
+          att("u5", inPath("p3")), att("u6", inPath("p3")), att("u6", { ...inProgress, started_at: iso("2026-10-20T09:00:00Z") }),
+          att("u8", inPath("p9")),
+        );
+        t.learning_path_assignments.push(...["u1", "u2", "u5", "u7"].map((u) => pathRow("p3", { assignee_type: "user", user_id: u })));
+        t.course_assignments.push(ownRow("u5"));
+      }, card: ["in_progress", "passed", "in_progress", "in_progress", "in_progress", "in_progress", null, "in_progress"],
+      reader: [null, null, "in_progress", "in_progress", "in_progress", "in_progress", null, null] },
   ];
   /**
    * The attempts, with no assignment row (a line from the rows alone) and
@@ -831,7 +851,7 @@ async function reminderReadCases() {
       const { db } = readerDb(w.users, w.patch);
       const r = await bothReaders(w.users, db, w.courseActive ?? true);
       eq(`${w.label}: the Report Card's lines (the world tests what it names)`, r.card, w.card);
-      eq("…the reminder's read: the same line, or none, and the same status, for every learner", r.reader, r.card);
+      eq(w.reader ? "…the reminder's read: no line for the inactive content, else the same" : "…the reminder's read: the same line, or none, and the same status, for every learner", r.reader, w.reader ?? r.card);
     });
   }
 
@@ -917,16 +937,22 @@ async function reminderReadCases() {
         t.organization_members = t.organization_members.map((m) => (m.user_id === us[3] ? { ...m, business_vertical: "V9" } : m));
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "user", user_id: us[4] }), pathRow("p1", { assignee_type: "team", team_id: "t1" }));
       } },
-    { label: "an inactive course: the versions and the rows only", calls: 2, courseActive: false,
+    { label: "an inactive course, opened by one: nothing is read", calls: 0, courseActive: false,
       patch: (t, us) => {
         t.courses = t.courses.map((c) => (c.id === "c1" ? { ...c, is_active: false } : c));
         for (const u of us) t.course_assignments.push(ownRow(u));
         t.course_attempts.push(att(us[1], inProgress));
       } },
-    { label: "an inactive course with a completed row: and its grants", calls: 3, courseActive: false,
+    { label: "everybody has opened it in an active path only: the versions, the rows, the path", calls: 3,
       patch: (t, us) => {
-        t.courses = t.courses.map((c) => (c.id === "c1" ? { ...c, is_active: false } : c));
-        t.course_attempts.push(att(us[0]));
+        pathOf(t);
+        for (const u of us) t.course_attempts.push(att(u, { ...inProgress, context_kind: "path", learning_path_id: "p1" }));
+      } },
+    { label: "everybody has opened it in an inactive path only: the same, c, d, the steps, the step's path", calls: 7,
+      patch: (t, us) => {
+        pathOf(t);
+        t.learning_paths = t.learning_paths.map((p) => ({ ...p, is_active: false }));
+        for (const u of us) t.course_attempts.push(att(u, { ...inProgress, context_kind: "path", learning_path_id: "p1" }));
       } },
   ];
   for (const w of callWorlds) {
@@ -987,6 +1013,9 @@ async function reminderReadCases() {
       eq("…an error that only names a relation, with no missing-table code, throws", await run(withGroup, (q) => (q.table === "org_groups" ? { data: null, error: { code: "XX000", message: "could not open relation with OID 16384" } } : undefined)), "threw");
       eq("the paths cannot be read, in a world where that step is made (a released step holds the course): throws", await run(withPath, fails("learning_paths")), "threw");
       eq("…its control: the same world with the paths answered", await run(withPath), ["not_started", null]);
+      const openedInPath = (t: Tables) => { withPath(t); t.course_attempts.push(att("u2", { ...inProgress, context_kind: "path", learning_path_id: "p1" })); };
+      eq("the path of an opened course cannot be read: throws, never \"active\" and never \"inactive\"", await run(openedInPath, fails("learning_paths")), "threw");
+      eq("…its control: the path answered, active", await run(openedInPath), ["not_started", "in_progress"]);
       eq("an answer that is not a list (the course's rows): throws", await run(withGroup, (q) => (q.table === "course_assignments" ? { data: null, error: null } : undefined)), "threw");
       eq("an answer that is not a list (the learners' rows): throws", await run(withGroup, (q) => (q.table === "course_attempts" ? { data: null, error: null } : undefined)), "threw");
       eq("a call that throws: throws", await run(withGroup, (q) => { if (q.table === "team_members" || q.table === "learning_path_courses") throw new Error("fetch failed"); return undefined; }), "threw");

@@ -13,7 +13,12 @@
  *   (iv)  the scope `all`: path and journey messages;
  *   (v)   a failed read of the step's facts or of the program;
  *   (vi)  a database without 0107: today's reads and today's payload;
- *   (vii) the call counts the header of lib/integrations/webhook-hold.ts uses.
+ *   (vii) the call counts the header of lib/integrations/webhook-hold.ts uses;
+ *   (viii) the CRM switched off (ADR 0033 step 3): the same reads, latch and
+ *         marker, no request, and none later, when it is switched on, for
+ *         what was latched or marked meanwhile. A row that took neither is
+ *         still held, and is sent then. The other parts run with it on. The
+ *         sweep with it off is webhook-hold-route.test.ts's (vii).
  *
  * The timing rules (first fire, re-fire, the latch's error branches) are
  * webhook-hold-route.test.ts's. No database, no network.
@@ -127,6 +132,7 @@ const IDENTITY = ["code", "organisation", "member", "profile"];
 async function main() {
   process.env.NEXT_PUBLIC_SUPABASE_URL = "http://stub.supabase.test";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "stub-service-key";
+  process.env.CRM_INTEGRATION = "on";
   const realFetch = globalThis.fetch;
   const realWarn = console.warn;
   globalThis.fetch = stub as typeof fetch;
@@ -299,6 +305,37 @@ async function main() {
     };
     console.log(`  measured: ${JSON.stringify(measured)}`);
     eq("Individual 8, path and journey 9, out of scope 3, marked 1, without 0107 9", measured, { individual: 8, path: 9, journey: 9, outOfScope: 3, marked: 1, without0107: 9 });
+
+    console.log("\n(viii) the CRM switched off");
+    /** Runs a call with the switch absent, then sets it on again. */
+    const off = async (attempt: () => Promise<boolean>) => {
+      delete process.env.CRM_INTEGRATION;
+      try { return await attempt(); } finally { process.env.CRM_INTEGRATION = "on"; }
+    };
+    for (const [name, context, contexts] of [["an Individual completion", INDIVIDUAL, "individual"], ["a path completion under `all`", PATH, "all"], ["a journey completion under `all`", JOURNEY, "all"]] as const) {
+      reset(context, contexts);
+      await fireCompletionWebhookForAttempt("a1", 1);
+      const on = names();
+      reset(context, contexts);
+      eq(`${name}: true, the latch taken, no request`, [await off(() => fireCompletionWebhookForAttempt("a1", 1)), typeof row.completion_webhook_at, count("POST")], [true, "string", 0]);
+      eq("…every other call is the one made with the switch on, and the POST is the only one missing", [[...names()].sort(), on.at(-1)], [on.slice(0, -1).sort(), "POST"]);
+      const latch = row.completion_webhook_at;
+      eq("…switched on later, a second call sends nothing and leaves the latch as it is", [await fireCompletionWebhookForAttempt("a1", 1), count("POST"), row.completion_webhook_at === latch], [false, 0, true]);
+    }
+    reset(PATH);
+    eq("a completion out of scope: marked, no request", [await off(() => fireCompletionWebhookForAttempt("a1", 1)), row.webhook_skip_reason, count("POST")], [false, "out_of_scope", 0]);
+    settings = { webhook_url: HOOK, webhook_secret: null, webhook_contexts: "all" };
+    eq("…switched on later and the scope opened: still nothing", [await fireCompletionWebhookForAttempt("a1", 1), count("POST"), row.completion_webhook_at], [false, 0, null]);
+    reset(INDIVIDUAL, "individual", { completion_webhook_at: T1 });
+    eq("a second message (a pass after a fail): the latch moves, no request", [await off(() => fireCompletionWebhookForAttempt("a1", 1, { refireFrom: T1 })), row.completion_webhook_at !== T1, count("POST")], [true, true, 0]);
+    eq("…switched on later, the same second message does not go", [await fireCompletionWebhookForAttempt("a1", 1, { refireFrom: T1 }), count("POST")], [false, 0]);
+    reset();
+    failing = { profile: TIMEOUT };
+    eq("a failed read before the latch: as with the switch on, the row stays for the sweep", [await off(() => fireCompletionWebhookForAttempt("a1", 1)), row.completion_webhook_at, count("POST")], [false, null, 0]);
+    failing = {};
+    eq("…and it is sent once the switch is on", [await fireCompletionWebhookForAttempt("a1", 1), typeof row.completion_webhook_at, count("POST")], [true, "string", 1]);
+    reset(INDIVIDUAL, "individual", { completion_webhook_at: T1 });
+    eq("an attempt latched while it was off that passes once it is on: its second message is sent", [await fireCompletionWebhookForAttempt("a1", 1, { refireFrom: T1 }), count("POST")], [true, 1]);
 
     console.log("\nthe stub");
     eq("every request was one the stub knows", unmatched, []);
