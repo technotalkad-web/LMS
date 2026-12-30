@@ -21,43 +21,50 @@ const cap = (ms) => ({ ms, name: "the cap" });
 // the same body's figure at n attempts (undefined when it was not taken), old
 // is 0107's figure at this size.
 const call = (ms) => (scale, at) => [cap(ms), ...(scale >= THIRD ? twice(at(FIRST), "1,000") : [])];
-const pathWriter = (scale, at) => [
-  cap(100),
+/** The path writer's growth: twice its own figure at each smaller size. */
+const growth = (scale, at) => [
   ...(scale >= SECOND ? twice(at(FIRST), "1,000") : []),
   ...(scale >= THIRD ? twice(at(SECOND), "20,000") : []),
 ];
 const fullRead = (_scale, _at, old) => (old === undefined ? [] : [{ ms: old * 1.1, name: "1.1 times 0107's body" }]);
 const bySize = (first, second, third) => (scale) => [cap(scale >= THIRD ? third : scale >= SECOND ? second : first)];
 
-// A function plans a statement again at each of its first five calls in a
-// session and may keep one plan after that. The two states cost differently,
-// and in five rounds the middle one falls near the border between them. So the
-// path writer is also timed in each state alone. These figures are reported
-// and carry no limit: they show whether a figure of the rounds that is over a
-// multiple compares one state with the other.
-export const PLANNED = "every statement planned anew", KEPT = "after five calls, as the server chooses";
-const states = (key, name) => [
-  { key: `${key}Planned`, of: key, state: "planned", name: `  ${name}, ${PLANNED}`, limits: () => [] },
-  { key: `${key}Kept`, of: key, state: "kept", name: `  ${name}, ${KEPT}`, limits: () => [] },
+// A function plans its statements anew at the first calls of a session, and
+// again after a vacuum or an analyze of a table it reads; after that the server
+// keeps the plans. The two states cost differently, and a figure of the rounds
+// falls on one side or the other. So the two rows of the path writer are timed
+// in each state by force, and each state is judged against itself: a figure at
+// most twice that state's own at a smaller size (ADR 0024, the note of
+// 2026-12-30 "0109 after its first run on Postgres 17", point 12). The cap
+// holds for the planned state and for the first call of a session, the two
+// dear ones. The row as the server chooses keeps the cap only.
+/** plan_cache_mode for each state. */
+export const FORCED = { planned: "force_custom_plan", kept: "force_generic_plan" };
+const pathRows = (key, row, name) => [
+  { key, worst: true, name: row, limits: () => [cap(100)], asWritten: growth },
+  { key: `${key}First`, of: key, worst: true, first: true, name: `  ${name}, the first call of a session`, limits: () => [cap(100)] },
+  { key: `${key}Planned`, of: key, worst: true, state: "planned", record: true, name: `  ${name}, every statement planned anew`, limits: (scale, at) => [cap(100), ...growth(scale, at)] },
+  { key: `${key}Kept`, of: key, worst: true, state: "kept", record: true, name: `  ${name}, the plans kept`, limits: growth },
 ];
 
+/** What is timed. `old`: on 0107's body too, because a limit or a control reads that figure. */
 export const measures = (with0109) => [
-  { key: "official", reps: 3, name: "one official_attempt_in_context call", limits: call(10) },
+  { key: "official", reps: 3, old: true, name: "one official_attempt_in_context call", limits: call(10) },
   { key: "writeIndividual", name: "writer call, Individual row", limits: call(60) },
-  { key: "writePath", name: "writer call, path row", limits: pathWriter, record: true },
-  ...states("writePath", "path row"),
-  { key: "writeCompleting", name: "writer call, completing path row", limits: pathWriter, record: true },
-  ...states("writeCompleting", "completing row"),
+  ...pathRows("writePath", "writer call, path row", "path row"),
+  ...pathRows("writeCompleting", "writer call, completing path row", "completing row"),
   { key: "launch", name: "launch_context with a path", limits: call(60) },
-  { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limits: fullRead },
-  { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limits: fullRead },
+  // judged against 0107's body, so not on the schema with 0109, where that body is not taken
+  ...(with0109 ? [] : [
+    { key: "contextSummary", reps: 3, old: true, name: "full read, v_context_attempt_summary", limits: fullRead },
+    { key: "courseSummary", reps: 3, old: true, name: "full read, v_course_attempt_summary", limits: fullRead },
+  ]),
   { key: "stepDelete", name: "delete of one path step (the trigger)", limits: bySize(200, 500, 1500) },
-  { key: "nightly", name: `refresh_report_views() ${with0109 ? "with" : "without"} 0109`, limits: () => [] },
   { key: "quarter", name: `refresh_gamification_views() ${with0109 ? "with" : "without"} 0109`, limits: bySize(500, 1000, 3000) },
 ];
 
-/** The figure of a size that is judged: the worst of the runs for the path writer (`record`), whose call was seen to have two values, and the middle one for every other measure. A multiple always compares with the middle one of the smaller size. */
-export const judged = (measure, runs) => (measure.record ? Math.max(...runs) : median(runs));
+/** The figure of a size that is judged: the worst of the runs for the path writer's rows (`worst`), and the middle one for every other measure. A multiple always compares with the middle one of the smaller size. */
+export const judged = (measure, runs) => (measure.worst ? Math.max(...runs) : median(runs));
 
 /** One figure against its limits: the smallest one (null: recorded only) and every one it is over. */
 export function judge(measure, scale, figure, at, old) {
@@ -68,7 +75,7 @@ export function judge(measure, scale, figure, at, old) {
 /**
  * The method of record, from before the learner had one weight: at most 100 ms
  * and at most three times the figure of a natural learner at 1,000, taken
- * before a row is added. It is REPORTED beside the limits and never fails the
+ * before a row is added, each plan state against its own. It is REPORTED beside the limits and never fails the
  * run; a figure over it is "missed by the method of record".
  */
 export function ofRecord(figure, natural) {

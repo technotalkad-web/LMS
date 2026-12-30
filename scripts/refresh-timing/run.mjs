@@ -269,7 +269,8 @@ if (GATE) {
     console.log(`  the completion call completed ${completed} learner(s); the overdue count, of an organisation of ${o.n} active members, reads ${overdue}`);
     if (SCALE === PROOF_SCALE && !WIDE) {
       if (SERVER) {
-        const proof = await cancelProof(db);
+        const single = [...(walls.refresh_report_views ?? [])].sort((x, y) => x - y);
+        const proof = await cancelProof(db, single[Math.floor(single.length / 2)]);
         over += proof.wrong.length;
         console.log(`  ${proof.text}${proof.wrong.map((w) => `\n    OVER: ${w}`).join("")}`);
       } else console.log("  the proof of the cancel is not run: PGlite cannot cancel a statement");

@@ -9,10 +9,12 @@ import { REQUEST_MESSAGES, requestDecision } from "@/lib/attempts/request-decisi
 import {
   CONTEXT_MESSAGES,
   RECORDS_CALLS,
+  closeLapsedGrants,
   contextInsertTags,
   parseRequestContext,
   readPathStepRule,
   readRecordsInContext,
+  wireContext,
 } from "@/lib/attempts/request-context";
 import { contextEntitlement, type LaunchContextFacts } from "@/lib/attempts/launch-context";
 import { isSchemaMissing } from "@/lib/scoring/attempt-kind";
@@ -32,7 +34,8 @@ import { MIDDLEWARE_CALLS, countCalls, requestBudget, spendCalls } from "@/lib/n
  * inserted on the service-role client after the session check
  * (attempt_requests has read-only RLS). The partial unique index allows
  * only one OPEN request per learner, course and context, so a duplicate
- * returns a friendly 409 rather than a constraint error. Admins are emailed
+ * returns a friendly 409 rather than a constraint error; a grant that lapsed
+ * unused there is closed first, so it never blocks a new request. Admins are emailed
  * in the background.
  *
  * ADR 0024 step 37: the attempt is asked for in one product context
@@ -44,7 +47,8 @@ import { MIDDLEWARE_CALLS, countCalls, requestBudget, spendCalls } from "@/lib/n
  * launch_context call. Then the official result is that context's alone
  * (readRecordsInContext), so a result in one product never opens or closes a
  * request in another, and a Preview is never one. A journey day or a Preview
- * is refused before anything is read. On a database without 0107 the
+ * is refused before anything is read. The answer says the context decided, in
+ * the body's own form (wireContext), as the bulk grant's does. On a database without 0107 the
  * Individual request works as before (its insert names no context column)
  * and a path request answers 503 and writes nothing.
  *
@@ -130,6 +134,7 @@ export async function POST(request: Request) {
   // course; then the step's own pass rule. The Individual request needs no
   // pass rule: requestDecision reads none.
   let passRequired = false;
+  let pathName: string | null = null;
   if (context.kind === "path") {
     spendCalls(budget, 1);
     const { data: lc, error: lcErr } = await s.rpc("launch_context", {
@@ -153,6 +158,7 @@ export async function POST(request: Request) {
       return refused(rule.reason, CONTEXT_MESSAGES.not_enrolled, 400);
     }
     passRequired = rule.passRequired;
+    pathName = rule.pathName;
   }
 
   // ADR 0014 step 11 (2): the learner's official result in this context, from
@@ -170,6 +176,16 @@ export async function POST(request: Request) {
   if (decision === "retake_live") {
     return NextResponse.json({ error: REQUEST_MESSAGES.retake_live }, { status: 409 });
   }
+
+  // A grant that lapsed unused still holds the one open place of this
+  // context: closed first, or the insert below would be refused for it. When
+  // the update fails the insert is refused as before (409).
+  await closeLapsedGrants(
+    s,
+    { orgId: org.id, courseId: course.id, userIds: [user.id], key: contextKeyOf(context) },
+    { applies: null },
+    countCalls(budget)
+  );
 
   spendCalls(budget, 1);
   const { data: inserted, error } = await s
@@ -227,11 +243,12 @@ export async function POST(request: Request) {
     orgSlug: body.orgSlug,
     origin,
     courseTitle: (course.title as string) ?? "a course",
+    place: context.kind === "path" ? { ...context, name: pathName } : context,
     learnerEmail: user.email ?? "",
     learnerName: name,
     reason,
     budget,
   });
 
-  return NextResponse.json({ ok: true, id: inserted?.id ?? null });
+  return NextResponse.json({ ok: true, id: inserted?.id ?? null, context: wireContext(context) });
 }

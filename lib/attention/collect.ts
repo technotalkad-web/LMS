@@ -7,6 +7,7 @@
 import { resolveEmails } from "@/lib/users/emails";
 import { defaultSlotFinding, isReadyVersion } from "@/lib/courses/default-rule";
 import { heldWebhookItem, heldWebhookSummary } from "@/lib/integrations/webhook-hold";
+import { placeLabel, type ContextPlace } from "@/lib/attempts/request-decision";
 import { classifyAttemptInContext, type PgError } from "@/lib/scoring/attempt-kind";
 import { readWithContextFilter, withoutPreviews } from "@/lib/scoring/context-read";
 import { NOT_APPLIED_TITLE, attentionContextLine, ignoredPassCount, readIgnoredRecord } from "@/lib/xapi/ignored-pass";
@@ -51,32 +52,69 @@ async function courseTitles(svc: AnyClient, ids: string[]): Promise<Map<string, 
   return out;
 }
 
+/**
+ * The names of the learning paths these requests were made in: one read, only
+ * when there is one, and of this organisation's paths only. Never throws: an
+ * unread name is left out of the line and never hides a request.
+ */
+async function pathNames(svc: AnyClient, orgId: string, ids: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const list = [...new Set(ids.filter((id): id is string => !!id))];
+  if (list.length === 0) return new Map();
+  let code: string | null;
+  try {
+    const { data, error } = await svc.from("learning_paths").select("id, name").eq("organization_id", orgId).in("id", list);
+    if (!error) return new Map(((data ?? []) as Array<{ id: string; name: string }>).map((p) => [p.id, p.name]));
+    code = error.code ?? null;
+  } catch {
+    code = "thrown";
+  }
+  console.warn(JSON.stringify({ event: "attention_path_names_unreadable", org_id: orgId, code }));
+  return new Map();
+}
+
 // ---- providers -------------------------------------------------------------
 
+/**
+ * The pending requests for another attempt, approved or rejected from here.
+ * The line names the product the attempt is asked for in, as the queue's chip
+ * does (ADR 0024 step 37), so nobody approves a path's attempt as the
+ * Library's; none on a database without 0107, which has one undivided context.
+ */
 async function attemptRequestItems(svc: AnyClient, orgId: string, orgSlug: string, priority: AttentionPriority): Promise<AttentionItem[]> {
   const { data } = await svc
     .from("attempt_requests")
-    .select("id, user_id, course_id, created_at, attempts_used")
+    // select("*") as the queue page: one read with and without 0107's columns.
+    .select("*")
     .eq("organization_id", orgId)
     .eq("status", "pending")
     .order("created_at", { ascending: false })
     .limit(200);
-  const rows = (data ?? []) as Array<{ id: string; user_id: string; course_id: string; created_at: string; attempts_used: number | null }>;
+  const rows = (data ?? []) as Array<{
+    id: string;
+    user_id: string;
+    course_id: string;
+    created_at: string;
+    attempts_used?: number | null;
+    context_kind?: ContextPlace["kind"];
+    learning_path_id?: string | null;
+  }>;
   if (!rows.length) return [];
-  const [emails, names, titles] = await Promise.all([
+  const [emails, names, titles, paths] = await Promise.all([
     resolveEmails(svc, rows.map((r) => r.user_id)),
     resolveNames(svc, rows.map((r) => r.user_id)),
     courseTitles(svc, rows.map((r) => r.course_id)),
+    pathNames(svc, orgId, rows.map((r) => r.learning_path_id)),
   ]);
   return rows.map((r) => {
     const next = typeof r.attempts_used === "number" ? r.attempts_used + 1 : null;
+    const place = r.context_kind ? placeLabel({ kind: r.context_kind, path_name: (r.learning_path_id && paths.get(r.learning_path_id)) || null }) : null;
     return {
       key: `attempt-request:${r.id}`,
       type: "attempt-request",
       priority,
       title: "Extra-attempt request",
       who: names.get(r.user_id) ?? emails.get(r.user_id) ?? r.user_id.slice(0, 8),
-      context: `${titles.get(r.course_id) ?? "a course"}${next != null ? ` · requesting ${ordinal(next)} attempt` : ""}`,
+      context: [titles.get(r.course_id) ?? "a course", place, next != null ? `requesting ${ordinal(next)} attempt` : null].filter(Boolean).join(" · "),
       occurredAt: r.created_at,
       actionLabel: "Approve or reject",
       href: `/${orgSlug}/attempt-requests`,

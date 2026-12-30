@@ -253,10 +253,10 @@ async function main() {
         await notifyAdminsOfTicket(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", subject: "Help", requester: { name: "A manager", email: null }, categoryLabel: "Retry", lines: ["one"], note: null });
         eq(`a ticket's mail to the administrators under ${label}: paused, nothing sent, its row written as paused`, [sends().length, logRows().map((r) => [r.to_user_id, r.status, r.subject])], [0, [[admins[0].user_id, "failed", "(paused)"]]]);
         world();
-        await notifyAdminsOfRequest(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseTitle: "Home loans", learnerEmail: "learner@tenant.stub", reason: null });
+        await notifyAdminsOfRequest(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseTitle: "Home loans", place: { kind: "individual" }, learnerEmail: "learner@tenant.stub", reason: null });
         eq(`an attempt request's mail to the administrators under ${label}: paused, nothing sent, its row written as paused`, [sends().length, logRows().map((r) => [r.to_user_id, r.status, r.subject])], [0, [[admins[0].user_id, "failed", "(paused)"]]]);
         world();
-        const decision = await notifyLearnerOfDecision(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseId: "c-0029", courseTitle: "Home loans", learner: { id: learner.user_id, email: "learner@tenant.stub" }, approved: true });
+        const decision = await notifyLearnerOfDecision(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseId: "c-0029", courseTitle: "Home loans", place: { kind: "individual" }, learner: { id: learner.user_id, email: "learner@tenant.stub" }, approved: true });
         eq(`the learner's decision mail under ${label}: not emailed, nothing sent, its row written as paused`,
           [sends().length, logRows().map((r) => [r.to_user_id, r.status, r.subject]), (decision as { emailed?: number } | null)?.emailed], [0, [[learner.user_id, "failed", "(paused)"]], 0]);
       }
@@ -476,7 +476,7 @@ async function main() {
       ];
       const profiles = Object.fromEntries(admins.map((a, i) => [a.user_id, `admin${i + 1}@tenant.stub`]));
       const ticket = () => notifyAdminsOfTicket(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", subject: "Help", requester: { name: "A manager", email: null }, categoryLabel: "Retry", lines: ["one"], note: null });
-      const request = () => notifyAdminsOfRequest(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseTitle: "Home loans", learnerEmail: "learner@tenant.stub", reason: null });
+      const request = () => notifyAdminsOfRequest(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseTitle: "Home loans", place: { kind: "individual" }, learnerEmail: "learner@tenant.stub", reason: null });
       const skipRows = () => requests.filter((q) => q.table === "ops_heartbeats").map((q) => (q.body as Row).last_detail);
       for (const [label, send, site] of [["a ticket", ticket, "ticket-admins"], ["an attempt request", request, "attempt-request"]] as const) {
         freshWorld({ members: admins, profiles });
@@ -501,7 +501,7 @@ async function main() {
       const counting = new Set(learners.map((p) => p.id));
       const reissue = async (notify: ReturnType<typeof reissueNotifier>["notify"]) => {
         for (const p of learners) {
-          await notify.decision(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseId: "c-0029", courseTitle: "Home loans", learner: { id: p.id, email: p.email }, approved: true, note: null, expiresAt: null, counting });
+          await notify.decision(db(), { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "", courseId: "c-0029", courseTitle: "Home loans", place: { kind: "individual" }, learner: { id: p.id, email: p.email }, approved: true, note: null, expiresAt: null, counting });
         }
       };
       freshWorld({ smtp: () => DEAD, state: { organization_id: ORG, state: "failing", state_changed_at: iso(H), failed_recipients: ["x1", "x2", "x3"], last_error_code: "unreachable", last_alert_at: iso(H) } });

@@ -14,8 +14,9 @@ import {
   type PgError,
 } from "@/lib/scoring/attempt-kind";
 import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
+import { contextKeyOf } from "@/lib/scoring/context";
 import { bulkEligibility } from "@/lib/attempts/request-decision";
-import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule } from "@/lib/attempts/request-context";
+import { CONTEXT_MESSAGES, closeLapsedGrants, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, wireContext, type RequestPlace } from "@/lib/attempts/request-context";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { MIDDLEWARE_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls } from "@/lib/notifications/smtp-state";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, type MailCounts, type MailOutcome } from "@/lib/notifications/send";
@@ -33,7 +34,8 @@ import {
  * result on this module and did not pass — no individual request needed.
  * Each grant is an approved `source='bulk'` row the learner's next launch
  * consumes. Learners who already hold an open request or an unused grant are
- * skipped (the partial unique index would reject a second one), and so are
+ * skipped (the partial unique index would reject a second one; a grant that
+ * lapsed unused is closed first and holds nobody back), and so are
  * learners whose granted retake is still in progress (ADR 0014 step 11 (5),
  * counted in `skipped_live_retake`). A learner who passed is never granted
  * here: they ask from the course page and the admin approves with the
@@ -127,6 +129,7 @@ export async function POST(request: Request) {
 
   // A path: this organisation's, active, with the course on it, and its step's pass rule.
   let stepRule: boolean | null = null;
+  let place: RequestPlace = { kind: "individual" };
   if (context.kind === "path") {
     const rule = await readPathStepRule(s, org.id, context.pathId, course.id, countCalls(budget));
     if (!rule.ok) {
@@ -135,6 +138,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: CONTEXT_MESSAGES.not_a_step }, { status: 404 });
     }
     stepRule = rule.passRequired;
+    place = { ...context, name: rule.pathName };
   }
 
   // All version ids of the module (scoring spans versions/languages).
@@ -146,7 +150,7 @@ export async function POST(request: Request) {
   if (verErr || !verRows) return unreadable("versions");
   const verIds = (verRows as Array<{ id: string }>).map((v) => v.id);
   if (verIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
   }
 
   // Every attempt on those versions, paginated, grouped by learner. The rows
@@ -176,7 +180,7 @@ export async function POST(request: Request) {
   for (const a of attempts) byUser.set(a.user_id, [...(byUser.get(a.user_id) ?? []), a]);
   const userIds = [...byUser.keys()];
   if (userIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: 0, failed_total: 0 });
   }
 
   // One call each: the policy of one course, and its pass mark (a path's step has its own, above).
@@ -210,8 +214,18 @@ export async function POST(request: Request) {
     usedByUser.set(uid, sc.scoredAttempts);
   }
   if (failedUserIds.length === 0) {
-    return NextResponse.json({ ok: true, granted: 0, skipped: 0, skipped_live_retake: skippedLiveRetake, failed_total: 0 });
+    return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: skippedLiveRetake, failed_total: 0 });
   }
+
+  // A grant that lapsed unused still holds the one open place of this
+  // context: closed first. When that fails the read below still shows it and
+  // the learner is skipped, never granted.
+  await closeLapsedGrants(
+    s,
+    { orgId: org.id, courseId: course.id, userIds: failedUserIds, key: contextKeyOf(context) },
+    inContext,
+    countCalls(budget)
+  );
 
   // Skip learners who already hold an OPEN row (pending, or approved+unused)
   // in this context — the partial unique index enforces one open row per
@@ -233,6 +247,7 @@ export async function POST(request: Request) {
   if (grantTo.length === 0) {
     return NextResponse.json({
       ok: true,
+      context: wireContext(context),
       granted: 0,
       skipped: failedUserIds.length,
       skipped_live_retake: skippedLiveRetake,
@@ -303,6 +318,7 @@ export async function POST(request: Request) {
         origin,
         courseId: course.id as string,
         courseTitle: (course.title as string) ?? "a course",
+        place,
         learner: { id: uid, email: emailMap.get(uid) ?? "" },
         approved: true,
         note: null,
@@ -319,6 +335,7 @@ export async function POST(request: Request) {
 
   return NextResponse.json({
     ok: true,
+    context: wireContext(context),
     granted: grantedIds.length,
     skipped: failedUserIds.length - grantedIds.length,
     skipped_live_retake: skippedLiveRetake,

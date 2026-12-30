@@ -8,24 +8,24 @@
 //   node scripts/scoring-timing/run.mjs                          1,000, 20,000 and 60,000 attempts, three runs
 //   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5 --runs 1 [--server]
 //   node scripts/scoring-timing/run.mjs --with-0109               0122's bodies only, on the schema with 0109
-//   node scripts/scoring-timing/run.mjs --with-0109 --plans       no times: the path writer's plans at 60,000 (plans.mjs)
+//   node scripts/scoring-timing/run.mjs --with-0109 --plans       no times: the path writer's plans at 60,000 (plans.mjs); by hand, not in the job
 //
 // A run builds every database again. The limits (limits.mjs) are judged on the
 // middle one of the runs (three by default), and on the worst one for the path
-// row and the row that completes a path, once with the server's own
+// row and the row that completes a path, those two in each plan state alone, once with the server's own
 // just-in-time setting and once with jit off in the same database: a hosted
 // database without the compiler gives the second figure.
 //
 // Exit code: 0 the rows are equal, the filter is in the plan and every
 // measured limit holds, under both settings; 1 one of them does not; 2 the run
-// could not start. The line "method of record" reports and never changes the
-// exit code: the RESULT line repeats what it missed.
+// could not start. The lines "method of record" and "the rule as first written"
+// report and never change the exit code: the RESULT line counts what they missed.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "../refresh-timing/local-db.mjs";
-import { judge, judged, measures, median, ofRecord, OWN, PER_STEP } from "./limits.mjs";
+import { FORCED, judge, judged, measures, median, ofRecord, OWN, PER_STEP } from "./limits.mjs";
 import { showPlans } from "./plans.mjs";
 import { explain, hashRows, SCORING_VIEWS, scoringScans, viewStatement } from "../migration-rehearsal/one-pass-oracle.mjs";
 
@@ -179,7 +179,6 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
     courseSummary: async () => (await timed("select count(*), max(official_score), max(official_attempt_id::text) from public.v_course_attempt_summary")).ms,
     stepDelete: () => inRollback(() => null, "with d as (delete from public.learning_path_courses where path_id = $1 and course_id = $2 returning 1) select count(*)::int as n from d",
       [pat.path_id, pat.course_id], ({ n }) => (n === 1 ? "" : `${n} rows deleted`)),
-    nightly: async () => refresh("refresh_report_views"),
     quarter: async () => refresh("refresh_gamification_views"),
   });
   const refresh = async (fn) => {
@@ -207,22 +206,29 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   };
   const empty = () => Object.fromEntries(SETTINGS.map((s) => [s, { old: {}, new: {} }]));
 
+  // the path writer's rows in each plan state by force, after `warm` calls that are not counted
+  const inStates = async (measure, setting, rounds, wanted, take, warm = 1) => {
+    await newSession(setting);
+    for (const [state, mode] of Object.entries(FORCED)) {
+      await db.exec(`set plan_cache_mode = ${mode}`);
+      for (let i = 0; i < warm + rounds; i += 1) for (const m of wanted.filter((x) => x.state === state)) {
+        const ms = await measure[m.of]();
+        if (i >= warm) take(m.key, ms);
+      }
+    }
+    await db.exec("reset plan_cache_mode");
+  };
+
   // the method of record: the path calls of a learner as the seed made it,
   // chosen as the record's own runs did, before a row is added
   const natural = Object.fromEntries(SETTINGS.map((s) => [s, {}]));
   if (scale === 1000 && !PLANS) {
     const nat = await pathSubject("order by 1");
     const measure = measureOf(nat);
+    if (!WITH_0109) await db.exec(BODIES.new);
     for (const setting of SETTINGS) {
-      await newSession(setting);
       const seen = {};
-      for (let round = 0; round <= ROUNDS; round += 1) {
-        if (!WITH_0109) await db.exec(BODIES.new); // as in the rounds below: a body put back makes the server plan again
-        for (const m of MEASURES.filter((x) => x.record)) {
-          const ms = await measure[m.key]();
-          if (round > 0) (seen[m.key] ??= []).push(ms);
-        }
-      }
+      await inStates(measure, setting, ROUNDS, MEASURES.filter((x) => x.record), (key, ms) => (seen[key] ??= []).push(ms));
       for (const [k, v] of Object.entries(seen)) natural[setting][k] = median(v);
     }
     console.log(`     the method of record's learner holds ${nat.own} attempts, none added`);
@@ -255,24 +261,27 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
       for (const body of COMPARED) {
         if (!WITH_0109) await db.exec(BODIES[body]);
         if (setting === SETTINGS[0] && round === 0 && !WITH_0109) hashes[body] = await hashRows(db);
-        for (const m of MEASURES.filter((x) => !x.of)) {
-          for (let i = 0; i < (m.reps ?? 1); i += 1) {
+        for (const m of MEASURES.filter((x) => !x.of && (body === "new" || x.old))) {
+          for (let i = 0; i < (m.reps ?? 1); i += 1) { // a warm-up round and the counted ones
             const ms = await measure[m.key]();
             if (round > 0) (times[setting][body][m.key] ??= []).push(ms); // round 0 warms up
           }
         }
       }
     }
-    // the path writer's two plan states, 0122's bodies (in place now): first
-    // every call planned anew, then calls past the first five
-    await newSession(setting);
-    for (const state of ["planned", "kept"]) {
-      await db.exec(state === "planned" ? "set plan_cache_mode = force_custom_plan" : "reset plan_cache_mode");
-      const warm = state === "planned" ? 1 : 6;
-      for (let i = 0; i < warm + ROUNDS; i += 1) for (const m of MEASURES.filter((x) => x.state === state)) {
-        const ms = await measure[m.of]();
-        if (i >= warm) (times[setting].new[m.key] ??= []).push(ms);
-      }
+    // the path writer's rows in each plan state: 0107's body on the path row
+    // alone, one call a state for the control (it takes seconds, and the limit
+    // it must miss is far below), then 0122's, which stays in place
+    if (!WITH_0109) {
+      await db.exec(BODIES.old);
+      await inStates(measure, setting, 1, MEASURES.filter((x) => x.of === "writePath"), (key, ms) => (times[setting].old[key] ??= []).push(ms), 0);
+      await db.exec(BODIES.new);
+    }
+    await inStates(measure, setting, ROUNDS, MEASURES, (key, ms) => (times[setting].new[key] ??= []).push(ms));
+    // the first call of a session, one session for each row
+    for (const m of MEASURES.filter((x) => x.first)) {
+      await newSession(setting);
+      times[setting].new[m.key] = [await measure[m.of]()];
     }
   }
   const differ = WITH_0109 ? [] : Object.keys(hashes.old).filter((v) => hashes.old[v].h !== hashes.new[v].h || hashes.old[v].n !== hashes.new[v].n || hashes.old[v].n === 0);
@@ -301,44 +310,57 @@ const f = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
 /** Of one setting, body, size and measure: every run's figure, and the middle one. */
 const each = (setting, scale, body, key) => perRun.filter((r) => r.scale === scale).map((r) => r.figures[setting][body][key]);
 const middle = (setting, scale, body, key) => (SCALES.includes(scale) && COMPARED.includes(body) ? median(each(setting, scale, body, key)) : undefined);
-const missedByRecord = [];
+const missedByRecord = [], missedAsWritten = [];
 for (const setting of SETTINGS) {
   const own = perRun[0].seenJit[setting];
   const label = setting === "off" ? "jit off for the session" : `the server's own setting (jit ${own})`;
-  console.log(`\n${label}: ms, the middle one of ${RUNS} run(s) [each run; the worst one is judged for the two path rows], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (smallest limit), Postgres ${engine}`);
+  console.log(`\n${label}: ms, the middle one of ${RUNS} run(s) [each run; the worst one is judged for the path writer's rows], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (smallest limit), Postgres ${engine}`);
   for (const m of MEASURES) {
     const cells = SCALES.map((scale) => {
       const old = middle(setting, scale, "old", m.key), figure = middle(setting, scale, "new", m.key);
       const { limit, over } = judge(m, scale, judged(m, each(setting, scale, "new", m.key)), (n) => middle(setting, n, "new", m.key), old);
       if (over.length) failures += 1;
       const runs = RUNS > 1 ? ` [${each(setting, scale, "new", m.key).map(f).join(" ")}]` : "";
-      return `${scale}: ${WITH_0109 || m.of ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
+      return `${scale}: ${old === undefined ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
     });
     console.log(`  ${m.name.padEnd(58)} ${cells.join(" | ")}`);
   }
-  // reported only: no line here touches `failures`
+  // reported only: no line here touches the exit code
+  // the rule as first written, on the row as the server chooses: it may compare one plan state with the other
+  for (const m of MEASURES.filter((x) => x.asWritten)) {
+    const cells = SCALES.filter((s) => s >= 20000).map((scale) => {
+      const { limit, over } = judge({ limits: m.asWritten }, scale, judged(m, each(setting, scale, "new", m.key)), (n) => middle(setting, n, "new", m.key));
+      if (over.length) missedAsWritten.push(`${m.name}, ${scale}, ${setting === "off" ? "jit off" : `the server's own jit ${own}`}`);
+      return `${scale}: ${f(judged(m, each(setting, scale, "new", m.key)))} (${limit === null ? "no smaller size" : f(limit)}) ${over.length ? `missed: ${over.join(", ")}` : "within"}`;
+    });
+    console.log(`  the rule as first written, ${m.name}: ${cells.join(" | ") || "no larger size taken"}`);
+  }
   for (const m of MEASURES.filter((x) => x.record && SCALES.includes(1000))) {
     const natural = median(perRun.filter((r) => r.scale === 1000).map((r) => r.natural[setting][m.key]));
     const cells = SCALES.filter((s) => s >= 20000).map((scale) => {
       const figure = middle(setting, scale, "new", m.key), r = ofRecord(figure, natural);
-      if (r.missed) missedByRecord.push(`${m.name}, ${scale}, ${setting === "off" ? "jit off" : `the server's own jit ${own}`}`);
+      if (r.missed) missedByRecord.push(`${m.name.trim()}, ${scale}, ${setting === "off" ? "jit off" : `the server's own jit ${own}`}`);
       return `${scale}: ${f(figure)} (${f(r.limit)}) ${r.text}`;
     });
-    console.log(`  method of record, ${m.name}: a natural learner at 1000 ${f(natural)}; ${cells.join(" | ") || "no larger size taken"}`);
+    console.log(`  method of record, ${m.name.trim()}: a natural learner at 1000 ${f(natural)}; ${cells.join(" | ") || "no larger size taken"}`);
   }
   // the control: 0107's body, judged by the same limits against its own figures, is over them
   if (!WITH_0109) {
     for (const scale of SCALES.filter((s) => s >= 20000)) {
       const old = (key) => middle(setting, scale, "old", key), slow = old("official"), fast = middle(setting, scale, "new", "official");
       check(slow > 5 * fast, `the control at ${scale}: 0107's body is the slow one (${f(slow)} ms a call against ${f(fast)} ms)`);
-      const writer = MEASURES.find((m) => m.key === "writePath");
-      const { limit, over } = judge(writer, scale, judged(writer, each(setting, scale, "old", "writePath")), (n) => middle(setting, n, "old", "writePath"));
-      check(over.length > 0, `the control at ${scale}: 0107's body is over the path writer's limit (${f(old("writePath"))} ms, smallest limit ${f(limit)}: ${over.join(", ") || "none missed"})`);
+      for (const writer of MEASURES.filter((m) => m.of === "writePath" && m.state)) {
+        const { limit, over } = judge(writer, scale, judged(writer, each(setting, scale, "old", writer.key)), (n) => middle(setting, n, "old", writer.key));
+        // without 1,000 among the sizes the kept state has no limit to miss
+        if (limit === null) { console.log(`     the control at ${scale}: ${writer.name.trim()} has no smaller size to compare with`); continue; }
+        check(over.length > 0, `the control at ${scale}: 0107's body is over the limit of the ${writer.name.trim()} (${f(old(writer.key))} ms, smallest limit ${f(limit)}: ${over.join(", ") || "none missed"})`);
+      }
     }
   }
 }
 if (!WITH_0109) console.log("  not on this schema (they arrive with 0109): v_journey_progress, the function that completes a path after a step is removed, the nightly function with 0109's views");
 if (!engine.startsWith("17")) console.log(`  Postgres ${engine} is not the hosted version (17): these figures and plans are a smoke run and do not prove a limit`);
+if (missedAsWritten.length) console.log(`\nmissed by the rule as first written (reported, not a failure of this run): ${missedAsWritten.join("; ")}`);
 if (missedByRecord.length) console.log(`\nmissed by the method of record (reported, not a failure of this run): ${missedByRecord.join("; ")}`);
-console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}${missedByRecord.length ? `, ${missedByRecord.length} figure(s) missed by the method of record` : ""}`);
+console.log(`\nRESULT: ${failures === 0 ? "PASS" : `FAIL (${failures})`}${missedAsWritten.length ? `, ${missedAsWritten.length} figure(s) missed by the rule as first written` : ""}${missedByRecord.length ? `, ${missedByRecord.length} figure(s) missed by the method of record` : ""}`);
 process.exitCode = failures === 0 ? 0 : 1;

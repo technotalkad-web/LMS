@@ -9,7 +9,7 @@ import {
   type PgError,
 } from "@/lib/scoring/attempt-kind";
 import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
-import { inRequestContext, type RequestContext } from "./request-context";
+import { closeLapsedGrants, inRequestContext, type RequestContext } from "./request-context";
 import { GRANT_EXPIRY_CHOICES, expiryFromDays, notifyLearnerOfDecision } from "./requests";
 import { countingMemberIds } from "@/lib/auth/org-membership";
 import { orgCourse } from "@/lib/courses/lookup";
@@ -182,26 +182,9 @@ export async function grantExtraAttempts(
     return unreadable("grants");
   }
 
-  // A lapsed grant (approved, unused, expired) still occupies the one-open
-  // slot of its context; close it so a new grant can be made. An update that
-  // names a missing column writes nothing, so the fallback is safe here too.
-  const { error: sweepErr } = await readWithContextFilter(inContext, (apply) => {
-    spendCalls(budget, 1);
-    return inRequestContext(
-      svc
-        .from("attempt_requests")
-        .update({ status: "expired" })
-        .eq("organization_id", args.orgId)
-        .eq("course_id", course.id)
-        .in("user_id", ids)
-        .eq("status", "approved")
-        .is("used_at", null)
-        .lt("expires_at", new Date().toISOString()),
-      INDIVIDUAL,
-      apply
-    );
-  });
-  if (sweepErr && (sweepErr as { code?: string }).code !== "23514") console.warn("[grant] expiry sweep:", sweepErr.message);
+  // A lapsed grant still holds the one open place: closed, so a new grant can
+  // be made. When that fails the open rows below still show it.
+  await closeLapsedGrants(svc, { orgId: args.orgId, courseId: course.id, userIds: ids, key: "individual" }, inContext, countCalls(budget));
   const { data: openRows, error: openErr } = await readWithContextFilter(inContext, (apply) => {
     spendCalls(budget, 1);
     return inRequestContext(
@@ -406,7 +389,7 @@ export async function grantExtraAttempts(
     const who = people.get(uid);
     const one = await notifyLearnerOfDecision(svc, {
       orgId: args.orgId, orgName: args.orgName, orgSlug: args.orgSlug, origin: args.origin,
-      courseId: course.id, courseTitle: course.title,
+      courseId: course.id, courseTitle: course.title, place: { kind: "individual" },
       learner: { id: uid, email: who?.email ?? "" }, approved: true, note: null, expiresAt,
       counting, run,
     });

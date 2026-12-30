@@ -132,12 +132,13 @@ export async function PATCH(
   // ADR 0014 step 11 (3): the approval rule, on the learner's official result
   // in the row's own context.
   let override = false;
+  const stored = contextOfRow(reqRow);
+  let pathName: string | null | undefined;
   if (body.action === "approve") {
     const unreadable = (read: string) => {
       console.warn(JSON.stringify({ event: "attempt_request_records_unreadable", request_id: id, read }));
       return NextResponse.json({ error: "records_unreadable" }, { status: 503 });
     };
-    const stored = contextOfRow(reqRow);
     if (!stored) return unreadable("context");
     // No request is made on a journey day yet, and its rule is not read here.
     if (!stored.context) return NextResponse.json({ error: CONTEXT_MESSAGES.journey }, { status: 409 });
@@ -150,6 +151,7 @@ export async function PATCH(
           : unreadable("path_step");
       }
       passRequired = rule.passRequired;
+      pathName = rule.pathName;
     } else {
       // The module's pass mark (0081), error-checked: a database without the
       // column has no pass mark; any other error is a 503.
@@ -225,10 +227,21 @@ export async function PATCH(
   // address mails nothing and records the skip (ADR 0029). The answer
   // carries the mail's outcome for the administrator at the screen (rule
   // T4): emailed or not, or nobody emailed because it could not be read.
-  const [{ data: course }, emailMap, origin] = await Promise.all([
+  // A path row's mail names and links its path. An approval has read the name
+  // with the step's rule; a reject reads it here, and a name that cannot be
+  // read is logged and left out.
+  const path = stored?.context?.kind === "path" ? stored.context : null;
+  const readName = async () => {
+    if (!path || pathName !== undefined) return pathName ?? null;
+    const { data, error } = await s.from("learning_paths").select("name").eq("id", path.pathId).eq("organization_id", org.id).maybeSingle();
+    if (error) console.warn(JSON.stringify({ event: "attempt_decision_path_name_unreadable", path_id: path.pathId, code: error.code ?? null }));
+    return (data as { name?: string | null } | null)?.name ?? null;
+  };
+  const [{ data: course }, emailMap, origin, name] = await Promise.all([
     s.from("courses").select("title").eq("id", reqRow.course_id).maybeSingle(),
     resolveEmailsStrict(s, [reqRow.user_id]),
     originFromRequest(),
+    readName(),
   ]);
   if (emailMap === "unreadable") {
     await recordRecipientsUnreadable("attempt-decision", org.id as string);
@@ -241,6 +254,7 @@ export async function PATCH(
     origin,
     courseId: reqRow.course_id,
     courseTitle: (course?.title as string) ?? "a course",
+    place: path ? { ...path, name } : stored && !stored.context ? { kind: "journey" } : { kind: "individual" },
     learner: { id: reqRow.user_id, email: emailMap.get(reqRow.user_id) ?? "" },
     approved: body.action === "approve",
     note: decisionNote,

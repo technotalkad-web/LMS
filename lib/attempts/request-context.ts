@@ -23,6 +23,9 @@
  *                            database without 0107.
  *   inRequestContext()     - the same context as a filter, for the reads and
  *                            updates that name many learners at once.
+ *   closeLapsedGrants()    - the lapsed grants that still hold the one open
+ *                            place of a context, closed by the writer that
+ *                            needs it.
  *
  * One product's result never decides another's grant: every read here is
  * bounded by the context's key. A granted retake is still known by its
@@ -37,10 +40,17 @@
  * with a stub client (tests/unit/request-context.test.ts).
  */
 import { parseSwitchContext } from "@/lib/courses/slot-routing";
+import type { WireContext } from "@/lib/attempts/request-decision";
 import { resolvedStepRule } from "@/lib/paths/progress";
 import { isSchemaMissing, type PgError } from "@/lib/scoring/attempt-kind";
 import { contextKeyOf, type ContextResult } from "@/lib/scoring/context";
-import { readContextResult, type ReadContextAttempt, type ReadContextGrant } from "@/lib/scoring/context-read";
+import {
+  readContextResult,
+  readWithContextFilter,
+  type ContextFilterState,
+  type ReadContextAttempt,
+  type ReadContextGrant,
+} from "@/lib/scoring/context-read";
 
 // Supabase's builder generics get "excessively deep" when threaded through
 // helpers; the calls here are simple enough that a loose client is safer.
@@ -86,6 +96,15 @@ export function parseRequestContext(raw: unknown): RequestContextParse {
   if (!parsed.ok) return parsed;
   if (parsed.context.kind === "journey") return { ok: false, reason: "journey" };
   return { ok: true, context: parsed.context };
+}
+
+/**
+ * The context a request or a grant was decided in, as the routes answer it
+ * and in the form their body takes it: a caller that misnames the field, so
+ * that it reads as absent, sees "individual" come back.
+ */
+export function wireContext(context: RequestContext): WireContext {
+  return context.kind === "path" ? { kind: "path", path_id: context.pathId } : { kind: "individual" };
 }
 
 /** The context columns of an attempt_requests insert (0107 section 1m). Individual names none. */
@@ -155,8 +174,15 @@ export function contextOfRow(row: ContextRow): StoredContext | null {
   }
 }
 
+/**
+ * Where a request or a grant is used, for the mails about it: the Individual
+ * course, a path (its name null when it could not be read), or a journey.
+ */
+export type RequestPlace = { kind: "individual" } | { kind: "path"; pathId: string; name: string | null } | { kind: "journey" };
+
 export type PathStepRule =
-  | { ok: true; passRequired: boolean }
+  /** `pathName` comes with the path's own read, for the chip and the mails: it goes to administrators and to the learner of the request only. */
+  | { ok: true; passRequired: boolean; pathName: string | null }
   /**
    * `path_unavailable`: not this organisation's path, or not active.
    * `not_a_step`: the course is not one of its steps. `no_context_schema`: a
@@ -185,14 +211,15 @@ export async function readPathStepRule(
   const failed = (error: PgError): PathStepRule => ({ ok: false, reason: isSchemaMissing(error) ? "no_context_schema" : "unreadable" });
   try {
     countCall?.();
-    const path: { data: { is_active: boolean | null } | null; error: PgError } = await svc
+    const path: { data: { name?: string | null; is_active: boolean | null } | null; error: PgError } = await svc
       .from("learning_paths")
-      .select("id, is_active")
+      .select("id, name, is_active")
       .eq("id", pathId)
       .eq("organization_id", orgId)
       .maybeSingle();
     if (path.error) return failed(path.error);
     if (!path.data || path.data.is_active !== true) return { ok: false, reason: "path_unavailable" };
+    const pathName = path.data.name ?? null;
     countCall?.();
     const step: { data: { pass_required: boolean | null } | null; error: PgError } = await svc
       .from("learning_path_courses")
@@ -202,7 +229,7 @@ export async function readPathStepRule(
       .maybeSingle();
     if (step.error) return failed(step.error);
     if (!step.data) return { ok: false, reason: "not_a_step" };
-    if (typeof step.data.pass_required === "boolean") return { ok: true, passRequired: step.data.pass_required };
+    if (typeof step.data.pass_required === "boolean") return { ok: true, passRequired: step.data.pass_required, pathName };
     countCall?.();
     const course: { data: { pass_required: boolean | null } | null; error: PgError } = await svc
       .from("courses")
@@ -212,7 +239,7 @@ export async function readPathStepRule(
       .maybeSingle();
     if (course.error) return failed(course.error);
     if (!course.data) return { ok: false, reason: "not_a_step" };
-    return { ok: true, passRequired: resolvedStepRule(step.data.pass_required, course.data.pass_required) };
+    return { ok: true, passRequired: resolvedStepRule(step.data.pass_required, course.data.pass_required), pathName };
   } catch {
     return { ok: false, reason: "unreadable" };
   }
@@ -255,7 +282,55 @@ export async function readRecordsInContext(
  * rows.
  */
 export function inRequestContext<Q>(query: Q, context: RequestContext, apply: boolean): Q {
+  return atContextKey(query, contextKeyOf(context), apply);
+}
+
+/** inRequestContext by a stored row's key, so a journey day's too. */
+function atContextKey<Q>(query: Q, key: string, apply: boolean): Q {
   const q = query as unknown as { eq: (column: string, value: string) => Q };
-  if (context.kind === "path") return q.eq("context_key", contextKeyOf(context));
+  if (key !== "individual") return q.eq("context_key", key);
   return apply ? q.eq("context_kind", "individual") : query;
+}
+
+/**
+ * Close these learners' lapsed grants on the course in one context, so that a
+ * new request or grant can be made there. A lapsed grant is approved, never
+ * used and past its `expires_at` (consume_grant answers `expired` for it): it
+ * opens nothing, but the one-open index still counts it, because an index
+ * cannot read the clock. Every writer that needs the place calls this just
+ * before it reads the open rows or inserts.
+ *
+ * The one update states the whole rule, so a grant that is live, without an
+ * end date, used, or used by another request at the same moment is never
+ * closed, and two callers at once close each row once. Answers how many it
+ * closed, or null when the update failed: the place may then still be held,
+ * and the index refuses the caller's insert. An older status CHECK (23514)
+ * has no `expired`: known, so not logged. `countCall` is called before each
+ * call.
+ */
+export async function closeLapsedGrants(
+  svc: AnyClient,
+  i: { orgId: string; courseId: string; userIds: readonly string[]; key: string },
+  state: ContextFilterState,
+  countCall?: () => unknown
+): Promise<number | null> {
+  const { data, error }: { data: unknown[] | null; error: PgError } = await readWithContextFilter(state, (apply) => {
+    countCall?.();
+    return atContextKey(
+      svc
+        .from("attempt_requests")
+        .update({ status: "expired" })
+        .eq("organization_id", i.orgId)
+        .eq("course_id", i.courseId)
+        .in("user_id", i.userIds)
+        .eq("status", "approved")
+        .is("used_at", null)
+        .lt("expires_at", new Date().toISOString()),
+      i.key,
+      apply
+    ).select("id");
+  });
+  if (!error) return data?.length ?? 0;
+  if (error.code !== "23514") console.warn(JSON.stringify({ event: "lapsed_grants_not_closed", course_id: i.courseId, code: error.code ?? null }));
+  return null;
 }

@@ -23,7 +23,11 @@
  *                         (the dashboard's select("*")) the same way;
  *   readGrantRows()       the learner's approved grants on a list of courses,
  *                         every context (a retake's membership is by its
- *                         grant, N9).
+ *                         grant, N9);
+ *   readPathRequests()    the learner's own requests for another attempt in
+ *                         one path, one read, by the path's context_key with
+ *                         no fallback: a database without 0107 has no request
+ *                         in a path, and answers `{ok: false}`.
  *
  * Every reader answers `{ok: false}` on any error, and on an answer with
  * neither rows nor an error. A failed read is never an empty list: an empty
@@ -59,7 +63,7 @@ import {
   type ContextFilterState,
 } from "@/lib/scoring/context-read";
 import { contextKeyOf, type ContextAttempt } from "@/lib/scoring/context";
-import type { PathAttempt, PathGrant, PathStepFact } from "@/lib/paths/progress";
+import type { PathAttempt, PathGrant, PathStepFact, StepRequest } from "@/lib/paths/progress";
 
 // Supabase's builder generics get "excessively deep" when threaded through
 // helpers; the calls here are simple enough that a loose client is safer.
@@ -326,6 +330,43 @@ export async function readGrantRows(
       }
     }
     return { ok: true, grants };
+  } catch {
+    return fail();
+  }
+}
+
+/**
+ * The learner's newest request on each course of one path (course id in lower
+ * case): pending, or declined with the administrator's note. A course whose
+ * newest request was decided another way has none here: its grant is read by
+ * readGrantRows. One read on the learner's session (the table's select policy
+ * gives a learner their own rows).
+ */
+export async function readPathRequests(
+  client: AnyClient,
+  userId: string,
+  pathId: string
+): Promise<{ ok: true; byCourse: Map<string, StepRequest> } | PathReadFailure> {
+  try {
+    const r: { data: Array<{ course_id: string; status: string; decision_note: string | null }> | null; error: PgError } = await client
+      .from("attempt_requests")
+      .select("course_id, status, decision_note")
+      .eq("user_id", userId)
+      .eq("context_key", contextKeyOf({ kind: "path", pathId }))
+      .order("created_at", { ascending: false })
+      .abortSignal(signal());
+    if (r.error) return fail(r.error);
+    if (r.data == null) return fail();
+    const byCourse = new Map<string, StepRequest>();
+    const seen = new Set<string>();
+    for (const row of r.data) {
+      const course = row.course_id.toLowerCase();
+      // An open request holds the course whatever came after it.
+      if (row.status === "pending") byCourse.set(course, { status: "pending", note: null });
+      else if (!seen.has(course) && row.status === "rejected") byCourse.set(course, { status: "rejected", note: row.decision_note });
+      seen.add(course);
+    }
+    return { ok: true, byCourse };
   } catch {
     return fail();
   }

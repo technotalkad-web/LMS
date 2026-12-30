@@ -9,6 +9,7 @@ import { attemptCounts, computeScoring, courseStatus, excludeAbandoned } from "@
 import {
   GrantReadError,
   grantSnapshotForUsers,
+  grantSnapshotOf,
   readPagedWithOptionalColumn,
   type GrantSnapshot,
   type OptionalColumnState,
@@ -446,7 +447,7 @@ export default async function LearnersPage({
   let snapshots = new Map<string, GrantSnapshot>();
   let historyUnavailable = false;
   try {
-    snapshots = await grantSnapshotForUsers(svc, org.id, [c.id], enrolledUserIds);
+    snapshots = await grantSnapshotForUsers(svc, org.id, [c.id], enrolledUserIds, undefined, undefined, true);
   } catch (e) {
     if (!(e instanceof GrantReadError)) throw e;
     console.warn("[learners] grant read failed:", e.code);
@@ -476,12 +477,16 @@ export default async function LearnersPage({
     // reads the strict snapshot: its unusedGrant
     // is the oldest approved grant with used_at null and expires_at null or
     // in the future, so "holds no unexpired unused grant" is
-    // `snapshot.unusedGrant === null`. Only when the history was read: a
-    // failed read leaves the label absent, never wrong (ADR 0014:186).
+    // `unusedGrant === null`. This page is the course on its own, so only an
+    // Individual grant counts (ADR 0024 step 37: one for a path cannot be
+    // used here); a row without a context (no 0107) is Individual. Only when
+    // the history was read: a failed read leaves the label absent, never
+    // wrong (ADR 0014:186).
+    const { unusedGrant } = grantSnapshotOf(snapshot.rows.filter((g) => (g.context_key ?? "individual") === "individual"));
     const resetNoGrant =
       !historyUnavailable &&
       history.reset.length > 0 &&
-      snapshot.unusedGrant === null &&
+      unusedGrant === null &&
       !myAttempts.some((a) => snapshot.retakeIds.has(a.id) && a.status !== "abandoned");
     // ADR 0004 step 11: a reset (abandoned) attempt is counted apart and
     // never dates the learner's last activity on the course.

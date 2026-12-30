@@ -426,12 +426,12 @@ const ORG_REPORTS_FILE = "app/[org]/(admin)/reports/page.tsx";
 console.log("\n\"retake reset, no grant\" reads the strict snapshot, never the fail-soft map");
 {
   const src = codeOf(LP_FILE);
-  eq("the clause, ADR 0014:186's three parts over the snapshot: !historyUnavailable, a reset retake, snapshot.unusedGrant === null, no other live retake id",
-    /const resetNoGrant =\s*!historyUnavailable &&\s*history\.reset\.length > 0 &&\s*snapshot\.unusedGrant === null &&\s*!myAttempts\.some\(\(a\) => snapshot\.retakeIds\.has\(a\.id\) && a\.status !== "abandoned"\);/.test(src), true);
+  eq("the clause, ADR 0014:186's three parts over the snapshot: !historyUnavailable, a reset retake, no unused Individual grant, no other live retake id",
+    /const resetNoGrant =\s*!historyUnavailable &&\s*history\.reset\.length > 0 &&\s*unusedGrant === null &&\s*!myAttempts\.some\(\(a\) => snapshot\.retakeIds\.has\(a\.id\) && a\.status !== "abandoned"\);/.test(src), true);
   eq("the fail-soft unused-grants reader is not read on the page (its missing pair cannot tell \"none\" from \"not read\")",
     [/fetchUnusedGrantsForUsers/.test(src), /unusedByUser|holdsUnexpired/.test(src)], [false, false]);
   eq("a failed strict read (GrantReadError) sets historyUnavailable, the clause's first part: the label is then absent",
-    /try \{\s*snapshots = await grantSnapshotForUsers\(svc, org\.id, \[c\.id\], enrolledUserIds\);\s*\} catch \(e\) \{\s*if \(!\(e instanceof GrantReadError\)\) throw e;[\s\S]{0,120}?historyUnavailable = true;\s*\}/.test(src), true);
+    /try \{\s*snapshots = await grantSnapshotForUsers\(svc, org\.id, \[c\.id\], enrolledUserIds, undefined, undefined, true\);\s*\} catch \(e\) \{\s*if \(!\(e instanceof GrantReadError\)\) throw e;[\s\S]{0,120}?historyUnavailable = true;\s*\}/.test(src), true);
   eq("…the snapshot is the strict read's, the empty one only for a pair with no grant",
     /const snapshot = snapshots\.get\(`\$\{uid\}:\$\{c\.id\}`\) \?\? noGrants;/.test(src), true);
   eq("the reset suffix still carries the label", src.includes('reset{r.resetNoGrant ? " (retake reset, no grant)" : ""}'), true);
@@ -491,7 +491,7 @@ console.log("\nthe eight paged attempts reads use readPagedWithOptionalColumn, e
     "app/[org]/(admin)/attempt-requests/page.tsx": [
       // ADR 0024 P2-3: the preview filter inside, one decision for every page.
       ["the call: the requests' versions and learners, in id order, an empty answer an error, previews dropped",
-        /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(svc\.from\("course_attempts"\)\.select\(cols\)\.in\("course_version_id", verIds\)\.in\("user_id", userIds\), apply\)\s*\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/],
+        /readPagedWithOptionalColumn<Row>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(\s*svc\s*\.from\("course_attempts"\)\s*\.select\(apply \? `\$\{cols\}, context_kind, context_key` : cols\)\s*\.in\("course_version_id", verIds\)\s*\.in\("user_id", userIds\),\s*apply\s*\)\s*\.order\("id"\)\s*\.range\(from, to\)\s*\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);/],
       ["the error rule: the rows read so far, and the history unavailable", /if \(attemptsRead\.error\) \{\s*historyUnavailable = true;/],
     ],
     "lib/attempts/grant.ts": [
@@ -783,6 +783,22 @@ async function bulkSnapshotCases() {
     eq("pre-0103 and paged: page 1 re-read without reissued_from, page 2 and the next chunk read without it",
       queries.map((q) => [selectOf(q).includes("reissued_from"), rangeOf(q)[0]]), [[true, 0], [false, 0], [false, 1000], [false, 0]]);
     eq("…and every row is read", snap.get("u1:c1")?.rows.length, 1001);
+  }
+
+  console.log("\ngrantSnapshotForUsers with the context (ADR 0024 step 37): which product an unused grant is for");
+  {
+    const mixed = [g("a", "u1", "c1", { context_key: "path:p1" }), g("b", "u2", "c1", { context_key: "individual" })];
+    const { client, queries } = recordingClient(answer(mixed));
+    const snap = await grantSnapshotForUsers(client, "o1", ["c1"], ["u1", "u2"], NOW, undefined, true);
+    eq("one read, which names context_key; the rows carry it", [queries.length, selectOf(queries[0]).endsWith(", reissued_from, context_key"), ["u1:c1", "u2:c1"].map((k) => snap.get(k)?.rows[0]?.context_key)], [1, true, ["path:p1", "individual"]]);
+    const individual = (k: string) => grantSnapshotOf(snap.get(k)!.rows.filter((r) => (r.context_key ?? "individual") === "individual"), NOW).unusedGrant?.id ?? null;
+    eq("…a path's unused grant is none for the course on its own; an Individual one is", [individual("u1:c1"), individual("u2:c1")], [null, "b"]);
+    const users = ["u1", ...Array.from({ length: 300 }, (_, i) => `z${i}`)];
+    let calls = 0;
+    const old = recordingClient((q) => (selectOf(q).includes("context_key") ? { data: null, error: { code: "42703", message: "column attempt_requests.context_key does not exist" } } : answer([g("a", "u1", "c1")])(q)));
+    const before = await grantSnapshotForUsers(old.client, "o1", ["c1"], users, NOW, () => calls++, true);
+    eq("without 0107: re-read once without it, the next chunk without it at once, each call counted; reissued_from kept",
+      [old.queries.map((q) => [selectOf(q).includes("context_key"), selectOf(q).includes("reissued_from")]), calls, before.get("u1:c1")?.unusedGrant?.id], [[[true, true], [false, true], [false, true]], 3, "a"]);
   }
 
   console.log("\nfetchUnusedGrantsForUsers: fail-soft (ADR 0014:186)");
