@@ -1173,8 +1173,9 @@ async function main() {
         [granted.text.includes("another official attempt at Course K in the Learning Path Path P."), granted.text.includes("Relaunch the course from this Learning Path"), granted.text.includes("Open path"), granted.links],
         [true, true, true, [`/tenant-a/paths/${PATH}`]]);
 
-      const decide = async (action: "approve" | "reject", row: Row) => {
+      const decide = async (action: "approve" | "reject", row: Row, o: { nameFails?: boolean } = {}) => {
         seed({ attempts: true });
+        if (o.nameFails) failRead = (c) => c.table === "learning_paths";
         world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: false }];
         world.tables.attempt_requests = [{ id: REQUEST, organization_id: ORG, course_id: COURSE, user_id: LEARNERS[0], status: "pending", used_at: null, used_attempt_id: null, ...row }];
         const answer = await approveRoute.PATCH(
@@ -1187,6 +1188,14 @@ async function main() {
       const declined = await decide("reject", { ...NO_TAGS, context_kind: "path", learning_path_id: PATH });
       eq("a path's request declined, its path closed since: the mail names the path, from one read; no button; 17 calls with the middleware's",
         [declined.status, declined.text.includes("Your request for another attempt at Course K in the Learning Path Path P was not approved."), declined.links, declined.names, declined.all], [200, true, [], 1, 17]);
+      const PATH_ROW = { ...NO_TAGS, context_kind: "path", learning_path_id: PATH };
+      const warned: string[] = [];
+      const warn = console.warn;
+      console.warn = (...m: unknown[]) => { warned.push(m.map(String).join(" ")); };
+      const noName = await decide("reject", PATH_ROW, { nameFails: true }).finally(() => { console.warn = warn; });
+      eq("…its name cannot be read: declined, the mail goes without the name, one log line with the path's id and the code",
+        [noName.status, noName.text.includes("at Course K in a Learning Path was not approved."), warned.filter((l) => l.includes("path_name")).map((l) => JSON.parse(l) as unknown)],
+        [200, true, [{ event: "attempt_decision_path_name_unreadable", path_id: PATH, code: "XX000" }]]);
       const library = await decide("approve", { ...NO_TAGS, context_kind: "individual" });
       eq("a Library request approved: the course's own page, as before, and no path read",
         [library.status, library.text.includes("another official attempt at Course K.") && library.text.includes("Relaunch the course to start"), library.text.includes("Go to course"), library.links, library.names], [200, true, true, [`/tenant-a/courses/${COURSE}`], 0]);

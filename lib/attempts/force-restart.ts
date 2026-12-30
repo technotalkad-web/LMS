@@ -717,11 +717,12 @@ function placeOf(stored: StoredContext): RequestPlace {
   return stored.context.kind === "path" ? { ...stored.context, name: null } : stored.context;
 }
 
-/** The names of the paths the re-issues are in: one read, only when there is one; an unread name is left out of the mail. */
+/** The names of the paths the re-issues are in: one read, only when there is one; an unread name is logged and left out of the mail. */
 async function pathNames(svc: SupabaseClient, orgId: string, notices: Regrant["notices"]): Promise<Map<string, string>> {
   const ids = [...new Set(notices.flatMap((n) => (n.place.kind === "path" ? [n.place.pathId] : [])))];
   if (ids.length === 0) return new Map();
-  const { data } = await svc.from("learning_paths").select("id, name").eq("organization_id", orgId).in("id", ids);
+  const { data, error } = await svc.from("learning_paths").select("id, name").eq("organization_id", orgId).in("id", ids);
+  if (error) console.warn(JSON.stringify({ event: "force_restart_path_names_unreadable", org_id: orgId, code: codeOf(error) }));
   return new Map(((data ?? []) as Array<{ id: string; name: string }>).map((p) => [p.id, p.name]));
 }
 

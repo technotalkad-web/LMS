@@ -291,7 +291,8 @@ export default async function LearningPathDetailPage({
     });
     if (impersonation === null) {
       const requests = display.steps.some(stepMayAsk) ? await readPathRequests(supabase, user.id, pathId) : null;
-      if (requests && !requests.ok) console.warn(JSON.stringify({ event: "path_requests_unreadable", path_id: pathId, code: requests.code }));
+      // 42703: a database without 0107, a known state and not a failure to log on every view.
+      if (requests && !requests.ok && requests.code !== "42703") console.warn(JSON.stringify({ event: "path_requests_unreadable", path_id: pathId, code: requests.code }));
       views = views.map((v) => ({
         ...v,
         retry: stepRetry(v.step, requests?.ok ? requests.byCourse.get(v.step.course_id.toLowerCase()) ?? null : "unread"),

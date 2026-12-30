@@ -471,7 +471,7 @@ async function main() {
       const askedFails = await see({ askedFails: true });
       eq("the requests unreadable: no button, the page as before, one log line", [askedFails.says, askedFails.banner, askedFails.html.includes("33% completed"), askedFails.events], [["Not passed"], "administrator", true, ["path_requests_unreadable"]]);
       const old = await see({ no0107: true });
-      eq("a database without 0107: no button (its route answers that it is not available yet)", [old.says, old.banner], [["Not passed"], "administrator"]);
+      eq("a database without 0107: no button (its route answers that it is not available yet), and no log line: a known state", [old.says, old.banner, old.events], [["Not passed"], "administrator", []]);
 
       // The dialog opens in a browser: what it sends and says is read from the source.
       const button = readFileSync("app/[org]/(learner)/courses/[courseId]/request-attempt-button.tsx", "utf8");

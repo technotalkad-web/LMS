@@ -229,11 +229,12 @@ export async function PATCH(
   // T4): emailed or not, or nobody emailed because it could not be read.
   // A path row's mail names and links its path. An approval has read the name
   // with the step's rule; a reject reads it here, and a name that cannot be
-  // read is left out.
+  // read is logged and left out.
   const path = stored?.context?.kind === "path" ? stored.context : null;
   const readName = async () => {
     if (!path || pathName !== undefined) return pathName ?? null;
-    const { data } = await s.from("learning_paths").select("name").eq("id", path.pathId).eq("organization_id", org.id).maybeSingle();
+    const { data, error } = await s.from("learning_paths").select("name").eq("id", path.pathId).eq("organization_id", org.id).maybeSingle();
+    if (error) console.warn(JSON.stringify({ event: "attempt_decision_path_name_unreadable", path_id: path.pathId, code: error.code ?? null }));
     return (data as { name?: string | null } | null)?.name ?? null;
   };
   const [{ data: course }, emailMap, origin, name] = await Promise.all([

@@ -1342,6 +1342,20 @@ async function regrant() {
         [r.reissued, Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith("context") || CONTEXT_COLS.includes(k)))], [1, tags]);
     }
     {
+      // The path's name cannot be read: the notice goes without it, one log line with ids only.
+      const { client } = attemptsWorld(retakeIn(IN_PATH), {
+        links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }),
+        other: (q) => (q.table === "learning_paths" ? { error: { code: "57014", message: "timeout" } } : undefined),
+      });
+      const warned: string[] = [];
+      const warn = console.warn;
+      console.warn = (...m: unknown[]) => { warned.push(m.map(String).join(" ")); };
+      const r = await forceRestartOlderVersions(client, runArgs()).finally(() => { console.warn = warn; });
+      eq("…a path whose name cannot be read: re-issued, the notice without the name, one log line",
+        [r.status, r.reissued, notifyPlaces.slice(-1), warned.filter((l) => l.includes("path_name")).map((l) => JSON.parse(l) as unknown)],
+        ["ok", 1, [{ kind: "path", pathId: PATH, name: null }], [{ event: "force_restart_path_names_unreadable", org_id: "org1", code: "57014" }]]);
+    }
+    {
       // The grant of a retake that ran in a path before 0107 is labelled
       // Individual (note N9): the attempt's row decides, not the grant's.
       const { client, queries } = attemptsWorld(retakeIn(IN_PATH), {
