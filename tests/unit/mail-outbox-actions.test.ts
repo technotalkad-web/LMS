@@ -281,7 +281,7 @@ async function adminMail() {
   const { notifyAdminsOfRequest } = await import("../../lib/attempts/requests");
   const { notifyAdminsOfTicket } = await import("../../lib/tickets/notify");
   const list = admins(6);
-  const ask = () => notifyAdminsOfRequest(svc, { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "http://lms.test", courseTitle: "Course K", learnerEmail: "learner@example.test", reason: "One more, please" });
+  const ask = () => notifyAdminsOfRequest(svc, { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "http://lms.test", courseTitle: "Course K", place: { kind: "individual" }, learnerEmail: "learner@example.test", reason: "One more, please" });
   const raise = () => notifyAdminsOfTicket(svc, { orgId: ORG, orgName: "Tenant A", orgSlug: "tenant-a", origin: "http://lms.test", subject: "Team K", requester: { name: "Manager", email: "manager@example.test" }, categoryLabel: "Grant a retry", lines: ["Learner One"], note: null });
   for (const [label, run] of [["a learner's request for another attempt", ask], ["a manager's ticket", raise]] as const) {
     seed([], { adminList: list });

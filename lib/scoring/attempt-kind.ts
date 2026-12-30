@@ -442,6 +442,10 @@ const GRANT_CHUNK = 300;
  * `countCall`, when given, is called once for each call the read makes,
  * every page and the fallback's re-read included: a request that counts
  * its calls (ADR 0029, rule FP2) counts them there.
+ * `withContext` adds each grant's context_key (0107), as grantSnapshotFor's
+ * does, for a caller that asks which product an unused grant is for. Off by
+ * default, so the other callers' select and number of requests stay as they
+ * are; on, a database without 0107 re-reads the first page once without it.
  */
 export async function grantSnapshotForUsers(
   svc: AnyClient,
@@ -449,7 +453,8 @@ export async function grantSnapshotForUsers(
   courseIds: string[] | null,
   userIds: string[],
   nowIso: string = new Date().toISOString(),
-  countCall?: () => unknown
+  countCall?: () => unknown,
+  withContext = false
 ): Promise<Map<string, GrantSnapshot>> {
   const out = new Map<string, GrantSnapshot>();
   const users = [...new Set(userIds.filter(Boolean))];
@@ -459,14 +464,23 @@ export async function grantSnapshotForUsers(
   const inMemory = courses !== null && courses.length > GRANT_CHUNK ? new Set(courses) : null;
   const decided: OptionalColumnState = { columns: null };
   const rows: GrantPairRow[] = [];
+  let contextColumn = withContext;
   for (let i = 0; i < users.length; i += GRANT_CHUNK) {
     const chunk = users.slice(i, i + GRANT_CHUNK);
+    const page = (columns: string, from: number, to: number): PromiseLike<{ data: GrantPairRow[] | null; error: PgError }> => {
+      countCall?.();
+      const q = svc.from("attempt_requests").select(columns).eq("organization_id", orgId).eq("status", "approved").in("user_id", chunk);
+      return (inQuery ? q.in("course_id", inQuery) : q).order("id").range(from, to);
+    };
     const res = await readPagedWithOptionalColumn<GrantPairRow>(
       "reissued_from",
-      (columns, from, to) => {
-        countCall?.();
-        const q = svc.from("attempt_requests").select(columns).eq("organization_id", orgId).eq("status", "approved").in("user_id", chunk);
-        return (inQuery ? q.in("course_id", inQuery) : q).order("id").range(from, to);
+      async (columns, from, to) => {
+        if (contextColumn) {
+          const r = await page(`${columns}, context_key`, from, to);
+          if (!isMissingColumn(r.error, "context_key")) return r;
+          contextColumn = false;
+        }
+        return await page(columns, from, to);
       },
       `${GRANT_COLUMNS}, user_id, course_id`,
       { state: decided, nullIsError: true }

@@ -222,6 +222,8 @@ const R2_SELECTS = [`${R2_BASE}, is_revision, ${R2_CONTEXT}`, `${R2_BASE}, ${R2_
 const isR2 = (q: Query) => q.table === "course_attempts" && R2_SELECTS.includes(String(sel(q))) && !has(q, "update");
 /** ADR 0014 step 8: what every forced restart now carries (the admin, the org, the course, the injected notifier). */
 type NotifyCall = { userId: string; approved: boolean; note: string | null | undefined; expiresAt: string | null | undefined; email: string };
+/** Where each notice says the grant is used, beside notifyCalls. */
+const notifyPlaces: unknown[] = [];
 let notifyCalls: NotifyCall[] = [];
 const runArgs = () => ({
   packageId: PKG,
@@ -232,7 +234,8 @@ const runArgs = () => ({
   origin: "",
   course: { id: "c1", title: "Turning Escalations" },
   notify: {
-    decision: async (_svc: unknown, a: { learner: { id: string; email: string }; approved: boolean; note?: string | null; expiresAt?: string | null }) => {
+    decision: async (_svc: unknown, a: { learner: { id: string; email: string }; approved: boolean; note?: string | null; expiresAt?: string | null; place: unknown }) => {
+      notifyPlaces.push(a.place);
       notifyCalls.push({ userId: a.learner.id, approved: a.approved, note: a.note, expiresAt: a.expiresAt, email: a.learner.email });
     },
     emails: async (_svc: unknown, uids: Iterable<string>) => new Map([...uids].map((u) => [u, `${u}@example.test`] as [string, string])),
@@ -980,7 +983,9 @@ const linkRow = (over: Record<string, unknown> = {}) => ({
   id: "g1", user_id: "u1", course_id: "c1", used_attempt_id: "a1", expires_at: "2026-11-01T00:00:00Z", override_confirmed: true, attempts_used: 1, ...over,
 });
 const inserts = (qs: Query[]) => qs.filter((q) => q.table === "attempt_requests" && has(q, "insert")).map((q) => arg(q, "insert")?.[0] as Record<string, unknown>);
-const requestUpdates = (qs: Query[]) => qs.filter((q) => q.table === "attempt_requests" && has(q, "update"));
+/** The close of a lapsed grant, apart from the approvals. */
+const isClose = (q: Query) => q.table === "attempt_requests" && has(q, "update") && (arg(q, "update")?.[0] as Record<string, unknown>).status === "expired";
+const requestUpdates = (qs: Query[]) => qs.filter((q) => q.table === "attempt_requests" && has(q, "update") && !isClose(q));
 const DAY = 24 * 60 * 60 * 1000;
 const near = (iso: unknown, ms: number) => typeof iso === "string" && Math.abs(Date.parse(iso) - (Date.now() + ms)) < 60 * 1000;
 
@@ -1319,16 +1324,36 @@ async function regrant() {
       if (q.table === "learning_path_courses") return { data: { course_id: "c1", pass_required: step.rule ?? null } };
       return next(q);
     };
-    for (const [what, over, tags] of [
-      ["a learning path", IN_PATH, { context_kind: "path", learning_path_id: PATH }],
-      ["a journey day", IN_JOURNEY, IN_JOURNEY],
-      ["the Individual course", {}, {}],
-    ] as Array<[string, Partial<ContextCols>, Record<string, unknown>]>) {
-      const { client, queries } = attemptsWorld(retakeIn(over), { links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }) });
+    for (const [what, over, tags, place] of [
+      ["a learning path", IN_PATH, { context_kind: "path", learning_path_id: PATH }, { kind: "path", pathId: PATH, name: "Path P" }],
+      ["a journey day", IN_JOURNEY, IN_JOURNEY, { kind: "journey" }],
+      ["the Individual course", {}, {}, { kind: "individual" }],
+    ] as Array<[string, Partial<ContextCols>, Record<string, unknown>, { kind: string }]>) {
+      const { client, queries } = attemptsWorld(retakeIn(over), {
+        links: () => ({ data: [linkRow()] }),
+        requests: () => ({ data: null, error: null }),
+        other: (q) => (q.table === "learning_paths" ? { data: arg(q, "eq", "organization_id")?.[1] === "org1" ? [{ id: PATH, name: "Path P" }] : [] } : undefined),
+      });
       const r = await forceRestartOlderVersions(client, runArgs());
       const row = inserts(queries)[0] ?? {};
+      eq(`…the learner's notice for ${what} says where the grant is used`, notifyPlaces.slice(-1), [place]);
+      eq(`…${what}: one read of the path's name, only for a path`, queries.filter((q) => q.table === "learning_paths").length, place.kind === "path" ? 1 : 0);
       eq(`a retake reset in ${what}: the new grant carries exactly its context`,
         [r.reissued, Object.fromEntries(Object.entries(row).filter(([k]) => k.startsWith("context") || CONTEXT_COLS.includes(k)))], [1, tags]);
+    }
+    {
+      // The path's name cannot be read: the notice goes without it, one log line with ids only.
+      const { client } = attemptsWorld(retakeIn(IN_PATH), {
+        links: () => ({ data: [linkRow()] }), requests: () => ({ data: null, error: null }),
+        other: (q) => (q.table === "learning_paths" ? { error: { code: "57014", message: "timeout" } } : undefined),
+      });
+      const warned: string[] = [];
+      const warn = console.warn;
+      console.warn = (...m: unknown[]) => { warned.push(m.map(String).join(" ")); };
+      const r = await forceRestartOlderVersions(client, runArgs()).finally(() => { console.warn = warn; });
+      eq("…a path whose name cannot be read: re-issued, the notice without the name, one log line",
+        [r.status, r.reissued, notifyPlaces.slice(-1), warned.filter((l) => l.includes("path_name")).map((l) => JSON.parse(l) as unknown)],
+        ["ok", 1, [{ kind: "path", pathId: PATH, name: null }], [{ event: "force_restart_path_names_unreadable", org_id: "org1", code: "57014" }]]);
     }
     {
       // The grant of a retake that ran in a path before 0107 is labelled
@@ -1373,6 +1398,52 @@ async function regrant() {
     eq("23505 in an inactive path: not approved, a failure that names the queue", await conflict(IN_PATH, [PATH_FAIL], { active: false }), { got: [0, 0, 1], keys: [], log: [] });
     eq("…the step's rule unreadable: the same", await conflict(IN_PATH, [PATH_FAIL], { error: { code: "57014", message: "timeout" } }), { got: [0, 0, 1], keys: [], log: [] });
     eq("23505 on a journey day: not approved, no rule is guessed", await conflict(IN_JOURNEY, [PATH_FAIL]), { got: [0, 0, 1], keys: [], log: [] });
+
+    console.log("\n(ix) a second grant that lapsed while the retake ran never costs the learner the re-issue");
+    /** The one-open index: `lapsed` holds the place until its close, `pending` holds it always. */
+    const held = async (over: Partial<ContextCols>, o: { by: "lapsed" | "pending"; closeError?: unknown; no0107?: boolean; oldSource?: boolean }) => {
+      let taken = true;
+      const { client, queries } = attemptsWorld(retakeIn(over), {
+        links: () => ({ data: [linkRow()] }),
+        selection: (q) => (o.no0107 && String(sel(q)).includes("context_kind") ? { error: NO_CONTEXT } : undefined),
+        requests: (q) => {
+          if (has(q, "insert")) {
+            if (o.oldSource && (arg(q, "insert")?.[0] as Record<string, unknown>).source !== "bulk") return { error: { code: "23514", message: "violates check constraint attempt_requests_source_check" } };
+            return taken ? dup : { data: null, error: null };
+          }
+          if (!isClose(q)) return has(q, "update") ? { data: [{ id: "p1" }] } : undefined;
+          if (o.no0107 && arg(q, "eq", "context_kind")) return { error: NO_CONTEXT };
+          if (o.closeError) return { error: o.closeError };
+          if (o.by === "pending") return { data: [] };
+          taken = false;
+          return { data: [{ id: "g9" }] };
+        },
+        other: withPath({}, withContext([LIBRARY_PASS, PATH_FAIL], { log: [] })),
+      });
+      const r = await forceRestartOlderVersions(client, runArgs());
+      const close = queries.filter(isClose);
+      return { r: [r.status, r.reissued, r.reissue_pending, r.reissue_failed], close, inserts: inserts(queries).length };
+    };
+    for (const [what, over, key] of [
+      ["a path", IN_PATH, ["context_key", KEY]],
+      ["a journey day", IN_JOURNEY, ["context_key", `journey:${ENROL}:${DAY_ID}`]],
+      ["the Library", {}, ["context_kind", "individual"]],
+    ] as Array<[string, Partial<ContextCols>, string[]]>) {
+      const h = await held(over, { by: "lapsed" });
+      eq(`${what}: the lapsed grant is closed once, and the re-issue saved at the second insert`, [h.r, h.close.length, h.inserts], [["ok", 1, 0, 0], 1, 2]);
+      const q = h.close[0];
+      const end = String(arg(q, "lt", "expires_at")?.[1]);
+      eq("…only that learner's, on that course, there: approved, never used, past its end",
+        [arg(q, "eq", "organization_id"), arg(q, "eq", "course_id"), arg(q, "in", "user_id"), arg(q, "eq", key[0]), arg(q, "eq", "status"), arg(q, "is", "used_at"), near(end, 0)],
+        [["organization_id", "org1"], ["course_id", "c1"], ["user_id", ["u1"]], key, ["status", "approved"], ["used_at", null], true]);
+    }
+    const old = await held({}, { by: "lapsed", no0107: true });
+    eq("…without 0107: the column is missed once, then closed without it", [old.r, old.close.map((q) => arg(q, "eq", "context_kind")?.[1] ?? null)], [["ok", 1, 0, 0], ["individual", null]]);
+    eq("…on an older source check too: that refusal first, then the place", await held(IN_PATH, { by: "lapsed", oldSource: true }).then((h) => [h.r, h.inserts]), [["ok", 1, 0, 0], 3]);
+    const pend = await held(IN_PATH, { by: "pending" });
+    eq("…a pending request holds the place: nothing closed, no second insert, that request approved", [pend.r, pend.inserts], [["ok", 1, 0, 0], 1]);
+    const stuck = await held(IN_JOURNEY, { by: "lapsed", closeError: { code: "57014", message: "timeout" } });
+    eq("…the close fails: counted as failed, never as re-issued", [stuck.r, stuck.inserts], [["failed", 0, 0, 1], 1]);
   }
   {
     notifyCalls = [];

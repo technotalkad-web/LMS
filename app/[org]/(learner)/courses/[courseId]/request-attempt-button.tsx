@@ -3,12 +3,15 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { RotateCcw, Loader2 } from "lucide-react";
-import { learnerWarningLead, REQUEST_MESSAGES } from "@/lib/attempts/request-decision";
+import { learnerWarningLead, REQUEST_MESSAGES, wireContextFor } from "@/lib/attempts/request-decision";
 
 /**
- * "Request another attempt" on the learner course page (revision rule, Phase 2).
+ * "Request another attempt" on the learner course page (revision rule, Phase 2)
+ * and, with `pathId`, on a learning path's step (ADR 0024 step 37). The body
+ * always names the product asked in; the server decides whether the learner
+ * holds it.
  * Opens a small modal for the learner's reason and POSTs to /api/attempt-requests.
- * The server enforces one open request per learner+course; a 409 is surfaced as
+ * The server enforces one open request per learner, course and product; a 409 is surfaced as
  * a friendly message. On success the page refreshes to the "under review" state.
  *
  * ADR 0014 step 11 (1): when the learner's official result stands (passed,
@@ -28,11 +31,14 @@ export function RequestAttemptButton({
   orgSlug,
   courseId,
   standingResult = null,
+  pathId = null,
 }: {
   orgSlug: string;
   courseId: string;
   /** The standing official result the warning names; null when it does not stand (no warning). */
   standingResult?: { kind: "passed" | "completed"; scorePct: number | null } | null;
+  /** The learning path the attempt is asked for in; none is the course on its own. */
+  pathId?: string | null;
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
@@ -51,7 +57,7 @@ export function RequestAttemptButton({
     const res = await fetch(`/api/attempt-requests`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ orgSlug, courseId, reason: trimmed }),
+      body: JSON.stringify({ orgSlug, courseId, reason: trimmed, context: wireContextFor(pathId) }),
     });
     setBusy(false);
     if (!res.ok) {
@@ -100,6 +106,7 @@ export function RequestAttemptButton({
               If approved, relaunching the course will start a fresh attempt that
               becomes your new official result — your first result stays on record.
             </p>
+            {pathId && <p className="text-sm font-medium text-ink">This request is for this Learning Path only.</p>}
             <textarea
               value={reason}
               onChange={(e) => setReason(e.target.value)}

@@ -12,6 +12,10 @@ import { addMember, createAuthUser, createOrg, fixtureAttemptContext, rand, svc,
  *     with the note suffix); `retake_live` (a second grant while the first's
  *     retake is in progress); `stands` (a passed learner's grant without
  *     override_confirmed → expired; with it → opened);
+ *   - a grant in a learning path (0107, ADR 0024 step 37): a call that names
+ *     no path cannot use it, though the learner's Library result stands; two
+ *     parallel calls in the path → one `opened`, one `used`, one retake in
+ *     that path, the Library's result unchanged;
  *   - two parallel record_revision_visit calls → one row;
  *   - the streak case: one `answered` on a revision visit's row (with its own
  *     launch token) → 200, no xapi_statements row, no streak day, no
@@ -121,14 +125,15 @@ async function grant(s: Seeded, row: Record<string, unknown> = {}): Promise<stri
   return data.id as string;
 }
 
-async function consume(s: Seeded, grantId: string): Promise<Outcome> {
+/** One consume_grant call: in the Individual course, or in the path given. */
+async function consume(s: Seeded, grantId: string, pathId: string | null = null): Promise<Outcome> {
   const { data, error } = await svc().rpc("consume_grant", {
     p_grant_id: grantId,
     p_user_id: s.learner.id,
     p_course_id: s.courseId,
     p_version_id: s.versionId,
     p_org_id: s.org.id,
-    p_learning_path_id: null,
+    p_learning_path_id: pathId,
     p_journey_enrollment_id: null,
     p_journey_day: null,
   });
@@ -205,6 +210,47 @@ test.describe.serial("ADR 0014: consume_grant, record_revision_visit and the rev
     const o = await consume(s, confirmed);
     expect(o.outcome).toBe("opened");
     expect(o.abandoned_ids ?? []).toEqual([]);
+  });
+
+  test("a grant in a path: unavailable outside it; two parallel calls in it → one opened, one used, the Library's result unchanged", async () => {
+    const s = await seed("path");
+    const { data: path, error: pErr } = await svc()
+      .from("learning_paths")
+      .insert({ organization_id: s.org.id, name: "QA consume path", slug: `qa-cg-${rand()}` })
+      .select("id")
+      .single();
+    if (pErr || !path) throw new Error(`path insert failed: ${pErr?.message}`);
+    const pathId = path.id as string;
+    const { error: sErr } = await svc().from("learning_path_courses").insert({ path_id: pathId, course_id: s.courseId, step_number: 1 });
+    expect(sErr).toBeNull();
+    const library = await attempt(s, completed("passed"));
+    const failed = await attempt(s, { ...completed("failed"), learning_path_id: pathId });
+    const rows = async () => {
+      const { data, error } = await svc()
+        .from("course_attempts")
+        .select("id, status, success_status, score, completed_at, context_key, is_revision")
+        .eq("user_id", s.learner.id);
+      expect(error).toBeNull();
+      return (data ?? []) as Array<{ id: string; status: string; context_key: string; is_revision: boolean }>;
+    };
+    const before = await rows();
+    expect(before.map((r) => r.context_key).sort()).toEqual(["individual", `path:${pathId}`]);
+    const g = await grant(s, { context_kind: "path", learning_path_id: pathId });
+
+    // Judged on the Library's pass it would read "stands" and expire.
+    expect((await consume(s, g)).outcome, "no path named").toBe("unavailable");
+    expect(await grantRow(g), "still approved and unused").toMatchObject({ status: "approved", used_at: null, used_attempt_id: null });
+    expect((await rows()).length, "nothing written").toBe(2);
+
+    const outcomes = await Promise.all([consume(s, g, pathId), consume(s, g, pathId)]);
+    expect(outcomes.map((o) => o.outcome).sort()).toEqual(["opened", "used"]);
+    const opened = outcomes.find((o) => o.outcome === "opened")!.attempt_id;
+    expect((await grantRow(g)).used_attempt_id).toBe(opened);
+    const after = await rows();
+    const fresh = after.filter((r) => r.id !== library && r.id !== failed);
+    expect(fresh.map((r) => [r.id, r.status, r.context_key, r.is_revision]), "one retake, in the path").toEqual([[opened, "in_progress", `path:${pathId}`, false]]);
+    const byId = (list: Array<{ id: string }>) => Object.fromEntries(list.map((r) => [r.id, r]));
+    expect(byId(after.filter((r) => r.id !== opened)), "both results as they were").toEqual(byId(before));
   });
 
   test("two parallel record_revision_visit calls → one row", async () => {

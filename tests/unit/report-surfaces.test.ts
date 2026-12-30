@@ -186,15 +186,15 @@ console.log("\n(iii) the admin Learners page, LP");
 {
   const src = code(LP);
   eq("the attempts select names is_revision with the fallback", fallbackSelect(src, "ATTEMPT_COLUMNS"), true);
-  const at = src.indexOf("grantSnapshotForUsers(svc, org.id, [c.id], enrolledUserIds)");
+  const at = src.indexOf("grantSnapshotForUsers(svc, org.id, [c.id], enrolledUserIds, undefined, undefined, true)");
   const tryAt = src.lastIndexOf("try {", at);
   const block = at < 0 ? "" : src.slice(tryAt, src.indexOf("}", src.indexOf("} catch", at) + 8) + 1);
   eq("one strict bulk grant read in a try; GrantReadError sets historyUnavailable", at > 0 && /if \(!\(e instanceof GrantReadError\)\) throw e;[\s\S]*historyUnavailable = true;/.test(block), true);
   eq("the fail-soft grant reader is gone from LP", /fetchGrantRetakeIdsForUsers/.test(src), false);
   eq("computeScoring and courseProgress read the snapshot's retake ids (step 10 on the row)", /computeScoring\(myAttempts, scoringPolicy, snapshot\.retakeIds\)/.test(src) && /courseProgress\(myAttempts, unitCountByVersion, \{ retakeIds: snapshot\.retakeIds \}\)/.test(src), true);
   eq("the chain: officialHistory over the snapshot rows, then officialRetakeState", /officialHistory\(myAttempts, snapshot\.rows\)/.test(src) && /officialRetakeState\(history\)/.test(src), true);
-  eq("\"retake reset, no grant\": ADR 0014:186's three clauses over the strict snapshot, only when the history was read", /const resetNoGrant =\s*!historyUnavailable &&\s*history\.reset\.length > 0 &&\s*snapshot\.unusedGrant === null &&\s*!myAttempts\.some\(\(a\) => snapshot\.retakeIds\.has\(a\.id\) && a\.status !== "abandoned"\);/.test(src), true);
-  eq("…\"holds no unexpired unused grant\" is the strict snapshot's unusedGrant (grantSnapshotOf)", /snapshot\.unusedGrant === null &&/.test(src), true);
+  eq("\"retake reset, no grant\": ADR 0014:186's three clauses over the strict snapshot, only when the history was read", /const resetNoGrant =\s*!historyUnavailable &&\s*history\.reset\.length > 0 &&\s*unusedGrant === null &&\s*!myAttempts\.some\(\(a\) => snapshot\.retakeIds\.has\(a\.id\) && a\.status !== "abandoned"\);/.test(src), true);
+  eq("…\"holds no unexpired unused grant\" is the strict snapshot's unusedGrant (grantSnapshotOf), of the course on its own: a path's grant does not count", /const \{ unusedGrant \} = grantSnapshotOf\(snapshot\.rows\.filter\(\(g\) => \(g\.context_key \?\? "individual"\) === "individual"\)\);/.test(src), true);
   eq("…never the fail-soft fetchUnusedGrantsForUsers map", /fetchUnusedGrantsForUsers|unusedByUser|holdsUnexpired/.test(src), false);
   eq("the reset suffix carries the label", src.includes('reset{r.resetNoGrant ? " (retake reset, no grant)" : ""}'), true);
   eq("the legacy \"· N revisions\" suffix is gone", /practiceAttempts|revisions/.test(src), false);

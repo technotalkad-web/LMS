@@ -26,9 +26,16 @@ import {
   StatusPill,
 } from "@/components/admin";
 import { mailOutcomeWords, type MailOutcomeAnswer } from "@/lib/actions/types";
+import { placeLabel, wireContextFor, type ContextPlace, type WireContext } from "@/lib/attempts/request-decision";
 
 export type AttemptRequestRow = {
   id: string;
+  /**
+   * The product the row belongs to (ADR 0024 step 37): its figures, its
+   * confirmation box and the attempt it grants are that product's alone.
+   * Null on a database whose rows carry no context: no chip.
+   */
+  place: ContextPlace | null;
   status: "pending" | "approved" | "rejected" | "expired";
   /** "restart": re-issued by a forced restart (ADR 0014 step 8). */
   source: "request" | "bulk" | "manager" | "ticket" | "restart";
@@ -63,7 +70,13 @@ export type AttemptRequestRow = {
   opened_retake: { attempt_id: string; status: string | null; score: number | null } | null;
 };
 
-export type BulkCourse = { id: string; title: string; code: string | null };
+export type BulkCourse = {
+  id: string;
+  title: string;
+  code: string | null;
+  /** The active learning paths that hold the course; null when they could not be read or grants have no context yet. */
+  paths: Array<{ id: string; name: string }> | null;
+};
 
 type Filter = "pending" | "approved" | "rejected" | "all";
 
@@ -210,6 +223,11 @@ function BulkGrantPanel({
   onDone: () => void;
 }) {
   const [courseId, setCourseId] = useState("");
+  // The product the grants are for (ADR 0024 step 37): "" is the Library,
+  // else one of the chosen module's learning paths.
+  const [pathId, setPathId] = useState("");
+  const paths = courses.find((c) => c.id === courseId)?.paths ?? [];
+  const pathsKnown = courses.some((c) => c.paths !== null);
   const [expiry, setExpiry] = useState("30");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -225,6 +243,7 @@ function BulkGrantPanel({
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         courseId,
+        context: wireContextFor(pathId || null),
         expires_in_days: expiry === "never" ? null : Number(expiry),
       }),
     });
@@ -236,11 +255,17 @@ function BulkGrantPanel({
       skipped_live_retake?: number;
       failed_total?: number;
       email?: MailOutcomeAnswer;
+      context?: WireContext;
     };
     if (!res.ok) {
       setErr((j.error && BULK_ERRORS[j.error]) ?? j.error ?? `HTTP ${res.status}`);
       return;
     }
+    // The product the route decided, not the one chosen here.
+    const done = j.context;
+    const where = !pathsKnown || !done
+      ? ""
+      : `${placeLabel({ kind: done.kind, path_name: done.kind === "path" ? paths.find((p) => p.id === done.path_id)?.name ?? null : null })} · `;
     // ADR 0029 rule T4: what the grants' emails did.
     const mailWords = mailOutcomeWords(j.email);
     // ADR 0014 step 11 (5): a learner whose granted retake is live is skipped
@@ -248,10 +273,10 @@ function BulkGrantPanel({
     // learner was skipped for it either.
     const liveRetake = j.skipped_live_retake ?? 0;
     if ((j.failed_total ?? 0) === 0 && liveRetake === 0) {
-      setMsg("No learners have failed this module's official attempt — nothing to grant.");
+      setMsg(`${where}No learners have failed this module's official attempt — nothing to grant.`);
     } else {
       setMsg(
-        `Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? "" : "s"}` +
+        `${where}Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? "" : "s"}` +
           ((j.skipped ?? 0) > 0 ? ` · ${j.skipped} already had an open grant` : "") +
           (liveRetake > 0 ? ` · ${liveRetake} had a granted retake in progress` : "") +
           `.` +
@@ -276,7 +301,10 @@ function BulkGrantPanel({
           <div className="flex flex-wrap items-center gap-2 mt-3">
             <select
               value={courseId}
-              onChange={(e) => setCourseId(e.target.value)}
+              onChange={(e) => {
+                setCourseId(e.target.value);
+                setPathId("");
+              }}
               disabled={busy}
               className="text-sm px-3 py-2 border border-line rounded-lg bg-canvas outline-none hover:border-ink max-w-[320px]"
             >
@@ -288,6 +316,22 @@ function BulkGrantPanel({
                 </option>
               ))}
             </select>
+            {pathsKnown && (
+              <select
+                value={pathId}
+                onChange={(e) => setPathId(e.target.value)}
+                disabled={busy || !courseId}
+                data-testid="bulk-grant-in"
+                className="text-sm px-3 py-2 border border-line rounded-lg bg-canvas outline-none hover:border-ink max-w-[320px] disabled:opacity-50"
+              >
+                <option value="">Grant in: {placeLabel({ kind: "individual", path_name: null })}</option>
+                {paths.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Grant in: {placeLabel({ kind: "path", path_name: p.name })}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               value={expiry}
               onChange={(e) => setExpiry(e.target.value)}
@@ -347,6 +391,11 @@ function RequestCard({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <StatusBadge row={r} />
+            {r.place && (
+              <span className="text-[11px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-full px-2 py-0.5 max-w-full truncate">
+                {placeLabel(r.place)}
+              </span>
+            )}
             {r.source !== "request" && (
               <span className="text-[10px] uppercase tracking-wider font-semibold text-muted border border-line rounded-full px-2 py-0.5">
                 {r.source === "manager"
@@ -411,6 +460,11 @@ function RequestCard({
               </label>
             </div>
           ) : null}
+          {r.place?.kind === "path" && (
+            <p className="text-xs text-muted">
+              This attempt can be used only inside {r.place.path_name ?? "this Learning Path"}.
+            </p>
+          )}
           <textarea
             value={note}
             onChange={(e) => setNote(e.target.value)}
