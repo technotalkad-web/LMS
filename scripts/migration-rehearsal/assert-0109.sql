@@ -409,8 +409,8 @@
 --       call, and the writer's calls afterwards, add nothing; attempts, step
 --       facts, grants, points and journey rows are the same by count and md5
 --   (16) the time zone guard of gamification_settings (ADR 0024 step 21): on
---       a new organisation's default row and on Org A's, three known names
---       and five others, each as an update and as an insert with on conflict
+--       a new organisation's default row and on Org A's, five known names
+--       and ten others (Factory among them, which the database lists), each as an update and as an insert with on conflict
 --       do update, as postgres, service_role and an admin's session; the
 --       refusal is 22023 with a message that holds no value; every stored
 --       row passes; an update of another column does not run the guard
@@ -7714,7 +7714,9 @@ declare
   how text;
   n   bigint;
 begin
-  foreach z in array array['Asia/Kolkata', 'asia/kolkata', 'UTC', 'India', 'IST', '+05:30', 'UTC+5', ''] loop
+  foreach z in array array['Asia/Kolkata', 'asia/kolkata', 'UTC', 'India', 'IST', '+05:30', 'UTC+5', '',
+                          'Etc/UTC', 'America/Argentina/Buenos_Aires', 'Factory', 'localtime', 'posixrules',
+                          'posix/Asia/Kolkata', 'right/UTC'] loop
     foreach how in array array['update', 'insert'] loop
       begin
         if how = 'update' then
@@ -7726,7 +7728,7 @@ begin
         get diagnostics n = row_count;
         got := format('%s row', n);
       exception when others then
-        got := sqlstate || case when sqlerrm = 'gamification_settings.timezone is not a time zone name this database knows'
+        got := sqlstate || case when sqlerrm = 'gamification_settings.timezone is not a time zone name the database and the app know'
                                 then '' else ' ' || sqlerrm end;
       end;
       insert into pg_temp.r0109_zone values (p_who, how, z, got);
@@ -7764,16 +7766,21 @@ declare
 begin
   select string_agg(format('%s %s %s: %s', r.who, r.how, r.zone, r.got), ', ') into got
     from pg_temp.r0109_zone r
-   where r.got is distinct from case when r.zone in ('Asia/Kolkata', 'asia/kolkata', 'UTC') then '1 row' else '22023' end;
+   where r.got is distinct from case when r.zone in ('Asia/Kolkata', 'asia/kolkata', 'UTC', 'Etc/UTC', 'America/Argentina/Buenos_Aires') then '1 row' else '22023' end;
   select count(*) into n from pg_temp.r0109_zone;
-  if got is not null or n <> 48 then
-    bad := bad || format('%s of 48 cases ran; not as expected: %s', n, coalesce(got, 'none'));
+  if got is not null or n <> 90 then
+    bad := bad || format('%s of 90 cases ran; not as expected: %s', n, coalesce(got, 'none'));
   end if;
   -- every stored row passes, the default among them
   select count(*) into n from public.gamification_settings g
-   where not exists (select 1 from pg_catalog.pg_timezone_names t where lower(t.name) = lower(g.timezone));
+   where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(g.timezone)
+                       and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules'));
   if n <> 0 or not exists (select 1 from public.gamification_settings g where g.timezone = 'Asia/Kolkata') then
     bad := bad || format('%s stored row(s) hold an unknown name, or none holds the default', n);
+  end if;
+  -- the control of Factory: the database lists it, so only the rule refuses it
+  if not exists (select 1 from pg_catalog.pg_timezone_names t where t.name = 'Factory') then
+    bad := bad || 'this database does not list Factory, so its refusal shows nothing'::text;
   end if;
   -- an update of another column does not run the guard; one that names
   -- timezone does (the control)

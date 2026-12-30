@@ -231,9 +231,11 @@
  *       0109 creates and no earlier file does: the ones ops/0109-reverse.sql
  *       drops and does not create again; and 0107 refuses, before any other
  *       check, while v_individual_enrollment_status is present;
- *   (w) one test of a time zone name, the database's own list of full names,
- *       stands in section 0 (stored rows, count only) and in the guard's
- *       trigger function, which refuses with 22023, changes no value, names
+ *   (w) one test of a time zone name, the database's own list of full names
+ *       without those the app's date code refuses, stands as one text in four
+ *       places: the header's BEFORE read, section 0 (stored rows, count
+ *       only), the same count again right after the trigger is made, and the
+ *       guard's trigger function, which refuses with 22023, changes no value, names
  *       none and is granted to nobody; the trigger runs on an insert and on
  *       an update of timezone only; the reverse drops both;
  *   (x) the journey state and the overdue count join an enrolment's program on
@@ -1923,14 +1925,25 @@ console.log("\n(v) 0107 and its reverse know the whole of 0109");
     "begin if to_regclass('public.v_individual_enrollment_status') is not null then raise exception '0107 refused: public.v_individual_enrollment_status is present"), true);
 }
 
-/** (w): the one test of a time zone name, in section 0 and in the guard. */
+/** (w): the one test of a time zone name, in the BEFORE read, in section 0, in the guard and after the trigger. */
 const zoneTest = (col: string) =>
-  `not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(${col}))`;
+  `not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(${col}) `
+  + "and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules'))";
 const zoneProblems = (sql: string) => {
   const out: string[] = [];
   const stmts = statements(sql).map(collapse);
   const first = stmts.find((s) => /^do\b/i.test(s)) ?? "";
-  if (!first.includes(zoneTest("gs.timezone"))) out.push("section 0 does not test the stored names");
+  const COUNT = `select count(*) into v_count from public.gamification_settings gs where ${zoneTest("gs.timezone")}; if v_count > 0 then`;
+  if (!first.includes(COUNT)) out.push("section 0 does not test the stored names");
+  const made = stmts.findIndex((s) => /^create trigger gamification_settings_timezone_guard\b/i.test(s));
+  const again = stmts[made + 1] ?? "";
+  if (made < 0 || !/^do\b/i.test(again) || !again.includes(`${COUNT} raise exception '0109 refused: % row(s) of gamification_settings hold a time zone name the database or the app does not know. Nothing changed.', v_count;`)) {
+    out.push("the stored names are not counted again right after the trigger");
+  }
+  // the raw file, comment marks dropped: the four places, and no other text of the test
+  const whole = collapse(sql.replace(/^--\s?/gm, ""));
+  const same = [zoneTest("gs.timezone"), zoneTest("new.timezone")].map((t) => whole.split(t).length - 1);
+  if (JSON.stringify([...same, whole.split("from pg_catalog.pg_timezone_names").length - 1]) !== "[3,1,4]") out.push("the four tests are not one text");
   const st = rawStatementAt(sql, /create\s+or\s+replace\s+function\s+public\.gamification_settings_timezone_guard\(/i);
   const fn = st === null ? "" : collapse(st);
   if (!fn.includes(`begin if ${zoneTest("new.timezone")} then raise exception`)) out.push("the guard does not test the new name");
@@ -1950,18 +1963,28 @@ const zoneProblems = (sql: string) => {
 };
 console.log("\n(w) a time zone name the database does not know is refused, never replaced");
 {
-  eq("section 0 and the guard hold the one test, and the guard's form and grants are as written", zoneProblems(mig), []);
+  eq("the four places hold the one test, the count stands again after the trigger, and the guard's form and grants are as written", zoneProblems(mig), []);
   const plant = (from: string, to: string) => {
     const p = mig.replace(from, () => to);
     if (p === mig) throw new Error(`the planted text was not found: ${from}`);
     return p;
   };
   eq("control: a fallback in place of the refusal is caught", zoneProblems(plant(
-    "    raise exception 'gamification_settings.timezone is not a time zone name this database knows'\n      using errcode = '22023';",
+    "    raise exception 'gamification_settings.timezone is not a time zone name the database and the app know'\n      using errcode = '22023';",
     "    new.timezone := 'Asia/Kolkata';")).length, 3);
   eq("control: a guard on every update is caught", zoneProblems(plant("insert or update of timezone on", "insert or update on")).length, 1);
-  eq("control: section 0 without its test is caught", zoneProblems(plant("n.name) = lower(gs.timezone));", "n.name) <> lower(gs.timezone));")),
-    ["section 0 does not test the stored names"]);
+  const FIRST = "n where lower(n.name) = lower(gs.timezone)\n                       and n.name !~*";
+  eq("control: section 0 without its test is caught", zoneProblems(plant(FIRST, FIRST.replace(") = lower", ") <> lower"))),
+    ["section 0 does not test the stored names", "the four tests are not one text"]);
+  const from = mig.indexOf("-- The count of section 0 (f) once more"), end = mig.indexOf("$$;\n", mig.indexOf("do $$", from)) + 4;
+  const block = mig.slice(from, end);
+  if (from < 0 || !block.includes("v_count")) throw new Error("the second count was not found");
+  eq("control: no second count is caught", zoneProblems(mig.replace(block, () => "")), ["the stored names are not counted again right after the trigger", "the four tests are not one text"]);
+  const drop = "drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings;\n";
+  eq("control: a second count before the trigger is caught", zoneProblems(mig.replace(block, () => "").replace(drop, () => block + drop)), ["the stored names are not counted again right after the trigger"]);
+  eq("control: one of the four that lets Factory through is caught", [
+    zoneProblems(mig.replace("lower(new.timezone)\n                  and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', ", () => "lower(new.timezone)\n                  and n.name !~* '^(posix|right)/' and lower(n.name) not in (")).length,
+    zoneProblems(mig.replace("lower(gs.timezone) and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', ", () => "lower(gs.timezone) and n.name !~* '^(posix|right)/' and lower(n.name) not in (")).length], [2, 1]);
   const drops = statements(rev).map(collapse);
   eq("the reverse drops the trigger, then its function", [
     drops.indexOf("drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings") >= 0,

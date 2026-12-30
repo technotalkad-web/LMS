@@ -12,8 +12,9 @@
 -- sections'):
 --   0. Prerequisites: 0107 whole, 0112, 0122's one-pass
 --      scoring views, 0108's end state, 0106's feedback objects, and no
---      stored time zone name the database does not know. One block collects
---      every reason and raises once, so a refused paste changes nothing.
+--      stored time zone name the database or the app does not know. One block
+--      collects every reason and raises once, so a refused paste changes
+--      nothing.
 --   1. public.report_refresh_log, new: one row per refreshed view per run
 --      (name, time, duration, row count, error), no learner data: of an error
 --      the refresh functions (section 10) write its code and the start of
@@ -200,12 +201,16 @@
 --      an insert or an update of timezone refuses (22023) a value that is not
 --      a full zone name the database knows, in any case of letters. Short
 --      forms (IST) and offsets (+05:30) are refused too: the database and the
---      app read them differently or not at all. The message does not hold the
+--      app read them differently or not at all. So are the names a database may
+--      list and the app's date code refuses: Factory, localtime, posixrules and
+--      every name under posix/ or right/. The message does not hold the
 --      value. The list of names is read once per write of a settings row that
 --      names the column and never per enrolment. Its function,
 --      gamification_settings_timezone_guard(), can be called by no API role.
 --      This changes what may be written to a table of 0053; no stored row is
---      changed.
+--      changed. After the trigger is made the stored names are counted once
+--      more, for a row written while this file ran; one found rolls the file
+--      back.
 --  14. After-checks, in this file (section 13): they read the catalog only
 --      and compare no row. They cover sixteen relations and twelve functions:
 --      attention_overdue_count(uuid), the two forms of
@@ -513,9 +518,9 @@
 --   select 'individual summary' as arm, count(*) as duplicates from (select course_id, user_id from public.v_course_attempt_summary group by 1, 2 having count(*) > 1) d union all select 'individual terms', count(*) from (select course_id, user_id from public.v_course_enrollment_terms group by 1, 2 having count(*) > 1) d union all select 'path', count(*) from (select path_id, user_id from public.v_path_progress group by 1, 2 having count(*) > 1) d;
 --   (expected: 0 on each of the three rows; a duplicate makes the paste fail
 --   at the dashboard's unique index and changes nothing)
---   select gs.organization_id, gs.timezone from public.gamification_settings gs where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone)) order by 1;
---   (expected: no row; section 0 refuses the paste while there is one, with
---   the count only. Correct the value first, for example to Asia/Kolkata,
+--   select gs.organization_id, gs.timezone from public.gamification_settings gs where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone) and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules')) order by 1;
+--   (expected: no row; sections 0 and 12 refuse the paste while there is one,
+--   with the count only. Correct the value first, for example to Asia/Kolkata,
 --   with the organisation's agreement: it moves the organisation's day)
 --   select count(*) from public.xapi_statements s where s.verb in ('http://adlnet.gov/expapi/verbs/answered', 'answered') and s.raw->'result'->'success' is not null and jsonb_typeof(s.raw->'result'->'success') <> 'boolean';
 --   (record the number with the paste; it does not refuse it. A text "true"
@@ -800,13 +805,14 @@ begin
     v_refused := v_refused || format('0106 is not applied (missing: %s)', array_to_string(v_missing, ', '));
   end if;
 
-  -- (f) every stored time zone is a name the database knows, by the test of
-  -- section 12
+  -- (f) every stored time zone is a name the database and the app know, by the
+  -- test of section 12
   select count(*) into v_count
     from public.gamification_settings gs
-   where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone));
+   where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone)
+                       and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules'));
   if v_count > 0 then
-    v_refused := v_refused || format('%s row(s) of gamification_settings hold a time zone name the database does not know', v_count);
+    v_refused := v_refused || format('%s row(s) of gamification_settings hold a time zone name the database or the app does not know', v_count);
   end if;
 
   if cardinality(v_refused) > 0 then
@@ -2756,7 +2762,9 @@ grant execute on function public.learning_path_complete_finished(uuid) to servic
 -- trigger runs before an insert and before an update that names timezone, not
 -- before an update of the other columns, and refuses a value that is not in
 -- the database's list of full zone names, compared without regard to the case
--- of the letters. The function reads as the writer: every role may read that
+-- of the letters. A database may list names the app's date code refuses
+-- (Factory, localtime, posixrules, and those under posix/ and right/): they
+-- are refused too. The function reads as the writer: every role may read that
 -- list.
 create or replace function public.gamification_settings_timezone_guard()
 returns trigger
@@ -2764,20 +2772,37 @@ language plpgsql
 set search_path = pg_catalog, public
 as $$
 begin
-  if not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(new.timezone)) then
-    raise exception 'gamification_settings.timezone is not a time zone name this database knows'
+  if not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(new.timezone)
+                  and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules')) then
+    raise exception 'gamification_settings.timezone is not a time zone name the database and the app know'
       using errcode = '22023';
   end if;
   return new;
 end
 $$;
 comment on function public.gamification_settings_timezone_guard() is
-  'Refuses (22023) a gamification_settings row whose timezone is not a full zone name of pg_timezone_names, in any case of letters (ADR 0024 step 21). Called by its trigger only; no API role may call it.';
+  'Refuses (22023) a gamification_settings row whose timezone is not a full zone name of pg_timezone_names, in any case of letters, or is Factory, localtime, posixrules or a name under posix/ or right/ (ADR 0024 step 21). Called by its trigger only; no API role may call it.';
 revoke all on function public.gamification_settings_timezone_guard() from public, anon, authenticated, service_role;
 drop trigger if exists gamification_settings_timezone_guard on public.gamification_settings;
 create trigger gamification_settings_timezone_guard
   before insert or update of timezone on public.gamification_settings
   for each row execute function public.gamification_settings_timezone_guard();
+-- The count of section 0 (f) once more: a name written between that count and
+-- the trigger. Creating the trigger waited for such a write to commit, and the
+-- next one meets the trigger.
+do $$
+declare
+  v_count integer;
+begin
+  select count(*) into v_count
+    from public.gamification_settings gs
+   where not exists (select 1 from pg_catalog.pg_timezone_names n where lower(n.name) = lower(gs.timezone)
+                       and n.name !~* '^(posix|right)/' and lower(n.name) not in ('factory', 'localtime', 'posixrules'));
+  if v_count > 0 then
+    raise exception '0109 refused: % row(s) of gamification_settings hold a time zone name the database or the app does not know. Nothing changed.', v_count;
+  end if;
+end
+$$;
 
 -- ---------------------------------------------------------------------------
 -- 13. After-checks (from the catalog; the paste handles no row)

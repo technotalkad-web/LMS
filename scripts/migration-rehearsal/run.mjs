@@ -240,6 +240,8 @@ async function stepApply(db, s) {
 // itself refuses to make, so that another file's refusal can be shown on it.
 // `edit.refused` = the file with that text taken out must stop with that code
 // and message: a planted fault that a check inside the file has to catch.
+// `edit.put` = a text that takes its place (something that happens during the
+// paste).
 async function stepScript(db, s) {
   const file = path.join(ROOT, s.file);
   if (!fs.existsSync(file)) {
@@ -263,7 +265,7 @@ async function stepScript(db, s) {
   if (s.edit) {
     const n = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").split(s.edit.cut).length - 1;
     if (!check(n === 1, `${s.label}: the text to take out occurs once (${s.edit.why}): ${n}`)) return "stop";
-    edit = (text) => text.replace(/\r\n/g, "\n").replace(s.edit.cut, "");
+    edit = (text) => text.replace(/\r\n/g, "\n").replace(s.edit.cut, () => s.edit.put ?? "");
   }
   if (s.edit?.refused) {
     const { code, contains } = s.edit.refused;
