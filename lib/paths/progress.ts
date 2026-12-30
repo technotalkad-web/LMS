@@ -238,6 +238,37 @@ export function pathStepStatus(i: {
   }).status;
 }
 
+/** What v_path_progress makes of a learner's steps. */
+export type PathRollup = Pick<PathProgress, "steps_total" | "steps_done" | "next_step" | "next_course_id" | "completed" | "status">;
+
+/**
+ * The learner's steps rolled up: the counts, the next step and the status in
+ * N11's order (0107 section 4g). `pathProgress()` judges the steps itself; the
+ * admin's path report (lib/paths/report-read.ts) passes rows of
+ * v_path_step_status. `live`: some current step's context holds a row that is
+ * not abandoned and not a revision row.
+ */
+export function pathRollup(
+  steps: Array<Pick<PathStepStatus, "course_id" | "step_number" | "done" | "failed" | "retake_live">>,
+  learner: { completed: boolean; live: boolean }
+): PathRollup {
+  const open = steps.filter((s) => !s.done).sort((a, b) => a.step_number - b.step_number);
+  let status: PathStatus;
+  if (steps.some((s) => s.retake_live)) status = "in_progress";
+  else if (learner.completed) status = "completed";
+  else if (steps.some((s) => s.failed)) status = "failed";
+  else if (learner.live) status = "in_progress";
+  else status = "not_started";
+  return {
+    steps_total: steps.length,
+    steps_done: steps.length - open.length,
+    next_step: open[0]?.step_number ?? null,
+    next_course_id: open[0]?.course_id ?? null,
+    completed: learner.completed,
+    status,
+  };
+}
+
 /** The path rule for one (path, learner) (the header has the columns and the status order). */
 export function pathProgress(i: PathProgressInput): PathProgress {
   const pathKey = contextKeyOf({ kind: "path", pathId: i.pathId });
@@ -279,16 +310,11 @@ export function pathProgress(i: PathProgressInput): PathProgress {
     });
   const steps = read.map((r) => r.status);
 
-  const next = steps.find((s) => !s.done) ?? null;
   const scores = steps.map((s) => s.latest_score).filter((x): x is number => typeof x === "number" && Number.isFinite(x));
-  const completed = i.completion !== null;
-
-  let status: PathStatus;
-  if (steps.some((s) => s.retake_live)) status = "in_progress";
-  else if (completed) status = "completed";
-  else if (steps.some((s) => s.failed)) status = "failed";
-  else if (read.some((r) => r.context.officialRows.length > 0)) status = "in_progress";
-  else status = "not_started";
+  const rolled = pathRollup(steps, {
+    completed: i.completion !== null,
+    live: read.some((r) => r.context.officialRows.length > 0),
+  });
 
   let startedAt: string | null = null;
   for (const r of read) {
@@ -300,18 +326,13 @@ export function pathProgress(i: PathProgressInput): PathProgress {
   const dueMs = ms(i.terms.due_at);
   return {
     steps,
-    steps_total: steps.length,
-    steps_done: steps.filter((s) => s.done).length,
-    next_step: next ? next.step_number : null,
-    next_course_id: next ? next.course_id : null,
+    ...rolled,
     path_score: scores.length > 0 ? scores.reduce((sum, x) => sum + x, 0) / scores.length : null,
-    completed,
-    status,
     due_at: i.terms.due_at,
     enrolled_at: i.terms.enrolled_at,
     started_at: startedAt,
     completed_at: i.completion ? i.completion.completed_at : null,
-    overdue: i.terms.due_at !== null && Number.isFinite(dueMs) && dueMs < ms(i.now) && !completed,
+    overdue: i.terms.due_at !== null && Number.isFinite(dueMs) && dueMs < ms(i.now) && !rolled.completed,
   };
 }
 

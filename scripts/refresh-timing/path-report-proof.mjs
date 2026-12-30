@@ -1,0 +1,196 @@
+// scripts/refresh-timing/path-report-proof.mjs — the admin's path report
+// against the path rule in the database (ADR 0024 steps 43 and 44).
+//
+// lib/paths/report-read.ts does not read v_path_progress: the view is too
+// slow for a page. It reads the view's parts and puts them together. This
+// script shows that both answer the same: it builds the timers' database
+// (PGlite, seed.sql at 1,000 attempts, with 0109 unless --without-0109), adds
+// one path with a learner for each case below, runs the page's own loader for
+// every path over a small stand-in for the Data API, and compares, both ways,
+// the learners and their status, completed, steps_done, steps_total,
+// next_step and next_course_id. The view's dates (started_at, due_at,
+// overdue) are on no page of the report, so the loader does not read them.
+//
+// It then leaves the read of the attempt summary out and expects the learners
+// it is there for to differ, and reads the plan of that read: every scan of
+// course_attempts must hold the path's context key.
+//
+//   node node_modules/tsx/dist/cli.mjs scripts/refresh-timing/path-report-proof.mjs [--without-0109]
+//
+// Exit 0: all of it held. 1: a difference. 2: it could not start.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { openDatabase } from "./local-db.mjs";
+import { READS, scansOf } from "./reads.mjs";
+import { loadPathReport } from "../../lib/paths/report-read.ts";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MIG = path.join(HERE, "..", "..", "supabase", "migrations");
+const sqlOf = (...p) => fs.readFileSync(path.join(...p), "utf8");
+const WITH_0109 = !process.argv.includes("--without-0109");
+let wrong = 0;
+const check = (what, ok, detail = "") => {
+  if (!ok) wrong += 1;
+  console.log(`  ${ok ? "ok   " : "WRONG"} ${what}${ok ? "" : `: ${detail}`}`);
+};
+
+const db = await openDatabase({ server: false }).catch((e) => {
+  console.log(`SETUP ERROR: ${String(e?.message ?? e).split("\n")[0]}`);
+  process.exit(2);
+});
+const files = fs.readdirSync(MIG).filter((f) => /^\d{4}_.*\.sql$/.test(f)).sort();
+const order = [...files.filter((f) => Number(f.slice(0, 4)) <= 107), ...[112, 122, 108, ...(WITH_0109 ? [109] : [])].map((n) => files.find((f) => Number(f.slice(0, 4)) === n))];
+for (const f of ["shim.sql", "shim-dashboard.sql"]) await db.exec(sqlOf(HERE, "..", "migration-rehearsal", f));
+for (const f of order) await db.exec(sqlOf(MIG, f));
+await db.exec("select set_config('refresh_timing.scale', '1000', false), set_config('refresh_timing.statements', '', false)");
+await db.exec(sqlOf(HERE, "seed.sql"));
+
+// --- the learners of the cases -----------------------------------------------
+/** name: [the assignments that reach them, the attempts [step, status, completion, success, extra], completed, facts, the status expected] */
+const DONE = ["completed", "completed"];
+const CASES = {
+  "nothing yet": [["user"], [], false, [], "not_started"],
+  "one open attempt": [["user"], [[2, "in_progress", "in_progress", "unknown"]], false, [], "in_progress"],
+  "a failed step": [["user"], [[1, "failed", "completed", "failed"]], false, [], "failed"],
+  "a granted retake of a failed step": [["user"], [[1, "failed", "completed", "failed"], [1, "in_progress", "in_progress", "unknown", "retake"]], false, [], "in_progress"],
+  "a granted retake on a completed path": [["user"], [[1, "passed", "completed", "passed"], [1, "in_progress", "in_progress", "unknown", "retake"]], true, [1, 2, 3, 4], "in_progress"],
+  "completed, then a step was added": [["user"], [[1, "passed", "completed", "passed"], [2, ...DONE, "unknown"], [3, ...DONE, "unknown"]], true, [1, 2, 3], "completed"],
+  "every step done, no completion yet": [["user"], [[1, "passed", "completed", "passed"], [2, ...DONE, "unknown"], [3, ...DONE, "unknown"], [4, "passed", "completed", "passed"]], false, [], "in_progress"],
+  "a reset attempt only": [["user"], [[1, "abandoned", "in_progress", "unknown"]], false, [], "not_started"],
+  "a review visit only": [["user"], [[2, "in_progress", "in_progress", "unknown", "revision"]], false, [], "not_started"],
+  "a stored fact and no attempt": [["user"], [], false, [2], "not_started"],
+  "an Individual attempt only": [["user"], [[2, ...DONE, "unknown", "individual"]], false, [], "not_started"],
+  "through a Custom Group only": [["group"], [[2, ...DONE, "unknown"]], false, [], "in_progress"],
+  "directly, through a team and a group": [["user", "team", "group"], [[1, "failed", "completed", "failed"]], false, [], "failed"],
+  "no longer in the organisation": [["team", "gone"], [[2, ...DONE, "unknown"]], false, [], "in_progress"],
+  "failed and never completed": [["user"], [[1, "failed", "in_progress", "failed"]], false, [], "in_progress"],
+  "one attempt, on a course whose old rule row names the second": [["user"], [[4, "failed", "completed", "failed"]], false, [], "failed"],
+  "not enrolled, with an attempt": [[], [[1, "failed", "in_progress", "failed"]], false, [], null],
+};
+const id = (kind, n) => `00000000-0000-4000-8000-${kind}${String(n).padStart(8, "0")}`;
+const org = (await db.query("select organization_id as id from public.learning_paths group by 1 order by count(*) desc, 1 limit 1")).rows[0].id;
+const PATH = id("00aa", 1), EMPTY = id("00aa", 2), TEAM = id("00ab", 1), GROUP = id("00ac", 1);
+const learner = (name) => id("00ad", Object.keys(CASES).indexOf(name) + 1);
+const run = [];
+for (const n of [1, 2, 3, 4]) {
+  run.push(`insert into public.courses (id, organization_id, title, slug, pass_required) values ('${id("00ae", n)}', '${org}', 'Proof course ${n}', 'proof-course-${n}', ${n === 1 || n === 4})`,
+    `insert into public.course_packages (id, course_id, language, is_active) values ('${id("00af", n)}', '${id("00ae", n)}', null, true)`,
+    `insert into public.course_versions (id, course_id, package_id, version_number, manifest_type, launch_url, storage_prefix, manifest_data)
+     values ('${id("00ba", n)}', '${id("00ae", n)}', '${id("00af", n)}', 1, 'cmi5', 'index.html', 'courses/proof-${n}/v1/', '{}')`);
+}
+run.push(`insert into public.attempt_scoring_rules (organization_id, scope, target_id, max_scored_attempts, official_basis, official_attempt_number) values ('${org}', 'course', '${id("00ae", 4)}', 3, 'nth', 2)`,
+  `insert into public.learning_paths (id, organization_id, name, slug, is_active, visibility) values ('${PATH}', '${org}', 'Proof path', 'proof-path', true, 'private'), ('${EMPTY}', '${org}', 'Proof path, no step', 'proof-path-empty', true, 'private')`,
+  `insert into public.learning_path_courses (path_id, course_id, step_number) values ${[1, 2, 3, 4].map((n) => `('${PATH}', '${id("00ae", n)}', ${n * 2})`).join(", ")}`,
+  `insert into public.teams (id, organization_id, name, slug) values ('${TEAM}', '${org}', 'Proof team', 'proof-team')`,
+  `insert into public.org_groups (id, organization_id, name, group_type) values ('${GROUP}', '${org}', 'Proof group', 'static')`,
+  `insert into public.learning_path_assignments (path_id, organization_id, assignee_type, team_id) values ('${PATH}', '${org}', 'team', '${TEAM}')`,
+  `insert into public.learning_path_assignments (path_id, organization_id, assignee_type, group_id) values ('${PATH}', '${org}', 'group', '${GROUP}')`);
+let row = 0;
+for (const [name, [ways, attempts, completed, facts]] of Object.entries(CASES)) {
+  const u = learner(name);
+  run.push(`insert into auth.users (id, email) values ('${u}', 'proof-${u.slice(-2)}')`);
+  if (!ways.includes("gone")) run.push(`insert into public.organization_members (organization_id, user_id, role) values ('${org}', '${u}', 'user')`);
+  if (ways.includes("user")) run.push(`insert into public.learning_path_assignments (path_id, organization_id, assignee_type, user_id) values ('${PATH}', '${org}', 'user', '${u}')`);
+  if (ways.includes("team")) run.push(`insert into public.team_members (team_id, user_id) values ('${TEAM}', '${u}')`);
+  if (ways.includes("group")) run.push(`insert into public.org_group_members (group_id, organization_id, user_id) values ('${GROUP}', '${org}', '${u}')`);
+  for (const [step, status, completion, success, extra] of attempts) {
+    const a = id("00bb", ++row), days = 100 - row;
+    run.push(`insert into public.course_attempts (id, course_version_id, user_id, organization_id, status, completion_status, success_status, score, started_at, completed_at, context_kind, learning_path_id, is_revision, launch_mode)
+      values ('${a}', '${id("00ba", step)}', '${u}', '${org}', '${status}', '${completion}', '${success}', ${success === "unknown" ? "null" : 0.5}, now() - interval '${days} days',
+        ${completion === "completed" ? `now() - interval '${days} days' + interval '1 hour'` : "null"}, '${extra === "individual" ? "individual" : "path"}', ${extra === "individual" ? "null" : `'${PATH}'`}, ${extra === "revision"}, '${extra === "revision" ? "Review" : "Normal"}')`);
+    if (extra === "retake") run.push(`insert into public.attempt_requests (organization_id, course_id, user_id, status, source, used_at, used_attempt_id) values ('${org}', '${id("00ae", step)}', '${u}', 'approved', 'bulk', now(), '${a}')`);
+  }
+  if (completed) run.push(`insert into public.learning_path_completions (organization_id, path_id, user_id) values ('${org}', '${PATH}', '${u}')`);
+  for (const step of facts) run.push(`insert into public.learning_path_step_completions (organization_id, path_id, course_id, user_id, rule_pass_required) values ('${org}', '${PATH}', '${id("00ae", step)}', '${u}', false)`);
+}
+run.push(`insert into public.learning_path_assignments (path_id, organization_id, assignee_type, user_id) values ('${EMPTY}', '${org}', 'user', '${learner("nothing yet")}'), ('${EMPTY}', '${org}', 'user', '${learner("a failed step")}')`,
+  `insert into public.learning_path_completions (organization_id, path_id, user_id) values ('${org}', '${EMPTY}', '${learner("a failed step")}')`);
+for (const s of run) await db.exec(s);
+
+// --- the loader, over a stand-in for the Data API ------------------------------
+const WORDS = /^[a-z_]+(, [a-z_]+)*$/;
+const quoted = (v) => `'${String(v).replace(/'/g, "''")}'`;
+/** select, eq, is null, gt, order and range over plain columns: what loadPathReport asks. `drop`: a relation that answers no rows. */
+const client = (drop) => ({
+  from(relation) {
+    const where = [], by = [];
+    let columns = "", counted = false, limit = "";
+    const q = {
+      select(c, o) { if (!WORDS.test(c)) throw new Error(`not a plain column list: ${c}`); columns = c; counted = o?.count === "exact"; return q; },
+      eq(c, v) { where.push(`${c} = ${quoted(v)}`); return q; },
+      is(c, v) { where.push(`${c} is ${v}`); return q; },
+      gt(c, v) { where.push(`${c} > ${quoted(v)}`); return q; },
+      order(c) { by.push(c); return q; },
+      range(from, to) { limit = ` offset ${from} limit ${to - from + 1}`; return q; },
+      then(ok, no) {
+        const from = `from public.${relation} where ${where.join(" and ")}${relation === drop ? " and false" : ""}`;
+        return (async () => ({
+          error: null,
+          data: (await db.query(`select ${columns} ${from} order by ${by.join(", ")}${limit}`)).rows,
+          count: counted ? Number((await db.query(`select count(*) as n ${from}`)).rows[0].n) : null,
+        }))().then(ok, no);
+      },
+    };
+    return q;
+  },
+});
+const FIELDS = ["status", "completed", "steps_done", "steps_total", "next_step", "next_course_id"];
+const line = (r) => `${r.user_id} ${FIELDS.map((f) => r[f]).join(" | ")}`;
+/** The rows of each side the other does not have, over every path. */
+async function compare(drop) {
+  const paths = (await db.query("select id, organization_id from public.learning_paths order by id")).rows;
+  const out = { paths: paths.length, learners: 0, view: [], page: [], proof: new Map() };
+  for (const p of paths) {
+    const view = (await db.query(`select user_id, ${FIELDS.join(", ")} from public.v_path_progress where organization_id = $1 and path_id = $2 order by user_id`, [p.organization_id, p.id])).rows;
+    const steps = (await db.query("select course_id, step_number, '' as title from public.learning_path_courses where path_id = $1", [p.id])).rows;
+    const page = await loadPathReport(client(drop), p.organization_id, p.id, { room: { left: 100 }, keep: 0, steps });
+    if (!page.ok || page.cut) throw new Error(`the loader did not read a path: ${JSON.stringify(page)}`);
+    const a = view.map(line), b = page.learners.map(line);
+    out.learners += view.length;
+    out.view.push(...a.filter((x) => !b.includes(x)));
+    out.page.push(...b.filter((x) => !a.includes(x)));
+    if (p.id === PATH) for (const l of page.learners) out.proof.set(l.user_id, l.status);
+  }
+  return out;
+}
+
+console.log(`path report proof: ${db.engine}, 0109 ${WITH_0109 ? "in place" : "left out"}`);
+const same = await compare(null);
+console.log(`${same.paths} paths, ${same.learners} learners`);
+check("every row of v_path_progress is a row of the page", same.view.length === 0, same.view.join("; "));
+check("every row of the page is a row of v_path_progress", same.page.length === 0, same.page.join("; "));
+for (const [name, c] of Object.entries(CASES)) {
+  const got = same.proof.get(learner(name)) ?? null;
+  check(`${name}: ${c[4] ?? "no row"}`, got === c[4], String(got));
+}
+/** Learners of the proof path who read otherwise than the view, by name, when `drop` answers no rows. */
+const differ = async (drop) => {
+  const read = await compare(drop);
+  return Object.keys(CASES).filter((name) => read.page.some((x) => x.startsWith(learner(name)) && x.endsWith(id("00ae", 1)))).join("; ");
+};
+const FAILED_ONLY = "failed and never completed", SECOND = "one attempt, on a course whose old rule row names the second";
+let got = await differ("v_context_attempt_summary");
+check("fault: without the summary read the started learners without a result differ", got === `one open attempt; ${FAILED_ONLY}`, got);
+// Since 0103 the first attempt is the official one, whatever an old rule row
+// says, so an attempt that is scored always has a result. The page must not
+// depend on that: with a policy that names the second attempt, both still agree.
+await db.exec(`create or replace function public.effective_attempt_policy(p_course_id uuid)
+  returns table (max_scored_attempts integer, official_basis text, official_attempt_number integer, retain_first_attempt boolean, after_limit text, source text, source_id uuid)
+  language sql stable security definer set search_path = public
+  as $$ select 3, case when p_course_id = '${id("00ae", 4)}' then 'nth' else 'first' end, 2, true, 'practice'::text, 'default'::text, null::uuid $$`);
+const second = await compare(null);
+check("with a policy that names the second attempt: the same rows on both sides", second.view.length + second.page.length === 0, second.page.join("; "));
+check("and that learner is in progress", second.proof.get(learner(SECOND)) === "in_progress", String(second.proof.get(learner(SECOND))));
+got = await differ("v_context_attempt_summary");
+check("fault: without the summary read that learner differs too", got === `one open attempt; ${FAILED_ONLY}; ${SECOND}`, got);
+await db.exec("analyze");
+const read = READS.find((r) => r.key === "report_started");
+for (const plan of ["auto", "force_generic_plan"]) {
+  const scans = await scansOf(db, read.sql.replaceAll("{path}", "$1"), PATH, plan);
+  check(`the plan of the summary read (${plan}): ${scans.length} scan(s) of course_attempts, each by the path's context key`,
+    scans.length > 0 && scans.every((s) => s.includes("context_key")), JSON.stringify(scans));
+}
+await db.close();
+console.log(wrong === 0 ? "RESULT: the page and the path rule answer the same" : `RESULT: ${wrong} wrong`);
+process.exit(wrong === 0 ? 0 : 1);

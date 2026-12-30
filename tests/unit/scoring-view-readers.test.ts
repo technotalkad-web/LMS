@@ -39,6 +39,9 @@ const VIEWS = [
 const ALLOWED: string[] = [
   // The completion message of a path: one step of one learner, by path, learner and course (reads.mjs, steps_learner).
   "lib/integrations/webhook.ts: v_path_step_status",
+  // The admin's path report: the steps of one path of one organisation, and its attempts without a result (report_steps, report_started).
+  "lib/paths/report-read.ts: v_context_attempt_summary",
+  "lib/paths/report-read.ts: v_path_step_status",
 ];
 
 /** The scoring views a source text names in a string literal of its own. */
@@ -70,6 +73,18 @@ eq("no file names one", all.flatMap((f) => {
   const text = fs.readFileSync(path.join(root, "lib/integrations/webhook.ts"), "utf8");
   eq("the completion message reads one step by path, learner and course, once", keyed(text), true);
   eq("control: the same read without the learner is caught", keyed(text.replace(/\s*\.eq\("user_id", r\.user_id\)(?=\s*\.eq\("course_id")/, "")), false);
+}
+{
+  // The two reads of the path report keep their path, and are written once.
+  const text = fs.readFileSync(path.join(root, "lib/paths/report-read.ts"), "utf8");
+  const keyed = (s: string) => [
+    /\.from\("v_path_step_status"\)\s*\.select\("[^"]+"\)\s*\.eq\("organization_id", orgId\)\s*\.eq\("path_id", pathId\)/.test(s),
+    /\.from\("v_context_attempt_summary"\)\s*\.select\("[^"]+", counted\)\s*\.eq\("context_key", `path:\$\{pathId\}`\)/.test(s),
+    ["v_path_step_status", "v_context_attempt_summary"].every((v) => s.split(`.from("${v}")`).length === 2),
+  ];
+  eq("the path report reads the steps by organisation and path, and the attempts by the path's context", keyed(text), [true, true, true]);
+  eq("control: the steps of every organisation's path are caught", keyed(text.replace(/(v_path_step_status"\)\s*\.select\("[^"]+"\)\s*)\.eq\("organization_id", orgId\)/, "$1"))[0], false);
+  eq("control: the attempts of every path are caught", keyed(text.replace('.eq("context_key", `path:${pathId}`)\n      .is(', ".is("))[1], false);
 }
 eq("control: a direct read is caught", readsOf('const a = await svc.from("v_product_enrollments").select("*");'), ["v_product_enrollments"]);
 eq("control: a name kept in a constant is caught", readsOf("const VIEW = `v_path_step_status`; svc.from(VIEW);"), ["v_path_step_status"]);
