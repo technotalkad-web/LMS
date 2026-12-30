@@ -3,7 +3,8 @@
 # Started by hand only (Actions, "Run workflow"); GitHub offers that button once
 # this file is on the default branch. It decides whether migration 0109 may be
 # pasted: every limit of scripts/refresh-timing (--gate) from 1,000 to 60,000
-# attempts, and at 1,000, 4,000 and 20,000 with many course or path enrolments;
+# attempts, and at 1,000, 4,000 and 20,000 with many course or path enrolments,
+# the nightly run's four parts each alone under the Data API's 8 s cancel;
 # and those of scripts/scoring-timing at 1,000, 20,000 and 60,000, without and
 # with 0109, each under the server's own just-in-time setting and then with jit
 # off in the same database (the script does both). A step that fails does not stop the next one. One job, one step at

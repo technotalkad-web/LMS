@@ -11,7 +11,11 @@
  *       connection string, and refuses a hosted server or one that holds a
  *       database of its own;
  *   (c) the gate's limits, by scale, are the ones written in the folder's
- *       README, and the overdue count is read five times;
+ *       README, and the overdue count is read five times; so are the limits
+ *       of the nightly run's four parts, each timed alone under the Data
+ *       API's 8 s cancel, a slow part fails its own cell, and the proof at
+ *       60,000 fails when the single call is not cancelled, when it leaves a
+ *       trace, or when a part does not refresh;
  *   (d) the reads a person waits for run without statistics, with fresh and
  *       with old ones, under a normal and a generic plan, with their limits
  *       and the cap of 60 s; the seed takes no statistics itself;
@@ -65,7 +69,7 @@ const LIMITS = {
 };
 const limitsOf = (src: string) => Object.fromEntries([...(/const LIMITS = \{\n([\s\S]*?)\n\};/.exec(src)?.[1] ?? "")
   .matchAll(/^ {2}(\w+): \{ 1000: (\w+), 20000: (\w+), 60000: (\w+) \},$/gm)].map((m) => [m[1], m.slice(2, 5).map((x) => (x === "null" ? null : Number(x)))]));
-const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| (.*?) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \|$/gm)]
+const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| ([^|]*?) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \| (recorded|[\d.]+ s) \|$/gm)]
   .map((m) => [/`(\w+)/.exec(m[1])?.[1] ?? m[1], m.slice(2, 5).map((x) => (x === "recorded" ? null : Math.round(parseFloat(x) * 1000)))]));
 
 /** The reads' limits in ms at 1,000, 2,000, 4,000, 8,000, 20,000 and 60,000 attempts, then on the seeds with many enrolments. */
@@ -119,6 +123,70 @@ async function main() {
   eq("the overdue count is read five times", /^const OVERDUE_READS = (\d+);$/m.exec(timer)?.[1], "5");
   eq("control: another limit is caught", JSON.stringify(limitsOf(timer.replace("20000: 250", "20000: 2500"))) === JSON.stringify(LIMITS), false);
 
+  type PartRow = { name: string; mid?: number; limit: number | null; over: boolean };
+  type Db = { exec: (sql: string) => Promise<unknown>; query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> };
+  const parts4 = (await import(pathToFileURL(path.join(root, "scripts/refresh-timing/parts.mjs")).href)) as {
+    CANCEL: string; PROOF_SCALE: number; PART_LIMITS: Record<string, number>; WIDE_PART_LIMITS: Record<string, number>; SUM_LIMITS: Record<string, number>;
+    judgeParts: (runs: Record<number, number[]>, o: { scale: number; wide?: string; times: number }) => PartRow[]; cancelProof: (db: Db) => Promise<{ wrong: string[]; text: string }>;
+  };
+  /** The README's row, in ms: 1,000, 2,000 to 8,000, 20,000, 60,000 and the seeds with many enrolments at 20,000. */
+  const partTable = (md: string, start: string) => {
+    const cells = md.split("\n").find((l) => l.startsWith(`  | ${start}`))?.split("|").slice(2, 7).map((c) => c.trim()) ?? [];
+    return cells.map((c) => (c === "recorded" ? null : Number(/^([\d,]+) ms$/.exec(c)?.[1].replace(",", ""))));
+  };
+  const scriptRow = (own: Record<string, number>, wide: Record<string, number>) => [own[1000], own[4000], own[20000], own[60000], wide[20000]].map((x) => x ?? null);
+  const gateReadme = read("scripts/refresh-timing/README.md");
+  eq("the parts' limits: 1,250 ms at 20,000, 3,750 ms at 60,000 and on the seeds with many enrolments at 20,000; together 500 ms at 1,000",
+    [parts4.PART_LIMITS, parts4.WIDE_PART_LIMITS, parts4.SUM_LIMITS, parts4.CANCEL, parts4.PROOF_SCALE], [{ 20000: 1250, 60000: 3750 }, { 20000: 3750 }, { 1000: 500 }, "8s", 60000]);
+  eq("the README's table of the parts says the same", [partTable(gateReadme, "One part"), partTable(gateReadme, "The four parts together")],
+    [scriptRow(parts4.PART_LIMITS, parts4.WIDE_PART_LIMITS), scriptRow(parts4.SUM_LIMITS, {})]);
+  eq("control: a part's limit raised in the script is caught by the table",
+    JSON.stringify(partTable(gateReadme, "One part")) === JSON.stringify(scriptRow({ ...parts4.PART_LIMITS, 60000: 4500 }, parts4.WIDE_PART_LIMITS)), false);
+  // near run 2's own figures at 60,000 added up by part; a third of them at 20,000
+  const good = (f: number) => Object.fromEntries([1700, 2700, 2100, 3000].map((x, i) => [i + 1, [x * f, x * f * 1.02, x * f * 0.98]]));
+  const overOf = (runs: Record<number, number[]>, scale: number, wide = "") => parts4.judgeParts(runs, { scale, wide, times: 3 }).filter((r) => r.over).map((r) => r.name);
+  eq("parts within their limits pass at every size", [overOf(good(1), 60000), overOf(good(1), 20000, "paths"), overOf(good(1 / 3), 20000), overOf(good(1 / 20), 1000)], [[], [], [], []]);
+  const slept = (f: number) => ({ ...good(f), 3: good(f)[3].map((x) => x + 4000) });
+  eq("control: four seconds more in part 3 fail that part's cell, and no other", [overOf(slept(1), 60000), overOf(slept(1), 20000, "courses"), overOf(slept(1 / 3), 20000)], [["part 3"], ["part 3"], ["part 3"]]);
+  eq("at 1,000 the sum is judged, elsewhere it is recorded", [overOf(good(1 / 10), 1000), overOf(good(1 / 10), 4000), overOf(good(1 / 10), 1000, "paths")], [["the four parts together"], [], []]);
+  eq("a part without its three runs is over", overOf({ ...good(1), 2: [2700, 2700] }, 60000), ["part 2", "the four parts together"]);
+  eq("each part runs on a session with the cancel, and the session gives it back", ["if (part) await db.exec(`set statement_timeout = '${CANCEL}'`);", 'if (part) await db.exec("reset statement_timeout");', "if (GATE && r.over) over += 1;", "over += proof.wrong.length;"]
+    .filter((x) => !timer.includes(x)), []);
+  eq("a miss of the single call still fails the run, above 1,000 attempts too", /^const SINGLE_CALL_GATES = (\w+);$/m.exec(timer)?.[1], "true");
+  /** A database that plays the proof: eleven matviews, the last without a refreshed_at, a log, a session limit. */
+  const VIEWS11 = Array.from({ length: 11 }, (_, i) => `mv_${i}`);
+  const fake = (fault: "" | "finishes" | "moves" | "logs" | "part"): Db => {
+    const at: Record<string, number> = Object.fromEntries(VIEWS11.map((v) => [v, 1]));
+    let log = 12, limited = false, clock = 1;
+    const partViews = [[0, 1], [2, 3], [4, 5, 6], [7, 8, 9, 10]];
+    return {
+      exec: async (sql) => { limited = sql === "set statement_timeout = '8s'"; },
+      query: async (sql, params) => {
+        if (sql.includes("pg_class")) return { rows: VIEWS11.slice(0, 10).map((view) => ({ view })) };
+        const one = /max\(refreshed_at\)::text as t from public\.(\w+)/.exec(sql);
+        if (one) return { rows: [{ t: String(at[one[1]]) }] };
+        if (sql.includes("report_refresh_log")) return { rows: [{ n: log }] };
+        clock += 1;
+        if (sql.includes("refresh_report_views()")) {
+          if (fault === "moves") at.mv_3 = clock;
+          if (fault === "logs") log += 1;
+          if (!limited || fault === "finishes") return { rows: [{ r: [] }] };
+          throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+        }
+        const part = Number(params?.[0]);
+        if (fault === "part" && part === 4) throw Object.assign(new Error("canceled"), { code: "57014" });
+        for (const i of partViews[part - 1]) at[`mv_${i}`] = clock;
+        log += 1;
+        return { rows: [{ r: partViews[part - 1].map((i) => ({ view: `mv_${i}`, error: null })) }] };
+      },
+    };
+  };
+  const proofOf = async (fault: Parameters<typeof fake>[0]) => (await parts4.cancelProof(fake(fault))).wrong.map((w) => w.replace(/after \d+ ms/, "after some ms"));
+  eq("the proof holds when the single call is cancelled whole and the four parts refresh", await proofOf(""), []);
+  eq("control: a single call that finishes, one that leaves a trace, and a part that is cancelled are caught", [await proofOf("finishes"), await proofOf("moves"), await proofOf("logs"), await proofOf("part")], [
+    ["the single call ended with no error after some ms, not with 57014"], ["the single call moved the refreshed_at of mv_3"], ["the single call added 1 row(s) to the run log"],
+    ["part 4 ended with 57014", "the four parts did not refresh mv_7, mv_8, mv_9", "the four parts answer 7 matview(s) with no error, not 11"]]);
+
   console.log("\n(d) the reads a person waits for");
   type Read = { key: string; noted?: boolean };
   const reads = (await import(pathToFileURL(path.join(root, "scripts/refresh-timing/reads.mjs")).href)) as {
@@ -134,7 +202,7 @@ async function main() {
   eq("the README's second table says the same", /\n {2}\| Every cell .*\n.*\n(.*)\n(.*)\n(.*)\n/.exec(read("scripts/refresh-timing/README.md"))?.slice(1).map((l) => [...l.matchAll(/([\d,]+) ms/g)].map((m) => Number(m[1].replace(",", "")))),
     [[250, 250, 500, 500], [200, 500, 1500], [100, 100, 250, 250]]);
   const wideOf = (s: string) => /^const WIDE_LIMITS = (.*);$/m.exec(s)?.[1];
-  eq("many enrolments: 3 s for the nightly run, 500 ms for the count", wideOf(timer), "{ refresh_report_views: 3000, attention_overdue_count: 500 }");
+  eq("many enrolments: the nightly run in one call is recorded, 500 ms for the count", wideOf(timer), "{ refresh_report_views: null, attention_overdue_count: 500 }");
   const seeds = ["seed.sql", "seed-wide.sql", "seed-0109.sql"].map((f) => read(`scripts/refresh-timing/${f}`));
   eq("the states run in order, on seeds without statistics", orderProblems(timer, seeds), []);
   eq("control: a seed that takes statistics is caught", orderProblems(timer, [`${seeds[0]}\nanalyze;\n`]).length, 1);
@@ -142,7 +210,7 @@ async function main() {
   eq("control: a read over 60 s let through is caught", orderProblems(timer.replace("c.over60 || ", ""), seeds).length, 1);
 
   console.log("\n(e) the server's own just-in-time settings");
-  const parts = ["scripts/refresh-timing/run.mjs", "scripts/refresh-timing/reads.mjs", "scripts/refresh-timing/local-db.mjs", "scripts/scoring-timing/run.mjs",
+  const parts = ["scripts/refresh-timing/run.mjs", "scripts/refresh-timing/parts.mjs", "scripts/refresh-timing/reads.mjs", "scripts/refresh-timing/local-db.mjs", "scripts/scoring-timing/run.mjs",
     "scripts/refresh-timing/seed.sql", "scripts/refresh-timing/seed-wide.sql", "scripts/refresh-timing/seed-0109.sql"].map((f) => [f, read(f)]).concat([["the job", code(yml)]]);
   const SECOND_PASS = 'await db.exec(setting === "off" ? "set jit = off" : "reset jit");';
   eq("no gate, seed or job sets one; the scoring timer once, for its second pass", [parts.filter(([, s]) => SETS_JIT.test(s.replace(SECOND_PASS, ""))).map(([f]) => f),
