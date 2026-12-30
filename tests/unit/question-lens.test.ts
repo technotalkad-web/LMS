@@ -37,6 +37,8 @@ const SUPABASE = "http://stub.supabase.test";
 const USER = { id: "u1", aud: "authenticated", role: "authenticated", email: "admin@example.test" };
 const SESSION = JSON.stringify({ access_token: "stub-token", refresh_token: "r", token_type: "bearer", expires_in: 3600, expires_at: 4102444800, user: USER });
 const COURSE = "22222222-2222-4222-8222-222222222222";
+/** Another organisation's course: the views hold every course, and the service role reads past row security. */
+const ELSEWHERE = "33333333-3333-4333-8333-333333333333";
 const BREAKDOWN = "mv_course_interaction_breakdown";
 const TOP_WRONG = "mv_course_interaction_top_wrong";
 const MISSING = { code: "42703", message: "column mv_course_interaction_breakdown.context_kind does not exist" };
@@ -94,12 +96,20 @@ function rowsOf(view: string, lens: boolean): Row[] {
   }));
 }
 
+/** The other course's rows: the hardest question of all, and a wrong answer to this course's first question that sorts first (rank 0), so a page that reads it shows it. */
+function foreignRows(view: string, lens: boolean): Row[] {
+  const kind = lens ? { context_kind: "all" } : {};
+  return view === BREAKDOWN
+    ? [{ ...rowsOf(view, lens)[0], ...kind, course_id: ELSEWHERE, interaction_id: id(99), interaction_label: "Question 99", correct_count: 0, correct_rate: 0 }]
+    : [{ course_id: ELSEWHERE, interaction_id: id(1), ...kind, rank: 0, response: "wrong elsewhere", freq: 99 }];
+}
+
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 function answerView(view: string, q: URLSearchParams): Response {
   const lens = world.lensAt(views().length - 1);
   if (world.failing === view) return json(TIMEOUT, 500);
   if (q.has("context_kind") && !lens) return json({ ...MISSING, message: `column ${view}.context_kind does not exist` }, 400);
-  let rows = rowsOf(view, lens);
+  let rows = [...rowsOf(view, lens), ...foreignRows(view, lens)];
   for (const [k, v] of q) {
     if (["select", "order", "limit", "offset"].includes(k)) continue;
     if (v.startsWith("eq.")) rows = rows.filter((r) => String(r[k]) === v.slice(3));
@@ -241,6 +251,8 @@ async function pages() {
   }
   const none = await see("analytics", { questions: 0 });
   eq("no question answered: the empty words, one read", [says(none), none.asked.length], [["No question-level data yet"], 1]);
+
+  eq("another course's question and answers are on neither page, with 0109 or without it", [with0109, without, lensed, plain].map((r) => r.has("Question 99") || r.has("wrong elsewhere")), [false, false, false, false]);
 
   console.log("\n4. the calls of each page (the feedback section, the layouts and the middleware apart)");
   console.log(`   reports ${with0109.all} / ${without.all}, analytics ${lensed.all} / ${plain.all} (with / without 0109)`);
