@@ -7,7 +7,7 @@
 import { resolveEmails } from "@/lib/users/emails";
 import { defaultSlotFinding, isReadyVersion } from "@/lib/courses/default-rule";
 import { heldWebhookItem, heldWebhookSummary } from "@/lib/integrations/webhook-hold";
-import { classifyAttempt, type PgError } from "@/lib/scoring/attempt-kind";
+import { classifyAttemptInContext, type PgError } from "@/lib/scoring/attempt-kind";
 import { readWithContextFilter, withoutPreviews } from "@/lib/scoring/context-read";
 import { NOT_APPLIED_TITLE, attentionContextLine, ignoredPassCount, readIgnoredRecord } from "@/lib/xapi/ignored-pass";
 import { readTenantMailNotice, smtpSettingsPath, type TenantMailNotice } from "@/lib/notifications/smtp-state";
@@ -410,15 +410,17 @@ async function defaultSlotItems(svc: AnyClient, orgId: string, orgSlug: string, 
 }
 
 /**
- * ADR 0015 step 6: official cmi5/xAPI completions whose CRM webhook has not
- * fired after 24 hours, as one item with the count. The selection, the summary
- * and the item live in webhook-hold.ts, which the sweep shares; no opts, so its
- * page size and scan cap apply. Fail-soft: any error, a database without 0082
- * included, yields no items.
+ * ADR 0015 step 6: official completions whose CRM webhook has not fired after
+ * 24 hours, as one item with the count. The selection, the summary and the
+ * item live in webhook-hold.ts, which the sweep shares; no opts, so its page
+ * size and scan cap apply. A page render never writes, so official or not is
+ * classifyAttemptInContext's answer, not the completion writer's (ADR 0024
+ * step 28). Fail-soft: any error, a database without 0082 or 0107 included,
+ * yields no items.
  */
 async function heldWebhookItems(svc: AnyClient, orgId: string, orgSlug: string, priority: AttentionPriority): Promise<AttentionItem[]> {
   try {
-    const { count, oldestCompletedAt } = await heldWebhookSummary(svc, orgId, { classify: classifyAttempt });
+    const { count, oldestCompletedAt } = await heldWebhookSummary(svc, orgId, { classify: classifyAttemptInContext });
     const item = heldWebhookItem({ count, oldestCompletedAt, orgSlug, priority });
     return item ? [item] : [];
   } catch {

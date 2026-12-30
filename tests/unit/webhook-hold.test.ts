@@ -9,17 +9,23 @@
  *   (iii) heldWebhookSummary and heldWebhookItem, the registry defaults of
  *         "held-webhooks", its dispatch line in collect.ts (a source check), and
  *         heldWebhookItems through the exported collectAttention on the fake,
- *         with the real classifyAttempt (step 9 (iii)), and classifyAttempt
- *         itself with its versions read failing;
+ *         with the real classifyAttemptInContext (step 9 (iii)), and that
+ *         function itself;
  *   (iv)  WEBHOOK_HOLD_SWEEP_FROM's format, and that it is not in the future;
+ *         SCORM_LATCH_FROM, its literal;
  *   (v)   the caps never exceed ADR 0015's ceilings;
- *   (vi)  ADR 0024 P2-5 item 5b: a completed cmi5 Preview is never selected by
- *         the sweep or the provider (a fake that honours the preview filter),
- *         one decision of the filter per run shared by its pages and every
- *         classify, and on a database without 0107 one failed read per run,
- *         then today's selection.
+ *   (vi)  a completed cmi5 Preview is never selected by the sweep or the
+ *         provider (a fake that honours the preview filter), and on a database
+ *         without 0107 one failed read per run, then today's selection;
+ *   (vii) ADR 0024 step 31 on a fake that evaluates every filter and update:
+ *         every manifest type, the marker and stamp filters, the F1 bound on
+ *         scorm12, the merge of the two reads, the not_official marker, a held
+ *         first attempt overtaken by a completed retake, and a stamped Preview.
  * No DB: the recording fake of failed-uploads.test.ts (with `or` and `gte`
  * recorded too) stands in for supabase-js; fire and classify are injected.
+ * Each page is two reads (ADR 0024 note F1): the fake lists the scorm12 one
+ * apart (`scorm`) and answers it empty, so (i) to (vi) read as one select a
+ * page, the cmi5/xAPI one.
  * The budget rule itself is asserted where the per-row costs are measured,
  * under the fetch stub of webhook-hold-route.test.ts.
  *
@@ -32,6 +38,7 @@ import {
   HELD_MAX_SCANNED,
   HELD_PAGE_SIZE,
   SWEEP_MAX_FIRES,
+  SCORM_LATCH_FROM,
   SWEEP_MAX_SCANNED,
   WEBHOOK_HOLD_SWEEP_FROM,
   decideCompletionWebhook,
@@ -40,12 +47,13 @@ import {
   heldWebhookSummary,
   normalizeSuccess,
   sweepHeldWebhooks,
+  sweepKindOf,
   type HoldInput,
   type HoldSuccess,
   type SweepDeps,
 } from "../../lib/integrations/webhook-hold";
 import { collectAttention } from "../../lib/attention/collect";
-import { classifyAttempt } from "../../lib/scoring/attempt-kind";
+import { classifyAttemptInContext } from "../../lib/scoring/attempt-kind";
 import { ATTENTION_PROVIDERS, effectiveConfig } from "../../lib/attention/types";
 
 let pass = 0, fail = 0;
@@ -60,8 +68,10 @@ type Op = { op: string; args: unknown[] };
 type Query = { table: string; ops: Op[] };
 type Responder = (q: Query) => { data?: unknown; error?: unknown; count?: number | null };
 
-function fakeClient(respond: Responder) {
+function fakeClient(respond: Responder, rpc: (name: string, args: Record<string, unknown>) => { data?: unknown; error?: unknown } = () => ({ data: [] })) {
   const queries: Query[] = [];
+  const scorm: Query[] = [];
+  const rpcs: Array<[string, Record<string, unknown>]> = [];
   const client = {
     from(table: string) {
       const q: Query = { table, ops: [] };
@@ -70,18 +80,22 @@ function fakeClient(respond: Responder) {
       for (const op of ["select", "update", "insert", "delete", "eq", "neq", "in", "lt", "gt", "gte", "is", "not", "or", "order", "limit", "range"]) {
         b[op] = (...args: unknown[]) => {
           q.ops.push({ op, args });
+          if (op === "in" && JSON.stringify(args) === '["course_versions.manifest_type",["scorm12"]]') scorm.push(...queries.splice(queries.indexOf(q), 1));
           return b;
         };
       }
-      const settle = () => Promise.resolve({ data: null, error: null, count: null, ...respond(q) });
+      const settle = async () => ({ data: null, error: null, count: null, ...(scorm.includes(q) ? { data: [] } : respond(q)) });
       b.maybeSingle = () => settle();
       b.single = () => settle();
       b.then = (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => settle().then(res, rej);
       return b;
     },
-    rpc: () => Promise.resolve({ data: [], error: null }),
+    rpc: (name: string, args: Record<string, unknown>) => {
+      rpcs.push([name, args]);
+      return Promise.resolve({ data: null, error: null, ...rpc(name, args) });
+    },
   };
-  return { client: client as never, queries };
+  return { client: client as never, queries, scorm, rpcs };
 }
 const arg = (q: Query | undefined, op: string, col?: string) => q?.ops.find((o) => o.op === op && (col === undefined || o.args[0] === col))?.args;
 const all = (q: Query | undefined, op: string) => (q?.ops ?? []).filter((o) => o.op === op).map((o) => o.args);
@@ -91,6 +105,7 @@ type Row = { id: string; completed_at: string };
 function pagedResponder(rows: Row[]): Responder {
   let pos = 0;
   return (q) => {
+    if (isMarkerWrite(q)) return {};
     const limit = Number(arg(q, "limit")?.[0] ?? rows.length);
     const page = rows.slice(pos, pos + limit);
     pos += page.length;
@@ -142,7 +157,11 @@ const PROVIDER_LT = "2026-11-03T12:00:00.000Z"; // NOW − 24 hours
 const COMPLETENESS_OR = "completion_status.eq.completed,success_status.eq.passed";
 const keysetOr = (r: Row) => `completed_at.lt."${r.completed_at}",and(completed_at.eq."${r.completed_at}",id.lt."${r.id}")`;
 const OFFICIAL = (n: number | null = 1): Kind => ({ official: true, attemptNumber: n });
-const NOT_OFFICIAL: Kind = { official: false, attemptNumber: null };
+const NOT_OFFICIAL: Kind = { official: false, attemptNumber: 2 };
+/** The writer's word for a row that is not complete: not official, no number. Never a definite answer. */
+const NO_NUMBER: Kind = { official: false, attemptNumber: null };
+const isMarkerWrite = (q: Query) => q.ops.some((o) => o.op === "update");
+const selects = (queries: Query[]) => queries.filter((q) => !isMarkerWrite(q));
 const BIG = { pageSize: 10, maxFires: 10, maxScanned: 10 };
 
 async function main() {
@@ -196,14 +215,19 @@ async function main() {
   console.log("\n(ii) sweepHeldWebhooks (ADR 0015 step 5) against the recording fake");
   {
     // The default call: no opts, the exported caps apply.
-    const { client, queries } = fakeClient(pagedResponder([]));
+    const { client, queries, scorm } = fakeClient(pagedResponder([]));
     const { deps, classified, fires } = recordingDeps({});
     const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps));
     const q = queries[0];
-    eq("default call: one select, on course_attempts", queries.map((x) => x.table), ["course_attempts"]);
+    eq("default call: two selects on course_attempts, one per type bound", [...queries, ...scorm].map((x) => [x.table, arg(x, "in", "course_versions.manifest_type")?.[1]]),
+      [["course_attempts", ["cmi5", "xapi"]], ["course_attempts", ["scorm12"]]]);
+    eq("default call: both read unmarked, stamped rows only", [q, scorm[0]].map((x) => [arg(x, "is", "webhook_skip_reason"), arg(x, "not")]),
+      [[["webhook_skip_reason", null], ["side_effects_at", "is", null]], [["webhook_skip_reason", null], ["side_effects_at", "is", null]]]);
+    const F1 = new Set(["in", "gte"]);
+    eq("default call: the scorm12 select differs in its type and its start date alone, the later of the two constants (F1)",
+      [JSON.stringify(scorm[0].ops.filter((o) => !F1.has(o.op))) === JSON.stringify(q.ops.filter((o) => !F1.has(o.op))), arg(scorm[0], "gte", "completed_at")], [true, ["completed_at", SCORM_LATCH_FROM]]);
     eq("default call: selects id and completed_at with the !inner course_versions embed", arg(q, "select"), ["id, completed_at, course_versions!inner(manifest_type)"]);
     eq("default call: the latch-null filter (is completion_webhook_at null)", arg(q, "is", "completion_webhook_at"), ["completion_webhook_at", null]);
-    eq("a SCORM row is excluded: the type bound (in course_versions.manifest_type [cmi5, xapi])", arg(q, "in", "course_versions.manifest_type"), ["course_versions.manifest_type", ["cmi5", "xapi"]]);
     eq("default call: the completeness or, and no other or", all(q, "or"), [[COMPLETENESS_OR]]);
     eq("default call: neq status abandoned", arg(q, "neq", "status"), ["status", "abandoned"]);
     eq("a row younger than 15 minutes is excluded: lt completed_at now − 15 minutes", arg(q, "lt", "completed_at"), ["completed_at", SWEEP_LT]);
@@ -217,19 +241,21 @@ async function main() {
   {
     // Paging: two rows, then a short page of one.
     const r1 = row("a1", "2026-11-04T11:30:00.000Z"), r2 = row("a2", "2026-11-04T11:20:00.000Z"), r3 = row("a3", "2026-11-04T11:10:00.000Z");
-    const { client, queries } = fakeClient(pagedResponder([r1, r2, r3]));
+    const { client, queries, scorm } = fakeClient(pagedResponder([r1, r2, r3]));
     const { deps } = recordingDeps({ a1: NOT_OFFICIAL, a2: NOT_OFFICIAL, a3: NOT_OFFICIAL });
     const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps, { pageSize: 2, maxFires: 10, maxScanned: 10 }));
-    eq("{pageSize 2}: two rows then one → two selects, no third after the short page", queries.length, 2);
-    eq("{pageSize 2}: the first select carries the completeness or only", all(queries[0], "or"), [[COMPLETENESS_OR]]);
-    eq("{pageSize 2}: the second select carries the keyset or with page 1's last row (completed_at and id, lt)", all(queries[1], "or"), [[COMPLETENESS_OR], [keysetOr(r2)]]);
-    eq("{pageSize 2}: each select asks for 2", [arg(queries[0], "limit"), arg(queries[1], "limit")], [[2], [2]]);
+    const pages = selects(queries);
+    eq("{pageSize 2}: two rows then one → two selects, no third after the short page", pages.length, 2);
+    eq("{pageSize 2}: the first select carries the completeness or only", all(pages[0], "or"), [[COMPLETENESS_OR]]);
+    eq("{pageSize 2}: the second select carries the keyset or with page 1's last row (completed_at and id, lt)", all(pages[1], "or"), [[COMPLETENESS_OR], [keysetOr(r2)]]);
+    eq("{pageSize 2}: each select asks for 2", [arg(pages[0], "limit"), arg(pages[1], "limit")], [[2], [2]]);
     eq("{pageSize 2}: the second select keeps the 15-minute lt and the start-date gte",
-      [arg(queries[1], "lt", "completed_at"), arg(queries[1], "gte", "completed_at")],
+      [arg(pages[1], "lt", "completed_at"), arg(pages[1], "gte", "completed_at")],
       [["completed_at", SWEEP_LT], ["completed_at", WEBHOOK_HOLD_SWEEP_FROM]]);
     eq("{pageSize 2}: the second select keeps the latch-null, type and abandoned filters",
-      [arg(queries[1], "is", "completion_webhook_at"), arg(queries[1], "in", "course_versions.manifest_type"), arg(queries[1], "neq", "status")],
+      [arg(pages[1], "is", "completion_webhook_at"), arg(pages[1], "in", "course_versions.manifest_type"), arg(pages[1], "neq", "status")],
       [["completion_webhook_at", null], ["course_versions.manifest_type", ["cmi5", "xapi"]], ["status", "abandoned"]]);
+    eq("{pageSize 2}: the scorm12 select of page 2 carries the same cursor", all(scorm[1], "or"), [[COMPLETENESS_OR], [keysetOr(r2)]]);
     eq("{pageSize 2}: every row scanned and skipped", [res.scanned, res.skipped], [3, ["a1", "a2", "a3"]]);
   }
   {
@@ -302,7 +328,7 @@ async function main() {
     eq("…both ids are in the log line's skipped", sweepLines(lines).map((l) => l.skipped), [["f1", "f2"]]);
   }
   {
-    // Official with no attempt number: classifyAttempt's list read failed. Skipped, retried next run; the next row still fires.
+    // Official with no attempt number is no sound answer. Skipped, retried next run; the next row still fires.
     const { client } = fakeClient(pagedResponder([row("y1", "2026-11-04T11:00:00.000Z"), row("y2", "2026-11-04T10:00:00.000Z")]));
     const { deps, fires } = recordingDeps({ y1: OFFICIAL(null), y2: OFFICIAL(2) });
     const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps, BIG));
@@ -354,12 +380,13 @@ async function main() {
   }
   {
     // heldWebhookPage itself: its defaults, the probe's fromIso, and a client that throws.
-    const { client, queries } = fakeClient(pagedResponder([]));
+    const { client, queries, scorm } = fakeClient(pagedResponder([]));
     const page = await heldWebhookPage(client, { olderThanIso: SWEEP_LT });
     eq("heldWebhookPage: limit defaults to HELD_PAGE_SIZE", arg(queries[0], "limit"), [HELD_PAGE_SIZE]);
     eq("heldWebhookPage: gte defaults to WEBHOOK_HOLD_SWEEP_FROM", arg(queries[0], "gte", "completed_at"), ["completed_at", WEBHOOK_HOLD_SWEEP_FROM]);
     eq("heldWebhookPage: no rows and no error on an empty answer", page, { rows: [], error: null });
     await heldWebhookPage(client, { olderThanIso: SWEEP_LT, fromIso: "2026-01-01T00:00:00.000Z", after: null });
+    eq("heldWebhookPage: fromIso never lowers the scorm12 bound", arg(scorm[1], "gte", "completed_at"), ["completed_at", SCORM_LATCH_FROM]);
     eq("heldWebhookPage: fromIso replaces the gte value (the staging probe only)", arg(queries[1], "gte", "completed_at"), ["completed_at", "2026-01-01T00:00:00.000Z"]);
     eq("heldWebhookPage: after null sends no keyset or", all(queries[1], "or"), [[COMPLETENESS_OR]]);
     const answered = fakeClient(pagedResponder([row("x1", "2026-11-04T11:00:00.000Z")]));
@@ -398,15 +425,15 @@ async function main() {
     eq("…not truncated", s.truncated, false);
   }
   {
-    // The sweep's rule: official with no attempt number is not counted, and is not the oldest.
-    const n = row("z1", "2026-11-01T08:00:00.000Z"), o = row("z2", "2026-11-02T10:00:00.000Z");
-    const { client } = fakeClient(pagedResponder([o, n]));
-    const { deps } = recordingDeps({ z1: OFFICIAL(null), z2: OFFICIAL(1) });
-    const s = await heldWebhookSummary(client, "org-1", { classify: deps.classify, now: deps.now }, { maxScanned: 10 });
-    eq("official with no attempt number is not counted", [s.count, s.oldestCompletedAt], [1, o.completed_at]);
+    // The provider's classify carries no number (classifyAttemptInContext): official alone counts.
+    const o = row("z2", "2026-11-02T10:00:00.000Z");
+    const { client, queries } = fakeClient(pagedResponder([o, row("z1", "2026-11-01T08:00:00.000Z")]));
+    const s = await heldWebhookSummary(client, "org-1", { classify: async (_svc, id) => ({ official: id === "z2" }), now: () => NOW }, { maxScanned: 10 });
+    eq("official with no attempt number is counted; not official is not", [s.count, s.oldestCompletedAt], [1, o.completed_at]);
+    eq("…and the provider writes no marker for the row that is not official", queries.filter(isMarkerWrite).length, 0);
   }
   {
-    // A null classification (classifyAttempt's own read failed) is not official: not counted, and the scan goes on.
+    // A null classification (its own read failed) is not official: not counted, and the scan goes on.
     const n = row("z3", "2026-11-01T08:00:00.000Z"), o = row("z4", "2026-11-02T10:00:00.000Z");
     const { client } = fakeClient(pagedResponder([o, n]));
     const { deps } = recordingDeps({ z3: null, z4: OFFICIAL(1) });
@@ -476,7 +503,7 @@ async function main() {
       priority: "high",
       title: "2 completion webhooks held",
       who: null,
-      context: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours",
+      context: "Completions whose CRM webhook has not fired after 24 hours",
       occurredAt: "2026-11-01T08:00:00.000Z",
       actionLabel: "Review learners",
       href: "/qa-org/reports",
@@ -498,7 +525,7 @@ async function main() {
     eq("the registry entry (ADR 0015 step 6)", ATTENTION_PROVIDERS.find((p) => p.type === "held-webhooks"), {
       type: "held-webhooks",
       label: "Completion webhooks held",
-      description: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours.",
+      description: "Completions whose CRM webhook has not fired after 24 hours.",
       defaultEnabled: true,
       defaultPriority: "high",
       configurablePriority: true,
@@ -508,41 +535,43 @@ async function main() {
   }
 
   /* ---------------- heldWebhookItems, through collectAttention on the fake ---------------- */
-  console.log("\n(iii) heldWebhookItems through collectAttention, with the real classifyAttempt (ADR 0015 step 9 (iii))");
+  console.log("\n(iii) heldWebhookItems through collectAttention, with the real classifyAttemptInContext (ADR 0015 step 9 (iii); ADR 0024 step 28)");
   {
     const OLD_1 = "2026-11-04T01:00:00.000Z";
     const OLD_2 = "2026-11-04T00:30:00.000Z";
     const isHeldPage = (q: Query) => q.table === "course_attempts" && String(arg(q, "select")?.[0] ?? "").includes("course_versions!inner(manifest_type)");
     const eqValue = (q: Query, col: string) => arg(q, "eq", col)?.[1];
-    /** Two held rows, each its learner's only attempt unless named: `flagged` carry is_revision, `beyond` an earlier completed attempt. */
-    const world = (o: { flagged?: string[]; beyond?: string[]; versionsError?: boolean; listError?: boolean; heldError?: boolean; throwOnAttempt?: boolean } = {}) =>
-      fakeClient((q) => {
-        if (isHeldPage(q)) {
-          if (o.heldError) return { error: { code: "42703", message: "column course_attempts.completion_webhook_at does not exist" } };
-          return { data: [{ id: "a1", completed_at: OLD_1, course_versions: { manifest_type: "xapi" } }, { id: "a2", completed_at: OLD_2, course_versions: { manifest_type: "cmi5" } }] };
+    /** Two held rows, each the official attempt of its context unless named: `flagged` carry is_revision, `beyond` have an earlier official attempt. */
+    const world = (o: { flagged?: string[]; beyond?: string[]; no0107?: boolean; rpcError?: boolean; heldError?: boolean; throwOnAttempt?: boolean } = {}) =>
+      fakeClient(
+        (q) => {
+          if (isHeldPage(q)) {
+            if (o.heldError) return { error: { code: "42703", message: "column course_attempts.completion_webhook_at does not exist" } };
+            if (o.no0107 && arg(q, "is", "webhook_skip_reason")) return { error: { code: "42703", message: "column course_attempts.context_kind does not exist" } };
+            return { data: [{ id: "a1", completed_at: OLD_1, course_versions: { manifest_type: "xapi" } }, { id: "a2", completed_at: OLD_2, course_versions: { manifest_type: "cmi5" } }] };
+          }
+          if (q.table === "course_attempts" && arg(q, "eq", "id")) {
+            if (o.throwOnAttempt) throw new Error("the client failed");
+            if (o.no0107) return { error: { code: "42703", message: "column course_attempts.context_kind does not exist" } };
+            const id = String(eqValue(q, "id"));
+            return { data: { user_id: `u-${id}`, is_revision: (o.flagged ?? []).includes(id), status: "completed", context_kind: "path", context_key: "path:p1", completion_status: "completed", success_status: "unknown", course_versions: { course_id: "c1" } } };
+          }
+          return { data: [] };
+        },
+        (name, args) => {
+          if (name !== "official_attempt_in_context") return { data: [] };
+          if (o.rpcError) return { error: { code: "57014", message: "canceling statement due to statement timeout" } };
+          const id = String(args.p_user).slice(2);
+          return { data: (o.beyond ?? []).includes(id) ? `${id}-earlier` : id };
         }
-        if (q.table === "course_versions") return o.versionsError ? { error: { code: "57014", message: "canceling statement due to statement timeout" } } : { data: [{ id: "v1" }] };
-        if (q.table === "course_attempts" && arg(q, "eq", "id")) {
-          if (o.throwOnAttempt) throw new Error("the client failed");
-          const id = String(eqValue(q, "id"));
-          return { data: { id, user_id: `u-${id}`, organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: (o.flagged ?? []).includes(id) } };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "user_id")) {
-          if (o.listError) return { error: { code: "57014", message: "canceling statement due to statement timeout" } };
-          const id = String(eqValue(q, "user_id")).slice(2);
-          const own = { id, score: 0.8, started_at: "2026-11-03T00:00:00.000Z", completed_at: OLD_1, completion_status: "completed", success_status: "unknown", status: "completed", is_revision: (o.flagged ?? []).includes(id) };
-          const earlier = { ...own, id: `${id}-earlier`, completed_at: "2026-10-01T00:00:00.000Z", is_revision: false };
-          return { data: (o.beyond ?? []).includes(id) ? [earlier, own] : [own] };
-        }
-        return { data: [] };
-      });
+      );
     const heldOf = async (client: never, over: { settings?: { enabled?: boolean | null; config?: Record<string, { enabled?: boolean; priority?: string }> | null } | null; dismissals?: Map<string, string> } = {}) => {
       // The organisation's own email (the tenant-smtp provider, ADR 0029) is not modelled by this stub: it is off here, so the totals count this provider's items alone.
       const out = await collectAttention({ svc: client, orgId: "o1", orgSlug: "qa-org", settings: over.settings ?? { enabled: true, config: { "tenant-smtp": { enabled: false } } }, dismissals: over.dismissals ?? new Map<string, string>() });
       return { out, items: out.items.filter((i) => i.type === "held-webhooks") };
     };
     {
-      const { client, queries } = world();
+      const { client, queries, scorm, rpcs } = world();
       const { out, items } = await heldOf(client);
       eq("two held official rows: one item, the count in its key, the priority the registry's, the href from the organisation's slug", items, [{
         key: "held-webhooks:all:2",
@@ -550,7 +579,7 @@ async function main() {
         priority: "high",
         title: "2 completion webhooks held",
         who: null,
-        context: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours",
+        context: "Completions whose CRM webhook has not fired after 24 hours",
         occurredAt: OLD_2,
         actionLabel: "Review learners",
         href: "/qa-org/reports",
@@ -562,11 +591,14 @@ async function main() {
       eq("…one held-row select (a short page)", pages.length, 1);
       eq("…for the organisation's id", eqValue(pages[0], "organization_id"), "o1");
       eq("…no opts: limit min(HELD_PAGE_SIZE, HELD_MAX_SCANNED)", arg(pages[0], "limit"), [Math.min(HELD_PAGE_SIZE, HELD_MAX_SCANNED)]);
-      eq("…a SCORM row is excluded: the type bound", arg(pages[0], "in", "course_versions.manifest_type"), ["course_versions.manifest_type", ["cmi5", "xapi"]]);
+      eq("…and one scorm12 select, for the same organisation, from SCORM_LATCH_FROM", scorm.map((q) => [eqValue(q, "organization_id"), arg(q, "gte", "completed_at")?.[1]]), [["o1", SCORM_LATCH_FROM]]);
       eq("…the start date", arg(pages[0], "gte", "completed_at"), ["completed_at", WEBHOOK_HOLD_SWEEP_FROM]);
       const ageHours = (Date.now() - Date.parse(String(arg(pages[0], "lt", "completed_at")?.[1]))) / 3_600_000;
       eq("…a younger row is excluded: older than 24 hours", ageHours > 23.99 && ageHours < 24.01, true);
-      eq("…the real classifyAttempt read each row, by id", queries.filter((q) => q.table === "course_attempts" && arg(q, "eq", "id")).map((q) => eqValue(q, "id")), ["a1", "a2"]);
+      eq("…the real classifyAttemptInContext read each row, by id", queries.filter((q) => q.table === "course_attempts" && arg(q, "eq", "id")).map((q) => eqValue(q, "id")), ["a1", "a2"]);
+      eq("…and asked for the official attempt of its own context", rpcs.filter(([n]) => n === "official_attempt_in_context").map(([, a]) => a),
+        [{ p_user: "u-a1", p_course: "c1", p_context_key: "path:p1" }, { p_user: "u-a2", p_course: "c1", p_context_key: "path:p1" }]);
+      eq("…a page render: no write and no call of the writer", [queries.filter(isMarkerWrite).length, rpcs.some(([n]) => n === "record_learning_activity")], [0, false]);
     }
     {
       const { client, queries } = world();
@@ -586,19 +618,20 @@ async function main() {
     {
       const { client } = world({ beyond: ["a2"] });
       const { items } = await heldOf(client);
-      eq("a row beyond the scored window is not official: not counted, and not the oldest", [items[0]?.key, items[0]?.occurredAt], ["held-webhooks:all:1", OLD_1]);
+      eq("a row that is not its context's official attempt: not counted, and not the oldest", [items[0]?.key, items[0]?.occurredAt], ["held-webhooks:all:1", OLD_1]);
     }
     {
       const { client } = world({ flagged: ["a1"], beyond: ["a2"] });
       eq("only non-official rows: nothing", (await heldOf(client)).items, []);
     }
     {
-      const { client } = world({ listError: true });
-      eq("the classification's list read failing: official with no number, so nothing", (await heldOf(client)).items, []);
+      const { client } = world({ rpcError: true });
+      eq("the official-attempt read failing: no answer, so nothing", (await heldOf(client)).items, []);
     }
     {
-      const { client } = world({ versionsError: true });
-      eq("the classification's versions read failing: official with no number, so nothing", (await heldOf(client)).items, []);
+      const { client, scorm } = world({ no0107: true });
+      const { out, items } = await heldOf(client);
+      eq("a database without 0107: no item, the page still answers, and no scorm12 select", [items, out.total, scorm.length], [[], 0, 0]);
     }
     {
       const { client } = world({ heldError: true });
@@ -620,64 +653,37 @@ async function main() {
     }
   }
 
-  /* ---------------- classifyAttempt with its versions read failing, on the fake ---------------- */
-  console.log("\n(iii) classifyAttempt with its versions read failing: a failed list read, so official with no number (ADR 0015)");
+  /* ---------------- classifyAttemptInContext, on the fake ---------------- */
+  console.log("\n(iii) classifyAttemptInContext: the writer's rule, read only (ADR 0024 steps 9 and 28)");
   {
+    const BASE = { user_id: "u1", is_revision: false, status: "completed", context_kind: "individual", context_key: "individual", completion_status: "completed", success_status: "unknown", course_versions: { course_id: "c1" } };
+    const ask = async (attempt: Record<string, unknown> | null, rpc: { data?: unknown; error?: unknown }, attemptError?: unknown) => {
+      const f = fakeClient(() => ({ data: attempt, error: attemptError ?? null }), () => rpc);
+      return { kind: await classifyAttemptInContext(f.client, "n0"), queries: f.queries.length, rpcs: f.rpcs };
+    };
+    const own = await ask(BASE, { data: "n0" });
+    eq("the context's official attempt is this one: official, two reads, no number", [own.kind, own.queries, own.rpcs], [{ official: true }, 1, [["official_attempt_in_context", { p_user: "u1", p_course: "c1", p_context_key: "individual" }]]]);
+    eq("another attempt is: not official", (await ask(BASE, { data: "other" })).kind, { official: false });
+    eq("the context has none: not official", (await ask(BASE, { data: null })).kind, { official: false });
+    eq("complete by its passed alone: official", (await ask({ ...BASE, completion_status: "incomplete", success_status: "passed" }, { data: "n0" })).kind, { official: true });
+    for (const [name, over] of [["a preview", { context_kind: "preview" }], ["a revision visit", { is_revision: true }], ["an abandoned row", { status: "abandoned" }], ["an incomplete row", { completion_status: "incomplete" }]] as const) {
+      eq(`${name}: not official, whatever the context's official attempt is`, (await ask({ ...BASE, ...over }, { data: "n0" })).kind, { official: false });
+    }
     const TIMEOUT = { code: "57014", message: "canceling statement due to statement timeout" };
-    const COMPLETED_AT = "2026-11-04T01:00:00.000Z";
-    const listRow = (id: string, completed_at: string) => ({ id, score: 0.8, started_at: "2026-10-01T00:00:00.000Z", completed_at, completion_status: "completed", success_status: "unknown", status: "completed", is_revision: false });
-    /** The row n0 on version v1; unless `alone`, the learner's first attempt is on v0, so n0 is beyond the window through it. The list read honours its version filter. */
-    const world = (o: { versionsError?: boolean; versionsTransport?: boolean; listError?: boolean; flagged?: boolean; alone?: boolean } = {}) =>
-      fakeClient((q) => {
-        if (q.table === "course_versions") return o.versionsTransport ? { error: { code: "", message: "TypeError: fetch failed" } } : o.versionsError ? { error: TIMEOUT } : { data: [{ id: "v0" }, { id: "v1" }] };
-        if (q.table === "course_attempts" && String(arg(q, "select")?.[0] ?? "").includes("course_versions!inner(manifest_type)")) {
-          return { data: [{ id: "n0", completed_at: COMPLETED_AT, course_versions: { manifest_type: "xapi" } }] };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "id")) {
-          return { data: { id: "n0", user_id: "u1", organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: o.flagged === true } };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "user_id")) {
-          if (o.listError) return { error: TIMEOUT };
-          const versions = (arg(q, "in", "course_version_id")?.[1] ?? []) as string[];
-          const onVersion: Record<string, ReturnType<typeof listRow>[]> = { v0: o.alone ? [] : [listRow("first", "2026-10-01T00:00:00.000Z")], v1: [listRow("n0", COMPLETED_AT)] };
-          return { data: versions.flatMap((v) => onVersion[v] ?? []) };
-        }
-        return { data: [] };
-      });
-    const healthy = world();
-    const sound = await classifyAttempt(healthy.client, "n0");
-    eq("the versions read healthy: a row beyond the window through another version is not official, number 2", [sound?.official, sound?.attemptNumber], [false, 2]);
-    const failing = world({ versionsError: true });
-    const kind = await classifyAttempt(failing.client, "n0");
-    eq("the versions read failing: official, a null number, never a wrong 1", [kind?.official, kind?.attemptNumber], [true, null]);
-    eq("…scoring ran on no rows", kind?.scoring.attemptNumber.size, 0);
-    eq("…the same subrequests, the list read still made", failing.queries.map((q) => q.table), healthy.queries.map((q) => q.table));
-    const listFailing = await classifyAttempt(world({ listError: true }).client, "n0");
-    eq("…the same answer as a failed list read", [kind?.official, kind?.attemptNumber], [listFailing?.official, listFailing?.attemptNumber]);
-    const transport = await classifyAttempt(world({ versionsTransport: true }).client, "n0");
-    eq("…a rejected fetch, whose error has an empty code, is the same", [transport?.official, transport?.attemptNumber], [true, null]);
-    const flagged = await classifyAttempt(world({ versionsError: true, flagged: true }).client, "n0");
-    eq("…a revision row stays not official", [flagged?.official, flagged?.attemptNumber], [false, null]);
+    eq("the attempt read failing: null", (await ask(null, { data: "n0" }, TIMEOUT)).kind, null);
+    eq("no such attempt: null", (await ask(null, { data: "n0" })).kind, null);
+    eq("no 0107 column: null", (await ask(null, { data: "n0" }, { code: "42703", message: "column course_attempts.context_kind does not exist" })).kind, null);
+    eq("the function failing: null", (await ask(BASE, { error: TIMEOUT })).kind, null);
+    eq("no such function: null", (await ask(BASE, { error: { code: "PGRST202", message: "Could not find the function" } })).kind, null);
+    eq("a client that throws: null", await classifyAttemptInContext({ from() { throw new Error("client failed"); } }, "n0"), null);
+  }
 
-    const fires: Array<[string, number | null]> = [];
-    const deps: SweepDeps = { classify: classifyAttempt, fire: async (id, n) => { fires.push([id, n]); return true; } };
-    const sweep = async (o: { versionsError?: boolean; alone?: boolean }) => (await captureWarn(() => sweepHeldWebhooks(world(o).client, deps))).value;
-    for (const run of [1, 2]) {
-      const res = await sweep({ versionsError: true });
-      eq(`the sweep, run ${run}, the versions read failing: skipped, no fire call`, [res.skipped, res.fired, fires], [["n0"], [], []]);
-    }
-    {
-      const res = await sweep({});
-      eq("…the next run, the read healthy: a row beyond the window stays skipped, no fire call", [res.skipped, res.fired, fires], [["n0"], [], []]);
-    }
-    {
-      const res = await sweep({ versionsError: true, alone: true });
-      eq("the learner's only attempt, the versions read failing: skipped, never fired as number 1", [res.skipped, res.fired, fires], [["n0"], [], []]);
-      const next = await sweep({ alone: true });
-      eq("…retried: the next run fires it with its number", [next.skipped, next.fired, fires], [[], ["n0"], [["n0", 1]]]);
-    }
-    const s = await heldWebhookSummary(world({ versionsError: true, alone: true }).client, "o1", { classify: classifyAttempt });
-    eq("the provider, the versions read failing: not counted, no error", [s.count, s.oldestCompletedAt, s.error], [0, null, null]);
+  /* ---------------- sweepKindOf ---------------- */
+  console.log("\n(iii) sweepKindOf: the writer's answer as the sweep reads it");
+  {
+    eq("answered: official and the number as they are", [sweepKindOf({ kind: "answered", official: true, attemptNumber: 2 }), sweepKindOf({ kind: "answered", official: false, attemptNumber: 3 })],
+      [{ official: true, attemptNumber: 2 }, { official: false, attemptNumber: 3 }]);
+    eq("skipped and failed: null, never \"not official\"", [sweepKindOf({ kind: "skipped" }), sweepKindOf({ kind: "failed" })], [null, null]);
   }
 
   /* ---------------- (iv) the start date ---------------- */
@@ -686,6 +692,21 @@ async function main() {
     eq("is a UTC midnight ISO instant", /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/.test(WEBHOOK_HOLD_SWEEP_FROM), true);
     eq("parses to the same instant", new Date(WEBHOOK_HOLD_SWEEP_FROM).toISOString(), WEBHOOK_HOLD_SWEEP_FROM);
     eq("is not after today's date in UTC (a future date would hide every held row)", Date.parse(WEBHOOK_HOLD_SWEEP_FROM) <= Date.now(), true);
+  }
+
+  console.log("\n(iv) SCORM_LATCH_FROM (ADR 0024 note F1)");
+  {
+    // A UTC time after the staging deploy of the latched SCORM route has finished; never moved once a sweep has run past it.
+    eq("the literal", SCORM_LATCH_FROM, "2026-12-30T10:00:00.000Z");
+    // The step that is easy to forget: PR checks run this file with GitHub's own variables, so while the placeholder stands a
+    // pull request into main is red, and so is main. A push to any other branch, and a run on a PC, are not.
+    const mustBeSet = (env: Record<string, string | undefined>) => env.GITHUB_REF === "refs/heads/main" || env.GITHUB_BASE_REF === "main";
+    eq("on main, and on a pull request into main, the placeholder is gone: set SCORM_LATCH_FROM first", mustBeSet(process.env) && SCORM_LATCH_FROM.startsWith("9999"), false);
+    eq("…that rule: main, a pull request into it, a branch's push, a pull request into another branch, a PC",
+      [{ GITHUB_REF: "refs/heads/main" }, { GITHUB_REF: "refs/pull/7/merge", GITHUB_BASE_REF: "main" }, { GITHUB_REF: "refs/heads/feat/x", GITHUB_BASE_REF: "" }, { GITHUB_REF: "refs/pull/7/merge", GITHUB_BASE_REF: "feat/x" }, {}].map(mustBeSet),
+      [true, true, false, false, false]);
+    eq("parses to the same instant", new Date(SCORM_LATCH_FROM).toISOString(), SCORM_LATCH_FROM);
+    eq("is not before WEBHOOK_HOLD_SWEEP_FROM", Date.parse(SCORM_LATCH_FROM) >= Date.parse(WEBHOOK_HOLD_SWEEP_FROM), true);
   }
 
   /* ---------------- (v) the ceilings ---------------- */
@@ -699,7 +720,7 @@ async function main() {
   }
 
   /* ---------------- (vi) a Preview is never selected ---------------- */
-  console.log("\n(vi) a Preview is never selected (ADR 0024 P2-5 item 5b)");
+  console.log("\n(vi) a Preview is never selected, and the one decision of a run");
   {
     type Held = Row & { context_kind?: string };
     const NO_CONTEXT_COLUMN = { code: "42703", message: "column course_attempts.context_kind does not exist" };
@@ -718,57 +739,44 @@ async function main() {
     const o1: Held = { ...row("o1", "2026-11-04T11:30:00.000Z"), context_kind: "individual" };
     const pv: Held = { ...row("pv", "2026-11-04T11:20:00.000Z"), context_kind: "preview" };
     const o2: Held = { ...row("o2", "2026-11-04T11:10:00.000Z"), context_kind: "path" };
-    /** classify that records the state each call was handed. */
-    const stateDeps = () => {
-      const states: unknown[] = [];
-      const rec = recordingDeps({ o1: OFFICIAL(1), pv: OFFICIAL(1), o2: OFFICIAL(1) });
-      const deps: SweepDeps = {
-        ...rec.deps,
-        classify: async (svc, id, previews) => {
-          states.push(previews);
-          return rec.deps.classify(svc, id);
-        },
-      };
-      return { deps, states, classified: rec.classified, fires: rec.fires };
-    };
+    const three = () => recordingDeps({ o1: OFFICIAL(1), pv: OFFICIAL(1), o2: OFFICIAL(1) });
 
     {
       const { client, queries } = fakeClient(previewAware([o1, pv, o2]));
-      const { deps, classified, fires, states } = stateDeps();
+      const { deps, classified, fires } = three();
       const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps, BIG));
       eq("the sweep: a completed cmi5 Preview between two held official rows is never classified or fired", [classified, fires.map(([id]) => id)], [["o1", "o2"], ["o1", "o2"]]);
       eq("…the result names it nowhere", [res.scanned, res.fired, res.skipped, res.unfired], [2, ["o1", "o2"], [], []]);
       eq("…the selection carries neq context_kind preview beside neq status abandoned", all(queries[0], "neq"), [["status", "abandoned"], ["context_kind", "preview"]]);
-      eq("…every classify is handed the run's one decision, decided by the page (the filter applies)",
-        [states.every((s) => s === states[0]), (states[0] as { applies: boolean | null })?.applies], [true, true]);
     }
     {
       const { client, queries } = fakeClient(previewAware([o1, pv, o2]));
-      const { deps, classified } = stateDeps();
+      const { deps, classified } = three();
       await captureWarn(() => sweepHeldWebhooks(client, deps, { pageSize: 1, maxFires: 10, maxScanned: 10 }));
       eq("{pageSize 1}: every page carries the filter, and the Preview is never on one", [queries.map(filtered), classified], [[true, true, true], ["o1", "o2"]]);
     }
     {
       const { client, queries } = fakeClient(previewAware([o1, pv, o2]));
-      const { deps, classified } = stateDeps();
+      const { deps, classified } = three();
       const s = await heldWebhookSummary(client, "org-1", { classify: deps.classify, now: deps.now }, { maxScanned: 10 });
       eq("the provider: the Preview is never classified nor counted", [classified, s.count, s.oldestCompletedAt], [["o1", "o2"], 2, o2.completed_at]);
       eq("…its selection carries the filter", filtered(queries[0]), true);
     }
     {
       // A database without 0107: no Preview by mode can exist there, and the run reads today's selection after one failed read.
-      const { client, queries } = fakeClient(previewAware([o1, o2], { no0107: true }));
-      const { deps, classified, states } = stateDeps();
+      const { client, queries, scorm } = fakeClient(previewAware([o1, o2], { no0107: true }));
+      const { deps, classified } = three();
       const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps, { pageSize: 1, maxFires: 10, maxScanned: 10 }));
       eq("without 0107: the first select answers 42703 and is made once more without the filter; every later page is unfiltered",
         queries.map(filtered), [true, false, false, false]);
       eq("…one failed read for the whole run, then today's rows", [res.error, classified], [undefined, ["o1", "o2"]]);
-      eq("…every classify is handed the same decision: the filter does not apply",
-        [states.every((s) => s === states[0]), (states[0] as { applies: boolean | null })?.applies], [true, false]);
+      eq("…today's selection is cmi5 and xAPI alone, with no marker and no stamp named", queries.slice(1).map((q) => [arg(q, "in", "course_versions.manifest_type")?.[1], arg(q, "is", "webhook_skip_reason"), arg(q, "not")]),
+        [1, 2, 3].map(() => [["cmi5", "xapi"], undefined, undefined]));
+      eq("…and no scorm12 select is ever made", scorm.length, 0);
     }
     {
       const { client, queries } = fakeClient(previewAware([o1, o2], { no0107: true }));
-      const { deps } = stateDeps();
+      const { deps } = three();
       const s = await heldWebhookSummary(client, "org-1", { classify: deps.classify, now: deps.now }, { maxScanned: 10 });
       eq("the provider without 0107: one failed read, then today's count", [queries.map(filtered), s.count, s.error], [[true, false], 2, null]);
     }
@@ -782,25 +790,185 @@ async function main() {
       const failed = await heldWebhookPage(other.client, { olderThanIso: SWEEP_LT });
       eq("…any other error is returned as it is, never retried without the filter", [failed, other.queries.length], [{ rows: [], error: "canceling statement due to statement timeout" }, 1]);
     }
-    {
-      // The real classifyAttempt, as the cron route and the Attention collector pass it: its list read carries the run's decision.
-      const listQueries: Query[] = [];
-      const { client } = fakeClient((q) => {
-        if (q.table === "course_versions") return { data: [{ id: "v1" }] };
-        if (q.table === "course_attempts" && String(arg(q, "select")?.[0] ?? "").includes("course_versions!inner(manifest_type)")) return previewAware([o1, pv])(q);
-        if (q.table === "course_attempts" && arg(q, "eq", "id")) {
-          return { data: { id: "o1", user_id: "u1", organization_id: "o1", course_version_id: "v1", course_versions: { course_id: "c1" }, is_revision: false } };
-        }
-        if (q.table === "course_attempts" && arg(q, "eq", "user_id")) {
-          listQueries.push(q);
-          return { data: [{ id: "o1", score: 0.8, started_at: "2026-11-03T00:00:00.000Z", completed_at: o1.completed_at, completion_status: "completed", success_status: "unknown", status: "completed", is_revision: false }] };
-        }
-        return { data: [] };
+    for (const column of ["webhook_skip_reason", "side_effects_at"]) {
+      // Whichever of 0107's three filtered columns the database names first, the fallback is the same.
+      const error = { code: "42703", message: `column course_attempts.${column} does not exist` };
+      const { client, queries, scorm } = fakeClient((q) => (arg(q, "is", "webhook_skip_reason") ? { error } : { data: [{ id: "o1", completed_at: o1.completed_at }] }));
+      const { deps } = recordingDeps({ o1: NOT_OFFICIAL });
+      const { value: res } = await captureWarn(() => sweepHeldWebhooks(client, deps, BIG));
+      eq(`without 0107, the error naming ${column}: today's selection`, [res.error, res.skipped, queries.length, scorm.length], [undefined, ["o1"], 2, 0]);
+      eq("…and no marker is written there, even on a definite not official", queries.filter(isMarkerWrite).length, 0);
+    }
+  }
+
+  /* ---------------- (vii) every type, the marker, the F1 bound ---------------- */
+  console.log("\n(vii) the hold sweep for every manifest type (ADR 0024 step 31, note F1), on a fake that evaluates the filters");
+  {
+    type A = {
+      id: string; completed_at: string; manifest_type: string; organization_id: string; status: string; completion_status: string; success_status: string;
+      context_kind: string; completion_webhook_at: string | null; webhook_skip_reason: string | null; side_effects_at: string | null;
+    };
+    const at = (iso: string, over: Partial<A> & { id: string }): A => ({
+      completed_at: iso, manifest_type: "cmi5", organization_id: "o1", status: "completed", completion_status: "completed", success_status: "unknown",
+      context_kind: "individual", completion_webhook_at: null, webhook_skip_reason: null, side_effects_at: iso, ...over,
+    });
+    /** Microseconds since the epoch, as Postgres compares a timestamptz. */
+    const us = (iso: string) => BigInt(Math.floor(Date.parse(iso) / 1000)) * BigInt(1_000_000) + BigInt((/\.(\d+)/.exec(iso)?.[1] ?? "").padEnd(6, "0").slice(0, 6));
+    /** One table: every filter, the order, the limit and every update are evaluated. */
+    const table = (rows: A[]) => {
+      const reads: string[][] = [];
+      const writes: Array<{ patch: unknown; hit: string[] }> = [];
+      const from = () => {
+        const tests: Array<(r: A) => boolean> = [];
+        let limit = Infinity;
+        let patch: Partial<A> | null = null;
+        const value = (r: A, col: string) => (r as unknown as Record<string, unknown>)[col.replace("course_versions.", "")];
+        const add = (t: (r: A) => boolean) => { tests.push(t); return b; };
+        const b: Record<string, unknown> = {
+          select: () => b,
+          order: () => b,
+          update: (x: Partial<A>) => { patch = x; return b; },
+          limit: (n: number) => { limit = n; return b; },
+          eq: (c: string, v: unknown) => add((r) => value(r, c) === v),
+          neq: (c: string, v: unknown) => add((r) => value(r, c) !== v),
+          is: (c: string, v: unknown) => add((r) => value(r, c) === v),
+          not: (c: string, _is: string, v: unknown) => add((r) => value(r, c) !== v),
+          in: (c: string, v: unknown[]) => add((r) => v.includes(value(r, c))),
+          lt: (_c: string, v: string) => add((r) => us(r.completed_at) < us(v)),
+          gte: (_c: string, v: string) => add((r) => us(r.completed_at) >= us(v)),
+          or: (e: string) => {
+            if (e === COMPLETENESS_OR) return add((r) => r.completion_status === "completed" || r.success_status === "passed");
+            const m = /^completed_at\.lt\."([^"]+)",and\(completed_at\.eq\."([^"]+)",id\.lt\."([^"]+)"\)$/.exec(e);
+            if (!m) throw new Error(`an or the fake does not know: ${e}`);
+            return add((r) => us(r.completed_at) < us(m[1]) || (us(r.completed_at) === us(m[2]) && r.id < m[3]));
+          },
+          then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => {
+            const hit = rows.filter((r) => tests.every((t) => t(r)));
+            if (patch) {
+              hit.forEach((r) => Object.assign(r, patch));
+              writes.push({ patch, hit: hit.map((r) => r.id) });
+              return Promise.resolve({ data: null, error: null }).then(res, rej);
+            }
+            hit.sort((x, y) => (us(x.completed_at) === us(y.completed_at) ? (x.id < y.id ? 1 : -1) : us(x.completed_at) < us(y.completed_at) ? 1 : -1));
+            const page = hit.slice(0, limit);
+            reads.push(page.map((r) => r.id));
+            return Promise.resolve({ data: page.map((r) => ({ id: r.id, completed_at: r.completed_at })), error: null }).then(res, rej);
+          },
+        };
+        return b;
+      };
+      return { client: { from } as never, reads, writes };
+    };
+    /** Hours after the SCORM bound, whatever its value: the cases below hold for the placeholder and for the real one. */
+    const after = (hours: number, us3 = "") => new Date(Date.parse(SCORM_LATCH_FROM) + hours * 3_600_000).toISOString().replace("Z", `${us3}Z`);
+    const LATE = () => new Date(Date.parse(SCORM_LATCH_FROM) + 20 * 3_600_000);
+    const sweepAt = async (rows: A[], kinds: Record<string, Kind>, now: () => Date, opts = BIG as { pageSize?: number; maxFires?: number; maxScanned?: number }) => {
+      const t = table(rows);
+      const rec = recordingDeps(kinds, (id) => {
+        rows.find((r) => r.id === id)!.completion_webhook_at = "sent";
+        return true;
       });
-      const fires: Array<[string, number | null]> = [];
-      const res = (await captureWarn(() => sweepHeldWebhooks(client, { classify: classifyAttempt, fire: async (id, n) => { fires.push([id, n]); return true; } }, BIG))).value;
-      eq("the real classifyAttempt in the sweep: the Preview is not selected, the official row fires as number 1", [res.fired, fires], [["o1"], [["o1", 1]]]);
-      eq("…its list read carries the preview filter", listQueries.map(filtered), [true]);
+      const { value: res, lines } = await captureWarn(() => sweepHeldWebhooks(t.client, { ...rec.deps, now }, opts));
+      return { ...t, ...rec, res, lines };
+    };
+    const allOfficial = (rows: A[]) => Object.fromEntries(rows.map((r) => [r.id, OFFICIAL(1)]));
+
+    {
+      const rows = ["cmi5", "xapi", "scorm12"].map((manifest_type, i) => at(after(3 - i), { id: manifest_type, manifest_type }));
+      const w = await sweepAt(rows, allOfficial(rows), LATE);
+      eq("completed after the bound: a cmi5, an xAPI and a scorm12 row each fire, newest first", w.res.fired, ["cmi5", "xapi", "scorm12"]);
+    }
+    {
+      // The paste-window rows: their message went inline, unlatched, and the completion sweep stamped them.
+      const window = ["2026-11-05T00:00:00.000Z", "2026-12-20T08:00:00.000Z"].map((iso, i) => at(iso, { id: `s${i}`, manifest_type: "scorm12" }));
+      const edge = at(new Date(Date.parse(SCORM_LATCH_FROM) - 1).toISOString(), { id: "edge", manifest_type: "scorm12" });
+      const own = at("2026-12-20T07:00:00.000Z", { id: "x1" });
+      const rows = [...window, edge, own];
+      const w = await sweepAt(rows, allOfficial(rows), LATE);
+      eq("F1: a stamped scorm12 row completed before SCORM_LATCH_FROM is never classified, fired or marked, up to its last millisecond; the cmi5 row beside it fires",
+        [w.classified, w.res.fired, rows.map((r) => r.webhook_skip_reason)], [["x1"], ["x1"], [null, null, null, null]]);
+      const first = at(SCORM_LATCH_FROM, { id: "first", manifest_type: "scorm12" });
+      eq("F1: one completed at the bound itself is held", (await sweepAt([first], allOfficial([first]), LATE)).res.fired, ["first"]);
+    }
+    {
+      const base = "2026-12-20T08:00:00.000Z";
+      const rows = [
+        at(base, { id: "ok" }),
+        at(base, { id: "pre", webhook_skip_reason: "pre_0107" }),
+        at(base, { id: "not", webhook_skip_reason: "not_official" }),
+        at(base, { id: "out", webhook_skip_reason: "out_of_scope" }),
+        at(base, { id: "sent", completion_webhook_at: base }),
+        at(base, { id: "unstamped", side_effects_at: null }),
+        at(base, { id: "preview", context_kind: "preview" }),
+        at(base, { id: "abandoned", status: "abandoned" }),
+        at(base, { id: "open", completion_status: "incomplete" }),
+        at("2026-11-04T23:59:59.999Z", { id: "old" }),
+      ];
+      const w = await sweepAt(rows, allOfficial(rows), LATE);
+      eq("a marked, sent, unstamped, preview (0107's backfill stamped those), abandoned, incomplete or too old row is not selected", w.classified, ["ok"]);
+      eq("…no row's marker changed", rows.map((r) => r.webhook_skip_reason).filter(Boolean), ["pre_0107", "not_official", "out_of_scope"]);
+    }
+    {
+      // The two reads as one newest-first page: neither type hides the other, and the cursor loses and repeats nothing.
+      const rows = [
+        at(after(9), { id: "c1" }), at(after(8), { id: "s1", manifest_type: "scorm12" }), at(after(7), { id: "s2", manifest_type: "scorm12" }),
+        at(after(6), { id: "c2", manifest_type: "xapi" }), at(after(5, "400"), { id: "a9" }), at(after(5, "456"), { id: "a1", manifest_type: "scorm12" }),
+        at(after(4), { id: "t2", manifest_type: "scorm12" }), at(after(4), { id: "t1" }), at(after(4), { id: "t3" }), at(after(1), { id: "s9", manifest_type: "scorm12" }),
+      ];
+      const order = ["c1", "s1", "s2", "c2", "a1", "a9", "t3", "t2", "t1", "s9"];
+      for (const pageSize of [1, 2, 3, 10]) {
+        const fresh = rows.map((r) => ({ ...r }));
+        const w = await sweepAt(fresh, Object.fromEntries(rows.map((r) => [r.id, null])), LATE, { pageSize, maxFires: 100, maxScanned: 100 });
+        eq(`{pageSize ${pageSize}}: one order over both reads, microseconds and equal instants included, each row once`, w.classified, order);
+      }
+      const page = await heldWebhookPage(table(rows).client, { olderThanIso: after(20), pageSize: 3 });
+      eq("a page is cut to its size", page.rows.map((r) => r.id), order.slice(0, 3));
+    }
+    {
+      const base = (h: number) => `2026-12-20T0${h}:00:00.000Z`;
+      const rows = [at(base(9), { id: "n1", manifest_type: "cmi5" }), at(base(8), { id: "h1" }), at(base(7), { id: "z1" }), at(base(6), { id: "i1" }), at(base(5), { id: "e1" }), at(base(4), { id: "o1" })];
+      const w = await sweepAt(rows, { n1: NOT_OFFICIAL, h1: null, z1: OFFICIAL(null), i1: NO_NUMBER, e1: "throw", o1: OFFICIAL(3) }, LATE);
+      eq("a definite not official is marked, once, by its id", w.writes, [{ patch: { webhook_skip_reason: "not_official" }, hit: ["n1"] }]);
+      eq("…no answer, no number, or a throw leaves no marker", rows.map((r) => r.webhook_skip_reason), ["not_official", null, null, null, null, null]);
+      eq("…each of them is skipped, and the official row fires with the writer's number", [w.res.skipped, w.fires], [["n1", "h1", "z1", "i1", "e1"], [["o1", 3]]]);
+      const again = await sweepAt(rows, { n1: OFFICIAL(1), h1: OFFICIAL(1) }, LATE);
+      eq("the next run: the marked row is gone for good, the unanswered ones are retried", [again.classified, again.res.fired], [["h1", "z1", "i1", "e1"], ["h1"]]);
+    }
+    {
+      // A held first attempt whose learner completed a granted retake before the first message left. The retake's
+      // own message, number 2, went in its request; the writer now calls the first row not official, number 1.
+      const first = at("2026-12-20T08:00:00.000Z", { id: "first" });
+      const retake = at("2026-12-20T09:00:00.000Z", { id: "retake", success_status: "passed", completion_webhook_at: "2026-12-20T09:00:01.000Z" });
+      const rows = [first, retake];
+      const kinds: Record<string, Kind> = { first: { official: false, attemptNumber: 1 }, retake: OFFICIAL(2) };
+      const w = await sweepAt(rows, kinds, LATE);
+      eq("a held first attempt overtaken by a completed retake: nothing is sent for it, and it is marked once",
+        [w.classified, w.fires, w.writes], [["first"], [], [{ patch: { webhook_skip_reason: "not_official" }, hit: ["first"] }]]);
+      eq("…the retake's row, sent in its own request, is left as it was", [retake.webhook_skip_reason, retake.completion_webhook_at], [null, "2026-12-20T09:00:01.000Z"]);
+      const again = await sweepAt(rows, kinds, LATE);
+      eq("…and the next run selects neither", [again.res.scanned, again.classified, again.writes], [0, [], []]);
+    }
+    {
+      // Migration 0107's backfill stamped every complete row, Previews included, and the writer answers "skipped" for
+      // one, so no sweep would ever mark it: without the filter it would keep a place in every page.
+      const stamped = (context_kind: string) => at("2026-12-20T08:00:00.000Z", { id: "p1", context_kind });
+      const page = async (r: A) => (await heldWebhookPage(table([r]).client, { olderThanIso: after(20) })).rows.map((x) => x.id);
+      eq("a stamped Preview row is not selected; the same row of another context is", [await page(stamped("preview")), await page(stamped("individual"))], [[], ["p1"]]);
+    }
+    {
+      // Between the page and the marker another caller sends the message, or marks the row.
+      for (const [name, over] of [["latched", { completion_webhook_at: "sent" }], ["marked", { webhook_skip_reason: "out_of_scope" }]] as const) {
+        const r = at("2026-12-20T08:00:00.000Z", { id: "r1" });
+        const t = table([r]);
+        await captureWarn(() => sweepHeldWebhooks(t.client, { classify: async () => { Object.assign(r, over); return { official: false, attemptNumber: 2 }; }, fire: async () => true, now: LATE }, BIG));
+        eq(`a row ${name} meanwhile is left as it is`, [t.writes.map((x) => x.hit), r.webhook_skip_reason], [[[]], name === "marked" ? "out_of_scope" : null]);
+      }
+    }
+    {
+      const failing = fakeClient((q) => (isMarkerWrite(q) ? { error: { code: "57014", message: "canceling statement due to statement timeout" } } : { data: [{ id: "n1", completed_at: "2026-12-20T08:00:00.000Z" }] }));
+      const { deps } = recordingDeps({ n1: NOT_OFFICIAL });
+      const { value: res, lines } = await captureWarn(() => sweepHeldWebhooks(failing.client, deps, BIG));
+      eq("the marker write failing: the row is skipped, the run goes on, one line with the id and the code", [res.skipped, res.error, lines[0]], [["n1"], undefined, "[integrations] not_official marker failed: n1 57014"]);
     }
   }
 

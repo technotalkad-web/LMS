@@ -59,9 +59,8 @@ const RESOLVER = "lib/auth/org-membership.ts";
 type Cls = "own-access" | "own-other" | "subject" | "recipient";
 type Entry = { cls: Cls; reason: string; status?: "query"; notCaller?: string };
 
-/** The reader's own row read for another purpose: exactly these five (H.2). */
+/** The reader's own row read for another purpose: exactly these four (H.2; the fifth, the commit route's, left with ADR 0024 phase 3). */
 const OWN_OTHER = [
-  "app/api/scorm/[attemptId]/commit/route.ts#POST#1",
   "app/[org]/(learner)/leaderboard/_components/vertical-board.tsx#VerticalBoard#1",
   "app/[org]/(learner)/profile/page.tsx#memQ#1",
   "lib/manager/coverage.ts#memQ#1",
@@ -76,7 +75,6 @@ const READS: Record<string, Entry> = {
   "lib/auth/org-membership.ts#countingAmong#1": { cls: "recipient", status: "query", reason: "countingAmong: which of a few people (one claim of the waiting list) are active members that count, read again before their mail is sent" },
 
   // ---- own row, another purpose (OWN_OTHER) ----
-  "app/api/scorm/[attemptId]/commit/route.ts#POST#1": { cls: "own-other", reason: "the learner's employee id for the CRM webhook, after the resolver let the commit in" },
   "app/[org]/(learner)/leaderboard/_components/vertical-board.tsx#VerticalBoard#1": { cls: "own-other", reason: "the viewer's own vertical, for the vertical board (page behind requireOrgAccess)" },
   "app/[org]/(learner)/profile/page.tsx#memQ#1": { cls: "own-other", reason: "the viewer's own profile fields (page behind requireOrgAccess)" },
   "lib/manager/coverage.ts#memQ#1": { cls: "own-other", reason: "the viewer's own vertical and department, for the manager's coverage" },
@@ -342,7 +340,7 @@ console.log("\nEvery read of organization_members under app/, lib/ and component
   const by = (c: Cls) => found.reads.filter((r) => READS[r.key]?.cls === c);
   eq("the reader's own row is read to decide access only in lib/auth/",
     [...new Set(by("own-access").map((r) => r.file))], ["lib/auth/org-membership.ts"]);
-  eq("the own row read for another purpose: exactly the five of H.2", by("own-other").map((r) => r.key).sort(), [...OWN_OTHER].sort());
+  eq("the own row read for another purpose: exactly the four left of H.2", by("own-other").map((r) => r.key).sort(), [...OWN_OTHER].sort());
   console.log(`  (${found.reads.length} reads: ${by("own-access").length} own-access, ${by("own-other").length} own-other, ${by("subject").length} subject, ${by("recipient").length} recipient)`);
   eq("every recipient read filters status = 'active' in its query",
     by("recipient").filter((r) => !r.activeInQuery).map((r) => r.key), []);

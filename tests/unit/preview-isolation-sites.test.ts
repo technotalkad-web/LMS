@@ -447,7 +447,7 @@ const READERS: Array<[string, string]> = [
   ["app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx :: PathReportsPage :: preview", "item 1c: the official-verdict read"],
   ["app/api/learning-paths/[id]/learners/export/route.ts :: GET :: preview", "item 1c: the path learners CSV"],
   ["lib/attention/collect.ts :: ignoredPassItems :: preview", "item 1c: the Attention Center's ignored-pass items"],
-  // P2-5 item 5b: the held-webhook sweep and the Attention count built on it; phase 3's writer replaces it.
+  // P2-5 item 5b: the held-webhook sweep and the Attention count built on it. The filter stays after phase 3: 0107's backfill stamped complete previews.
   ["lib/integrations/webhook-hold.ts :: heldWebhookPage :: preview", "P2-5 item 5b: the hold sweep's and the Attention Center's held selection (one decision per run)"],
   // Phase 1 (step 49): the Individual product's reads; a preview is not Individual.
   ["app/[org]/(admin)/library/[courseId]/learners/page.tsx :: LearnersPage :: individual", "phase 1: the Individual context only"],
@@ -455,8 +455,8 @@ const READERS: Array<[string, string]> = [
 ];
 /** In scope, not filtered by this slice: each with its reason and the phase that closes it. */
 const EXEMPT: Array<[string, string]> = [
-  ["lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt :: none",
-    "the completion webhook of one attempt, not a feed: P2-5 item 5 (step 60) keeps the write routes from calling it for a preview, and phase 3 fires it from the writer's official claim (step 80's webhook row)"],
+  ["lib/integrations/webhook.ts :: readRow :: none",
+    "the completion webhook of one attempt, not a feed: the completion writer skips a preview (step 60), so neither write route nor the sweep calls it for one (step 80's webhook row)"],
   ["lib/interactions/labels.ts :: readChunk :: none",
     "question labels only: the text a stored statement gives a question id, through an attempts embed by version; no learner identity, no count and no date (no phase: not a learner record)"],
 ];
@@ -467,7 +467,11 @@ const EXEMPT: Array<[string, string]> = [
   eq("no listed reader reads without a filter", READERS.filter(([k]) => k.endsWith(":: none")).map(([k]) => k), []);
   eq("non-vacuous: the scan found the plan's item 1 and 1c readers and P2-5's held selection", raw.filter((s) => s.filter === "preview").length, 16);
   const writes = allSites.filter((s) => s.kind === "write" && RAW_SCOPE(s.file)).map((s) => `${s.file} :: ${s.fn}`);
-  eq("the only write in scope is the webhook latch (not a read)", writes, ["lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt"]);
+  eq("the only writes in scope are the webhook latch and the two terminal markers of ADR 0024 step 31 (not reads)", writes, [
+    "lib/integrations/webhook-hold.ts :: markNotOfficial",
+    "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
+    "lib/integrations/webhook.ts :: fireCompletionWebhookForAttempt",
+  ]);
   // The progress route shares one decision for the pre-selection and every batch.
   const route = read("app/api/integrations/progress/route.ts");
   eq("the CRM progress route: one decision for the request, passed to the pre-selection and every buildProgress call",
@@ -639,8 +643,6 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
 {
   /** Each read P2-5 filters outside the launch page, by its scanner key; each must read `preview`. */
   const FIVE_B: Array<[string, string]> = [
-    ["lib/scoring/attempt-kind.ts :: listFor :: preview", "item 5b: the list classifyAttempt scores (phase 3's writer replaces it)"],
-    ["app/api/scorm/[attemptId]/commit/route.ts :: finishedPathsOf :: preview", "item 5b: the commit route's path-completion read (phase 3's writer replaces it)"],
     ["app/[org]/(learner)/courses/[courseId]/page.tsx :: CourseDetailPage :: preview", "item 4: the course page's own record ('Request another attempt' follows the attempt's context)"],
     ["lib/courses/learner-history.ts :: countLearnerAttempts :: preview", "item 4: the record-protection count, by context_kind"],
     ["app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: POST :: preview", "item 4: the restart's classes, by context_kind"],
@@ -649,12 +651,16 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
     ["app/api/attempt-requests/bulk/route.ts :: POST :: individual", "the bulk grant: who failed, one decision for every page (a path's rows by its key)"],
     ["lib/attempts/grant.ts :: grantExtraAttempts :: individual", "the ticket grant: who failed the Individual course, one decision for every page"],
   ];
-  const files = new Set(FIVE_B.map(([k]) => k.split(" :: ")[0]));
+  // Two files whose filtered list read went with the old official rule (ADR
+  // 0024 step 28): still watched, so a new unfiltered read there fails below.
+  const WATCHED = ["lib/scoring/attempt-kind.ts", "app/api/scorm/[attemptId]/commit/route.ts"];
+  const files = new Set([...FIVE_B.map(([k]) => k.split(" :: ")[0]), ...WATCHED]);
   const found = reads.filter((s) => files.has(s.file)).map(key);
   eq("every listed read is found, filtered", FIVE_B.map(([k]) => k).filter((k) => !found.includes(k)), []);
-  // The files' other reads, none in item 5b's list: the commit route's bound
-  // row and its completion-email row (both by the attempt's id), the status
-  // route's own attempt, classifyAttempt's own row, the restart's selection
+  // The files' other reads, none in item 5b's list: the commit
+  // route's bound row (by the attempt's id), classifyAttemptInContext's own
+  // row (it answers "not official" for a preview by the row's own
+  // context_kind), the restart's selection
   // (fetchAll by version: every open row is restarted, and the listed read
   // splits the classes), and officialFailedAttemptId, the attempt page's
   // ignored-pass remedy line (a learner's list on the course, read for an
@@ -664,9 +670,8 @@ console.log("\n(g) P2-5 items 4 and 5b: the reads that must not count a preview 
   eq("…and the files' unfiltered reads are exactly the known single-row or selection reads", found.filter((k) => k.endsWith(":: none")).sort(), [
     "app/api/courses/[courseId]/packages/[packageId]/versions/[versionId]/restart/route.ts :: select :: none",
     "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
-    "app/api/scorm/[attemptId]/commit/route.ts :: POST :: none",
+    "lib/scoring/attempt-kind.ts :: classifyAttemptInContext :: none",
     "lib/scoring/attempt-kind.ts :: officialFailedAttemptId :: none",
-    "lib/scoring/attempt-kind.ts :: readAttempt :: none",
   ]);
   // P2-7 (step 27): Continue's wait and the status route read the learner's
   // rows through readContextResult in the attempt's own context, so neither

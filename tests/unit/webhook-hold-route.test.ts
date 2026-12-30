@@ -2,8 +2,9 @@
  * Unit test for ADR 0015 steps 3, 4 and 5 on the real routes: the statements
  * route and the cron route run for real under a stubbed PostgREST fetch (the
  * precedent of revision-gate.test.ts), so the real processStatement, the real
- * classifyAttempt, the real order of fireCompletionWebhookForAttempt, the real
- * latch predicate and the real payload are what is asserted.
+ * client of the completion writer (both routes'; the stub plays the SQL
+ * function), the real order of fireCompletionWebhookForAttempt, the real latch
+ * predicate and the real payload are what is asserted.
  *
  *   (i)   the statements route: the decision's every outcome, the two log lines,
  *         the order (every read, then the latch, then the POST), the predicate,
@@ -20,22 +21,14 @@
  *         (lib/ops/completion-sweep.ts), so the order is the drain call, the
  *         refresh, the held-row select, the heartbeat;
  *   (iii) one unscored row across both routes: held, swept, re-fired;
- *   (v)   the budget: classifyCost and fireCost measured under the stub, the two
- *         inequalities of the header of lib/integrations/webhook-hold.ts asserted
- *         with the exported constants, and the provider's sequential round-trip
- *         count printed. ADR 0024 P2-5 item 5b: the held selection and
- *         classifyAttempt's list drop previews (`context_kind=neq.preview`); the
- *         stub's `no0107` mode answers that filter with the missing-column
- *         error, so the one failed read per run on a database without 0107 is
- *         counted, with and without 0103. The drain (ADR 0024 note of
- *         2026-11-16, "Subrequests"): the stub answers
- *         rpc/sweep_completion_side_effects_timed 'done' by default, 'time' on
- *         every call for the worst case with 0107 (GAMIFICATION_DRAIN_MAX_CALLS
- *         calls), and PGRST202 in its no-0107 and no-0103 modes (such a
- *         database has no 0112), or when told to on a database with 0107. The
- *         drain calls are counted in the rule's per-row `+ 2`, which holds
- *         while GAMIFICATION_DRAIN_MAX_CALLS is at most 2 x SWEEP_MAX_SCANNED
- *         (pinned below); the rule's formula does not change;
+ *   (v)   the budget: the cost of one classification (the completion writer's
+ *         retry form in the sweep, classifyAttemptInContext in the provider), of
+ *         a fire in each scope and of a marker, measured under the stub; the two
+ *         sums of the header of lib/integrations/webhook-hold.ts asserted with
+ *         the exported constants; and a whole cron request at the caps, with the
+ *         completion sweep's drain answering 'time' on every call
+ *         (GAMIFICATION_DRAIN_MAX_CALLS), and without 0107, where the drain and
+ *         the writer answer PGRST202;
  *   (vi)  the keyset URL: heldWebhookPage called directly with a cursor, its
  *         decoded query asserted. The cron route never sends a cursor while the
  *         caps are at or below HELD_PAGE_SIZE, so this is the only proof of how
@@ -52,20 +45,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { fireCompletionWebhook, fireCompletionWebhookForAttempt } from "../../lib/integrations/webhook";
+import { fireCompletionWebhookForAttempt } from "../../lib/integrations/webhook";
 import {
   HELD_MAX_SCANNED,
   HELD_PAGE_SIZE,
   SWEEP_MAX_FIRES,
   SWEEP_MAX_SCANNED,
+  SCORM_LATCH_FROM,
   WEBHOOK_HOLD_SWEEP_FROM,
   WORKERS_SUBREQUEST_BUDGET,
   heldWebhookPage,
   heldWebhookSummary,
   type SweepResult,
 } from "../../lib/integrations/webhook-hold";
-import { classifyAttempt } from "../../lib/scoring/attempt-kind";
+import { classifyAttemptInContext } from "../../lib/scoring/attempt-kind";
 import { GAMIFICATION_DRAIN_MAX_CALLS } from "../../lib/ops/completion-sweep";
+import { isComplete, writerAnswer } from "./writer-answer";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -77,17 +72,19 @@ const eq = (n: string, got: unknown, want: unknown) => {
 type Row = Record<string, unknown>;
 type Req = { method: string; url: URL; path: string; select: string; body: string; headers: Headers };
 type Failure =
-  | "bound" | "after" | "afterThrow" | "payload" | "settings" | "held" | "refresh" | "classifyRead" | "classifyVersions" | "classifyList" | "no0103" | "no0107"
-  | "orgRead" | "memberRead" | "memberAbsent" | "profileRead" | "codeRead";
+  | "bound" | "after" | "afterThrow" | "payload" | "settings" | "held" | "refresh" | "no0103" | "no0107"
+  | "writer" | "marker" | "orgRead" | "memberRead" | "memberAbsent" | "profileRead" | "codeRead";
 
 // The exact select strings (supabase-js strips the spaces of the code's own). An
 // unmatched read answers [] and is collected, so a drift fails loudly.
 const AFTER_SELECT = "completion_status,success_status,score,completed_at,course_version_id";
-const PAYLOAD_SELECT = "organization_id,user_id,score,success_status,completed_at,course_versions(course_id,courses!course_versions_course_id_fkey(title))";
-const SETTINGS_SELECT = "webhook_url,webhook_secret";
+const PAYLOAD_BASE = "organization_id,user_id,score,success_status,completed_at,course_versions(course_id,courses!course_versions_course_id_fkey(title))";
+// ADR 0024 step 31: the context, the marker and the scope, on a database with 0107.
+const PAYLOAD_SELECT = `${PAYLOAD_BASE},context_kind,learning_path_id,journey_enrollment_id,journey_day_id,journey_day,webhook_skip_reason`;
+const SETTINGS_BASE = "webhook_url,webhook_secret";
+const SETTINGS_SELECT = `${SETTINGS_BASE},webhook_contexts`;
 const HELD_SELECT = "id,completed_at,course_versions!inner(manifest_type)";
-const KIND_BASE = "id,user_id,organization_id,course_version_id,course_versions!inner(course_id)";
-const LIST_BASE = "id,score,started_at,completed_at,completion_status,success_status,status";
+const CONTEXT_KIND_SELECT = "user_id,is_revision,status,context_kind,context_key,completion_status,success_status,course_versions!inner(course_id)";
 const PROCESS_SELECT_PREFIX = "*,course_versions(";
 
 const SUPABASE = "http://stub.supabase.test";
@@ -95,6 +92,7 @@ const HOOK = "http://127.0.0.1:1/hook";
 const AU = "https://publisher.example/au/1";
 const BOUND = "a1";
 const SIB = "22222222-2222-4222-8222-222222222222";
+const PATH = "33333333-3333-4333-8333-333333333333";
 const T0 = "2026-11-04T01:00:00.000Z";
 const T1 = "2026-10-29T10:00:00.000Z";
 const PG_TIMEOUT = { code: "57014", message: "canceling statement due to statement timeout" };
@@ -102,7 +100,6 @@ const PG_READ_ONLY = { code: "25006", message: "cannot execute UPDATE in a read-
 const NO_LATCH_COLUMN = { code: "42703", message: "column course_attempts.completion_webhook_at does not exist" };
 const NO_LATCH_COLUMN_ON_WRITE = { code: "PGRST204", message: "Could not find the 'completion_webhook_at' column of 'course_attempts' in the schema cache" };
 const NO_OTHER_COLUMN = { code: "42703", message: "column course_attempts.some_other_column does not exist" };
-const NO_FLAG_COLUMN = { code: "42703", message: "column course_attempts.is_revision does not exist" };
 const NO_CONTEXT_COLUMN = { code: "42703", message: "column course_attempts.context_kind does not exist" };
 // engineVersion null: a third-party AU, so the fail-then-pass cases keep the one-time upgrade (ADR 0017 step 3).
 const VERSION_EMBED = { id: "v1", manifest_data: { raw: { auId: AU }, unitCount: 4, engineVersion: null }, package_id: null };
@@ -116,6 +113,10 @@ let held: string[] = [];
 let fails = new Set<Failure>();
 let latchMode: "auto" | "lost" | "error" | "errorOnWrite" | "transient" | "readOnly" | "otherColumn" | "netFail" | "appliedThenLost" = "auto";
 let settings: Row | null = HOOK_SETTINGS;
+/** The organisation's webhook_contexts. */
+let contexts: "individual" | "all" = "individual";
+/** What the completion writer's answer is made into before it is sent; null leaves it as it is. */
+let garble: ((answer: Row) => unknown) | null = null;
 let storedRaw = new Map<string, unknown>();
 let retakeIds: string[] = [];
 let warnThrowsOn: string | null = null;
@@ -130,11 +131,23 @@ const reset = (...rows: Row[]) => {
   fails = new Set();
   latchMode = "auto";
   settings = HOOK_SETTINGS;
+  contexts = "individual";
+  garble = null;
   storedRaw = new Map();
   retakeIds = [];
   warnThrowsOn = null;
   drainMode = "done";
 };
+
+/** The row's place in its learner's completion order and whether it is official, as the SQL writer answers them (one context per learner here). */
+const verdictOf = (row: Row) => {
+  const done = [...attempts.values()]
+    .filter((r) => r.user_id === row.user_id && r.is_revision !== true && isComplete(r))
+    .sort((a, b) => (String(a.completed_at) < String(b.completed_at) ? -1 : 1));
+  const number = done.indexOf(row) + 1;
+  return { number, official: number === 1 || retakeIds.includes(String(row.id)) };
+};
+const NO_FUNCTION = { code: "PGRST202", message: "Could not find the function in the schema cache" };
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -160,6 +173,12 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     const row = attempts.get(id);
     if (method === "PATCH") {
       const patch = JSON.parse(body) as Row;
+      if ("webhook_skip_reason" in patch) {
+        if (fails.has("marker")) return json(PG_TIMEOUT, 500);
+        const free = !!row && (row.webhook_skip_reason ?? null) === null && (row.completion_webhook_at ?? null) === null;
+        if (free) Object.assign(row, patch);
+        return json([]);
+      }
       if (!("completion_webhook_at" in patch)) {
         // updateAttemptFailSoft reads [] as abandoned, so every other PATCH answers its row.
         if (row) Object.assign(row, patch);
@@ -194,7 +213,8 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       return json(row ? [{ completion_status: row.completion_status, success_status: row.success_status, score: row.score, completed_at: row.completed_at, course_version_id: row.course_version_id }] : []);
     }
     if (select === "organization_id") return json(row ? [{ organization_id: row.organization_id }] : []);
-    if (select === PAYLOAD_SELECT) {
+    if (select === PAYLOAD_SELECT || select === PAYLOAD_BASE) {
+      if (select === PAYLOAD_SELECT && (fails.has("no0107") || fails.has("no0103"))) return json(NO_CONTEXT_COLUMN, 400);
       if (fails.has("payload")) return json(PG_TIMEOUT, 500);
       if (!row) return json([]);
       return json([{
@@ -204,15 +224,17 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
         success_status: row.success_status,
         completed_at: row.completed_at,
         course_versions: { course_id: "c1", courses: { title: "Stub course" } },
+        ...(select === PAYLOAD_SELECT
+          ? { context_kind: row.context_kind ?? "individual", learning_path_id: row.learning_path_id ?? null, journey_enrollment_id: null, journey_day_id: null, journey_day: null, webhook_skip_reason: row.webhook_skip_reason ?? null }
+          : {}),
       }]);
     }
     // ADR 0024 P2-5 item 5b: the preview filter, on a database without 0107.
-    // Postgres names the select list's missing column before the filter's, so
-    // the is_revision answers below come first.
-    const noContext = fails.has("no0107") && url.searchParams.has("context_kind");
+    const noContext = (fails.has("no0107") || fails.has("no0103")) && url.searchParams.has("context_kind");
     if (select === HELD_SELECT) {
       if (fails.has("held")) return json(NO_LATCH_COLUMN, 400);
       if (noContext) return json(NO_CONTEXT_COLUMN, 400);
+      if (url.searchParams.get("course_versions.manifest_type") === "in.(scorm12)") return json([]); // every held row here is cmi5
       // Newest first is the order of `held`; the keyset cursor, when there is one, is honoured.
       const keyset = url.searchParams.getAll("or")[1];
       const cursorId = keyset ? /id\.lt\."([^"]+)"/.exec(keyset)?.[1] : undefined;
@@ -220,30 +242,13 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       const rows = held
         .slice(from)
         .map((h) => attempts.get(h) as Row)
-        .filter((r) => (r.completion_webhook_at ?? null) === null)
+        .filter((r) => (r.completion_webhook_at ?? null) === null && (!url.searchParams.has("webhook_skip_reason") || (r.webhook_skip_reason ?? null) === null))
         .slice(0, Number(url.searchParams.get("limit") ?? held.length));
       return json(rows.map((r) => ({ id: r.id, completed_at: r.completed_at, course_versions: { manifest_type: "cmi5" } })));
     }
-    if (select === `${KIND_BASE},is_revision` || select === KIND_BASE) {
-      if (select !== KIND_BASE && fails.has("no0103")) return json(NO_FLAG_COLUMN, 400);
-      if (fails.has("classifyRead")) return json(PG_TIMEOUT, 500);
-      if (!row) return json([]);
-      const a: Row = { id: row.id, user_id: row.user_id, organization_id: row.organization_id, course_version_id: row.course_version_id, course_versions: { course_id: "c1" } };
-      if (select !== KIND_BASE) a.is_revision = row.is_revision ?? false;
-      return json([a]);
-    }
-    if (select === `${LIST_BASE},is_revision` || select === LIST_BASE) {
-      if (select !== LIST_BASE && fails.has("no0103")) return json(NO_FLAG_COLUMN, 400);
-      if (noContext) return json(NO_CONTEXT_COLUMN, 400);
-      if (fails.has("classifyList")) return json(PG_TIMEOUT, 500);
-      // The version filter is honoured, so a failed versions read's narrowing is visible.
-      const versions = (url.searchParams.get("course_version_id") ?? "").replace(/^in\.\(|\)$/g, "").split(",");
-      const list = [...attempts.values()].filter((r) => r.user_id === eqParam("user_id") && versions.includes(String(r.course_version_id)));
-      return json(list.map((r) => {
-        const copy: Row = { ...r };
-        if (select === LIST_BASE) delete copy.is_revision;
-        return copy;
-      }));
+    if (select === CONTEXT_KIND_SELECT) {
+      if (fails.has("no0107")) return json(NO_CONTEXT_COLUMN, 400);
+      return json(row ? [{ user_id: row.user_id, is_revision: row.is_revision ?? false, status: row.status, context_kind: "individual", context_key: "individual", completion_status: row.completion_status, success_status: row.success_status, course_versions: { course_id: "c1" } }] : []);
     }
     if (select === "id") return json([{ id: BOUND }, { id: SIB }]); // R-3's list of the learner's attempts
     unmatched.push(`${method} ${p} select=${select}`);
@@ -261,7 +266,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (p === "/rest/v1/xapi_state" && method === "POST") return json([], 201); // ADR 0017 step 19
   if (p === "/rest/v1/course_versions") {
     if (select === "course_id") return json([{ course_id: "c1" }]);
-    return fails.has("classifyVersions") ? json(PG_TIMEOUT, 500) : json([{ id: "v0" }, { id: "v1" }]);
+    return json([{ id: "v0" }, { id: "v1" }]);
   }
   if (p === "/rest/v1/courses") return fails.has("codeRead") ? json(PG_TIMEOUT, 500) : json([{ id: "c1", reference_code: "MOD0001" }]);
   if (p === "/rest/v1/organizations") return fails.has("orgRead") ? json(PG_TIMEOUT, 500) : json([{ slug: "qa-org" }]);
@@ -270,11 +275,10 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return json(fails.has("memberAbsent") ? [] : [{ employee_id: "E1" }]);
   }
   if (p === "/rest/v1/profiles") return fails.has("profileRead") ? json(PG_TIMEOUT, 500) : json([{ email: "stub-address" }]);
-  if (p === "/rest/v1/org_integration_settings" && select === SETTINGS_SELECT) {
+  if (p === "/rest/v1/org_integration_settings" && (select === SETTINGS_SELECT || select === SETTINGS_BASE)) {
     if (fails.has("settings")) return json(PG_TIMEOUT, 500);
-    return json(settings ? [settings] : []);
+    return json(settings ? [select === SETTINGS_SELECT ? { ...settings, webhook_contexts: contexts } : settings] : []);
   }
-  if (p === "/rest/v1/attempt_requests") return json(retakeIds.map((used_attempt_id) => ({ used_attempt_id })));
   if (p === "/rest/v1/tenant_lrs_config") return json([{ organization_id: "o1", enabled: false, endpoint: null }]);
   if (p === "/rest/v1/ops_heartbeats") return json([], 201);
   if (p === "/rest/v1/rpc/sweep_completion_side_effects_timed" && method === "POST") {
@@ -287,8 +291,21 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (p === "/rest/v1/rpc/refresh_gamification_views") {
     return fails.has("refresh") ? json({ code: "XX000", message: "refresh failed" }, 500) : json({ mv_leaderboard: "refreshed" });
   }
-  if (p === "/rest/v1/rpc/effective_attempt_policies") return json([]);
-  if (p === "/rest/v1/rpc/gamification_record_activity" || p === "/rest/v1/rpc/journey_record_completion") return json(null);
+  if (p === "/rest/v1/v_path_step_status") return json([{ passed_ever: true, passed_by_rule: true, done_recorded_at: T0 }]);
+  // ADR 0024 step 12: the completion writer: the statements route's form, and the hold sweep's retry form.
+  if (p === "/rest/v1/rpc/record_learning_activity" && method === "POST") {
+    if (fails.has("no0107") || fails.has("no0103")) return json(NO_FUNCTION, 404);
+    if (fails.has("writer")) return json(PG_TIMEOUT, 500);
+    const row = attempts.get(String((JSON.parse(body) as Row).p_attempt_id));
+    if (!row) return json({ skipped: "no_attempt" });
+    const v = verdictOf(row);
+    const answer = writerAnswer(row, { official: v.official, attemptNumber: v.number });
+    return json(garble ? garble(answer) : answer);
+  }
+  if (p === "/rest/v1/rpc/official_attempt_in_context" && method === "POST") {
+    const user = (JSON.parse(body) as Row).p_user;
+    return json([...attempts.values()].find((r) => r.user_id === user && verdictOf(r).official)?.id ?? null);
+  }
   unmatched.push(`${method} ${p} select=${select}`);
   return json([]);
 };
@@ -311,6 +328,7 @@ const stmt = (verb: string, objectId = AU, extra: Row = {}) => ({
 const SCORED_PASS = { result: { success: true, score: { scaled: 0.93 } } };
 
 const latches = () => requests.filter((r) => r.method === "PATCH" && r.body.includes("completion_webhook_at"));
+const markers = () => requests.filter((r) => r.method === "PATCH" && r.body.includes("webhook_skip_reason"));
 const crm = () => requests.filter((r) => r.url.hostname === "127.0.0.1" && r.method === "POST");
 const crmBodies = () => crm().map((r) => JSON.parse(r.body) as Row);
 const rpcs = () => requests.filter((r) => r.path.startsWith("/rest/v1/rpc/")).map((r) => r.path.slice("/rest/v1/rpc/".length));
@@ -396,10 +414,12 @@ async function main() {
       event: "course_completed", organization: "qa-org", employee_id: "E1", email: "stub-address", user_id: "u1", course_id: "c1",
       course_code: "MOD0001", course_title: "Stub course", score: 93, passed: true, completed_at: attempts.get(BOUND)?.completed_at,
       attempt_number: 1, official: true,
+      context: { kind: "individual", learning_path_id: null, journey_program_id: null, journey_enrollment_id: null, journey_day_id: null, journey_day: null },
+      context_attempt_number: 1,
     }));
     eq("the event header, and no signature without a secret", [crm()[0].headers.get("x-ambak-event"), crm()[0].headers.get("x-ambak-signature")], ["course_completed", null]);
     noLogs("the pair");
-    eq("the journey and XP RPCs still run", rpcs().filter((r) => r !== "effective_attempt_policies"), ["gamification_record_activity", "journey_record_completion"]);
+    eq("one call of the completion writer, and no other RPC", rpcs(), ["record_learning_activity"]);
 
     console.log("\n  a lone completed: held");
     reset(attemptRow());
@@ -608,14 +628,9 @@ async function main() {
     await post(COMPLETED_FAILED);
     eq("the residual: a PATCH that applied and whose response was lost gives no message and a set latch", [latches().length, crm().length, typeof attempts.get(BOUND)?.completion_webhook_at], [1, 0, "string"]);
 
-    console.log("\n  a missing payload row, and fireCompletionWebhook itself");
+    console.log("\n  a missing payload row, and the signature");
     reset(attemptRow());
     eq("a missing payload row: answers false, no latch, no POST", [await fireCompletionWebhookForAttempt("no-such-attempt", 1), latches().length, crm().length], [false, 0, 0]);
-    reset();
-    settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
-    await fireCompletionWebhook("o1", { event: "course_completed", organization: "qa-org", employee_id: null, email: null, user_id: "u1", course_id: "c1", course_code: null, course_title: "t", score: null, passed: false, completed_at: T0, attempt_number: null, official: true });
-    eq("two arguments, as the SCORM commit route calls it: the settings read here, one POST", [requests.filter((r) => r.select === SETTINGS_SELECT).length, crm().length], [1, 1]);
-    eq("…signed with the secret", crm()[0]?.headers.get("x-ambak-signature"), `sha256=${createHmac("sha256", "stub-secret").update(crm()[0]?.body ?? "").digest("hex")}`);
     reset(attemptRow());
     settings = { webhook_url: HOOK, webhook_secret: "stub-secret" };
     await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
@@ -701,12 +716,12 @@ async function main() {
     noLatchNoPost("the sub-activity failed");
     noLogs("the sub-activity failed");
 
-    console.log("\n  an in-progress row with terminated only: nothing, and the XP RPC still runs");
+    console.log("\n  an in-progress row with terminated only: nothing, and the completion writer is still called");
     reset(attemptRow());
     await post([stmt("terminated")]);
     noLatchNoPost("terminated only");
     noLogs("terminated only");
-    eq("rpc/gamification_record_activity is called", rpcs().includes("gamification_record_activity"), true);
+    eq("one call of the completion writer", rpcs(), ["record_learning_activity"]);
 
     console.log("\n  a flagged row (ADR 0015 step 7): nothing");
     reset(attemptRow({ is_revision: true }));
@@ -781,7 +796,7 @@ async function main() {
     await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
     noLatchNoPost("a completion beyond the scored window");
     noLogs("a completion beyond the scored window");
-    eq("…no RPC moves XP", rpcs().filter((r) => r !== "effective_attempt_policies"), []);
+    eq("…the writer was asked once, and said not official", rpcs(), ["record_learning_activity"]);
     reset(
       attemptRow({ id: "older", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
       attemptRow()
@@ -790,51 +805,41 @@ async function main() {
     await post([stmt("completed"), stmt("failed", AU, { result: { success: false, score: { scaled: 0.4 } } })]);
     latchThenPost("a granted retake's completion", "is.null");
     eq("…a higher attempt number, passed false", [crmBodies()[0].attempt_number, crmBodies()[0].passed], [2, false]);
-    reset(attemptRow());
-    fails.add("classifyRead");
-    await post(pair);
-    latchThenPost("a failed classification is treated as official", "is.null");
-    eq("…attempt_number null", crmBodies()[0].attempt_number, null);
 
-    console.log("\n  a failed versions read is a failed list read: official with no number, never a wrong 1");
+    console.log("\n  no answer from the completion writer is never official: nothing is sent, and the row stays a candidate");
     {
-      // The learner's first attempt is on another version, so the bound row is beyond the window through it.
-      const onAnotherVersion = () => reset(
-        attemptRow({ id: "older", course_version_id: "v0", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
-        attemptRow()
-      );
-      onAnotherVersion();
-      await post(pair);
-      noLatchNoPost("the versions read healthy: beyond the window through another version");
-      eq("…no XP RPC", rpcs().includes("gamification_record_activity"), false);
-      onAnotherVersion();
-      fails.add("classifyVersions");
-      await post(pair);
-      latchThenPost("the versions read failing: official", "is.null");
-      eq("…attempt_number null, never 1", [crmBodies()[0]?.attempt_number, crmBodies()[0]?.official], [null, true]);
-      eq("…the XP RPC runs, as on any official run", rpcs().includes("gamification_record_activity"), true);
-      const failedVersions = crmBodies()[0];
-      onAnotherVersion();
-      fails.add("classifyList");
-      await post(pair);
-      eq("…the same message as a failed list read", [crmBodies()[0]?.attempt_number, crmBodies()[0]?.official, crmBodies()[0]?.passed], [failedVersions?.attempt_number, failedVersions?.official, failedVersions?.passed]);
-      // The same world on one version: the row that the narrowed list used to read as not official.
-      reset(
-        attemptRow({ id: "older", status: "completed", completion_status: "completed", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
-        attemptRow()
-      );
-      fails.add("classifyVersions");
-      await post(pair);
-      eq("a repeat on the same version, the versions read failing: official with no number, as under a failed list read", [crm().length, crmBodies()[0]?.attempt_number], [1, null]);
-      reset(attemptRow());
-      fails.add("classifyVersions");
-      await post(pair);
-      eq("the learner's only attempt, the versions read failing: attempt_number null, never 1", [crm().length, crmBodies()[0]?.attempt_number], [1, null]);
-      // The second message on the same read: null, never a wrong 1, and not the first message's number.
+      const garbled: Array<[string, (a: Row) => unknown]> = [
+        ["official as a text", (a) => ({ ...a, official: "true" })],
+        ["an answer with no attempt_number", ({ attempt_number: _n, ...a }) => a],
+        ["an empty answer", () => null],
+      ];
+      const cases: Array<[string, () => void]> = [
+        ["the writer erroring", () => { fails.add("writer"); }],
+        ["a database without the writer", () => { fails.add("no0107"); }],
+        ...garbled.map(([name, g]): [string, () => void] => [name, () => { garble = g; }]),
+      ];
+      for (const [name, breakIt] of cases) {
+        reset(attemptRow());
+        breakIt();
+        res = await post(pair);
+        eq(`${name}: 200 with both ids`, [res.status, ((await res.json()) as string[]).length], [200, 2]);
+        noLatchNoPost(name);
+        noLogs(name);
+        eq("…the row complete, its latch and its marker null", [attempts.get(BOUND)?.completion_status, attempts.get(BOUND)?.completion_webhook_at, attempts.get(BOUND)?.webhook_skip_reason ?? null], ["completed", null, null]);
+        fails.clear();
+        garble = null;
+        requests = []; logs = [];
+        await post([stmt("terminated")]);
+        latchThenPost(`the next request, after ${name}`, "is.null");
+        eq("…with the writer's number", crmBodies()[0].attempt_number, 1);
+      }
+      // The second message too: with no answer it is not sent, and a repeat of the same passed is no change.
       reset(latchedFailed());
-      fails.add("classifyVersions");
+      fails.add("writer");
       await post([stmt("passed", AU, PASS_90)]);
-      eq("a re-fire, the versions read failing: one message, passed true, attempt_number null", [crm().length, crmBodies()[0]?.passed, crmBodies()[0]?.attempt_number, refiredLines().length], [1, true, null, 1]);
+      noLatchNoPost("a re-fire, the writer erroring");
+      noLogs("a re-fire, the writer erroring");
+      eq("…the latch keeps its value", attempts.get(BOUND)?.completion_webhook_at, T1);
     }
 
     console.log("\n  the after read failing: nothing this request");
@@ -854,7 +859,9 @@ async function main() {
     /* ---------------- (ii) the cron route ---------------- */
     console.log("\n(ii) the cron route, run for real");
     const HELD_LIMIT = Math.min(HELD_PAGE_SIZE, SWEEP_MAX_SCANNED);
-    const heldRead = () => requests.find((r) => r.select === HELD_SELECT);
+    const heldReads = () => requests.filter((r) => r.select === HELD_SELECT);
+    const heldRead = () => heldReads()[0];
+    const writerCalls = () => requests.filter((r) => r.path === "/rest/v1/rpc/record_learning_activity").map((r) => JSON.parse(r.body) as Row);
     const heartbeat = () => {
       const hb = requests.filter((r) => r.path === "/rest/v1/ops_heartbeats" && r.method === "POST");
       return hb.map((r) => JSON.parse(r.body) as { name: string; last_status: string; last_detail: { ok: boolean; webhook_sweep?: unknown } });
@@ -868,6 +875,12 @@ async function main() {
     eq("webhook_sweep: scanned 0 and three empty lists", body.webhook_sweep, { scanned: 0, fired: [], skipped: [], unfired: [] });
     const u = heldRead()?.url;
     eq(`the held-row select carries limit=${HELD_LIMIT} (no opts: the exported caps)`, u?.searchParams.get("limit"), String(HELD_LIMIT));
+    eq("two held-row selects, one per type bound: cmi5 and xAPI, then scorm12 from SCORM_LATCH_FROM (F1)",
+      heldReads().map((r) => [r.url.searchParams.get("course_versions.manifest_type"), r.url.searchParams.getAll("completed_at").find((d) => d.startsWith("gte."))]),
+      [["in.(cmi5,xapi)", `gte.${WEBHOOK_HOLD_SWEEP_FROM}`], ["in.(scorm12)", `gte.${SCORM_LATCH_FROM}`]]);
+    eq("…both: no marker, stamped by the writer, not a preview",
+      heldReads().map((r) => ["webhook_skip_reason", "side_effects_at", "context_kind"].map((c) => r.url.searchParams.get(c))),
+      [["is.null", "not.is.null", "neq.preview"], ["is.null", "not.is.null", "neq.preview"]]);
     const dates = u?.searchParams.getAll("completed_at") ?? [];
     eq("…the exported start date, and only it, as the gte", dates.filter((d) => d.startsWith("gte.")), [`gte.${WEBHOOK_HOLD_SWEEP_FROM}`]);
     const lt = Date.parse((dates.find((d) => d.startsWith("lt.")) ?? "lt.").slice(3));
@@ -879,10 +892,10 @@ async function main() {
     const cronSource = fs.readFileSync(path.resolve(__dirname, "../../app/api/cron/gamification-refresh/route.ts"), "utf8");
     eq("total_ms stays the refresh's time: it is taken before the sweep starts",
       cronSource.indexOf("const total_ms = Date.now() - t0;") > 0 && cronSource.indexOf("const total_ms = Date.now() - t0;") < cronSource.indexOf("sweepHeldWebhooks(svc"), true);
-    eq("the completion sweep's drain call, then the refresh, then the held-row select, then the heartbeat",
+    eq("the completion sweep's drain call, then the refresh, then the two held-row selects, then the heartbeat",
       [firstAt((r) => r.path.endsWith("/sweep_completion_side_effects_timed")), firstAt((r) => r.path.endsWith("/refresh_gamification_views")),
        firstAt((r) => r.select === HELD_SELECT), firstAt((r) => r.path === "/rest/v1/ops_heartbeats")],
-      [0, 1, 2, 3]);
+      [0, 1, 2, 4]);
     eq("one webhook_sweep log line, ids and counts only", events("webhook_sweep"), [{ event: "webhook_sweep", scanned: 0, fired: [], skipped: [], unfired: [] }]);
 
     console.log("\n  one held official row");
@@ -892,7 +905,8 @@ async function main() {
     body = await cronBody(res);
     eq("200, fired lists it", [res.status, body.webhook_sweep], [200, { scanned: 1, fired: ["h1"], skipped: [], unfired: [] }]);
     latchThenPost("the swept row", "is.null", "h1");
-    eq("the real classifyAttempt's number, the row's completion time, no result yet",
+    eq("one call of the completion writer, in its retry form: p_activity false, so the sweep never pays a day's points", writerCalls(), [{ p_attempt_id: "h1", p_activity: false }]);
+    eq("the writer's number, the row's completion time, no result yet",
       [crmBodies()[0].attempt_number, crmBodies()[0].completed_at, crmBodies()[0].score, crmBodies()[0].passed], [1, T0, null, false]);
     eq("the heartbeat carries the id, after the POST",
       [heartbeat()[0]?.last_detail.webhook_sweep, firstAt((r) => r.url.hostname === "127.0.0.1") < firstAt((r) => r.path === "/rest/v1/ops_heartbeats")],
@@ -957,15 +971,19 @@ async function main() {
     reset(heldRow("h1", { is_revision: true }));
     held = ["h1"];
     body = await cronBody(await cronPost());
-    eq("a flagged row: skipped", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["h1"], unfired: [] });
+    eq("a revision row the writer skips: skipped, no marker", [body.webhook_sweep, markers().length], [{ scanned: 1, fired: [], skipped: ["h1"], unfired: [] }, 0]);
     noLatchNoPost("the flagged row");
     reset(heldRow("h1"));
     held = ["h1"];
-    fails.add("classifyRead");
+    fails.add("writer");
     body = await cronBody(await cronPost());
-    eq("a null classification: skipped, retried next run", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["h1"], unfired: [] });
-    noLatchNoPost("the null classification");
+    eq("a failed writer call: skipped, no marker", [body.webhook_sweep, markers().length], [{ scanned: 1, fired: [], skipped: ["h1"], unfired: [] }, 0]);
+    noLatchNoPost("the failed writer call");
     eq("…and the log line carries the id", events("webhook_sweep")[0]?.skipped, ["h1"]);
+    fails.clear();
+    requests = []; logs = [];
+    body = await cronBody(await cronPost());
+    eq("…retried: the next run fires it with its number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["h1"], 1]);
     reset(heldRow("h1"));
     held = ["h1"];
     latchMode = "lost";
@@ -990,81 +1008,59 @@ async function main() {
     body = await cronBody(await cronPost());
     eq("…and the run after finds nothing", [body.webhook_sweep.scanned, crm().length], [0, 0]);
 
-    console.log("\n  official with no attempt number: the classification's list read failed, so it is skipped and retried");
+    console.log("\n  the terminal markers (ADR 0024 step 31)");
     {
-      const beyond = () => reset(heldRow("first", { user_id: "u-many", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }), heldRow("n0", { user_id: "u-many" }));
-      beyond();
-      held = ["n0"];
-      body = await cronBody(await cronPost());
-      eq("a row beyond the window, the list read healthy: skipped", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["n0"], unfired: [] });
-      noLatchNoPost("the row beyond the window");
-      beyond();
-      held = ["n0"];
-      fails.add("classifyList");
-      body = await cronBody(await cronPost());
-      eq("the same row, the list read failing: skipped, never fired", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["n0"], unfired: [] });
-      noLatchNoPost("the same row with the list read failing");
-      reset(heldRow("h1"));
-      held = ["h1"];
-      fails.add("classifyList");
-      body = await cronBody(await cronPost());
-      eq("an official row, the list read failing: skipped", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["h1"], unfired: [] });
-      noLatchNoPost("the official row with the list read failing");
-      fails.clear();
-      requests = []; logs = [];
-      body = await cronBody(await cronPost());
-      eq("…the next run fires it with its number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["h1"], 1]);
-      beyond();
-      held = ["n0"];
-      retakeIds = ["n0"];
-      body = await cronBody(await cronPost());
-      eq("a sound read numbers a grant retake: it fires with its number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["n0"], 2]);
-      reset(heldRow("p1"));
-      held = ["p1"];
-      fails.add("classifyList");
-      const blind = await heldWebhookSummary(svc, "o1", { classify: classifyAttempt });
-      eq("the provider on the real classification with the list read failing: not counted", blind.count, 0);
-    }
-
-    console.log("\n  official with no attempt number: the classification's versions read failed, so it is skipped and retried");
-    {
-      // The first attempt is on another version: a narrowed list would number the held row 1 and fire it.
       const beyond = () => {
-        reset(heldRow("first", { user_id: "u-many", course_version_id: "v0", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }), heldRow("n0", { user_id: "u-many" }));
+        reset(heldRow("first", { user_id: "u-many", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }), heldRow("n0", { user_id: "u-many" }));
         held = ["n0"];
       };
       beyond();
       body = await cronBody(await cronPost());
-      eq("a row beyond the window through another version, the read healthy: skipped", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["n0"], unfired: [] });
-      noLatchNoPost("the row beyond the window through another version");
-      beyond();
-      fails.add("classifyVersions");
-      for (const run of [1, 2]) {
+      eq("a row that is not official: skipped, and marked not_official", [body.webhook_sweep, attempts.get("n0")?.webhook_skip_reason], [{ scanned: 1, fired: [], skipped: ["n0"], unfired: [] }, "not_official"]);
+      noLatchNoPost("the row that is not official");
+      eq("…the marker alone, by id, while the marker and the latch are null",
+        markers().map((r) => [JSON.parse(r.body), Object.fromEntries(r.url.searchParams)]),
+        [[{ webhook_skip_reason: "not_official" }, { id: "eq.n0", webhook_skip_reason: "is.null", completion_webhook_at: "is.null" }]]);
+      body = await cronBody(await cronPost());
+      eq("…the next run no longer selects it", body.webhook_sweep.scanned, 0);
+      for (const [name, make] of [
+        ["official as the string \"false\"", (a: Row) => ({ ...a, official: "false" })],
+        ["official as null", (a: Row) => ({ ...a, official: null })],
+        ["no official key", (a: Row) => { const { official, ...rest } = a; void official; return rest; }],
+        ["an empty answer", () => null],
+      ] as const) {
+        beyond();
+        garble = make;
         body = await cronBody(await cronPost());
-        eq(`run ${run}, the versions read failing: skipped, never fired, the latch null`, [body.webhook_sweep, attempts.get("n0")?.completion_webhook_at], [{ scanned: 1, fired: [], skipped: ["n0"], unfired: [] }, null]);
-        noLatchNoPost(`run ${run} with the versions read failing`);
+        eq(`an unreadable writer answer, ${name}: skipped, never marked, never sent`,
+          [body.webhook_sweep.skipped, markers().length, attempts.get("n0")?.webhook_skip_reason, latches().length, crm().length], [["n0"], 0, undefined, 0, 0]);
       }
-      fails.clear();
-      requests = []; logs = [];
+      beyond();
+      fails.add("marker");
       body = await cronBody(await cronPost());
-      eq("…the next run, the read healthy: still skipped, because a sound read says beyond the window", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["n0"], unfired: [] });
-      noLatchNoPost("the next run on the row beyond the window");
-      reset(heldRow("h1"));
-      held = ["h1"];
-      fails.add("classifyVersions");
+      eq("the marker write failing: 200, skipped, unmarked, seen again next run", [body.ok, body.webhook_sweep.skipped, attempts.get("n0")?.webhook_skip_reason], [true, ["n0"], undefined]);
+      beyond();
+      retakeIds = ["n0"];
       body = await cronBody(await cronPost());
-      eq("the learner's only attempt, the versions read failing: skipped, not fired as number 1", body.webhook_sweep, { scanned: 1, fired: [], skipped: ["h1"], unfired: [] });
-      noLatchNoPost("the only attempt with the versions read failing");
-      fails.clear();
-      requests = []; logs = [];
-      body = await cronBody(await cronPost());
-      eq("…retried: the next run fires it with its number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["h1"], 1]);
-      reset(heldRow("p1"));
+      eq("a granted retake fires with the writer's number", [body.webhook_sweep.fired, crmBodies()[0]?.attempt_number], [["n0"], 2]);
+      reset(heldRow("p1", { context_kind: "path", learning_path_id: PATH }));
       held = ["p1"];
-      fails.add("classifyVersions");
-      const blind = await heldWebhookSummary(svc, "o1", { classify: classifyAttempt });
-      eq("the provider on the real classification with the versions read failing: not counted", [blind.count, blind.error], [0, null]);
+      body = await cronBody(await cronPost());
+      eq("an official path row under the default scope: a fire call that answers false, marked out_of_scope", [body.webhook_sweep.unfired, attempts.get("p1")?.webhook_skip_reason], [["p1"], "out_of_scope"]);
+      noLatchNoPost("the path row out of scope");
+      body = await cronBody(await cronPost());
+      eq("…and gone from the next run", body.webhook_sweep.scanned, 0);
     }
+
+    console.log("\n  a database without 0107: the cron stays green and sends nothing");
+    reset(heldRow("h1"));
+    held = ["h1"];
+    fails.add("no0107");
+    res = await cronPost();
+    body = await cronBody(res);
+    eq("200, ok: today's selection, no answer from the writer, so skipped", [res.status, body.ok, body.webhook_sweep], [200, true, { scanned: 1, fired: [], skipped: ["h1"], unfired: [] }]);
+    noLatchNoPost("without 0107");
+    eq("…no marker; one failed select, then cmi5 and xAPI only", [markers().length, heldReads().map((r) => [r.url.searchParams.get("course_versions.manifest_type"), r.url.searchParams.has("webhook_skip_reason")])], [0, [["in.(cmi5,xapi)", true], ["in.(cmi5,xapi)", false]]]);
 
     console.log("\n  a run stopped at its caps resumes at the next run");
     {
@@ -1128,119 +1124,71 @@ async function main() {
 
     /* ---------------- (v) the budget ---------------- */
     console.log("\n(v) the budget, from costs measured under the stub");
-    reset(heldRow("m1"));
-    let mark = requests.length;
-    const kind = await classifyAttempt(svc, "m1");
-    const classifyCost = requests.length - mark;
-    eq("classifyAttempt answers official (the measured path)", kind?.official, true);
-    fails.add("no0103");
-    mark = requests.length;
-    const kindOld = await classifyAttempt(svc, "m1");
-    const classifyCostWithout0103 = requests.length - mark;
-    fails.delete("no0103");
-    eq("…also without 0103", kindOld?.official, true);
-    eq("the rule's + 2 covers the narrower-select fallback on a database without 0103", classifyCostWithout0103 <= classifyCost + 2, true);
-    // ADR 0024 P2-5 item 5b: the list drops previews. On a database without
-    // 0107 a fresh decision pays one failed read; a decision the run already
-    // made pays nothing (the sweep and the provider pass one per run).
-    fails.add("no0107");
-    mark = requests.length;
-    const kindNo0107 = await classifyAttempt(svc, "m1");
-    const classifyCostFreshWithout0107 = requests.length - mark;
-    const runDecision: { applies: boolean | null } = { applies: null };
-    await classifyAttempt(svc, "m1", runDecision);
-    mark = requests.length;
-    const kindDecided = await classifyAttempt(svc, "m1", runDecision);
-    const classifyCostDecidedWithout0107 = requests.length - mark;
-    fails.delete("no0107");
-    eq("without 0107: the same answer; a fresh decision pays one failed read, a run's decision none",
-      [kindNo0107?.official, kindDecided?.official, classifyCostFreshWithout0107 - classifyCost, classifyCostDecidedWithout0107 - classifyCost, runDecision.applies],
-      [true, true, 1, 0, false]);
-    mark = requests.length;
-    const took = await fireCompletionWebhookForAttempt("m1", 1);
-    const fireCost = requests.length - mark;
-    eq("the fire wins the latch and POSTs (the measured path)", [took, crm().length], [true, 1]);
-    console.log(`  measured: classifyCost ${classifyCost} (${classifyCostWithout0103} without 0103), fireCost ${fireCost}, budget ${WORKERS_SUBREQUEST_BUDGET}`);
+    const DRAIN = GAMIFICATION_DRAIN_MAX_CALLS;
+    const cost = async (fn: () => Promise<unknown>) => {
+      const mark = requests.length;
+      const answer = await fn();
+      return { answer, calls: requests.length - mark };
+    };
+    const onPath = { context_kind: "path", learning_path_id: PATH };
+    reset(heldRow("m1"), heldRow("m2", onPath), heldRow("m3", onPath));
+    const provider = await cost(() => classifyAttemptInContext(svc, "m1"));
+    eq("classifyAttemptInContext answers official", provider.answer, { official: true });
+    const individual = await cost(() => fireCompletionWebhookForAttempt("m1", 1));
+    const outOfScope = await cost(() => fireCompletionWebhookForAttempt("m2", 1));
+    contexts = "all";
+    const inContext = await cost(() => fireCompletionWebhookForAttempt("m3", 1));
+    eq("the fires: sent, marked out of scope, sent under `all`", [individual.answer, outOfScope.answer, inContext.answer, crm().length], [true, false, true, 2]);
+    console.log(`  measured: provider classify ${provider.calls}, fire ${individual.calls} (path under all ${inContext.calls}, out of scope ${outOfScope.calls}), budget ${WORKERS_SUBREQUEST_BUDGET}`);
+    eq("the costs the header of webhook-hold.ts records", [provider.calls, individual.calls, inContext.calls, outOfScope.calls], [2, 8, 9, 3]);
 
-    const sweepSum = 2 + Math.ceil(SWEEP_MAX_SCANNED / HELD_PAGE_SIZE) + SWEEP_MAX_SCANNED * (classifyCost + 2) + SWEEP_MAX_FIRES * fireCost;
-    const providerSum = Math.ceil(HELD_MAX_SCANNED / HELD_PAGE_SIZE) + HELD_MAX_SCANNED * (classifyCost + 2);
-    console.log(`  sweep: 2 + ceil(${SWEEP_MAX_SCANNED}/${HELD_PAGE_SIZE}) + ${SWEEP_MAX_SCANNED} x (${classifyCost} + 2) + ${SWEEP_MAX_FIRES} x ${fireCost} = ${sweepSum}, limit ${0.8 * WORKERS_SUBREQUEST_BUDGET}`);
-    console.log(`  provider: ceil(${HELD_MAX_SCANNED}/${HELD_PAGE_SIZE}) + ${HELD_MAX_SCANNED} x (${classifyCost} + 2) = ${providerSum}, limit ${0.5 * WORKERS_SUBREQUEST_BUDGET}`);
-    eq("one sweep run at the caps stays within 0.8 of the budget", sweepSum <= 0.8 * WORKERS_SUBREQUEST_BUDGET, true);
-    eq("the provider at its cap stays within 0.5 of the budget", providerSum <= 0.5 * WORKERS_SUBREQUEST_BUDGET, true);
+    const sweepSum = 2 + DRAIN + 2 * Math.ceil(SWEEP_MAX_SCANNED / HELD_PAGE_SIZE) + SWEEP_MAX_SCANNED + SWEEP_MAX_FIRES * inContext.calls + (SWEEP_MAX_SCANNED - SWEEP_MAX_FIRES);
+    const providerSum = 2 * Math.ceil(HELD_MAX_SCANNED / HELD_PAGE_SIZE) + HELD_MAX_SCANNED * provider.calls;
+    eq("the header's sums: sweep 30, within 0.8 of the budget; provider 8, within 0.5", [sweepSum, sweepSum <= 0.8 * WORKERS_SUBREQUEST_BUDGET, providerSum, providerSum <= 0.5 * WORKERS_SUBREQUEST_BUDGET], [30, true, 8, true]);
 
     {
-      // A whole cron request at the caps, the worst case for the rule: every row
-      // scanned, fire calls up to the cap, the non-official rows first. They
-      // lie beyond the scored window (their learner has an earlier official
-      // attempt), which needs no is_revision column.
-      // ADR 0024 P2-5 item 5b: a database without 0107 (production until the
-      // 0107 sitting) pays one failed read per run, the first page's; a
-      // database without 0103 has no 0107 either, so its run pays both.
-      // ADR 0024 note of 2026-11-16: with 0107 the drain makes
-      // GAMIFICATION_DRAIN_MAX_CALLS calls answering 'time' (the worst case),
-      // or one PGRST202 call (0107 without 0112); without 0107 it makes one
-      // PGRST202 call.
-      const worstCaseRun = async (without0103: boolean, without0107 = without0103, drain: "time" | "absent" = "time") => {
+      // A whole cron request at the caps, the worst case for the rule: every
+      // row scanned, the rows that are not official first (each a marker
+      // write), then fire calls up to the cap.
+      const worstCaseRun = async (scope: "individual" | "all", drain: "time" | "absent", without0107 = false) => {
         const skipped = Array.from({ length: SWEEP_MAX_SCANNED - SWEEP_MAX_FIRES }, (_, i) => `n${i}`);
         const official = Array.from({ length: SWEEP_MAX_FIRES }, (_, i) => `o${i}`);
         reset(
           heldRow("first", { user_id: "u-many", completed_at: "2026-10-01T00:00:00.000Z", completion_webhook_at: T1 }),
           ...skipped.map((id) => heldRow(id, { user_id: "u-many" })),
-          ...official.map((id) => heldRow(id))
+          ...official.map((id) => heldRow(id, scope === "all" ? onPath : {}))
         );
         held = [...skipped, ...official];
-        if (without0103) fails.add("no0103");
-        if (without0107) fails.add("no0107");
+        contexts = scope;
         drainMode = drain;
+        if (without0107) fails.add("no0107");
         const out = await cronBody(await cronPost());
-        const shape = without0103 ? " without 0103 (and 0107)" : without0107 ? " with 0103, without 0107" : "";
-        eq(`the worst case${shape} reaches both caps`,
-          [out.webhook_sweep.scanned, out.webhook_sweep.fired.length], [SWEEP_MAX_SCANNED, SWEEP_MAX_FIRES]);
-        const drainCalls = requests.filter((r) => r.path === "/rest/v1/rpc/sweep_completion_side_effects_timed").length;
-        return { total: requests.length, drainCalls };
+        return { total: requests.length, scanned: out.webhook_sweep.scanned, fired: out.webhook_sweep.fired.length, markers: markers().length };
       };
-      const w = await worstCaseRun(false, false, "time");
-      const w0107Absent = await worstCaseRun(false, false, "absent");
-      const w0107Out = await worstCaseRun(false, true);
-      const w0103Out = await worstCaseRun(true, true);
-      const [worst, worstWith0107NoDrain, worstWithout0107, worstWithout0103] = [w.total, w0107Absent.total, w0107Out.total, w0103Out.total];
-      console.log(`  a whole cron request at the caps: ${worst} subrequests with 0107 and 0112 (${w.drainCalls} drain calls answering 'time'), ${worstWith0107NoDrain} with 0107 and without 0112, ${worstWithout0107} with 0103 and without 0107 (production's shape until the sitting), ${worstWithout0103} without 0103; the rule's sum ${sweepSum}`);
-      eq("the drain calls made: GAMIFICATION_DRAIN_MAX_CALLS answering 'time', one PGRST202 call otherwise",
-        [w.drainCalls, w0107Absent.drainCalls, w0107Out.drainCalls, w0103Out.drainCalls], [GAMIFICATION_DRAIN_MAX_CALLS, 1, 1, 1]);
-      eq("with 0107 and 0112 (every drain call 'time') and on production's shape (0103, no 0107), a whole cron request at the caps makes no more subrequests than the rule's sum, within 0.8 of the budget",
-        [worst <= sweepSum, worstWithout0107 <= sweepSum, sweepSum <= 0.8 * WORKERS_SUBREQUEST_BUDGET], [true, true, true]);
-      eq("…the figures of the ADR 0024 note of 2026-11-16: 38 with the drain's worst case, 36 on production's shape", [worst, worstWithout0107], [38, 36]);
-      eq("…the preview filter costs one failed read per run without 0107, not one per row (two runs with the same one PGRST202 drain call)",
-        worstWithout0107 - worstWith0107NoDrain, 1);
-      // Recorded, not hidden (ADR 0024 P2-5; note of 2026-11-16): on a
-      // database without 0103, which has no 0107 either and which no
-      // environment runs any more (production and staging have 0103), the run
-      // is the rule's sum plus that one read and the one PGRST202 drain call:
-      // two over 0.8 of the budget, and within the budget.
-      eq("without 0103 (and so without 0107 or 0112): the rule's sum plus the one failed read and the one drain call, within the budget",
-        [worstWithout0103 - sweepSum, worstWithout0103 <= WORKERS_SUBREQUEST_BUDGET], [2, true]);
-      // The condition of the note's "Subrequests": the drain calls ride the
-      // rule's per-row + 2, an allowance of 2 x SWEEP_MAX_SCANNED spent only
-      // without 0103, where the drain makes one call.
-      eq("the gamification route's drain makes at most 2 x SWEEP_MAX_SCANNED calls (GAMIFICATION_DRAIN_MAX_CALLS)",
-        GAMIFICATION_DRAIN_MAX_CALLS <= 2 * SWEEP_MAX_SCANNED, true);
+      const atCaps = { scanned: SWEEP_MAX_SCANNED, fired: SWEEP_MAX_FIRES, markers: SWEEP_MAX_SCANNED - SWEEP_MAX_FIRES };
+      const all = await worstCaseRun("all", "time");
+      const ind = await worstCaseRun("individual", "time");
+      const noDrain = await worstCaseRun("individual", "absent");
+      const old = await worstCaseRun("individual", "absent", true);
+      console.log(`  a whole cron request at the caps: ${all.total} subrequests under \`all\`, ${ind.total} under \`individual\` (${DRAIN} drain calls each), ${noDrain.total} without 0112, ${old.total} without 0107`);
+      eq("under `all`, the drain at its worst: both caps reached, exactly the rule's sum", all, { total: sweepSum, ...atCaps });
+      eq("under `individual`: one call less per fire", ind, { total: sweepSum - SWEEP_MAX_FIRES, ...atCaps });
+      eq("with 0107 and without 0112: one drain call", noDrain, { total: ind.total - (DRAIN - 1), ...atCaps });
+      eq("without 0107: the refresh, the heartbeat, one drain call, two selects and one refused classify per row", old, { total: 2 + 1 + 2 + SWEEP_MAX_SCANNED, scanned: SWEEP_MAX_SCANNED, fired: 0, markers: 0 });
     }
 
     {
       const ids = Array.from({ length: HELD_MAX_SCANNED }, (_, i) => `p${i}`);
       reset(...ids.map((id) => heldRow(id)));
       held = ids;
-      const summary = await heldWebhookSummary(svc, "o1", { classify: classifyAttempt });
-      eq("the provider classifies every row at its cap", summary.count, HELD_MAX_SCANNED);
-      const providerTrips = requests.length;
-      console.log(`  the provider's sequential round trips at HELD_MAX_SCANNED (${HELD_MAX_SCANNED} rows, each classified): ${providerTrips}`);
+      const summary = await heldWebhookSummary(svc, "o1", { classify: classifyAttemptInContext });
+      console.log(`  the provider at HELD_MAX_SCANNED (${HELD_MAX_SCANNED} rows, each classified): ${requests.length} calls`);
+      eq("the provider classifies every row at its cap, in exactly the rule's sum, and writes nothing", [summary.count, requests.length, requests.filter((r) => r.method === "PATCH").length], [HELD_MAX_SCANNED, providerSum, 0]);
       reset(...ids.map((id) => heldRow(id)));
       held = ids;
       fails.add("no0107");
-      const summaryNo0107 = await heldWebhookSummary(svc, "o1", { classify: classifyAttempt });
-      eq("…without 0107: the same count, one failed read more for the whole scan, within 0.5 of the budget",
-        [summaryNo0107.count, requests.length - providerTrips, providerSum + 1 <= 0.5 * WORKERS_SUBREQUEST_BUDGET], [HELD_MAX_SCANNED, 1, true]);
+      const summaryNo0107 = await heldWebhookSummary(svc, "o1", { classify: classifyAttemptInContext });
+      eq("…without 0107: no count, no error, two selects and one refused read per row", [summaryNo0107.count, summaryNo0107.error, requests.length], [0, null, 2 + HELD_MAX_SCANNED]);
     }
 
     /* ---------------- (vi) the keyset URL ---------------- */
@@ -1252,7 +1200,8 @@ async function main() {
       held = ["k1"];
       const page = await heldWebhookPage(svc, { olderThanIso: older, after: cursor, pageSize: 1 });
       eq("the page answers the rows", [page.error, page.rows], [null, [{ id: "k1", completed_at: T0 }]]);
-      eq("one request", requests.length, 1);
+      eq("two requests, one per type bound, each with the cursor and the page size",
+        requests.map((r) => [r.url.searchParams.get("course_versions.manifest_type"), r.url.searchParams.getAll("or").length, r.url.searchParams.get("limit")]), [["in.(cmi5,xapi)", 2, "1"], ["in.(scorm12)", 2, "1"]]);
       const q = requests[0].url.searchParams;
       eq("two or parameters: the completeness or, then the keyset predicate, its values double-quoted", q.getAll("or"), [
         "(completion_status.eq.completed,success_status.eq.passed)",

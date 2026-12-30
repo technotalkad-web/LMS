@@ -9,6 +9,7 @@ export type NotificationEvent =
   | "path_assignment"
   | "path_unassignment"
   | "path_completion"
+  | "journey_completion"
   | "password_reset"
   | "magic_link"
   | "account_invite"

@@ -1,11 +1,13 @@
 /**
- * No page, route or library reads a scoring view directly (ADR 0024 step 9).
+ * No page, route or library reads a scoring view directly, but for the reads
+ * named in ALLOWED (ADR 0024 step 9).
  *
  * These views score attempts with window functions. A read for one learner and
  * one course reaches only that learner's rows; a read for one organisation, or
  * a filter on a computed column such as `failed` or `overdue`, scores the whole
  * database, and the planner may do it once per row: seconds at 1,000 attempts.
- * Today the app meets them through SQL functions and materialized views only.
+ * The app meets them through SQL functions and materialized views, and in the
+ * keyed reads named in ALLOWED.
  *
  * When this test fails, a direct reader has appeared. Give the read the learner
  * (or a keyed lateral read in SQL), add it to READS in
@@ -34,7 +36,10 @@ const VIEWS = [
   "v_individual_enrollment_status", "v_journey_progress", "v_path_progress", "v_path_step_status", "v_product_enrollments",
 ];
 /** "file: view" of a direct reader that was measured and accepted. */
-const ALLOWED: string[] = [];
+const ALLOWED: string[] = [
+  // The completion message of a path: one step of one learner, by path, learner and course (reads.mjs, steps_learner).
+  "lib/integrations/webhook.ts: v_path_step_status",
+];
 
 /** The scoring views a source text names in a string literal of its own. */
 const readsOf = (text: string, file = "x.tsx") => {
@@ -58,6 +63,14 @@ eq("no file names one", all.flatMap((f) => {
   const text = fs.readFileSync(path.join(root, f), "utf8");
   return VIEWS.some((v) => text.includes(v)) ? readsOf(text, f).map((v) => `${f}: ${v}`) : [];
 }).filter((x) => !ALLOWED.includes(x)), []);
+{
+  // The one accepted read keeps its three keys: without them it scores more than one learner's rows.
+  const keyed = (text: string) => /\.from\("v_path_step_status"\)\s*\.select\("passed_ever, passed_by_rule, done_recorded_at"\)\s*\.eq\("path_id", [^\n]+\)\s*\.eq\("user_id", [^\n]+\)\s*\.eq\("course_id", [^\n]+\)\s*\.maybeSingle\(\)/.test(text)
+    && text.split('"v_path_step_status"').length === 2;
+  const text = fs.readFileSync(path.join(root, "lib/integrations/webhook.ts"), "utf8");
+  eq("the completion message reads one step by path, learner and course, once", keyed(text), true);
+  eq("control: the same read without the learner is caught", keyed(text.replace(/\s*\.eq\("user_id", r\.user_id\)(?=\s*\.eq\("course_id")/, "")), false);
+}
 eq("control: a direct read is caught", readsOf('const a = await svc.from("v_product_enrollments").select("*");'), ["v_product_enrollments"]);
 eq("control: a name kept in a constant is caught", readsOf("const VIEW = `v_path_step_status`; svc.from(VIEW);"), ["v_path_step_status"]);
 eq("control: a comment is not a read", readsOf("// v_path_progress decides this\nconst a = 1;"), []);

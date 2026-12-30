@@ -5,13 +5,13 @@
  *
  *   revisionOnly      ADR 0014 step 4, R-5: on a revision visit's row (is_revision)
  *                     the route writes `cmi_data` and `last_activity_at` only and
- *                     skips classification, both RPCs, the milestone, the webhook
- *                     and the emails;
+ *                     skips the completion writer, the emails and the webhook;
  *   frozen            ADR 0017 step 9: on a `failed` row of a version reading as
  *                     the released KIVO A.1 engine or later, every later commit
  *                     writes `last_activity_at` and the record only, and the route
- *                     goes on with the row's values (frozenCommit below), so both
- *                     RPCs run and neither webhook nor email fires;
+ *                     goes on with the row's values (frozenCommit below), so the
+ *                     completion writer is called and the commit changes no
+ *                     result: no webhook fires;
  *   stampCompletedAt  on any other row `completed_at` is stamped at the
  *                     change to complete and only then: a mid-way LMSFinish
  *                     (`finished` with an incomplete status) no longer stamps
@@ -95,7 +95,7 @@ const lessonStatusOf = (lessonStatus: string | null | undefined): { lesson_statu
  * score other than the row's. Nothing else: no status, completion, success, score,
  * progress, completed_at or cmi_data. A trailing commit with the same status and
  * score is not a candidate. The echo is the row's values, so the runtime shows
- * "saved" and the route's justCompleted and justPassed are false. `event` is the
+ * "saved" and the route sees no change of result. `event` is the
  * log line's name and verb, null when the commit is not a candidate. A candidate is
  * always logged: a repeat raises `repeats`, and at the cap the record does not change
  * and the line carries `capped`.

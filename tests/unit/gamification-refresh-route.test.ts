@@ -51,7 +51,7 @@ const eq = (n: string, got: unknown, want: unknown) => {
 const SUPABASE = "http://stub.supabase.test";
 const SECRET = "stub-cron-secret";
 
-type Req = { method: string; path: string; body: string };
+type Req = { method: string; path: string; body: string; types: string | null };
 let requests: Req[] = [];
 /** What the stubbed refresh RPC answers next: a body (200) or an error (500). */
 let answer: { body: unknown } | { error: { code: string; message: string } } = { body: [] };
@@ -75,7 +75,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const url = new URL(input instanceof Request ? input.url : String(input));
   const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
   const body = typeof init?.body === "string" ? init.body : "";
-  requests.push({ method, path: url.pathname, body });
+  requests.push({ method, path: url.pathname, body, types: url.searchParams.get("course_versions.manifest_type") });
   if (url.pathname === "/rest/v1/rpc/sweep_completion_side_effects_timed" && method === "POST") {
     const a = drainScript.shift() ?? drainAnswer("done");
     return "error" in a ? json(a.error, a.status) : json(a.body);
@@ -135,7 +135,7 @@ async function main() {
       const order = requests.map((r) =>
         r.path.endsWith("/sweep_completion_side_effects_timed") ? "drain"
           : r.path.endsWith("/refresh_gamification_views") ? "refresh"
-          : r.path === "/rest/v1/course_attempts" ? "held"
+          : r.path === "/rest/v1/course_attempts" ? (r.types === "in.(scorm12)" ? "held scorm12" : "held")
           : r.path === "/rest/v1/ops_heartbeats" ? "heartbeat" : r.path);
       return { status: res.status, body, beats, rpcs, drains, order, count: requests.length };
     };
@@ -225,7 +225,7 @@ async function main() {
       heldFails = false;
       answer = { body: [...VIEWS, sweepEntry(null)] };
       const r = await call();
-      eq("the drain, then the refresh, then the held-webhook sweep, then the heartbeat", r.order, ["drain", "refresh", "held", "heartbeat"]);
+      eq("the drain, then the refresh, then the held-webhook sweep, then the heartbeat", r.order, ["drain", "refresh", "held", "held scorm12", "heartbeat"]);
     }
     {
       heldFails = true;
@@ -257,7 +257,7 @@ async function main() {
       eq(`'time' and 'limit' on every call: ${GAMIFICATION_DRAIN_MAX_CALLS} drain calls (GAMIFICATION_DRAIN_MAX_CALLS), 200, ok`,
         [r.drains, r.status, r.body.ok, r.body.completion_sweep_drain?.calls, r.body.completion_sweep_drain?.handled], [GAMIFICATION_DRAIN_MAX_CALLS, 200, true, GAMIFICATION_DRAIN_MAX_CALLS, 50 * GAMIFICATION_DRAIN_MAX_CALLS]);
       eq("…then the refresh, the held-webhook sweep and the heartbeat, once each",
-        r.order, [...Array(GAMIFICATION_DRAIN_MAX_CALLS).fill("drain"), "refresh", "held", "heartbeat"]);
+        r.order, [...Array(GAMIFICATION_DRAIN_MAX_CALLS).fill("drain"), "refresh", "held", "held scorm12", "heartbeat"]);
       console.log(`  measured: the worst healthy request (${GAMIFICATION_DRAIN_MAX_CALLS} drain calls, nothing held) makes ${r.count} subrequests`);
       eq("the request count, measured, is held to 40 (the held-webhook rule's 0.8 of the Workers budget)", r.count <= 40, true);
       drainScript = [];
@@ -294,7 +294,7 @@ async function main() {
       eq("a drain call answering 57014: 500, red, its message", [r.status, r.body.ok, r.body.error, r.beats.map((b) => b.last_status)],
         [500, false, "completion_sweep: canceling statement due to statement timeout", ["error"]]);
       eq("…the drain stopped at that call; the refresh and the held-webhook sweep still ran", [r.drains, r.rpcs, r.order, r.body.webhook_sweep, r.body.views],
-        [1, 1, ["drain", "refresh", "held", "heartbeat"], NOTHING_HELD, [...VIEWS, timedEntry("time")]]);
+        [1, 1, ["drain", "refresh", "held", "held scorm12", "heartbeat"], NOTHING_HELD, [...VIEWS, timedEntry("time")]]);
     }
     {
       drainScript = [drainAnswer("time", 0, 5), drainAnswer("time", 0, 5), drainAnswer("done", 9)];

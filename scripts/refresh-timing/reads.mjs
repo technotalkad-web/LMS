@@ -19,6 +19,7 @@ export const CAP_MS = 60_000;
 export const READ_LIMITS = {
   overdue_count: { 1000: 250, 2000: 250, 4000: 250, 8000: 250, 20000: 250, 60000: 500, wide: 500 },
   overdue_count_small: { 1000: 250, 2000: 250, 4000: 250, 8000: 250, 20000: 250, 60000: 500, wide: 500 },
+  steps_learner: { 1000: 100, 2000: 100, 4000: 100, 8000: 100, 20000: 100, 60000: 250, wide: 250 },
   step_delete: { 1000: 200, 2000: 200, 4000: 200, 8000: 200, 20000: 500, 60000: 1500 },
   course_rule: { 1000: 200, 2000: 200, 4000: 200, 8000: 200, 20000: 500, 60000: 1500 },
 };
@@ -40,6 +41,7 @@ export const READS = [
   { key: "path_org_overdue", name: "path progress, one organisation, overdue", noted: true, sql: COUNTED("select * from public.v_path_progress where organization_id = {org} and overdue") },
   { key: "products_org_overdue", name: "all products, one organisation, overdue", with0109: true, noted: true, sql: COUNTED("select * from public.v_product_enrollments where organization_id = {org} and overdue") },
   { key: "steps_path", name: "path steps, one path", sql: COUNTED("select * from public.v_path_step_status where path_id = {path}") },
+  { key: "steps_learner", name: "one path step of one learner (the completion message)", sql: COUNTED("select passed_ever, passed_by_rule, done_recorded_at from public.v_path_step_status where path_id = {path} and user_id = {stepper} and course_id = {step}") },
   { key: "steps_path_failed", name: "path steps, one path, failed", sql: COUNTED("select * from public.v_path_step_status where path_id = {path} and failed") },
   { key: "step_delete", name: "one path step deleted (trigger)", write: true, sql: "with d as (delete from public.learning_path_courses where path_id = {path} and course_id = {step} returning 1) select count(*)::int as n from d" },
   { key: "course_rule", name: "a course's pass rule changed (trigger)", write: true, sql: "with u as (update public.courses set pass_required = not pass_required where id = {step} returning 1) select count(*)::int as n from u" },
@@ -54,6 +56,7 @@ export async function subjects(db) {
     org, path,
     small: await one("select organization_id as id from public.course_assignments where organization_id <> $1 group by 1 order by count(*) desc, 1 limit 1", [org]),
     learner: await one("select user_id as id from public.course_attempts where organization_id = $1 and context_kind = 'individual' group by 1 order by count(*) desc, 1 limit 1", [org]),
+    stepper: await one("select e.user_id as id from public.v_path_enrollments_expanded e left join public.course_attempts a on a.user_id = e.user_id and a.learning_path_id = e.path_id where e.path_id = $1 group by 1 order by count(a.id) desc, 1 limit 1", [path]),
     course: await one("select course_id as id from public.course_assignments where organization_id = $1 group by 1 order by count(*) desc, 1 limit 1", [org]),
     step: await one("select course_id as id from public.learning_path_courses where path_id = $1 order by step_number desc limit 1", [path]),
   };

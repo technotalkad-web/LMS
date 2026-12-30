@@ -49,6 +49,7 @@ const EVENT_LABELS: Record<NotificationEvent, string> = {
   path_assignment: "Path assignment",
   path_unassignment: "Path unassignment",
   path_completion: "Path completion",
+  journey_completion: "Journey completion",
   custom_broadcast: "Custom broadcast",
   password_reset: "Password reset code",
   magic_link: "Magic-link sign-in",
@@ -605,6 +606,7 @@ const PAUSE_EVENTS: NotificationEvent[] = [
   "path_assignment",
   "path_unassignment",
   "path_completion",
+  "journey_completion",
   // ADR 0029, the owner's decision of 2026-11-21: broadcasts, ticket mail
   // and attempt-request mail all go as custom_broadcast, and its pause
   // stops all three.
@@ -869,6 +871,7 @@ function TemplatesEditor({
       learner_email: "jane@example.com",
       course_name: "Workplace Safety 101",
       path_name: "Onboarding Path",
+      journey_name: "First 30 Days",
       username: "jane@example.com",
       login_id: "jane@example.com",
       password: "TempPass-1234",

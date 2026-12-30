@@ -63,7 +63,7 @@ const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| (.*?
 
 /** The reads' limits in ms at 1,000, 2,000, 4,000, 8,000, 20,000 and 60,000 attempts, then on the seeds with many enrolments. */
 const COUNT = [250, 250, 250, 250, 250, 500, 500], TRIGGER = [200, 200, 200, 200, 500, 1500];
-const READ_LIMITS = { overdue_count: COUNT, overdue_count_small: COUNT, step_delete: TRIGGER, course_rule: TRIGGER };
+const READ_LIMITS = { overdue_count: COUNT, overdue_count_small: COUNT, steps_learner: [100, 100, 100, 100, 100, 250, 250], step_delete: TRIGGER, course_rule: TRIGGER };
 const SIZES = ["1000", "2000", "4000", "8000", "20000", "60000", "wide"];
 /** The order in run.mjs: a matrix before any statistics, one after them, one with old ones; and the seeds take none. */
 const orderProblems = (timer: string, seeds: string[]) => {
@@ -121,8 +121,8 @@ async function main() {
   eq("only the two reads no page makes are left out, and --noted runs them",
     [reads.READS.filter((r) => r.noted).map((r) => r.key), reads.readsOf({ with0109: true, noted: true }).length - reads.readsOf({ with0109: true, noted: false }).length],
     [["path_org_overdue", "products_org_overdue"], 2]);
-  eq("the README's second table says the same", /\n {2}\| Every cell .*\n.*\n(.*)\n(.*)\n/.exec(read("scripts/refresh-timing/README.md"))?.slice(1).map((l) => [...l.matchAll(/([\d,]+) ms/g)].map((m) => Number(m[1].replace(",", "")))),
-    [[250, 250, 500, 500], [200, 500, 1500]]);
+  eq("the README's second table says the same", /\n {2}\| Every cell .*\n.*\n(.*)\n(.*)\n(.*)\n/.exec(read("scripts/refresh-timing/README.md"))?.slice(1).map((l) => [...l.matchAll(/([\d,]+) ms/g)].map((m) => Number(m[1].replace(",", "")))),
+    [[250, 250, 500, 500], [200, 500, 1500], [100, 100, 250, 250]]);
   const wideOf = (s: string) => /^const WIDE_LIMITS = (.*);$/m.exec(s)?.[1];
   eq("many enrolments: 3 s for the nightly run, 500 ms for the count", wideOf(timer), "{ refresh_report_views: 3000, attention_overdue_count: 500 }");
   const seeds = ["seed.sql", "seed-wide.sql", "seed-0109.sql"].map((f) => read(`scripts/refresh-timing/${f}`));

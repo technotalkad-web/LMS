@@ -72,11 +72,12 @@
  *     50 at every size limit (what fits the request's size queued in three
  *     inserts, the rest not emailed), each within 40 with the middleware's
  *     call;
- *   - a completing commit, run whole (POST /api/scorm/{attemptId}/commit):
- *     a learner's finish that also finishes a learning path, with a CRM
- *     webhook, queues the course's mail and the path's in one insert and
- *     sends nothing; its mail part is the run's opening and that insert,
- *     and every call, the middleware's included, stays within 40;
+ *   - a completing commit, run whole (POST /api/scorm/{attemptId}/commit),
+ *     with a CRM webhook: a course's finish queues its one mail and sends its
+ *     message; a finish that also finishes a learning path queues the path's
+ *     mail and, outside the webhook's scope, marks the row. Neither sends a
+ *     mail; the mail part is the run's opening and one insert, and every
+ *     call, the middleware's included, stays within 40;
  *   - the public routes' job, each limit claimed before the
  *     send, makes at most 40 calls with the calls before its answer, on the
  *     four paths and on a platform owner's own code and link (over
@@ -570,10 +571,11 @@ async function adminActionSums() {
 /* ------------------------- a completing commit, run whole */
 
 /**
- * A learner's SCORM commit that finishes the course and, with it, a learning
- * path, with the waiting list present and a CRM webhook set: the request as
- * the platform runs it, every call counted, the middleware's, the session's
- * and the webhook's included.
+ * A learner's SCORM commit that finishes a course on its own, and one that
+ * finishes a path's last step, with the waiting list present and a CRM webhook
+ * set: the request as the platform runs it, every call counted, the
+ * middleware's, the session's and the webhook's included. The completion
+ * writer answers as it does for each: official, with the one notice.
  */
 async function completingCommitSums() {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "stub-anon-key";
@@ -583,6 +585,7 @@ async function completingCommitSums() {
   const [V1, V2] = ["0e100000-0000-4000-8000-000000000001", "0e100000-0000-4000-8000-000000000002"];
   const [C1, C2] = ["0d000000-0000-4000-8000-0000000000c1", "0d000000-0000-4000-8000-0000000000c2"];
   const PATH = "0f000000-0000-4000-8000-000000000001";
+  const NOTICE = "0a000000-0000-4000-8000-0000000000a1";
   const HOOKS = "hooks.example.test";
   let authReads = 0;
   let hookPosts = 0;
@@ -600,52 +603,71 @@ async function completingCommitSums() {
     return worldStub(input, init);
   }) as typeof fetch;
   try {
-    console.log("\na completing commit, run whole: one insert, no send, within 40 with the middleware's call");
+    console.log("\na completing commit, run whole: one mail queued, no send, within 40 with the middleware's call");
     const route = await import("../../app/api/scorm/[attemptId]/commit/route");
     const { NextRequest } = await import("next/server");
-    freshWorld({
-      outbox: "present",
-      members: [{ organization_id: ORG, user_id: LEARNER.id, role: "user", status: "active" }],
-      tables: {
-        course_attempts: [
-          {
-            id: ATTEMPT, user_id: LEARNER.id, organization_id: ORG, status: "in_progress", completion_status: "in_progress", success_status: "unknown",
-            score: null, started_at: "2026-12-01T09:00:00.000Z", completed_at: null, course_version_id: V1, cmi_data: {}, progress_pct: null,
-            is_revision: false, context_kind: "path", learning_path_id: PATH,
-            course_versions: { id: V1, course_id: C1, manifest_type: "scorm12", manifest_data: {}, launch_url: "index_lms.html", storage_prefix: "p/", storage_driver: null, courses: { title: "Course K" } },
-          },
-          // The path's other course, finished earlier within the path.
-          {
-            id: EARLIER, user_id: LEARNER.id, organization_id: ORG, status: "passed", completion_status: "completed", success_status: "passed",
-            score: 1, started_at: "2026-11-30T09:00:00.000Z", completed_at: "2026-11-30T10:00:00.000Z", course_version_id: V2,
-            is_revision: false, context_kind: "path", learning_path_id: PATH, course_versions: { id: V2, course_id: C2 },
-          },
-        ],
-        course_versions: [{ id: V1, course_id: C1 }, { id: V2, course_id: C2 }],
-        courses: [{ id: C1, reference_code: "MOD0001" }, { id: C2, reference_code: "MOD0002" }],
-        attempt_requests: [],
-        org_integration_settings: [{ organization_id: ORG, webhook_url: `https://${HOOKS}/lms-completion`, webhook_secret: null }],
-        learning_path_courses: [{ path_id: PATH, course_id: C1 }, { path_id: PATH, course_id: C2 }],
-        team_members: [],
-        learning_path_assignments: [{ path_id: PATH, assignee_type: "user", user_id: LEARNER.id, team_id: null }],
-        learning_paths: [{ id: PATH, name: "Path K" }],
-      },
-      rpc: { gamification_record_activity: () => null, journey_record_completion: () => null, effective_attempt_policies: () => [] },
-    });
-    const res = await route.POST(
-      new NextRequest(`http://lms.test/api/scorm/${ATTEMPT}/commit`, { method: "POST", body: JSON.stringify({ cmi: { "cmi.core.lesson_status": "passed", "cmi.core.score.raw": "100" }, finished: true }) }),
-      { params: Promise.resolve({ attemptId: ATTEMPT }) }
-    );
-    const body = (await res.json()) as Row;
-    const total = MIDDLEWARE_CALLS + authReads + hookPosts + requests.length;
-    const mailPart = requests.filter((q) => ["notification_settings", "rpc/tenant_mail_status", "mail_outbox", "notification_templates", "notification_log", "tenant_smtp_state"].includes(q.table) || (q.table === "organizations" && q.query.get("select") === "name,deleted_at"));
-    console.log(`  (a commit that finishes its course and a path: ${total} calls with the middleware's, the session's and the webhook's)`);
-    eq("a completing commit that also finishes a path: 200, both RPCs and the webhook made, the course's mail and the path's queued, nothing sent",
-      [res.status, body.completion_status, requests.filter((q) => q.table.startsWith("rpc/gamification") || q.table.startsWith("rpc/journey")).length, hookPosts,
-        world.outboxRows.map((r) => [r.event_type, r.dedupe_key]), sends().length, logRows().length],
-      [200, "completed", 2, 1, [["asset_completion", `attempt:${ATTEMPT}:asset_completion:${C1}`], ["path_completion", `attempt:${ATTEMPT}:path_completion:${PATH}`]], 0, 0]);
-    eq("…its mail part is the run's opening (three reads) and one insert, and every call, the middleware's included, is within 40",
-      [mailPart.map((q) => q.table).sort(), total <= CALL_SUM_LIMIT], [["mail_outbox", "notification_settings", "organizations", "rpc/tenant_mail_status"], true]);
+    for (const [what, onPath, messages, calls, writerCalls] of [
+      ["a commit that completes a course", false, 1, 21, 1],
+      ["the same, its first writer call without a usable answer", false, 1, 22, 2],
+      ["a commit that completes a path's last step, out of the webhook's scope", true, 0, 16, 1],
+    ] as Array<[string, boolean, number, number, 1 | 2]>) {
+      let unusable = writerCalls - 1;
+      const notice = onPath
+        ? { id: NOTICE, product_kind: "path", instance_id: PATH, event_type: "path_completion" }
+        : { id: NOTICE, product_kind: "individual", instance_id: C1, event_type: "asset_completion" };
+      authReads = 0;
+      hookPosts = 0;
+      freshWorld({
+        outbox: "present",
+        members: [{ organization_id: ORG, user_id: LEARNER.id, role: "user", status: "active" }],
+        tables: {
+          course_attempts: [
+            {
+              id: ATTEMPT, user_id: LEARNER.id, organization_id: ORG, status: "in_progress", completion_status: "in_progress", success_status: "unknown",
+              score: null, started_at: "2026-12-01T09:00:00.000Z", completed_at: null, course_version_id: V1, cmi_data: {}, progress_pct: null,
+              is_revision: false, context_kind: onPath ? "path" : "individual", learning_path_id: onPath ? PATH : null, completion_webhook_at: null, webhook_skip_reason: null,
+              course_versions: { id: V1, course_id: C1, manifest_type: "scorm12", manifest_data: {}, launch_url: "index_lms.html", storage_prefix: "p/", storage_driver: null, courses: { title: "Course K" } },
+            },
+            // The path's other course, finished earlier within the path.
+            {
+              id: EARLIER, user_id: LEARNER.id, organization_id: ORG, status: "passed", completion_status: "completed", success_status: "passed",
+              score: 1, started_at: "2026-11-30T09:00:00.000Z", completed_at: "2026-11-30T10:00:00.000Z", course_version_id: V2,
+              is_revision: false, context_kind: "path", learning_path_id: PATH, course_versions: { id: V2, course_id: C2 },
+            },
+          ],
+          course_versions: [{ id: V1, course_id: C1 }, { id: V2, course_id: C2 }],
+          courses: [{ id: C1, title: "Course K", reference_code: "MOD0001" }, { id: C2, reference_code: "MOD0002" }],
+          attempt_requests: [],
+          org_integration_settings: [{ organization_id: ORG, webhook_url: `https://${HOOKS}/lms-completion`, webhook_secret: null }],
+          learning_path_courses: [{ path_id: PATH, course_id: C1 }, { path_id: PATH, course_id: C2 }],
+          team_members: [],
+          learning_path_assignments: [{ path_id: PATH, assignee_type: "user", user_id: LEARNER.id, team_id: null }],
+          learning_paths: [{ id: PATH, name: "Path K" }],
+        },
+        rpc: {
+          record_learning_activity: () => unusable-- > 0 ? null : ({
+            activity: true, official: true, attempt_number: 1,
+            context: { kind: onPath ? "path" : "individual", learning_path_id: onPath ? PATH : null, journey_enrollment_id: null, journey_day: null, journey_day_id: null },
+            done: true, passed_ever: onPath ? true : null, passed_by_rule: onPath ? true : null, done_recorded_at: onPath ? "2026-12-01T10:00:00+00:00" : null,
+            journey_credited: false, journey_completed: false, path_completed: onPath, notices: [notice],
+          }),
+        },
+      });
+      const res = await route.POST(
+        new NextRequest(`http://lms.test/api/scorm/${ATTEMPT}/commit`, { method: "POST", body: JSON.stringify({ cmi: { "cmi.core.lesson_status": "passed", "cmi.core.score.raw": "100" }, finished: true }) }),
+        { params: Promise.resolve({ attemptId: ATTEMPT }) }
+      );
+      const body = (await res.json()) as Row;
+      const total = MIDDLEWARE_CALLS + authReads + hookPosts + requests.length;
+      const mailPart = requests.filter((q) => ["notification_settings", "rpc/tenant_mail_status", "mail_outbox", "notification_templates", "notification_log", "tenant_smtp_state"].includes(q.table) || (q.table === "organizations" && q.query.get("select") === "name,deleted_at"));
+      console.log(`  (${what}: ${total} calls with the middleware's, the session's and the webhook's)`);
+      eq(`${what}: 200, ${writerCalls} call(s) of the completion writer, ${messages} message, the one mail queued under its notice's key, nothing sent`,
+        [res.status, body.completion_status, requests.filter((q) => q.table.startsWith("rpc/") && q.table !== "rpc/tenant_mail_status").map((q) => q.table), hookPosts,
+          world.outboxRows.map((r) => [r.event_type, r.dedupe_key]), sends().length, logRows().length],
+        [200, "completed", Array(writerCalls).fill("rpc/record_learning_activity"), messages, [[notice.event_type, `notice:${NOTICE}`]], 0, 0]);
+      eq("…its mail part is the run's opening (three reads) and one insert, and every call, the middleware's included, is within 40",
+        [mailPart.map((q) => q.table).sort(), total, total <= CALL_SUM_LIMIT], [["mail_outbox", "notification_settings", "organizations", "rpc/tenant_mail_status"], calls, true]);
+    }
   } finally {
     globalThis.fetch = plainFetch;
   }

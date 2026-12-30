@@ -57,7 +57,7 @@ export type SlotRoutingInput = {
   activePackageIds: Set<string>;
   /** The learner's attempts on this course with status = 'in_progress'. */
   inProgress: SlotAttempt[];
-  /** Consumed grant retakes (grantRetakeIdsFor): never abandoned or rerouted. */
+  /** Consumed grant retakes (grantSnapshotFor): never abandoned or rerouted. */
   retakeIds: Set<string>;
 };
 

@@ -95,7 +95,6 @@ import {
   QUEUE_UNREADABLE,
   QUEUE_UNWRITABLE_EVENT,
   RETRY_UNWRITTEN_EVENT,
-  attemptKey,
   batchKey,
   drainOrg,
   drainWithRun,
@@ -313,7 +312,7 @@ async function refusals() {
     freshWorld({ outbox: "present", members: membersOf(people(1)) });
     const run = await openRun({ organizationId: ORG, budget: unboundedBudget() });
     const p = person(1);
-    const key = attemptKey("0e000000-0000-4000-8000-000000000001", "asset_completion", CONTEXT.course_id);
+    const key = noticeKey("0e000000-0000-4000-8000-000000000001");
     const first = await queueMail(run, [mailOf(p, key, "asset_completion")]);
     const second = await queueMail(run, [mailOf(p, key, "asset_completion")]);
     eq("the same key is queued once: the second reads duplicate, one row", [first.kind === "answered" && first.results[0].status, second.kind === "answered" && second.results[0].status, rowsOf().length], ["queued", "duplicate", 1]);
@@ -321,7 +320,7 @@ async function refusals() {
     await pageDrain();
     const third = await queueMail(run, [mailOf(p, key, "asset_completion")]);
     eq("…once it expired its key is free and it is queued again", [rowsOf()[0].status, third.kind === "answered" && third.results[0].status, rowsOf().length], ["expired", "queued", 2]);
-    eq("the key forms", [batchKey("b1", "u1"), attemptKey("a1", "path_completion", "p1"), noticeKey("n1")], ["batch:b1:u1", "attempt:a1:path_completion:p1", "notice:n1"]);
+    eq("the key forms", [batchKey("b1", "u1"), noticeKey("n1")], ["batch:b1:u1", "notice:n1"]);
   }
 }
 
@@ -534,14 +533,14 @@ async function membersAndFinish() {
     // A row a newer build queued: an event this build does not know.
     const { list } = await queued(2);
     const [plain, odd] = rowsOf();
-    odd.event_type = "journey_completion";
+    odd.event_type = "journey_started";
     const subject = ((odd.payload as Row).log as Row).subject;
     const r = await pageDrain();
     const oddLog = world.log.filter((l) => l.error === QUEUE_UNREADABLE);
     eq("a row this build cannot read, claimed with an ordinary one: the ordinary row is sent; the other is cancelled as unreadable, unsent, its key freed",
       [plain.status, odd.status, odd.error_code, odd.dedupe_key, sends().length], ["sent", "cancelled", "unreadable", null, 1]);
     eq("…one failed log row for it, queue_unreadable, with its own address and the subject it was queued with",
-      [oddLog.length, oddLog[0]?.status, oddLog[0]?.to_address, oddLog[0]?.subject, oddLog[0]?.event_type, typeof subject], [1, "failed", list[1].email, subject, "journey_completion", "string"]);
+      [oddLog.length, oddLog[0]?.status, oddLog[0]?.to_address, oddLog[0]?.subject, oddLog[0]?.event_type, typeof subject], [1, "failed", list[1].email, subject, "journey_started", "string"]);
     eq("…the drain counts it cancelled", [r.sent, r.cancelled], [1, 1]);
   }
   {
@@ -751,10 +750,10 @@ async function keysAndCounts() {
     world.outboxRows.push({ id: "0c000000-0000-4000-8000-0000000000ff", organization_id: ORG, event_type: "asset_assignment", to_user_id: p.id, status: "sent", dedupe_key: batchKey(batch, p.id), created_at: past(1000), expires_at: past(-1000) });
     const { value: a, lines } = await captureLogs(() => queueMail(run, [mailOf(p, batchKey(batch, p.id))], { batchId: batch }));
     eq("a batch key the insert does not answer was not written: queue_unwritable, with one fixed line", [a.kind === "answered" && a.results[0].status, lines.filter((l) => l.includes(QUEUE_UNWRITABLE_EVENT)).length], ["queue_unwritable", 1]);
-    const key = attemptKey("0e000000-0000-4000-8000-000000000002", "asset_completion", CONTEXT.course_id);
+    const key = noticeKey("0e000000-0000-4000-8000-000000000002");
     world.outboxRows.push({ id: "0c000000-0000-4000-8000-0000000000fe", organization_id: ORG, event_type: "asset_completion", to_user_id: p.id, status: "pending", dedupe_key: key, created_at: past(1000), expires_at: past(-1000) });
     const { value: b, lines: none } = await captureLogs(() => queueMail(run, [mailOf(p, key, "asset_completion")]));
-    eq("an attempt key the insert does not answer was already waiting: duplicate, and no line", [b.kind === "answered" && b.results[0].status, none.length], ["duplicate", 0]);
+    eq("a notice key the insert does not answer was already waiting: duplicate, and no line", [b.kind === "answered" && b.results[0].status, none.length], ["duplicate", 0]);
   }
   {
     const base: SendResult[] = [{ status: "sent", attempted: true, to: "a" }, { status: "failed", errorClass: "timeout", attempted: true, to: "b" }, { status: "failed", errorClass: "rejected", attempted: true, to: "c" }];

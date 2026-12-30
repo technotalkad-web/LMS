@@ -229,7 +229,10 @@ const ATTEMPT_WRITES: Record<string, Site> = {
   // and lib/courses/direct-upload.ts (direct upload) moved here, one write
   // for both paths; its client is the parameter, checked at both callers below.
   "lib/attempts/force-restart.ts": { receivers: ["svc"], params: ["svc"], what: "forced restart (both replace paths)" },
-  "lib/integrations/webhook.ts": { receivers: ["svc"], what: "webhook latch" },
+  // ADR 0024 step 31: the out_of_scope marker, then the latch.
+  "lib/integrations/webhook.ts": { receivers: ["svc", "svc"], what: "webhook out_of_scope marker, webhook latch" },
+  // ADR 0024 step 31: the hold sweep's marker; its client is the parameter, checked at the sweep's one caller below.
+  "lib/integrations/webhook-hold.ts": { receivers: ["svc"], params: ["svc"], what: "hold sweep's not_official marker" },
   // updateAttemptFailSoft's own write: its client is the parameter, checked at every call below.
   "lib/courses/progress.ts": { receivers: ["svc"], params: ["svc"], what: "updateAttemptFailSoft" },
 };
@@ -293,6 +296,22 @@ console.log("\ncourse_attempts: parameter pass-throughs receive a service client
     upCalls.map((c) => isServiceReceiver("app/api/xapi/activities/state/route.ts", "svc", c.at)),
     upCalls.map(() => true)
   );
+
+  // ADR 0024 step 31: sweepHeldWebhooks(svc, …) hands its parameter to
+  // markNotOfficial; its one caller is the cron route. The Attention Center's
+  // heldWebhookSummary, a page render, never reaches the write.
+  const CRON = "app/api/cron/gamification-refresh/route.ts";
+  const sw = callsOf("sweepHeldWebhooks");
+  eq("sweepHeldWebhooks is called from the gamification cron route only, once, first argument svc",
+    [...sw].map(([f, calls]) => [f, calls.map((c) => c.args.split(",")[0].trim())]), [[CRON, ["svc"]]]);
+  eq("cron route: `svc` is the service client in scope at the call", (sw.get(CRON) ?? []).map((c) => isServiceReceiver(CRON, "svc", c.at)), [true]);
+  const HOLD = "lib/integrations/webhook-hold.ts";
+  const marks = callsOf("markNotOfficial");
+  const holdSrc = sources.get(HOLD) ?? "";
+  eq("markNotOfficial is called once, with the sweep's svc, inside sweepHeldWebhooks",
+    [[...marks.keys()], (marks.get(HOLD) ?? []).map((c) => [c.args, isParamAt(HOLD, c.at, "svc"),
+      c.at > holdSrc.indexOf("export async function sweepHeldWebhooks") && c.at < holdSrc.indexOf("export async function heldWebhookSummary")])],
+    [[HOLD], [["svc, row.id", true, true]]]);
 
   // ADR 0011 step 12: forceRestartOlderVersions(svc, …) writes with its
   // parameter; its two callers must pass the service client.
@@ -459,6 +478,18 @@ console.log("\ncourse_attempts: the moved writes carry their explicit filters (A
   eq("SCORM commit: an abandoned attempt still answers 410",
     /if \(a\?\.status === "abandoned"\) return attemptAbandonedResponse\(\);/.test(commit) &&
     /if \(error\?\.abandoned\) return attemptAbandonedResponse\(\);/.test(commit), true);
+  // ADR 0024 step 31: each terminal marker names the marker column alone, one
+  // literal value, and is guarded by the row's id, a null marker and a null
+  // latch, so it is written once and never over a sent message.
+  const isMarker = (value: string) => (w: Write) =>
+    new RegExp(`^\\s*\\.update\\(\\{ webhook_skip_reason: "${value}" \\}\\)\\s*\\.eq\\("id", attemptId\\)\\s*\\.is\\("webhook_skip_reason", null\\)\\s*\\.is\\("completion_webhook_at", null\\)$`).test(w.stmt);
+  eq("webhook.ts: the out_of_scope marker, by id, marker null, latch null; then the latch",
+    (attemptWrites.get("lib/integrations/webhook.ts") ?? []).map((w) => [isMarker("out_of_scope")(w), /^\s*\.update\(\{ completion_webhook_at:/.test(w.stmt)]),
+    [[true, false], [false, true]]);
+  eq("webhook.ts: the first fire's latch is taken on a null latch and a null marker",
+    /: latchQuery\.is\("completion_webhook_at", null\);\s*if \(hasContext && !opts\?\.refireFrom\) latchQuery = latchQuery\.is\("webhook_skip_reason", null\);\s*const latch = await latchQuery/.test(sources.get("lib/integrations/webhook.ts") ?? ""), true);
+  eq("webhook-hold.ts: the not_official marker, by id, marker null, latch null",
+    (attemptWrites.get("lib/integrations/webhook-hold.ts") ?? []).map(isMarker("not_official")), [true]);
   // ADR 0011: the forced restart's update is id-bound and keeps today's conditions.
   const fr = (attemptWrites.get("lib/attempts/force-restart.ts") ?? [])[0];
   eq("forced restart: .update({ status: abandoned }) .in(id) .in(course_version_id) .eq(status, in_progress)", !!fr &&

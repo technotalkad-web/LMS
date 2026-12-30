@@ -17,7 +17,7 @@
 # says so and the job passes without installing or building. A green night
 # is both jobs green. Timing: GitHub starts the 22:41 schedule late (runs
 # created between about 00:30 and 04:20 UTC in Oct-Nov 2026), and the split
-# makes a run up to 150 minutes long, so no clock window is clear of it:
+# makes a run up to 190 minutes long, so no clock window is clear of it:
 # before a staging paste or a hand-run harness, check that no run is in
 # progress (`gh run list --workflow lifecycle-nightly.yml --status
 # in_progress`). Unverified in this repository: whether a first job that
@@ -105,7 +105,8 @@ jobs:
     needs: lifecycle
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Specs 68 and 69 alone take about 50 minutes since ADR 0024 phase 3.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with:

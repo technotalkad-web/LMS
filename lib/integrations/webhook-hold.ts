@@ -1,6 +1,7 @@
 /**
- * Completion webhook timing for cmi5 and xAPI (ADR 0015 steps 2, 5 and 6):
- * the pure decision the statements route takes after each batch, the sweep
+ * Completion webhook timing (ADR 0015 steps 2, 5 and 6; ADR 0024 step 31):
+ * the pure decision the two routes that store a result take after each batch
+ * of statements and each SCORM commit, the sweep
  * that runs as a step of /api/cron/gamification-refresh, and the Attention
  * Center summary of held rows. They live in one file so that the sweep and
  * the provider share one definition of "held".
@@ -18,7 +19,10 @@
  * that meets the rule releases it, or the sweep does once it is
  * WEBHOOK_HOLD_MINUTES old. So a scored module fires within seconds, an
  * unscored cmi5 module at the session's exit, and an unscored plain-xAPI
- * module from the sweep.
+ * module from the sweep. A SCORM commit carries its result, or never will, so
+ * its route always says the completing statement carried one: a SCORM
+ * completion fires at once, and is held only when its writer call or its
+ * message failed.
  *
  * The re-fire (ADR 0015 step 4). When an attempt becomes passed after a
  * message that said `passed: false` (a fail then a pass, or a pass after a
@@ -47,51 +51,58 @@
  * A unit test refuses a date in the future, which would hide every held row
  * from the sweep and the provider alike.
  *
- * Why the sweep is type-bound. The SCORM 1.2 commit route never sets the
- * latch, so a sweep without the `manifest_type in (cmi5, xapi)` bound would
- * re-send `course_completed` for every SCORM attempt ever completed.
+ * What is held (ADR 0024 step 31). On a database with 0107 the selection is
+ * every manifest type's complete row with a null latch, no terminal marker
+ * (`webhook_skip_reason`), and the completion writer's stamp
+ * (`side_effects_at`). Two exclusions:
+ *   - SCORM 1.2 rows completed before SCORM_LATCH_FROM (note F1 of ADR 0024).
+ *     Before the SCORM commit route joined the latch (ADR 0024 step 28) it
+ *     sent `course_completed` inline and left the latch null, so without this
+ *     bound the sweep would send each of those completions a second time. Its
+ *     value is a UTC time after the staging deploy of the latched route has
+ *     finished: corrected before that time if the deploy slips, never moved
+ *     once a sweep has run past it.
+ *   - Previews. The writer never stamps one, but 0107's own backfill stamped
+ *     every row already complete at the paste, previews included.
+ * PostgREST cannot OR a parent column with an embedded one, so the bound makes
+ * it two reads a page: cmi5 and xAPI from WEBHOOK_HOLD_SWEEP_FROM, scorm12 from
+ * the later of the two constants, merged newest first and cut to the page.
+ *
+ * Without 0107 the first read of a run answers a missing-column error and the
+ * run reads the selection as it was before: cmi5 and xAPI only, latch null, no
+ * marker and no stamp named, one read a page.
+ *
+ * The terminal marker. A row the writer definitely calls not official gets
+ * `webhook_skip_reason = 'not_official'` from the sweep, once, while its latch
+ * and marker are both null, so it leaves the selection instead of filling
+ * every run's scan. No answer (a failed or skipped writer call) writes nothing
+ * and the row is retried. An official row outside the organisation's scope is
+ * marked by the fire function. No marker is written without 0107.
  *
  * The caps. ADR 0015's 200 fires and 1,000 rows scanned per sweep run, and its
  * 200 counted rows within 1,000 scanned for the provider, are ceilings. Each
  * cap is at most its ceiling, and lower when one run at the ceiling could not
- * finish inside one Workers request's subrequest budget. With classifyCost the
- * subrequests of one classifyAttempt and fireCost those of one
- * fireCompletionWebhookForAttempt (both measured by a unit test under the
- * fetch stub), the rule is:
- *   sweep:    2 + ceil(SWEEP_MAX_SCANNED / HELD_PAGE_SIZE)
- *               + SWEEP_MAX_SCANNED * (classifyCost + 2)
- *               + SWEEP_MAX_FIRES * fireCost        <= 0.8 * WORKERS_SUBREQUEST_BUDGET
- *   provider: ceil(HELD_MAX_SCANNED / HELD_PAGE_SIZE)
- *               + HELD_MAX_SCANNED * (classifyCost + 2) <= 0.5 * WORKERS_SUBREQUEST_BUDGET
- * The 2 is the refresh RPC and the heartbeat; the `+ 2` per row is
- * classifyAttempt's narrower-select fallback on a database without 0103.
- * The completion sweep's drain (ADR 0024 step 16, note of 2026-11-16;
- * lib/ops/completion-sweep.ts) adds up to GAMIFICATION_DRAIN_MAX_CALLS (4)
- * calls before the refresh. They are counted in the per-row `+ 2`, not in
- * the 2: that allowance, 2 x SWEEP_MAX_SCANNED = 6, is spent only on a
- * database without 0103, and the drain makes more than one call only on a
- * database with 0112, which requires 0107 and so 0103. The condition, pinned
- * by tests/unit/webhook-hold-route.test.ts against the helper's exported
- * constant: GAMIFICATION_DRAIN_MAX_CALLS <= 2 x SWEEP_MAX_SCANNED. A
- * database without 0112 pays one drain call (it answers PGRST202, "no
- * drain"). So the formula, the caps and ADR 0015's recorded sums do not
- * change.
- * The preview filter (ADR 0024 P2-5 item 5b: the selection and classifyAttempt's
- * list drop `context_kind = 'preview'` rows) costs nothing on a database with
- * 0107. On one without it the first read of a run answers a missing-column
- * error and is made once more without the filter (readWithContextFilter); every
- * run passes one decision to its pages and to every classify, so that is one
- * read per run, not one per row. With 0103 and without 0107 (production until
- * the 0107 sitting) the sweep's healthy path is then 2 + 2 + 3 x 5 + 2 x 8 = 35
- * and the provider's 2 + 3 x 5 = 17, and the whole cron request 36 with the
- * drain's one PGRST202 call. With 0107 and 0112 it is 34 without the drain,
- * and 38 with four drain calls, inside the rule's 40. A database without
- * 0103 has no 0107 either, so the rule's own sum gains that read and the one
- * drain call there: 42 for the whole request, two over 0.8 of the budget and
- * within it; 23 for the provider, under its half. No environment runs
- * without 0103 any more. tests/unit/webhook-hold-route.test.ts (v) measures
- * each of these figures under its stub (its drain modes: 'done', 'time' on
- * every call, and PGRST202 in its no-0107 and no-0103 modes).
+ * finish inside one Workers request's subrequest budget. The measured costs
+ * (tests/unit/webhook-hold-route.test.ts, under the fetch stub):
+ *   classify, sweep     1  one call of the completion writer
+ *   classify, provider  2  the attempt, official_attempt_in_context
+ *   fire                8  an Individual message: row, settings, reference
+ *                          code, organisation, member, profile, latch, POST;
+ *                          9 for a path or journey message; 3 out of scope
+ *                          (row, settings, marker)
+ *   marker              1  a row that is not official
+ *   page                2  the two reads above
+ * and the rule, with the refresh RPC and the heartbeat as the 2, and the
+ * completion sweep's drain (lib/ops/completion-sweep.ts) before the refresh:
+ *   sweep:    2 + GAMIFICATION_DRAIN_MAX_CALLS
+ *               + 2 * ceil(SWEEP_MAX_SCANNED / HELD_PAGE_SIZE)
+ *               + SWEEP_MAX_SCANNED * 1 + SWEEP_MAX_FIRES * 9
+ *               + (SWEEP_MAX_SCANNED - SWEEP_MAX_FIRES) * 1
+ *               = 2 + 4 + 2 + 3 + 18 + 1 = 30  <= 0.8 * WORKERS_SUBREQUEST_BUDGET
+ *   provider: 2 * ceil(HELD_MAX_SCANNED / HELD_PAGE_SIZE) + HELD_MAX_SCANNED * 2
+ *               = 2 + 6 = 8                    <= 0.5 * WORKERS_SUBREQUEST_BUDGET
+ * Without 0107 no classification answers, so nothing is fired: a run is one
+ * failed read, one page and three failed classifications.
  * SWEEP_MAX_FIRES counts fire calls whatever they answer, because a call that
  * loses the latch has already made every subrequest but the POST. The
  * provider runs inside the admin page's request beside the other providers,
@@ -121,13 +132,14 @@
  * `truncated` says, so held rows behind the bound raise nothing that render.
  *
  * No next/* import and no runtime Supabase import, so unit tests load this
- * file. The fire and classify functions are injected: the cron route and the
- * Attention collector pass fireCompletionWebhookForAttempt and
- * classifyAttempt.
+ * file. The fire and classify functions are injected. The sweep's classify is
+ * the completion writer's retry form through sweepKindOf, because only the
+ * writer holds the attempt number (ADR 0024 note N13); the Attention
+ * collector's is classifyAttemptInContext, which never writes.
  */
 import type { AttentionItem, AttentionPriority } from "@/lib/attention/types";
 import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
-import type { PgError } from "@/lib/scoring/attempt-kind";
+import { isMissingColumn, type PgError } from "@/lib/scoring/attempt-kind";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyClient = any;
@@ -138,13 +150,13 @@ type AnyClient = any;
 export type HoldSuccess = "passed" | "failed" | null;
 
 export type HoldInput = {
-  /** The route's officialRun. */
+  /** The completion writer calls the attempt official, or the row is not complete yet. */
   official: boolean;
-  /** The bound row before the batch; `webhookAt` is undefined when the column could not be read. */
+  /** The row before the batch or the commit; `webhookAt` is undefined when the column could not be read. */
   before: { complete: boolean; successStatus: HoldSuccess; webhookAt: string | null | undefined };
-  /** The row after the batch. */
+  /** The row after it. */
   after: { complete: boolean; successStatus: HoldSuccess };
-  /** Over the batch's processed elements. */
+  /** Over the batch's processed elements; a SCORM commit passes true and false. */
   batch: { completingStatementCarriedSuccess: boolean; terminated: boolean };
 };
 
@@ -195,6 +207,14 @@ export const WEBHOOK_HOLD_ATTENTION_HOURS = 24;
 export const WEBHOOK_HOLD_SWEEP_FROM = "2026-11-05T00:00:00.000Z";
 
 /**
+ * Note F1 of ADR 0024 (see the header): a SCORM 1.2 row completed before this
+ * instant is never held, because the old commit route sent its message without
+ * the latch. Too early a value sends messages twice; too late only loses the
+ * sweep's retry for a few rows. Never moved once a sweep has run past it.
+ */
+export const SCORM_LATCH_FROM = "2026-12-30T10:00:00.000Z";
+
+/**
  * Subrequests one Workers request may make on production's Workers plan,
  * confirmed: the owner answered on 2026-11-04 that the Cloudflare account is on
  * Workers Free, and the plan belongs to the account, so production is on it.
@@ -208,10 +228,9 @@ export const WORKERS_SUBREQUEST_BUDGET = 50;
 /**
  * The per-run caps (ADR 0015's ceilings: 200 fires and 1,000 rows scanned per
  * sweep run; 200 counted rows within 1,000 scanned for the provider). The
- * values below satisfy the rule in the header at WORKERS_SUBREQUEST_BUDGET with
- * classifyCost 5 and fireCost 8 (the sweep's sum is 40, exactly 0.8 of the
- * budget; the provider's is 22, under its 25), and they follow the costs the
- * unit test measures.
+ * values below satisfy the rule in the header at WORKERS_SUBREQUEST_BUDGET (the
+ * sweep's sum is 30, under its 40; the provider's is 8, under its 25), with the
+ * costs the unit test measures.
  */
 export const SWEEP_MAX_FIRES = 2;
 export const SWEEP_MAX_SCANNED = 3;
@@ -230,18 +249,48 @@ function errorText(e: unknown): string {
   return typeof m === "string" ? m : String(e);
 }
 
+/** A timestamptz as PostgREST answers it, as [whole seconds, microseconds]: Date.parse alone drops the microseconds the keyset compares. */
+function instant(iso: string): [number, number] {
+  const fraction = /\.(\d+)/.exec(iso)?.[1] ?? "";
+  return [Math.floor(Date.parse(iso) / 1000), Number(fraction.padEnd(6, "0").slice(0, 6))];
+}
+
+/** Whether `a` comes before `b` in the selection's order: completed_at descending, then id descending. */
+function isNewer(a: HeldRow, b: HeldRow): boolean {
+  const [as, au] = instant(a.completed_at);
+  const [bs, bu] = instant(b.completed_at);
+  if (as !== bs) return as > bs;
+  if (au !== bu) return au > bu;
+  return a.id > b.id;
+}
+
+/** Two pages in the selection's order as one, cut to `limit` rows. */
+function mergeNewestFirst(a: HeldRow[], b: HeldRow[], limit: number): HeldRow[] {
+  const out: HeldRow[] = [];
+  let i = 0;
+  let j = 0;
+  while (out.length < limit && (i < a.length || j < b.length)) {
+    out.push(j >= b.length || (i < a.length && isNewer(a[i], b[j])) ? a[i++] : b[j++]);
+  }
+  return out;
+}
+
+const laterOf = (a: string, b: string) => (Date.parse(a) >= Date.parse(b) ? a : b);
+
 /**
- * One page of held candidates, newest first (ADR 0015 steps 5 and 6): complete
- * (completed or passed), not abandoned, latch null, completed in
- * [fromIso, olderThanIso), on a cmi5 or xAPI version (the `!inner` embed lets
- * the type bound filter the parent row). With `after`, the keyset predicate
- * goes in a second `or` parameter, which PostgREST ANDs with the first. Names
- * no 0100 or 0103 column. A Preview is never selected (ADR 0024 P2-5 item 5b):
- * the read drops `context_kind = 'preview'` rows through readWithContextFilter,
- * with `opts.previews` the run's one decision (a fresh one when none is
- * passed), so on a database without 0107 the run reads today's selection after
- * one missing-column error. Any other error, a database without 0082 included
- * (the latch column is named), answers no rows and the error.
+ * One page of held candidates, newest first (ADR 0015 steps 5 and 6; ADR 0024
+ * step 31): complete (completed or passed), not abandoned, latch null, no
+ * terminal marker, stamped by the completion writer, not a Preview, completed
+ * in [fromIso, olderThanIso), and for scorm12 not before SCORM_LATCH_FROM.
+ * Two reads, one per type bound (the `!inner` embed lets the type bound filter
+ * the parent row), each in the page's order and at the page's size, merged and
+ * cut, so the page is short only when both are exhausted. With `after`, the
+ * keyset predicate goes in a second `or` parameter, which PostgREST ANDs with
+ * the first. `opts.state` is the run's one decision whether the database has
+ * 0107 (a fresh one when none is passed): without it a missing-column error is
+ * answered once and the run reads today's selection, cmi5 and xAPI only. Any
+ * other error, a database without 0082 included (the latch column is named),
+ * answers no rows and the error.
  */
 export async function heldWebhookPage(
   svc: AnyClient,
@@ -254,43 +303,61 @@ export async function heldWebhookPage(
     after?: HeldCursor | null;
     /** Default HELD_PAGE_SIZE. */
     pageSize?: number;
-    /** Default WEBHOOK_HOLD_SWEEP_FROM; passed only by the read-only staging probe. */
+    /** Default WEBHOOK_HOLD_SWEEP_FROM; passed only by the read-only staging probe. It never lowers the scorm12 bound. */
     fromIso?: string;
-    /** The run's decision of the preview filter; a fresh one when absent. */
-    previews?: ContextFilterState;
+    /** The run's decision whether the 0107 filters apply; a fresh one when absent. */
+    state?: ContextFilterState;
   }
 ): Promise<{ rows: HeldRow[]; error: string | null }> {
   try {
-    const previews = opts.previews ?? { applies: null };
-    const { data, error } = await readWithContextFilter(previews, (apply): PromiseLike<{ data: unknown; error: PgError }> => {
-      let q = withoutPreviews(
-        svc
-          .from("course_attempts")
-          .select("id, completed_at, course_versions!inner(manifest_type)")
-          .or("completion_status.eq.completed,success_status.eq.passed")
-          .neq("status", "abandoned")
-          .is("completion_webhook_at", null)
-          .lt("completed_at", opts.olderThanIso)
-          .gte("completed_at", opts.fromIso ?? WEBHOOK_HOLD_SWEEP_FROM)
-          .in("course_versions.manifest_type", ["cmi5", "xapi"]),
-        apply
-      );
-      if (opts.orgId) q = q.eq("organization_id", opts.orgId);
-      const c = opts.after;
-      if (c) {
-        q = q.or(`completed_at.lt."${c.completed_at}",and(completed_at.eq."${c.completed_at}",id.lt."${c.id}")`);
-      }
-      return q
-        .order("completed_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(opts.pageSize ?? HELD_PAGE_SIZE);
-    });
-    if (error) return { rows: [], error: errorText(error) };
-    const rows = ((data ?? []) as Array<{ id: string; completed_at: string }>).map((r) => ({
-      id: r.id,
-      completed_at: r.completed_at,
-    }));
-    return { rows, error: null };
+    const state = opts.state ?? { applies: null };
+    const pageSize = opts.pageSize ?? HELD_PAGE_SIZE;
+    const fromIso = opts.fromIso ?? WEBHOOK_HOLD_SWEEP_FROM;
+    const bounds = [
+      { types: ["cmi5", "xapi"], fromIso },
+      { types: ["scorm12"], fromIso: laterOf(fromIso, SCORM_LATCH_FROM) },
+    ];
+    let page: HeldRow[] = [];
+    for (const bound of bounds) {
+      // Without 0107 there is no marker to tell a sent SCORM row from a held one.
+      if (state.applies === false && bound.types.includes("scorm12")) break;
+      const { data, error } = await readWithContextFilter(state, async (apply): Promise<{ data: unknown; error: PgError }> => {
+        let q = withoutPreviews(
+          svc
+            .from("course_attempts")
+            .select("id, completed_at, course_versions!inner(manifest_type)")
+            .or("completion_status.eq.completed,success_status.eq.passed")
+            .neq("status", "abandoned")
+            .is("completion_webhook_at", null)
+            .lt("completed_at", opts.olderThanIso)
+            .gte("completed_at", bound.fromIso)
+            .in("course_versions.manifest_type", bound.types),
+          apply
+        );
+        if (apply) q = q.is("webhook_skip_reason", null).not("side_effects_at", "is", null);
+        if (opts.orgId) q = q.eq("organization_id", opts.orgId);
+        const c = opts.after;
+        if (c) {
+          q = q.or(`completed_at.lt."${c.completed_at}",and(completed_at.eq."${c.completed_at}",id.lt."${c.id}")`);
+        }
+        const res: { data: unknown; error: PgError } = await q
+          .order("completed_at", { ascending: false })
+          .order("id", { ascending: false })
+          .limit(pageSize);
+        // 0107 adds the three filtered columns together, and the database may
+        // name any of them first: the one fallback knows 0107 by context_kind.
+        const no0107 =
+          state.applies === null && (isMissingColumn(res.error, "webhook_skip_reason") || isMissingColumn(res.error, "side_effects_at"));
+        return no0107 ? { data: null, error: { code: "42703", message: "context_kind" } } : res;
+      });
+      if (error) return { rows: [], error: errorText(error) };
+      const rows = ((data ?? []) as Array<{ id: string; completed_at: string }>).map((r) => ({
+        id: r.id,
+        completed_at: r.completed_at,
+      }));
+      page = mergeNewestFirst(page, rows, pageSize);
+    }
+    return { rows: page, error: null };
   } catch (e) {
     return { rows: [], error: errorText(e) };
   }
@@ -298,17 +365,28 @@ export async function heldWebhookPage(
 
 // ---------------------------------------------------------------- the sweep
 
+/** A sound classification of one held row; null where there is none (retried, never marked). */
+export type SweepKind = { official: boolean; attemptNumber: number | null } | null;
+
 export type SweepDeps = {
   /** fireCompletionWebhookForAttempt: true = this call took the latch and dispatched. */
   fire: (attemptId: string, attemptNumber: number | null) => Promise<boolean>;
-  /** classifyAttempt; `previews` is the run's one decision of the preview filter (ADR 0024 P2-5 item 5b). */
-  classify: (
-    svc: AnyClient,
-    attemptId: string,
-    previews?: ContextFilterState
-  ) => Promise<{ official: boolean; attemptNumber: number | null } | null>;
+  /** The completion writer's retry form through sweepKindOf. `official: false` is terminal: the sweep marks the row. */
+  classify: (svc: AnyClient, attemptId: string) => Promise<SweepKind>;
   now?: () => Date;
 };
+
+/**
+ * The completion writer's answer as the sweep reads it (ADR 0024 step 28; the
+ * shape of recordLearningActivity's answer): only an answered call says
+ * official or not. A failed call and a skipped row (no attempt, a preview, a
+ * revision visit, abandoned) are null, so no marker is written from them.
+ */
+export function sweepKindOf(
+  answer: { kind: "answered"; official: boolean; attemptNumber: number | null } | { kind: "skipped" } | { kind: "failed" }
+): SweepKind {
+  return answer.kind === "answered" ? { official: answer.official, attemptNumber: answer.attemptNumber } : null;
+}
 
 /** Attempt ids and a count only. */
 export type SweepResult = { scanned: number; fired: string[]; skipped: string[]; unfired: string[]; error?: string };
@@ -317,19 +395,38 @@ export type SweepResult = { scanned: number; fired: string[]; skipped: string[];
 export type SweepOpts = { pageSize?: number; maxFires?: number; maxScanned?: number };
 
 /**
+ * The terminal marker of a held row that is not official (ADR 0024 step 31),
+ * written once: only while no message was sent and no other marker stands, so
+ * a row another caller latched or marked meanwhile is left as it is. A failed
+ * write leaves the row to the next run.
+ */
+async function markNotOfficial(svc: AnyClient, attemptId: string): Promise<void> {
+  try {
+    const { error } = await svc
+      .from("course_attempts")
+      .update({ webhook_skip_reason: "not_official" })
+      .eq("id", attemptId)
+      .is("webhook_skip_reason", null)
+      .is("completion_webhook_at", null);
+    if (error) console.warn("[integrations] not_official marker failed:", attemptId, error.code);
+  } catch {
+    console.warn("[integrations] not_official marker failed:", attemptId);
+  }
+}
+
+/**
  * ADR 0015 step 5: fire the held official rows older than WEBHOOK_HOLD_MINUTES.
  * Each request asks for min(pageSize, maxScanned - scanned) rows; the run stops
  * after `maxFires` fire calls (fired plus unfired), after `maxScanned` rows
  * scanned, at a short page, or at a page error (nothing more is fired). Each
  * row is re-classified: official with an attempt number → fire (fired on true,
- * unfired on false or a throw); not official, no classification, a
- * classification that throws, or official with no number → skipped, retried
- * next run. Every selected row is complete and not abandoned, so a sound read
- * numbers it, a grant retake included: official with no number means
- * classifyAttempt's versions or list read failed, and that answer cannot tell a
- * row beyond the scored window from one inside it. One log line per run, ids
- * and counts only. One decision of the preview filter serves the run's pages
- * and every classify (the header's rule).
+ * unfired on false or a throw; a row the fire function finds out of scope
+ * answers false and is marked there); not official → skipped, and marked
+ * `not_official` so no later run selects it (ADR 0024 step 31); no
+ * classification, a classification that throws, or official with no number →
+ * skipped, no marker, retried next run. One log line per run, ids and counts
+ * only. One decision whether the database has 0107 serves the run's pages, and
+ * without 0107 no marker is written.
  */
 export async function sweepHeldWebhooks(svc: AnyClient, deps: SweepDeps, opts?: SweepOpts): Promise<SweepResult> {
   const pageSize = opts?.pageSize ?? HELD_PAGE_SIZE;
@@ -338,12 +435,12 @@ export async function sweepHeldWebhooks(svc: AnyClient, deps: SweepDeps, opts?: 
   const now = deps.now ? deps.now() : new Date();
   const olderThanIso = new Date(now.getTime() - WEBHOOK_HOLD_MINUTES * 60_000).toISOString();
   const result: SweepResult = { scanned: 0, fired: [], skipped: [], unfired: [] };
-  const previews: ContextFilterState = { applies: null };
+  const state: ContextFilterState = { applies: null };
   let calls = 0;
   let after: HeldCursor | null = null;
   while (result.scanned < maxScanned && calls < maxFires) {
     const want = Math.min(pageSize, maxScanned - result.scanned);
-    const page = await heldWebhookPage(svc, { olderThanIso, after, pageSize: want, previews });
+    const page = await heldWebhookPage(svc, { olderThanIso, after, pageSize: want, state });
     if (page.error !== null) {
       result.error = page.error;
       break;
@@ -352,14 +449,16 @@ export async function sweepHeldWebhooks(svc: AnyClient, deps: SweepDeps, opts?: 
     for (const row of rows) {
       if (calls >= maxFires) break;
       result.scanned++;
-      let kind: { official: boolean; attemptNumber: number | null } | null = null;
+      let kind: SweepKind = null;
       try {
-        kind = await deps.classify(svc, row.id, previews);
+        kind = await deps.classify(svc, row.id);
       } catch {
         kind = null;
       }
       if (!kind?.official || kind.attemptNumber === null) {
         result.skipped.push(row.id);
+        // Terminal, so only on a definite answer: the writer numbers every complete row.
+        if (kind?.official === false && kind.attemptNumber !== null && state.applies === true) await markNotOfficial(svc, row.id);
         continue;
       }
       calls++;
@@ -395,17 +494,17 @@ type HeldSummary = { count: number; oldestCompletedAt: string | null; truncated:
  * ADR 0015 step 6: the held official rows of one organisation older than
  * WEBHOOK_HOLD_ATTENTION_HOURS. Pages the shared selection newest first, each
  * request asking for min(pageSize, maxScanned - scanned) rows, keeps the rows
- * classify answers official for with an attempt number (the sweep's rule), and
- * counts up to HELD_MAX_COUNT of them within `maxScanned` rows scanned.
- * `truncated` is true when either bound
+ * classify answers official for, and counts up to HELD_MAX_COUNT of them
+ * within `maxScanned` rows scanned. `truncated` is true when either bound
  * stopped the scan (the count is then a floor). Any error answers count 0,
- * not truncated, and the error. One decision of the preview filter serves the
- * scan's pages and every classify, as in the sweep.
+ * not truncated, and the error. One decision whether the database has 0107
+ * serves the scan's pages, as in the sweep. It never writes: `classify` is a
+ * read-only one, and a row that is not official gets no marker here.
  */
 export async function heldWebhookSummary(
   svc: AnyClient,
   orgId: string,
-  deps: { classify: SweepDeps["classify"]; now?: () => Date },
+  deps: { classify: (svc: AnyClient, attemptId: string) => Promise<{ official: boolean } | null>; now?: () => Date },
   opts?: SweepOpts
 ): Promise<HeldSummary> {
   const pageSize = opts?.pageSize ?? HELD_PAGE_SIZE;
@@ -416,22 +515,22 @@ export async function heldWebhookSummary(
   let count = 0;
   let oldest: string | null = null;
   let after: HeldCursor | null = null;
-  const previews: ContextFilterState = { applies: null };
+  const state: ContextFilterState = { applies: null };
   try {
     for (;;) {
       if (count >= HELD_MAX_COUNT || scanned >= maxScanned) {
         return { count, oldestCompletedAt: oldest, truncated: true, error: null };
       }
       const want = Math.min(pageSize, maxScanned - scanned);
-      const page = await heldWebhookPage(svc, { olderThanIso, orgId, after, pageSize: want, previews });
+      const page = await heldWebhookPage(svc, { olderThanIso, orgId, after, pageSize: want, state });
       if (page.error !== null) return { count: 0, oldestCompletedAt: null, truncated: false, error: page.error };
       const rows = page.rows.slice(0, want);
       let i = 0;
       for (; i < rows.length && count < HELD_MAX_COUNT; i++) {
         const row = rows[i];
         scanned++;
-        const kind = await deps.classify(svc, row.id, previews);
-        if (kind?.official && kind.attemptNumber !== null) {
+        const kind = await deps.classify(svc, row.id);
+        if (kind?.official) {
           count++;
           if (oldest === null || Date.parse(row.completed_at) < Date.parse(oldest)) oldest = row.completed_at;
         }
@@ -464,7 +563,7 @@ export function heldWebhookItem(args: {
     priority,
     title: `${count} completion webhook${count === 1 ? "" : "s"} held`,
     who: null,
-    context: "cmi5/xAPI completions whose CRM webhook has not fired after 24 hours",
+    context: "Completions whose CRM webhook has not fired after 24 hours",
     occurredAt: oldestCompletedAt ?? new Date().toISOString(),
     actionLabel: "Review learners",
     href: `/${orgSlug}/reports`,
