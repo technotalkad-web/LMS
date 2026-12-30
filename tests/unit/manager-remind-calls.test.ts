@@ -374,6 +374,21 @@ async function main() {
       else eq("…measured: 1 emailed, 38 calls in all", [o.sent, o.total], [1, 38]);
     }
 
+    // The read's most calls: every step, and one learner whose only row was made in an inactive path (its path is one read more).
+    for (const [pages, others, before, mailed] of [[1, 0, 26, true], [5, 4_500, 30, true], [6, 5_500, 31, false]] as const) {
+      console.log(`\nPOST /api/manager/remind, a course target, every step and a row of an inactive path, a team of 50, ${pages} page(s) of members`);
+      const team = seed(50, { kind: "every", others });
+      const gone = "0e600000-0000-4000-8000-000000000001";
+      world.tables.learning_paths.push({ id: gone, organization_id: ORG, name: "Path Gone", is_active: false });
+      world.tables.course_attempts.push({ ...world.tables.course_attempts[0], id: "0e600000-0000-4000-8000-000000000002", user_id: team[49], completion_status: "incomplete", success_status: "unknown", status: "in_progress", completed_at: null, context_kind: "path", learning_path_id: gone });
+      const r = await remind(bodyFor("course", team));
+      const o = outcome((r.body.results as Row[] | undefined) ?? []);
+      const m = measure();
+      eq(`200; the read 14 calls, ${before} before the run, within 40; ${mailed ? "somebody emailed" : "nobody emailed, all 11 due left for room"}; the learner of the inactive path skipped with the unassigned`,
+        [r.status, m.reader, m.beforeRun, o.total <= 40, o.sent > 0, o.sent + o.left, o.other],
+        [200, 14, before, true, mailed, 11, ["1 skipped: already completed", "38 skipped: not assigned this course"]]);
+    }
+
     console.log("\nPOST /api/manager/remind, a course target: inactive content reminds nobody");
     for (const [name, arrange, reason] of [
       ["an inactive course each has opened", () => { world.tables.courses.find((c) => c.id === COURSE)!.is_active = false; }, "course inactive"],
