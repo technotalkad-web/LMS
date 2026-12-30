@@ -30,8 +30,8 @@
  *         a refresh whose sweep carries `stopped`, and two stalled calls in a
  *         row (D-S4) read red, and the refresh still runs after a red drain;
  *         the request count, measured, is held to 12;
- *   (v)   the four parts of 0109 (ADR 0024, note of 2026-12-30, points 8 and
- *         9). Sections (i) to (iv) run on a database without 0109: part 1
+ *   (v)   the four parts of 0109 (ADR 0024, the note of 2026-12-30
+ *         "0109 after its first run on Postgres 17", points 8 and 9). Sections (i) to (iv) run on a database without 0109: part 1
  *         answers PGRST202 and the single function is called once, as
  *         before. Here the parts are there: called 1, 2, 3, 4 after the
  *         drain, the single function never; their entries one after another

@@ -39,7 +39,7 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
 - A PGlite result is a **smoke run, not a timing**. PGlite is Postgres 18 in WebAssembly, in one process, while staging runs Postgres 17.6. It shows that the seed and both functions work at a given size, with every error null.
 - The gate's numbers come from a real Postgres 17: the manual job `.github/workflows/report-timing.yml` (a service container, no secret, never staging) runs `--server --with-0109 --gate` at 1,000, 2,000, 4,000, 8,000, 20,000 and 60,000 attempts, and with each `--wide` seed at 1,000, 4,000 and 20,000, then `scripts/scoring-timing` without and with 0109, and the path writer's plans at 60,000. It can be started once the file is on the default branch. Each result is recorded with its scale, engine, version and hardware.
 - The gate runs at the server's own settings, as a hosted database does, and prints `jit`, `jit_above_cost` and `pg_jit_available()` with the engine; the gate sets none of them (`scripts/scoring-timing` takes a second pass with `jit` off). Postgres 17 compiles a costly query again at every call of the function that holds it, so 0109 sets `jit = off` on the six functions that read a scoring or progress view or refresh a matview. PGlite has no such compiler: only a real Postgres 17 shows its cost.
-- `--gate` calls each function three times, and the overdue count five times, and judges the middle time (exit code 1 when one is over). A limit missed on Postgres 17 means 0109 is not pasted on production:
+- `--gate` calls each function three times, and the overdue count five times, and judges the middle time (exit code 1 when one is over). A limit missed on Postgres 17 means 0109 is not pasted on production, but for the single nightly call's 3.0 s (below):
 
   | Middle time | 1,000 | 20,000 | 60,000 |
   |---|---|---|---|
@@ -49,7 +49,7 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
   | `learning_path_complete_finished()` on the largest path | 0.2 s | 0.5 s | 1.5 s |
   | `attention_overdue_count()` of the largest organisation, middle of five | 0.25 s | 0.25 s | 0.5 s |
 
-- The nightly route does not make that one call: it calls the four parts, each a statement of its own, because the Data API cancels a statement at 8 s (read on the staging database, 2026-12-30). So each part is timed alone, on a session with that cancel, and judged by the middle of its three runs. The run prints each part and their sum. The single call above 1,000 attempts is printed as met or missed; for now a miss still fails the run.
+- The nightly route does not make that one call: it calls the four parts, each a statement of its own, because the Data API cancels a statement at 8 s (read on the staging database, 2026-12-30). So each part is timed alone, on a session with that cancel, and judged by the middle of its three runs. The run prints each part and their sum. The single call keeps its 0.5 s at 1,000; its 3.0 s, at 20,000 and with `--wide`, is printed as met or missed and does not fail the run (`SINGLE_CALL_GATES` in `run.mjs`).
 
   | Middle of three | 1,000 | 2,000 to 8,000 | 20,000 | 60,000 | `--wide`, 20,000 |
   |---|---|---|---|---|---|
@@ -67,7 +67,7 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
   | One path step of one learner | 100 ms | 100 ms | 250 ms | 250 ms |
   | The other reads | none | none | none | none, all recorded |
 
-  With `--wide` the nightly run in one call is recorded only; its parts have their limit at 20,000. Every figure is taken alone: the job runs its steps one after another on one machine, and a local figure taken beside other work is repeated alone before it counts. The plan of the overdue count's body, prepared, must hold the learner's key on every scan of `course_attempts`.
+  With `--wide` the nightly run in one call is printed against 3.0 s at any size, met or missed; its parts have their limit at 20,000. Every figure is taken alone: the job runs its steps one after another on one machine, and a local figure taken beside other work is repeated alone before it counts. The plan of the overdue count's body, prepared, must hold the learner's key on every scan of `course_attempts`.
 - Two reads take about 30 s with stale statistics and many path enrolments at 1,000 attempts (PGlite): every column of `v_path_progress` and of `v_product_enrollments`, by organisation and `overdue`. No page makes them; the overdue count filters `v_path_progress` the same way for fewer columns, and the gate judges it. So the two run with `--noted` only; `tests/unit/scoring-view-readers.test.ts` fails when the app starts to read one of these views in another way than the reads it names.
 - 600,000 and 6 million attempts are capacity runs: they are recorded when a machine can hold them, and they decide nothing about the paste.
 - Before 0109 the two functions of 0112 give a duration's seconds field only (`extract(milliseconds …)`), so a view that takes 75 s reads as 15,000 ms. Read the wall time of such a call. 0109's functions give the whole elapsed time.

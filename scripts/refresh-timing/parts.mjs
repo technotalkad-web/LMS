@@ -1,5 +1,6 @@
 // scripts/refresh-timing/parts.mjs — the four parts of the nightly refresh,
-// each timed alone (ADR 0024, note of 2026-12-30, points 8 and 9), their
+// each timed alone (ADR 0024, the note of 2026-12-30 "0109 after its
+// first run on Postgres 17", points 8 and 9), their
 // limits, and the proof of why the nightly route calls them one by one. Used by
 // run.mjs; it opens no database of its own.
 export const PARTS = [1, 2, 3, 4];
@@ -26,6 +27,14 @@ export function judgeParts(runs, { scale, wide = "", times }) {
   const each = PARTS.map((p) => row(`part ${p}`, runs[p] ?? [], (wide ? WIDE_PART_LIMITS : PART_LIMITS)[scale] ?? null));
   const sums = Array.from({ length: times }, (_, i) => PARTS.reduce((sum, p) => sum + (runs[p]?.[i] ?? NaN), 0)).filter((x) => !Number.isNaN(x));
   return [...each, row("the four parts together", sums, wide ? null : SUM_LIMITS[scale] ?? null)];
+}
+
+/** One figure of the gate: whether it fails the run, and the words after its limit. The nightly run in one call is printed as met or missed above 1,000 attempts and on both seeds with many enrolments, and a miss there fails the run only with `gates`. A figure that is missing always fails. */
+export function judgeCall(key, mid, limit, { scale, wide = "", gates }) {
+  const bad = mid === undefined || (limit !== null && mid > limit);
+  const printed = key === "refresh_report_views" && limit !== null && (wide !== "" || scale > 1000);
+  const red = bad && (mid === undefined || !printed || gates);
+  return { red, words: `${printed ? `, ${bad ? "missed" : "met"}` : ""}${red ? "  OVER" : ""}` };
 }
 
 const NIGHTLY = `select c.relname as view from pg_class c join pg_attribute a on a.attrelid = c.oid and a.attname = 'refreshed_at'

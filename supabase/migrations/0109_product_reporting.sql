@@ -271,8 +271,8 @@
 -- passed on Postgres 17 (scripts/refresh-timing, --gate; the manual job
 -- .github/workflows/report-timing.yml): each part alone within 3.75 s at
 -- 60,000 attempts and within 1.25 s at 20,000, the four together within 0.5 s
--- at 1,000; the nightly run in one call within 0.5 s at 1,000 and 3.0 s at
--- 20,000; the 15-minute run within 3.0 s at 60,000;
+-- at 1,000; the nightly run in one call within 0.5 s at 1,000 (its
+-- 3.0 s at 20,000 is printed and decides nothing); the 15-minute run within 3.0 s at 60,000;
 -- and the overdue count of the largest organisation, which the
 -- Attention Center reads while a person waits, within 250 ms from 1,000 to
 -- 20,000 and 500 ms at 60,000, without statistics, with fresh ones and with old

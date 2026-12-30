@@ -57,7 +57,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./local-db.mjs";
-import { CANCEL, cancelProof, judgeParts, PARTS, PROOF_SCALE } from "./parts.mjs";
+import { CANCEL, cancelProof, judgeCall, judgeParts, PARTS, PROOF_SCALE } from "./parts.mjs";
 import { CAP_MS, countScans, keepStatistics, makeStale, READ_LIMITS, readMatrix, readsOf, subjects } from "./reads.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -87,10 +87,10 @@ const LIMITS = {
   learning_path_complete_finished: { 1000: 200, 20000: 500, 60000: 1500 },
   attention_overdue_count: { 1000: 250, 20000: 250, 60000: 500 },
 };
-/** The limit at this scale. The seeds with many enrolments: 500 ms for the overdue count at any scale, and the nightly run in one call recorded only (its parts are judged). */
-const WIDE_LIMITS = { refresh_report_views: null, attention_overdue_count: 500 };
-/** The nightly run in one call: its limit above 1,000 attempts is printed as met or missed; with true a miss fails the run as well. */
-const SINGLE_CALL_GATES = true;
+/** The limit at this scale. The seeds with many enrolments: 3 s for the nightly run in one call and 500 ms for the overdue count, at any scale. */
+const WIDE_LIMITS = { refresh_report_views: 3000, attention_overdue_count: 500 };
+/** The nightly run in one call: its 3 s (above 1,000 attempts, and on the seeds with many enrolments) is printed as met or missed and fails nothing, because the route calls the parts, which are judged. With true a miss fails the run. Its 500 ms at 1,000 always does. */
+const SINGLE_CALL_GATES = false;
 const limitOf = (key, byScale) => (WIDE && key in WIDE_LIMITS ? WIDE_LIMITS[key] : byScale[SCALE] ?? null);
 /** How often the overdue count is read; the middle one counts. */
 const OVERDUE_READS = 5;
@@ -262,10 +262,9 @@ if (GATE) {
       const all = walls[key] ?? [];
       const mid = [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
       const limit = limitOf(key, byScale);
-      const bad = mid === undefined || (limit !== null && mid > limit);
-      const single = key === "refresh_report_views" && SCALE > 1000 && limit !== null;
-      if (bad && (!single || SINGLE_CALL_GATES || mid === undefined)) over += 1;
-      console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${single ? `, ${bad ? "missed" : "met"}` : ""}${bad && (!single || SINGLE_CALL_GATES) ? "  OVER" : ""}`);
+      const { red, words } = judgeCall(key, mid, limit, { scale: SCALE, wide: WIDE, gates: SINGLE_CALL_GATES });
+      if (red) over += 1;
+      console.log(`  ${key.padEnd(34)} ${(mid ?? NaN).toFixed(0).padStart(7)}  (${all.map((x) => x.toFixed(0)).join(", ")})  limit ${limit ?? "none, recorded"}${words}`);
     }
     console.log(`  the completion call completed ${completed} learner(s); the overdue count, of an organisation of ${o.n} active members, reads ${overdue}`);
     if (SCALE === PROOF_SCALE && !WIDE) {

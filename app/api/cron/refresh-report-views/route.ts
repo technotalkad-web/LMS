@@ -23,7 +23,8 @@ import {
  * the views queryable during refresh — admins staring at the reports page
  * during 03:30 UTC see no blank screen.
  *
- * Four calls (ADR 0024, note of 2026-12-30, points 8 and 9). The Data API
+ * Four calls (ADR 0024, the note of 2026-12-30 "0109 after its first run on
+ * Postgres 17", points 8 and 9). The Data API
  * cancels a statement at 8 s, and the whole refresh takes longer than that
  * at 60,000 attempts. So the route calls 0109's
  * public.refresh_report_views_part(p_part) for parts 1 to 4, in order, each a

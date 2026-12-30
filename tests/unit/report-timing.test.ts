@@ -127,6 +127,7 @@ async function main() {
   type Db = { exec: (sql: string) => Promise<unknown>; query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> };
   const parts4 = (await import(pathToFileURL(path.join(root, "scripts/refresh-timing/parts.mjs")).href)) as {
     CANCEL: string; PROOF_SCALE: number; PART_LIMITS: Record<string, number>; WIDE_PART_LIMITS: Record<string, number>; SUM_LIMITS: Record<string, number>;
+    judgeCall: (key: string, mid: number | undefined, limit: number | null, o: { scale: number; wide?: string; gates: boolean }) => { red: boolean; words: string };
     judgeParts: (runs: Record<number, number[]>, o: { scale: number; wide?: string; times: number }) => PartRow[]; cancelProof: (db: Db) => Promise<{ wrong: string[]; text: string }>;
   };
   /** The README's row, in ms: 1,000, 2,000 to 8,000, 20,000, 60,000 and the seeds with many enrolments at 20,000. */
@@ -152,7 +153,17 @@ async function main() {
   eq("a part without its three runs is over", overOf({ ...good(1), 2: [2700, 2700] }, 60000), ["part 2", "the four parts together"]);
   eq("each part runs on a session with the cancel, and the session gives it back", ["if (part) await db.exec(`set statement_timeout = '${CANCEL}'`);", 'if (part) await db.exec("reset statement_timeout");', "if (GATE && r.over) over += 1;", "over += proof.wrong.length;"]
     .filter((x) => !timer.includes(x)), []);
-  eq("a miss of the single call still fails the run, above 1,000 attempts too", /^const SINGLE_CALL_GATES = (\w+);$/m.exec(timer)?.[1], "true");
+  eq("one switch decides whether a miss of the single call's 3 s fails the run, and it is off", [/^const SINGLE_CALL_GATES = (\w+);$/m.exec(timer)?.[1],
+    timer.includes("judgeCall(key, mid, limit, { scale: SCALE, wide: WIDE, gates: SINGLE_CALL_GATES })"), timer.includes("if (red) over += 1;")], ["false", true, true]);
+  const single = (mid: number | undefined, limit: number | null, scale: number, wide: string, gates: boolean, key = "refresh_report_views") => {
+    const j = parts4.judgeCall(key, mid, limit, { scale, wide, gates });
+    return [j.red, j.words];
+  };
+  eq("off: a miss at 20,000 and on both seeds with many enrolments is printed, never red", [single(3265, 3000, 20000, "", false), single(4006, 3000, 20000, "courses", false), single(4839, 3000, 20000, "paths", false), single(3100, 3000, 1000, "paths", false), single(2900, 3000, 20000, "", false)],
+    [[false, ", missed"], [false, ", missed"], [false, ", missed"], [false, ", missed"], [false, ", met"]]);
+  eq("on: the same switch makes them red together", [single(3265, 3000, 20000, "", true), single(4006, 3000, 20000, "courses", true), single(4839, 3000, 20000, "paths", true)], Array(3).fill([true, ", missed  OVER"]));
+  eq("control: the single call over 500 ms at 1,000, a figure that is missing and another call over its limit stay red", [single(501, 500, 1000, "", false), single(undefined, 3000, 20000, "", false), single(1001, 1000, 20000, "", false, "refresh_gamification_views")],
+    [[true, "  OVER"], [true, ", missed  OVER"], [true, "  OVER"]]);
   /** A database that plays the proof: eleven matviews, the last without a refreshed_at, a log, a session limit. */
   const VIEWS11 = Array.from({ length: 11 }, (_, i) => `mv_${i}`);
   const fake = (fault: "" | "finishes" | "moves" | "logs" | "part"): Db => {
@@ -202,7 +213,7 @@ async function main() {
   eq("the README's second table says the same", /\n {2}\| Every cell .*\n.*\n(.*)\n(.*)\n(.*)\n/.exec(read("scripts/refresh-timing/README.md"))?.slice(1).map((l) => [...l.matchAll(/([\d,]+) ms/g)].map((m) => Number(m[1].replace(",", "")))),
     [[250, 250, 500, 500], [200, 500, 1500], [100, 100, 250, 250]]);
   const wideOf = (s: string) => /^const WIDE_LIMITS = (.*);$/m.exec(s)?.[1];
-  eq("many enrolments: the nightly run in one call is recorded, 500 ms for the count", wideOf(timer), "{ refresh_report_views: null, attention_overdue_count: 500 }");
+  eq("many enrolments: 3 s for the nightly run in one call, printed; 500 ms for the count", wideOf(timer), "{ refresh_report_views: 3000, attention_overdue_count: 500 }");
   const seeds = ["seed.sql", "seed-wide.sql", "seed-0109.sql"].map((f) => read(`scripts/refresh-timing/${f}`));
   eq("the states run in order, on seeds without statistics", orderProblems(timer, seeds), []);
   eq("control: a seed that takes statistics is caught", orderProblems(timer, [`${seeds[0]}\nanalyze;\n`]).length, 1);
