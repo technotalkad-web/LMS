@@ -587,6 +587,16 @@ A figure above 0 means waiting, with no address saved, while the sweep makes its
 
 What this note does not change. The six answers of 2026-11-25. No role or permission. No production action is approved by it. With this row every row of step 3 is built; the pilot's tag needs the branch merged, and step 10's spec is still owed.
 
+**Note 2026-12-30 (pointer: what the owner's answers of that date on the report pages leave to release 2).** The owner answered the questions on the pilot's course and path report pages on 2026-12-30, each as recommended. ADR 0024's note of the same date on the report pages holds the answers; its item 8 is the list. This note adds that list to section 8 above, beside the journey report readers and pages that the table in section 1 already names. Release 2 still delivers:
+
+- the product selector on the course report and on its Learner Feedback section, with the two columns `context_kind` and `context_name` of the learners CSV;
+- the Learner Feedback section on path Reports. In the pilot, feedback given inside a path is in the course's CSV only;
+- reading access for `data_analyst` to the course and path report pages;
+- the three maps, one per product, of Learner Analytics and organisation Reports, with one overdue rule. In the pilot the Attention Center and the at-risk list count overdue learning differently, and a line says so;
+- the product filter of the question breakdown. In the pilot the breakdown has no filter: it counts the Library and learning paths together, and says so on the page.
+
+This narrows the row for phase 7 in the table of section 1: the pilot has the course and path reports without these five items. The six answers of 2026-11-25 stand. No role or permission changes. No production action is approved by this note.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).
