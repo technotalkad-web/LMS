@@ -11,9 +11,9 @@ import { readWithContextFilter, withoutPreviews, type ContextFilterState } from 
  *
  * A by-role row the 0107 paste labelled (a Preview made before Preview by
  * mode) is a Preview here, but 0107's recreated guards still count it (step 7),
- * so a course that holds one is refused by the guard on delete, after this
- * count has read 0 (the route's 409 then names no count). On a database without
- * 0107 the filter's missing-column error reads today's select once
+ * so the delete routes count those rows beside this one and refuse for them
+ * (lib/preview/runs.ts, step 85). On a database without 0107 the
+ * filter's missing-column error reads today's select once
  * (readWithContextFilter) and every row counts: no preview split (step 72's
  * fallback-safe readers).
  *

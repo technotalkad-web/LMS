@@ -3,6 +3,7 @@ import { requireOrgAccess } from "@/lib/auth/require-org-access";
 import { canManage } from "@/lib/auth/permissions";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { GamificationClient, type GamificationSettings, type BadgeRow } from "./gamification-client";
+import { xpSince } from "./xp-window";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +24,7 @@ export default async function GamificationAdminPage({
 
   const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-  const [{ data: gsRow }, { data: badgeRows }, xpAgg, streaks, badges30, optOuts] =
+  const [{ data: gsRow }, { data: badgeRows }, xp30d, streaks, badges30, optOuts] =
     await Promise.all([
       svc
         .from("gamification_settings")
@@ -35,11 +36,7 @@ export default async function GamificationAdminPage({
         .select("*")
         .or(`organization_id.is.null,organization_id.eq.${org.id}`)
         .order("created_at", { ascending: true }),
-      svc
-        .from("xp_events")
-        .select("xp")
-        .eq("organization_id", org.id)
-        .gte("created_at", monthAgo),
+      xpSince(svc, org.id, monthAgo),
       svc
         .from("user_gamification")
         .select("user_id", { count: "exact", head: true })
@@ -56,11 +53,6 @@ export default async function GamificationAdminPage({
         .eq("organization_id", org.id)
         .eq("opted_out", true),
     ]);
-
-  const xp30d = ((xpAgg.data ?? []) as Array<{ xp: number }>).reduce(
-    (s, r) => s + r.xp,
-    0
-  );
 
   // Earned counts per badge slug for the catalog cards.
   const { data: earnedRows } = await svc

@@ -6,6 +6,7 @@ import { createClient as createServiceClient, type SupabaseClient } from "@supab
 import { isSupportedLanguage } from "@/lib/i18n/languages";
 import { deactivationRefusal, isReadyVersion, type DeactivationRefusal } from "@/lib/courses/default-rule";
 import { isLearnerHistoryError } from "@/lib/courses/learner-history";
+import { languageHeld, type LanguageHeld } from "@/lib/preview/runs";
 
 /**
  * PATCH /api/courses/{courseId}/packages/{packageId}
@@ -225,7 +226,9 @@ async function touchCourse(svc: SupabaseClient, courseId: string) {
  *
  * Hard-delete a package. Refuses with 409 if any course_attempts exist
  * for versions in this package (admin should deactivate via PATCH
- * is_active: false instead, preserving learner history), and with 409
+ * is_active: false instead, preserving learner history). The 409 says which:
+ * learner attempts, earlier staff attempts that are kept, or preview data
+ * only (ADR 0024 step 85). It deletes no preview data. It refuses with 409
  * `default_slot` when it holds the course default while another active
  * language with a ready current version exists (ADR 0008 step 12).
  *
@@ -285,33 +288,35 @@ export async function DELETE(
     return NextResponse.json({ error: "Course not found" }, { status: 404 });
   }
 
-  // Refuse if any course_attempts exist for versions in this package.
-  const { data: versions } = await svc
-    .from("course_versions")
-    .select("id")
-    .eq("package_id", packageId);
-  const versionIds = ((versions ?? []) as Array<{ id: string }>).map((v) => v.id);
-  if (versionIds.length > 0) {
-    const { count } = await svc
-      .from("course_attempts")
-      .select("id", { count: "exact", head: true })
-      .in("course_version_id", versionIds);
-    if ((count ?? 0) > 0) {
-      return NextResponse.json(
-        {
-          error: `Cannot delete: ${count} learner attempts exist on this language. Deactivate instead (PATCH { is_active: false }) to preserve history.`,
-          attempt_count: count,
-        },
-        { status: 409 }
-      );
-    }
-  }
-
-  // Verify package belongs to this course before deleting.
+  // Verify package belongs to this course before anything of it is counted.
   const { data: pkg } = await svc
     .from("course_packages").select("id, course_id").eq("id", packageId).maybeSingle();
   if (!pkg || (pkg as { course_id: string }).course_id !== courseId) {
     return NextResponse.json({ error: "Package not found" }, { status: 404 });
+  }
+
+  // Refuse if any course_attempts exist for versions in this package.
+  // A count that cannot be read refuses too (503).
+  const { data: versions, error: versionsError } = await svc
+    .from("course_versions")
+    .select("id")
+    .eq("package_id", packageId);
+  const versionIds = ((versions ?? []) as Array<{ id: string }>).map((v) => v.id);
+  let held: LanguageHeld = null;
+  try {
+    if (versionsError) throw new Error(`versions read failed: ${versionsError.message}`);
+    if (versionIds.length > 0) held = await languageHeld(svc, packageId, versionIds);
+  } catch (e) {
+    console.warn("[packages] delete: attempts not counted:", e instanceof Error ? e.message : "unknown");
+    return NextResponse.json({ error: "Could not check learner history. Nothing was deleted. Try again" }, { status: 503 });
+  }
+  if (held) {
+    const why = {
+      learner: `Cannot delete: ${held.count} learner attempts exist on this language. Deactivate instead (PATCH { is_active: false }) to preserve history.`,
+      "by-role": "Earlier staff attempts are kept on this language. Deactivate it instead",
+      preview: "Only preview data exists on this language. Delete this course's preview data in Preview Reports, then delete the language",
+    }[held.by];
+    return NextResponse.json({ error: why, attempt_count: held.count }, { status: 409 });
   }
 
   // ADR 0008 step 12, applied to delete: deleting the language that holds
