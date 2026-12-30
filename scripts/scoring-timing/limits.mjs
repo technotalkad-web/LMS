@@ -56,6 +56,9 @@ export const measures = (with0109) => [
   { key: "quarter", name: `refresh_gamification_views() ${with0109 ? "with" : "without"} 0109`, limits: bySize(500, 1000, 3000) },
 ];
 
+/** The figure of a size that is judged: the worst of the runs for the path writer (`record`), whose call was seen to have two values, and the middle one for every other measure. A multiple always compares with the middle one of the smaller size. */
+export const judged = (measure, runs) => (measure.record ? Math.max(...runs) : median(runs));
+
 /** One figure against its limits: the smallest one (null: recorded only) and every one it is over. */
 export function judge(measure, scale, figure, at, old) {
   const limits = measure.limits(scale, at, old);

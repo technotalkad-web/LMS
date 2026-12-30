@@ -116,3 +116,7 @@ jobs:
       - name: Scoring views with 0109
         if: ${{ !cancelled() }}
         run: node scripts/scoring-timing/run.mjs --server --with-0109
+
+      - name: The path writer's plans at 60,000 attempts
+        if: ${{ !cancelled() }}
+        run: node scripts/scoring-timing/run.mjs --server --with-0109 --plans

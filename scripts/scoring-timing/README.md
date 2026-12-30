@@ -6,6 +6,7 @@ A local harness that puts 0107's two scoring views and 0122's one-pass bodies si
 node scripts/scoring-timing/run.mjs                                  # 1,000, 20,000 and 60,000 attempts, 5 rounds, three runs
 node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 7 --runs 1
 node scripts/scoring-timing/run.mjs --with-0109                      # 0122's bodies only, on the schema with 0109
+node scripts/scoring-timing/run.mjs --with-0109 --plans              # no times: the path writer's plans at 60,000
 ```
 
 PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehearsal's folder under the system temp directory); nothing is installed here.
@@ -14,13 +15,15 @@ PGlite comes from the migration rehearsal's install (`PGLITE_DIR`, or the rehear
 
 For each scale: the migrations 0001 to 0107, 0112 and 0108 with the rehearsal's shim; the rows of `scripts/refresh-timing/seed.sql` (the seed of the timed refresh test, step 71); then `analyze`, then one warm-up round and the measured rounds. A round sets 0107's bodies and measures everything, then sets 0122's and measures everything, so load on the machine falls on both. The median is printed. Both bodies are read from the migration files (`one-pass-oracle.mjs` of the rehearsal).
 
-The whole is done three times (`--runs`), each time on new databases, and the middle figure of the three counts.
+The whole is done three times (`--runs`), each time on new databases, and the middle figure of the three counts. For the path row and the row that completes a path the worst of the three counts, against the cap and against twice the middle one of the smaller size: the path row was seen to have two values at 60,000 (34.6, 34.1 and 12.9 ms), and a middle figure can hide one. All three are printed.
 
 A writer call reads the learner's own attempts, and the seed gives a learner about 20 at 1,000 and about 200 at 20,000 and above. A limit that is a multiple of the 1,000 figure would then compare a light learner with a heavy one. So the learner of the path calls holds 200 attempts at every size: the timer takes one with 200 or fewer and adds closed, settled ones. At most four of them stand on any one path step, the measured one included, because a learner of the 20,000 seed holds about that many on a step and a heavier learner at 1,000 would loosen the limit; the others are Individual. The timer checks that no path step of the learner changed, and takes the statistics after that. At 1,000 it adds about 180 rows; the counts are printed.
 
 Everything is measured twice in each database, one pass after the other: with the server's own just-in-time setting (printed) and with `jit` off for the session. A database without that compiler gives the second figure. Every limit is judged under both. Each pass starts with the functions as a new session finds them, or the second would read faster only because the first had left its plans behind.
 
 The path row and the row that completes a path are also timed in two plan states, on 0122's bodies. A function plans a statement again at each of its first five calls in a session and may keep one plan after that; the first calls cost several times as much, and the middle one of five rounds falls near the border between the two. So the timer prints both states alone: every statement planned anew (`plan_cache_mode = force_custom_plan`, the worst case), and calls after the first five with the plan the server chooses. These two lines are reported and have no limit. They show whether a figure over a multiple compares one state with the other.
+
+`--plans` (`plans.mjs`) times nothing. At 60,000 attempts, on three databases, with `jit` off, it prints whether the statistics of `course_attempts` come from a sample, twelve path row calls in a row of a new session, four more after a `vacuum` and after an `analyze` of that table, the time of every statement in such calls (`auto_explain`), and the whole plans of one call under `force_custom_plan` and one under `force_generic_plan`.
 
 0109 replaces `v_path_step_status`, which the writer call, the launch and the step trigger read. `--with-0109` measures them on the schema with it (0122, 0108 and 0109 after 0112): 0122's bodies only, so the comparison of the two bodies, the control and the limits that are a multiple of 0107's time do not apply; the plans and the fixed limits do.
 

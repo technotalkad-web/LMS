@@ -51,7 +51,7 @@ const jobProblems = (yml: string) => {
   const runs = [...s.matchAll(/run: node (.+)$/gm)].map((m) => m[1].replace(/ --label "[^"]*"/, ""));
   const want = [...[1000, 2000, 4000, 8000, 20000, 60000].map(String), ...["courses", "paths"].flatMap((w) => [1000, 4000, 20000].map((n) => `${n} --wide ${w}`))]
     .map((x) => `scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale ${x}`)
-    .concat("scripts/scoring-timing/run.mjs --server", "scripts/scoring-timing/run.mjs --server --with-0109");
+    .concat("scripts/scoring-timing/run.mjs --server", "scripts/scoring-timing/run.mjs --server --with-0109", "scripts/scoring-timing/run.mjs --server --with-0109 --plans");
   if (JSON.stringify(runs) !== JSON.stringify(want)) out.push(`it runs ${JSON.stringify(runs)}`);
   const jobs = [...(/^jobs:\n([\s\S]*)$/m.exec(s)?.[1] ?? "").matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
   if (jobs.length !== 1 || /^\s*(strategy|matrix):/m.test(s) || /^\s*run:.*(?<![&>])&(?!&)/m.test(s)) out.push("its runs are not taken alone");
@@ -164,10 +164,15 @@ async function main() {
   type Measure = { key: string; record?: boolean; of?: string; limits: (scale: number, at: (n: number) => number | undefined, old?: number) => { ms: number; name: string }[] };
   const lim = (await import(pathToFileURL(path.join(root, "scripts/scoring-timing/limits.mjs")).href)) as {
     OWN: number; PER_STEP: number; median: (a: number[]) => number; measures: (with0109: boolean) => Measure[];
+    judged: (m: Measure, runs: number[]) => number;
     judge: (m: Measure, scale: number, figure: number, at: (n: number) => number | undefined, old?: number) => { limit: number | null; over: string[] };
     ofRecord: (figure: number, natural: number) => { limit: number; missed: boolean; text: string };
   };
   eq("200 attempts, four a step, the middle of three", [lim.OWN, lim.PER_STEP, lim.median([9, 1, 5])], [200, 4, 5]);
+  const three = (key: string) => lim.judged(lim.measures(true).find((m) => m.key === key)!, [34.6, 12.9, 34.1]);
+  eq("the worst of three runs is judged for the two path rows, the middle one for the others", ["writePath", "writeCompleting", "writeIndividual", "launch", "nightly"].map(three), [34.6, 34.6, 34.1, 34.1, 34.1]);
+  eq("the timer judges it, against the middle one of the smaller size, and 0107's body the same way", ['judge(m, scale, judged(m, each(setting, scale, "new", m.key)), (n) => middle(setting, n, "new", m.key), old)',
+    'judge(writer, scale, judged(writer, each(setting, scale, "old", "writePath")), (n) => middle(setting, n, "old", "writePath"))'].filter((x) => !scoring.includes(x)), []);
   const by = Object.fromEntries(lim.measures(true).map((m) => [m.key, m]));
   const path20 = "100 ms, and at most twice the 1,000 figure", call60 = (ms: number) => [ms, ms, `${ms} ms, and at most twice the 1,000 figure`].map((x) => (typeof x === "number" ? `${x} ms` : x));
   const rows = [...readme.matchAll(/^\| (.*?) \| (.*?) \| (.*?) \| (.*?) \|$/gm)].map((m) => m.slice(1, 5));
@@ -189,6 +194,7 @@ async function main() {
   }
   eq("0107's body on Postgres 17, against its own 1,000 figure, is over the limit at 20,000 and at 60,000", [over("writePath", 20000, 1352, 91.9, 1352), over("writePath", 60000, 4163, 91.9, 1352)],
     [["the cap", "twice the 1,000 figure"], ["the cap", "twice the 1,000 figure", "twice the 20,000 figure"]]);
+  eq("the second run's path row at 60,000, one run of three alone over, is a miss", lim.judge(by.writePath, 60000, lim.judged(by.writePath, [12.9, 34.1, 12.8]), at(14.6, 12.7)).over, ["twice the 1,000 figure", "twice the 20,000 figure"]);
   eq("the other calls keep their limits: a multiple at 60,000 only", [over("writeIndividual", 20000, 50), over("writeIndividual", 60000, 50)], [[], ["twice the 1,000 figure"]]);
   eq("the method of record: three times a natural learner's figure, and 100 ms", [[24.9, 6.5], [19.5, 6.5], [100.1, 40]].map(([x, n]) => lim.ofRecord(x, n).text),
     ["missed by the method of record", "within the method of record", "missed by the method of record"]);

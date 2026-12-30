@@ -8,9 +8,11 @@
 //   node scripts/scoring-timing/run.mjs                          1,000, 20,000 and 60,000 attempts, three runs
 //   node scripts/scoring-timing/run.mjs --scales 1000,20000 --rounds 5 --runs 1 [--server]
 //   node scripts/scoring-timing/run.mjs --with-0109               0122's bodies only, on the schema with 0109
+//   node scripts/scoring-timing/run.mjs --with-0109 --plans       no times: the path writer's plans at 60,000 (plans.mjs)
 //
 // A run builds every database again. The limits (limits.mjs) are judged on the
-// middle one of the runs (three by default), once with the server's own
+// middle one of the runs (three by default), and on the worst one for the path
+// row and the row that completes a path, once with the server's own
 // just-in-time setting and once with jit off in the same database: a hosted
 // database without the compiler gives the second figure.
 //
@@ -23,7 +25,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "../refresh-timing/local-db.mjs";
-import { judge, measures, median, ofRecord, OWN, PER_STEP } from "./limits.mjs";
+import { judge, judged, measures, median, ofRecord, OWN, PER_STEP } from "./limits.mjs";
+import { showPlans } from "./plans.mjs";
 import { explain, hashRows, SCORING_VIEWS, scoringScans, viewStatement } from "../migration-rehearsal/one-pass-oracle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +40,9 @@ const opt = (name, dflt) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : dflt;
 };
-const SCALES = opt("scales", "1000,20000,60000").split(",").map(Number);
+/** No times: the path writer's statements and plans, one database a run and size. */
+const PLANS = argv.includes("--plans");
+const SCALES = opt("scales", PLANS ? "60000" : "1000,20000,60000").split(",").map(Number);
 const ROUNDS = Number(opt("rounds", "5"));
 const RUNS = Number(opt("runs", "3"));
 const SERVER = argv.includes("--server");
@@ -54,6 +59,7 @@ function setupError(text) {
 if (SCALES.some((s) => !Number.isInteger(s) || s < 1000)) setupError("--scales takes whole numbers of at least 1000");
 if (!Number.isInteger(ROUNDS) || ROUNDS < 1) setupError("--rounds must be 1 or more");
 if (!Number.isInteger(RUNS) || RUNS < 1) setupError("--runs must be 1 or more");
+if (PLANS && !WITH_0109) setupError("--plans needs --with-0109");
 
 let failures = 0;
 const check = (ok, text) => {
@@ -103,7 +109,7 @@ const topUp = (db, who) => db.query(`with own as (
 const perRun = [];
 let engine = "";
 for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
-  const db = await openDatabase({ server: SERVER }).catch((e) => setupError(String(e?.message ?? e).split("\n")[0]));
+  const db = await openDatabase({ server: SERVER, plans: PLANS }).catch((e) => setupError(String(e?.message ?? e).split("\n")[0]));
   const run = async (label, sql) => {
     try {
       await db.exec(sql);
@@ -204,7 +210,7 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   // the method of record: the path calls of a learner as the seed made it,
   // chosen as the record's own runs did, before a row is added
   const natural = Object.fromEntries(SETTINGS.map((s) => [s, {}]));
-  if (scale === 1000) {
+  if (scale === 1000 && !PLANS) {
     const nat = await pathSubject("order by 1");
     const measure = measureOf(nat);
     for (const setting of SETTINGS) {
@@ -235,6 +241,11 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   console.log(`     the path subject's learner holds ${held.own} attempts, ${held.step} on the measured step; ${added.n} of them added, ${added.on_steps} on path steps (at most ${added.most} a step), the others Individual`);
 
   const measure = measureOf(pat);
+  if (PLANS) {
+    await showPlans(db, { call: measure.writePath, newSession: () => newSession("off") }).catch((e) => setupError(String(e?.message ?? e).split("\n")[0]));
+    await db.close();
+    continue;
+  }
   const times = empty();
   const hashes = {};
   const seenJit = {};
@@ -281,6 +292,11 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   await db.close();
 }
 
+if (PLANS) {
+  console.log("\nRESULT: plans printed, no limit judged");
+  process.exit(0);
+}
+
 const f = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(1));
 /** Of one setting, body, size and measure: every run's figure, and the middle one. */
 const each = (setting, scale, body, key) => perRun.filter((r) => r.scale === scale).map((r) => r.figures[setting][body][key]);
@@ -289,11 +305,11 @@ const missedByRecord = [];
 for (const setting of SETTINGS) {
   const own = perRun[0].seenJit[setting];
   const label = setting === "off" ? "jit off for the session" : `the server's own setting (jit ${own})`;
-  console.log(`\n${label}: ms, the middle one of ${RUNS} run(s) [each run], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (smallest limit), Postgres ${engine}`);
+  console.log(`\n${label}: ms, the middle one of ${RUNS} run(s) [each run; the worst one is judged for the two path rows], a run's figure the median of its rounds; ${WITH_0109 ? "0122's bodies with 0109" : "old body -> new body"} (smallest limit), Postgres ${engine}`);
   for (const m of MEASURES) {
     const cells = SCALES.map((scale) => {
       const old = middle(setting, scale, "old", m.key), figure = middle(setting, scale, "new", m.key);
-      const { limit, over } = judge(m, scale, figure, (n) => middle(setting, n, "new", m.key), old);
+      const { limit, over } = judge(m, scale, judged(m, each(setting, scale, "new", m.key)), (n) => middle(setting, n, "new", m.key), old);
       if (over.length) failures += 1;
       const runs = RUNS > 1 ? ` [${each(setting, scale, "new", m.key).map(f).join(" ")}]` : "";
       return `${scale}: ${WITH_0109 || m.of ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
@@ -316,7 +332,7 @@ for (const setting of SETTINGS) {
       const old = (key) => middle(setting, scale, "old", key), slow = old("official"), fast = middle(setting, scale, "new", "official");
       check(slow > 5 * fast, `the control at ${scale}: 0107's body is the slow one (${f(slow)} ms a call against ${f(fast)} ms)`);
       const writer = MEASURES.find((m) => m.key === "writePath");
-      const { limit, over } = judge(writer, scale, old("writePath"), (n) => middle(setting, n, "old", "writePath"));
+      const { limit, over } = judge(writer, scale, judged(writer, each(setting, scale, "old", "writePath")), (n) => middle(setting, n, "old", "writePath"));
       check(over.length > 0, `the control at ${scale}: 0107's body is over the path writer's limit (${f(old("writePath"))} ms, smallest limit ${f(limit)}: ${over.join(", ") || "none missed"})`);
     }
   }
