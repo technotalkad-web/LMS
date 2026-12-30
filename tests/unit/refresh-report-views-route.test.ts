@@ -14,8 +14,9 @@
  *   (ii)  with its error set the route answers 500, ok false, an `error`
  *         naming the sweep, and the heartbeat reads "error" with the whole
  *         answer as its detail;
- *   (iii) everything else keeps today's behaviour: a view entry's error
- *         (200, ok true), rows that failed inside the sweep with the sweep's
+ *   (iii) a view entry's error reads red: 500, ok false, the view named,
+ *         the heartbeat "error", the other entries kept; so does an answer
+ *         without entries. Everything else is as before: rows that failed inside the sweep with the sweep's
  *         own error null (200: they are counted in sweep.failed and retried
  *         by the next run), an answer without the sweep's entry (a database
  *         without 0107: 200), an RPC error (500, as today), a wrong or
@@ -39,9 +40,15 @@
  *         `total_ms` their sum. A cancelled part reads red and the parts
  *         after it are still called; an error that is not PGRST202 never
  *         falls back; PGRST202 on a later part is that part's error; an
- *         empty answer is an error; a fall-back whose answer holds the
+ *         empty answer is an error; an entry's own error, "not run" and
+ *         report_refresh_log included, reads red; a fall-back whose answer holds the
  *         matview only 0109 adds reads red; so does a drain that is not
- *         found beside parts that are. The request count is held to 13.
+ *         found beside parts that are. The request count is held to 13;
+ *   (vi)  a slow run: a part whose entries add up to 1,875 ms, or a single
+ *         call of 1,500 ms, is named in `slow`, 200 and a heartbeat "ok"
+ *         with it in the detail; an error wins and leaves `slow` out. Every
+ *         heartbeat of this file has a last_status that migration 0050's
+ *         check takes: the stub answers 201 to any word, the database does not.
  *
  * No database, no network.
  *
@@ -74,6 +81,12 @@ let partScript: Record<number, PartAnswer> | null = null;
 const PART_ABSENT: PartAnswer = { error: { code: "PGRST202", message: "Could not find the function public.refresh_report_views_part(p_part) in the schema cache" }, status: 404 };
 const PART_CANCELLED: PartAnswer = { error: { code: "57014", message: "canceling statement due to statement timeout" }, status: 500 };
 const unmatched: string[] = [];
+/** The clock: real time plus what the stubbed single call is said to have taken. */
+const realNow = Date.now;
+let clockAhead = 0;
+let singleCallMs = 0;
+/** Every last_status the route wrote. */
+const statuses = new Set<string>();
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -94,6 +107,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return "error" in a ? json(a.error, a.status) : json(a.body);
   }
   if (url.pathname === "/rest/v1/rpc/refresh_report_views") {
+    clockAhead += singleCallMs;
     return "error" in answer ? json(answer.error, 500) : json(answer.body);
   }
   if (url.pathname === "/rest/v1/rpc/refresh_report_views_part" && method === "POST") {
@@ -146,6 +160,7 @@ async function main() {
   process.env.CRON_SECRET = SECRET;
   const realFetch = globalThis.fetch;
   globalThis.fetch = stub as typeof fetch;
+  Date.now = () => realNow() + clockAhead;
   try {
     const route = await import("../../app/api/cron/refresh-report-views/route");
     const call = async (secret: string | null = SECRET, method: "POST" | "GET" = "POST") => {
@@ -157,6 +172,7 @@ async function main() {
       }));
       const body = (await res.json()) as Body;
       const beats = requests.filter((r) => r.path === "/rest/v1/ops_heartbeats" && r.method === "POST").map((r) => JSON.parse(r.body) as Heartbeat);
+      for (const b of beats) statuses.add(b.last_status);
       const rpcs = requests.filter((r) => r.path === "/rest/v1/rpc/refresh_report_views").length;
       const drains = requests.filter((r) => r.path === "/rest/v1/rpc/sweep_completion_side_effects_timed").length;
       const order = requests.map((r) =>
@@ -199,12 +215,34 @@ async function main() {
       eq("…and the view entries are still in the body", entries(r.body).slice(0, 6).map((e) => (e as { view: string }).view), VIEWS.map((v) => v.view));
     }
 
-    console.log("\n(iii) every other entry keeps today's behaviour");
+    console.log("\n(iii) a view's own error, and every other answer");
     {
       answer = { body: [...VIEWS.slice(0, 2), view("mv_course_performance", "could not refresh"), ...VIEWS.slice(3), sweepEntry(null)] };
       const r = await call();
-      eq("a view entry's error: 200, ok true, heartbeat ok (today's rule), the error kept in its entry",
-        [r.status, r.body.ok, r.beats.map((b) => b.last_status), (entries(r.body)[2] as { error: string }).error], [200, true, ["ok"], "could not refresh"]);
+      eq("a view entry's error: 500, ok false, heartbeat error, the view named, the error kept in its entry",
+        [r.status, r.body.ok, r.beats.map((b) => b.last_status), r.body.error, (entries(r.body)[2] as { error: string }).error, entries(r.body).length],
+        [500, false, ["error"], "mv_course_performance: could not refresh", "could not refresh", 7]);
+      // the functions before 0109 answer the database's whole message
+      answer = { body: [view(VIEWS[0].view, 'relation "public.marker_view" does not exist'), ...VIEWS.slice(1)] };
+      const quoted = await call();
+      eq("…the top-level error stops at the first quoted value, and so does its entry", [quoted.status, quoted.body.error, (entries(quoted.body)[0] as { error: string }).error], [500, "mv_course_enrollment_status: relation", "relation"]);
+      eq("…the quoted value is in neither the body nor the heartbeat", /marker_view/.test(JSON.stringify([quoted.body, quoted.beats])), false);
+      answer = { body: [view(VIEWS[0].view, `cannot refresh ${"x".repeat(200)} Marker end`), ...VIEWS.slice(1)] };
+      const long = await call();
+      eq("…a long message is cut at 120 characters", [(entries(long.body)[0] as { error: string }).error.length, /Marker/.test(JSON.stringify([long.body, long.beats]))], [120, false]);
+      answer = { body: [...VIEWS, sweepEntry('invalid input syntax for type boolean: "Marker statement"')] };
+      const swept = await call();
+      eq("…the sweep's own error is cut the same way", [swept.status, swept.body.error, /Marker/.test(JSON.stringify([swept.body, swept.beats]))],
+        [500, "completion_sweep: invalid input syntax for type boolean:", false]);
+      answer = { error: { code: "22P02", message: 'invalid input syntax for type boolean: "Marker statement"' } };
+      const failed = await call();
+      eq("…and so is the error of the whole call", [failed.status, failed.body.error, /Marker/.test(JSON.stringify([failed.body, failed.beats]))],
+        [500, "invalid input syntax for type boolean:", false]);
+    }
+    for (const [label, body] of [["null", null], ["an empty list", []], ["an object, no list (0031's own answer)", { refreshed_at: "2026-02-01T00:00:00Z", results: [view("mv_course_performance", "boom")] }]] as const) {
+      answer = { body };
+      const r = await call();
+      eq(`the single call answers ${label}: 500, heartbeat error`, [r.status, r.body.error, r.beats.map((b) => b.last_status)], [500, "refresh: answered an unexpected shape", ["error"]]);
     }
     {
       answer = { body: [...VIEWS, sweepEntry(null, { candidates: 5, handled: 3, failed: 2, errors: [{ attempt_id: "a1", sqlstate: "23505" }, { attempt_id: "a2", sqlstate: "40P01" }] })] };
@@ -361,12 +399,28 @@ async function main() {
       const r = await call();
       eq("an error's quoted value is in neither the body nor the heartbeat", [r.status, errorsOf(r.body)?.[3], /Marker/.test(JSON.stringify([r.body, r.beats]))],
         [500, [4, "22P02 invalid input syntax for type uuid:"], false]);
+      partScript = { ...goodParts(), 1: { body: PART_VIEWS[1].map((v, i) => view(v, i === 0 ? 'invalid input syntax for type uuid: "Marker learner"' : null)) } };
+      const inEntry = await call();
+      eq("…nor is the quoted value of an entry's own error", [inEntry.status, (entries(inEntry.body)[0] as { error: string }).error, /Marker/.test(JSON.stringify([inEntry.body, inEntry.beats]))],
+        [500, "invalid input syntax for type uuid:", false]);
     }
     {
       partScript = { ...goodParts(), 3: { body: [view("mv_course_interaction_breakdown", "55000 cannot refresh materialized view"), ...PART_VIEWS[3].slice(1).map((v) => view(v))] } };
       const r = await call();
-      eq("a view entry's error inside a part: 200, ok true, the error kept in its entry (the rule of (iii))",
-        [r.status, r.body.ok, (entries(r.body)[4] as { error: string }).error], [200, true, "55000 cannot refresh materialized view"]);
+      eq("a view entry's error inside a part: 500, heartbeat error, the view named, the part itself without an error",
+        [r.status, r.body.ok, r.body.error, r.beats.map((b) => b.last_status), errorsOf(r.body)?.[2], (entries(r.body)[4] as { error: string }).error],
+        [500, false, "mv_course_interaction_breakdown: 55000 cannot refresh materialized view", ["error"], [3, null], "55000 cannot refresh materialized view"]);
+      eq("…and every part was called", r.order, ["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"]);
+    }
+    {
+      const NOT_RUN = "not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh";
+      partScript = { ...goodParts(), 4: { body: PART_VIEWS[4].map((v) => view(v, v === "product_metrics_snapshot" ? NOT_RUN : null)) } };
+      const r = await call();
+      eq("a snapshot that did not run in part 4: 500, heartbeat error", [r.status, r.body.error, r.beats.map((b) => b.last_status)], [500, `product_metrics_snapshot: ${NOT_RUN}`, ["error"]]);
+      partScript = { ...goodParts(), 2: { body: [...PART_VIEWS[2].map((v) => view(v)), view("report_refresh_log", "42501 permission denied for table report_refresh_log")] } };
+      const log = await call();
+      eq("the run log that could not be written: 500, heartbeat error", [log.status, log.body.error, log.beats.map((b) => b.last_status)],
+        [500, "report_refresh_log: 42501 permission denied for table report_refresh_log", ["error"]]);
     }
     {
       partScript = null;
@@ -413,9 +467,34 @@ async function main() {
       console.log(`  measured: the longest run (${REPORT_DRAIN_MAX_CALLS} drain calls, four parts) makes ${r.count} subrequests`);
       eq("the request count, measured, is held to 13", [r.count <= 13, r.status], [true, 200]);
     }
+
+    console.log("\n(vi) a slow run");
+    {
+      const timed = (names: string[], times: number[]) => ({ body: names.map((v, i) => ({ ...view(v), ms: times[i] })) });
+      drainScript = [];
+      partScript = { ...goodParts(), 1: timed(PART_VIEWS[1], [1000, 874]), 3: timed(PART_VIEWS[3], [900.4, 900.3, 74.3]) };
+      const r = await call();
+      eq("a part whose entries add up to 1,875 ms: 200, ok, named in slow; 1,874 ms is not", [r.status, r.body.ok, r.body.slow, "error" in r.body], [200, true, [{ step: "part 3", ms: 1875 }], false]);
+      eq("…the heartbeat reads ok, with slow in its detail", r.beats.map((b) => [b.last_status, b.last_detail?.slow]), [["ok", [{ step: "part 3", ms: 1875 }]]]);
+      partScript = { ...goodParts(), 2: PART_CANCELLED, 3: timed(PART_VIEWS[3], [3000, 0, 0]) };
+      const both = await call();
+      eq("slow and cancelled: red, and no slow", [both.status, both.beats.map((b) => b.last_status), "slow" in both.body], [500, ["error"], false]);
+      partScript = null;
+      answer = { body: VIEWS };
+      singleCallMs = 1500;
+      const single = await call();
+      eq("a single call of 1,500 ms: 200, heartbeat ok, named in slow", [single.status, single.beats.map((b) => b.last_status), (single.body.slow as { step: string; ms: number }[])?.map((s) => [s.step, s.ms >= 1500])],
+        [200, ["ok"], [["single call", true]]]);
+      singleCallMs = 0;
+      eq("a quick one has no slow", "slow" in (await call()).body, false);
+      const check = /last_status\s+text[^\n]*check \(last_status in \(([^)]*)\)\)/.exec(fs.readFileSync(path.resolve(__dirname, "../../supabase/migrations/0050_ops_heartbeats.sql"), "utf8"));
+      const allowed = (check?.[1] ?? "").split(",").map((s) => s.trim().replace(/'/g, ""));
+      eq("every heartbeat of this file has a last_status the table takes", [[...statuses].sort(), [...statuses].filter((s) => !allowed.includes(s))], [["error", "ok"], []]);
+    }
     eq("every request the route made was stubbed", unmatched, []);
   } finally {
     globalThis.fetch = realFetch;
+    Date.now = realNow;
   }
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail > 0) process.exit(1);

@@ -156,9 +156,13 @@ Each file's header is the full rule; this is the cross-file summary.
   `0109-refused-without-0108-or-0112`, `0109-production-order-empty` and
   the end of `0121-then-0105-0107-0112-0122-0108`). **Not pasted on staging
   or production.**
-  Before any paste: the timed run on Postgres 17 passes
-  (`.github/workflows/report-timing.yml`, started by hand; the limits are in
-  `scripts/refresh-timing/README.md`); its figures go into the file's header.
+  The timed run it waited for passed on 2026-12-30: the fourth run, Postgres
+  17.12, every step (`.github/workflows/report-timing.yml`, started by hand;
+  the limits are in `scripts/refresh-timing/README.md`). At 20,000 and 60,000
+  attempts: the slowest of the four nightly parts 0.74 s and 2.2 s (limits
+  1.25 s and 3.75 s), the four together 2.4 s and 6.8 s, the 15-minute refresh
+  0.58 s and 1.7 s, the overdue count at most 58 ms and 151 ms. The file's
+  header holds the figures.
   The nightly refresh in four calls: `refresh_report_views_part(1)` to `(4)`
   hold the eleven nightly matviews and the day's snapshot, because the Data
   API cancels a statement at 8 s and the whole takes longer at 60,000
@@ -180,7 +184,15 @@ Each file's header is the full rule; this is the cross-file summary.
   once by hand (`node scripts/staging-cron-post.mjs refresh-report-views --once`)
   and check that all four parts answered: `ok=true`, `entries=12`,
   `entry_errors=0`, and `parts` among the keys (without it the route used the
-  single call).
+  single call). An entry with an error makes the call answer 500; `slow` among
+  the keys is a warning about time, not a fault (`ops/RUNBOOK.md` 6.6).
+  By hand: never refresh `mv_product_dashboard` or
+  `mv_journey_enrollment_status` alone, because both read
+  `mv_journey_progress` and would put a new time on its old rows; run
+  `select public.refresh_report_views_part(4);` instead. A part called by hand
+  runs no completion sweep. Part 4 also stores the Overview's daily counts for
+  the current UTC day, once: called before the 03:30 UTC run, that night's run
+  cannot replace them.
   Read before the production paste (read-only; the owner runs them, each
   explained first): `select pg_jit_available() as jit_can_run, current_setting('jit') as jit;`
   and the same statement limits as above, for `authenticator` and

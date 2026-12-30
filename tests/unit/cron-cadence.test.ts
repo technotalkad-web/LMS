@@ -16,9 +16,9 @@
  *   - every schedule line has exactly one case arm and every arm a schedule;
  *   - SUBDAILY_STALE_WARN is exactly the cadence entries whose schedule fires
  *     more than once a day, and its ceiling is at least a day;
- *   - ERRORED_WARN is declared once and names exactly lrs-forward, reminders
- *     and journey-nudges (ADR 0029, the owner's answer of 2026-11-20), each
- *     a cadence entry;
+ *   - ERRORED_WARN is declared once and names exactly lrs-forward, reminders,
+ *     journey-nudges (ADR 0029, the owner's answer of 2026-11-20) and
+ *     refresh-report-views (ADR 0024 phase 7), each a cadence entry;
  *   - the row a request writes when it skipped its mail
  *     (mail-recipients-unreadable, ADR 0029 note of 2026-11-19) is in none of
  *     the three lists and in no arm of cron.yml: it is no job;
@@ -363,8 +363,9 @@ eq(
   );
   // The owner's decision of 2026-11-15 (ADR 0024, the note of that date),
   // widened by the owner's answer of 2026-11-20 (ADR 0029, note of that
-  // date, part 2): an errored last run of lrs-forward, reminders or
-  // journey-nudges reads "warn"; any other job's still "ok".
+  // date, part 2) and, in phase 7 of ADR 0024, by the nightly refresh: an
+  // errored last run of one of these four reads "warn"; any other job's
+  // still "ok".
   eq("…and ERRORED_WARN as erroredWarn", wiring.map((w) => w.erroredWarn), ["ERRORED_WARN"]);
   const errored: string[][] = [];
   const visitList = (node: ts.Node) => {
@@ -380,7 +381,7 @@ eq(
     ts.forEachChild(node, visitList);
   };
   visitList(sf);
-  eq("ERRORED_WARN is declared once and names exactly lrs-forward, reminders and journey-nudges", errored.map((l) => [...l].sort()), [["journey-nudges", "lrs-forward", "reminders"]]);
+  eq("ERRORED_WARN is declared once and names exactly these four", errored.map((l) => [...l].sort()), [["journey-nudges", "lrs-forward", "refresh-report-views", "reminders"]]);
   eq("…every entry is a cadence entry", (errored[0] ?? []).filter((j) => !cadence.has(j)), []);
 
   // ADR 0029, note of 2026-11-19: the row a request writes when it skipped its
