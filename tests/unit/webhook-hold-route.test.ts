@@ -1233,7 +1233,7 @@ async function main() {
     {
       const day = 86_400_000;
       const summary = () => heldWebhookSummary(svc, "o1", { classify: classifyAttemptInContext, now: () => new Date(Date.parse(T0) + 3 * day) });
-      const item = (s: { count: number; oldestCompletedAt: string | null }) => heldWebhookItem({ ...s, orgSlug: "acme", priority: "medium" });
+      const item = (s: { count: number; oldestCompletedAt: string | null }) => heldWebhookItem({ ...s, orgSlug: "acme", priority: "normal" });
       delete process.env.CRM_INTEGRATION;
       reset(attemptRow());
       await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
