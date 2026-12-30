@@ -20,7 +20,7 @@
 --       populated, the one unique index, the privilege matrix of the three
 --       API roles (maintain included) and PUBLIC's, the relations each
 --       definition reads (pg_depend, an exact set each: the two path
---       matviews read the path views and v_context_attempt_summary, the two
+--       matviews read the path steps view and v_context_attempt_summary, the two
 --       course matviews what they read before 0109), and whether each is
 --       the object before-0109.sql found (its oid, kept in
 --       pg_temp.pre_0109_matviews): the course matviews are, the path
@@ -596,7 +596,7 @@ begin
       ('mv_path_enrollment_status', 'path_id',
        'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
        || 'refreshed_at timestamp with time zone',
-       '{learning_path_courses,v_context_attempt_summary,v_path_progress}', false),
+       '{v_context_attempt_summary,v_path_step_status}', false),
       ('mv_path_performance', 'path_id',
        'path_id uuid, total_enrolled bigint, total_completed bigint, total_passed bigint, total_failed bigint, '
        || 'completion_rate numeric, average_score numeric(5,4), average_time_minutes numeric(10,2), '

@@ -37,10 +37,10 @@
 --      Every count is read in the path's context, 'path:' || path_id: a
 --      step's done is v_path_step_status.done (passed_ever, step 44);
 --      completed and total_completed count the learners whose every current
---      step is done (v_path_progress.steps_done); in_progress and
+--      step is done; in_progress and
 --      not_started read the live attempts of the path's key
 --      (v_context_attempt_summary.live_attempt_count); total_failed reads
---      v_path_step_status.failed. No count reads v_path_progress.status.
+--      v_path_step_status.failed. Neither reads v_path_progress.
 --      One row per path with at least one step, as before; same names,
 --      columns, column order, types and unique indexes. Select for
 --      service_role only.
@@ -1109,13 +1109,12 @@ $$;
 -- recreated with the same names, columns, column order, types and unique
 -- indexes, and every count is read in the path's own context,
 -- 'path:' || path_id:
---   total_enrolled           the path's enrolled learners (v_path_progress,
---                            resp. v_path_step_status; both are driven by
+--   total_enrolled           the path's enrolled learners
+--                            (v_path_step_status, which is driven by
 --                            v_path_enrollments_expanded)
 --   completed,               the learners whose every current step is done:
 --   total_completed,         a step's done is v_path_step_status.done
---   completion_rate          (passed_ever, step 44), counted by
---                            v_path_progress.steps_done
+--   completion_rate          (passed_ever, step 44)
 --   in_progress              a live attempt of the path's key on a current
 --                            step (v_context_attempt_summary.live_attempt_count
 --                            above 0, the 0099 meaning) and not every step
@@ -1133,8 +1132,12 @@ $$;
 --                            the path's key; 0090's expression)
 --   overall_rating,          ratings given on the path, as before
 --   rating_count
--- No count reads v_path_progress.status or its completed column, and
--- neither matview holds a pass rule of its own. A path with no step has no
+-- Both first make one row per path and learner of v_path_step_status with
+-- the summary of its steps, and count those. Neither reads v_path_progress,
+-- whose status and completed are other things (header) and which reads the
+-- summary and the attempts a second time: the count of a night with many
+-- path enrolments took most of its time there. Neither holds a pass rule of
+-- its own. A path with no step has no
 -- row, as before. A materialized view cannot be replaced in place, so each
 -- is dropped and created again; nothing depends on either, and no
 -- application code reads them (the refresh functions name them in dynamic
@@ -1144,31 +1147,31 @@ $$;
 -- views they read are the Individual product's (step 59).
 drop materialized view if exists public.mv_path_enrollment_status;
 create materialized view public.mv_path_enrollment_status as
-with live as (
+with path_user_summary as (
   select
-    lpc.path_id,
-    s.user_id,
-    bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt
-  from public.learning_path_courses lpc
-  join public.v_context_attempt_summary s
-    on s.course_id = lpc.course_id
-   and s.context_key = 'path:' || lpc.path_id::text
-  group by lpc.path_id, s.user_id
+    st.path_id,
+    st.user_id,
+    bool_or(coalesce(s.live_attempt_count, 0) > 0) as any_attempt,
+    count(*) filter (where st.done) as completed_courses,
+    count(*) as total_courses
+  from public.v_path_step_status st
+  left join public.v_context_attempt_summary s
+    on s.course_id = st.course_id
+   and s.user_id = st.user_id
+   and s.context_key = 'path:' || st.path_id::text
+  group by st.path_id, st.user_id
 )
 select
-  p.path_id,
-  count(distinct p.user_id) as total_enrolled,
-  count(distinct p.user_id) filter (where p.steps_done >= p.steps_total) as completed,
-  count(distinct p.user_id) filter (
-    where coalesce(lv.any_attempt, false) and p.steps_done < p.steps_total
+  pus.path_id,
+  count(distinct pus.user_id) as total_enrolled,
+  count(distinct pus.user_id) filter (where pus.completed_courses >= pus.total_courses) as completed,
+  count(distinct pus.user_id) filter (
+    where pus.any_attempt and pus.completed_courses < pus.total_courses
   ) as in_progress,
-  count(distinct p.user_id) filter (where not coalesce(lv.any_attempt, false)) as not_started,
+  count(distinct pus.user_id) filter (where not pus.any_attempt) as not_started,
   now() as refreshed_at
-from public.v_path_progress p
-left join live lv
-  on lv.path_id = p.path_id and lv.user_id = p.user_id
-where p.steps_total > 0
-group by p.path_id;
+from path_user_summary pus
+group by pus.path_id;
 create unique index mv_path_enrollment_status_idx
   on public.mv_path_enrollment_status (path_id);
 comment on materialized view public.mv_path_enrollment_status is
@@ -2909,7 +2912,7 @@ begin
   -- check must never refuse the paste.
   for m in
     select * from (values
-      ('mv_path_enrollment_status', 'v_path_progress',
+      ('mv_path_enrollment_status', 'v_path_step_status',
        'path_id uuid, total_enrolled bigint, completed bigint, in_progress bigint, not_started bigint, '
        || 'refreshed_at timestamp with time zone'),
       ('mv_path_performance', 'v_path_step_status',
@@ -2954,7 +2957,7 @@ begin
     if not (reads @> array[m.path_view, 'v_context_attempt_summary']) then
       bad := bad || format('public.%s does not read %s and v_context_attempt_summary', m.name, m.path_view);
     end if;
-    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'v_path_enrollments_expanded', 'courses'] then
+    if reads && array['v_course_attempt_summary', 'v_course_attempt_scoring', 'v_path_enrollments_expanded', 'v_path_progress', 'courses'] then
       bad := bad || format('public.%s still reads an earlier source (it reads %s)', m.name, array_to_string(reads, ', '));
     end if;
 

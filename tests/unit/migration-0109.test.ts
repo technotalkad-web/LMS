@@ -38,7 +38,9 @@
  *       by no other grant on it;
  *   (h) neither create materialized view statement of a path matview holds
  *       the word status, the word pass_required, `v_course_attempt_summary`,
- *       `v_path_enrollments_expanded`, `public.courses` or `.completed`: a
+ *       `v_path_enrollments_expanded`, `v_path_progress`, `public.courses` or
+ *       `.completed`, and both hold the same join of the step view and the
+ *       summary, grouped by path and learner: a
  *       step's done is the path view's, never the path's status or its
  *       stored completion, and no path matview holds a pass rule of its own
  *       (exactly the two path statements are judged; the question matviews
@@ -511,6 +513,9 @@ const matviewGrantProblems = (stmts: string[]) =>
 /** (h): the create materialized view statements of the path matviews. */
 const PATH_MV_CREATE = /^create\s+materialized\s+view\s+public\.mv_path_/i;
 
+/** (h): one row per path and learner, as both path matviews make it. */
+const PATH_LEARNERS = "from public.v_path_step_status st left join public.v_context_attempt_summary s on s.course_id = st.course_id and s.user_id = st.user_id and s.context_key = 'path:' || st.path_id::text group by st.path_id, st.user_id )";
+
 /** (h): what a path matview's create materialized view statement holds that it must not. */
 const matviewRuleProblems = (stmts: string[]) =>
   stmts.filter((s) => PATH_MV_CREATE.test(s)).flatMap((s) => {
@@ -518,9 +523,10 @@ const matviewRuleProblems = (stmts: string[]) =>
     const hits: string[] = [];
     if (/\bstatus\b/i.test(s)) hits.push("the word status");
     if (/\bpass_required\b/i.test(s)) hits.push("the word pass_required");
-    for (const t of ["v_course_attempt_summary", "v_path_enrollments_expanded"]) {
+    for (const t of ["v_course_attempt_summary", "v_path_enrollments_expanded", "v_path_progress"]) {
       if (new RegExp(`\\b${t}\\b`, "i").test(s)) hits.push(t);
     }
+    if (!collapse(s).includes(PATH_LEARNERS)) hits.push("not one row per path and learner of the step view");
     if (/\bpublic\.courses\b/i.test(s)) hits.push("public.courses");
     if (/\.completed\b/i.test(s)) hits.push(".completed");
     return hits.map((h) => `${name}: ${h}`);
@@ -740,10 +746,12 @@ console.log("\n(h) no rule of their own in the path matviews");
   eq("exactly the two path matviews' create statements are judged", migStmts.filter((s) => PATH_MV_CREATE.test(s)).length, 2);
   eq("neither path matview's create statement holds status, pass_required, an earlier source or .completed",
     matviewRuleProblems(migStmts), []);
-  const planted = statements(mig.replace("p.steps_done >= p.steps_total", "p.status = 'completed'"));
+  const planted = statements(mig.replace("where pus.completed_courses >= pus.total_courses) as completed", "where pus.status = 'completed') as completed"));
   eq("control: completed read from the path's status is caught",
     matviewRuleProblems(planted), ["mv_path_enrollment_status: the word status"]);
   eq("control: the planted text was found", planted.join("\n") !== migStmts.join("\n"), true);
+  const planted2 = statements(mig.replace("group by st.path_id, st.user_id\n)", "group by st.path_id, st.user_id\n), progress as (select path_id from public.v_path_progress)"));
+  eq("control: v_path_progress read beside the step view is caught", matviewRuleProblems(planted2), ["mv_path_enrollment_status: v_path_progress"]);
 }
 
 console.log("\n(i) the reverse restores the earlier statements");
