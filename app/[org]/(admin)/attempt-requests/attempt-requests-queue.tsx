@@ -265,7 +265,7 @@ function BulkGrantPanel({
     const done = j.context;
     const where = !pathsKnown || !done
       ? ""
-      : `${placeLabel({ kind: done.kind, path_name: done.kind === "path" ? paths.find((p) => p.id === done.path_id)?.name ?? null : null })}: `;
+      : `${placeLabel({ kind: done.kind, path_name: done.kind === "path" ? paths.find((p) => p.id === done.path_id)?.name ?? null : null })} · `;
     // ADR 0029 rule T4: what the grants' emails did.
     const mailWords = mailOutcomeWords(j.email);
     // ADR 0014 step 11 (5): a learner whose granted retake is live is skipped

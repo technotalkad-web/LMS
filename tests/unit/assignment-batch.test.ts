@@ -1184,8 +1184,8 @@ async function main() {
       };
       const NO_TAGS = { learning_path_id: null, journey_enrollment_id: null, journey_day: null, journey_day_id: null };
       const declined = await decide("reject", { ...NO_TAGS, context_kind: "path", learning_path_id: PATH });
-      eq("a path's request declined, its path closed since: the mail names the path, from one read; no button",
-        [declined.status, declined.text.includes("Your request for another attempt at Course K in the Learning Path Path P was not approved."), declined.links, declined.names, declined.all <= 40], [200, true, [], 1, true]);
+      eq("a path's request declined, its path closed since: the mail names the path, from one read; no button; 17 calls with the middleware's",
+        [declined.status, declined.text.includes("Your request for another attempt at Course K in the Learning Path Path P was not approved."), declined.links, declined.names, declined.all], [200, true, [], 1, 17]);
       const library = await decide("approve", { ...NO_TAGS, context_kind: "individual" });
       eq("a Library request approved: the course's own page, as before, and no path read",
         [library.status, library.text.includes("another official attempt at Course K.") && library.text.includes("Relaunch the course to start"), library.text.includes("Go to course"), library.links, library.names], [200, true, true, [`/tenant-a/courses/${COURSE}`], 0]);
