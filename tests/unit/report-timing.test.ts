@@ -74,7 +74,7 @@ const tableOf = (md: string) => Object.fromEntries([...md.matchAll(/^ {2}\| ([^|
 
 /** The reads' limits in ms at 1,000, 2,000, 4,000, 8,000, 20,000 and 60,000 attempts, then on the seeds with many enrolments. */
 const COUNT = [250, 250, 250, 250, 250, 500, 500], TRIGGER = [200, 200, 200, 200, 500, 1500];
-const READ_LIMITS = { overdue_count: COUNT, overdue_count_small: COUNT, steps_learner: [100, 100, 100, 100, 100, 250, 250], step_delete: TRIGGER, course_rule: TRIGGER };
+const READ_LIMITS = { overdue_count: COUNT, overdue_count_small: COUNT, steps_learner: [100, 100, 100, 100, 100, 250, 250], step_delete: TRIGGER, course_rule: TRIGGER, report_progress: COUNT, report_steps: COUNT };
 const SIZES = ["1000", "2000", "4000", "8000", "20000", "60000", "wide"];
 /** The order in run.mjs: a matrix before any statistics, one after them, one with old ones; and the seeds take none. */
 const orderProblems = (timer: string, seeds: string[]) => {
