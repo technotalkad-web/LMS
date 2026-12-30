@@ -55,7 +55,7 @@ Building the schema takes about half a minute. The seed and the refresh calls gr
   | A path step deleted; a course's pass rule changed | 200 ms | 500 ms | 1,500 ms | as without it |
   | The other reads | none | none | none | none, all recorded |
 
-  With `--wide` the nightly run's limit is 3.0 s at any size. The plan of the overdue count's body, prepared, must hold the learner's key on every scan of `course_attempts`.
+  With `--wide` the nightly run's limit is 3.0 s at any size. It is measured alone: the job runs its steps one after another on one machine, and a local figure taken beside other work is repeated alone before it counts. The plan of the overdue count's body, prepared, must hold the learner's key on every scan of `course_attempts`.
 - Two reads take about 30 s with stale statistics and many path enrolments at 1,000 attempts (PGlite): every column of `v_path_progress` and of `v_product_enrollments`, by organisation and `overdue`. No page makes them; the overdue count filters `v_path_progress` the same way for fewer columns, and the gate judges it. So the two run with `--noted` only; `tests/unit/scoring-view-readers.test.ts` fails when the app starts to read one of these views.
 - 600,000 and 6 million attempts are capacity runs: they are recorded when a machine can hold them, and they decide nothing about the paste.
 - Before 0109 the two functions of 0112 give a duration's seconds field only (`extract(milliseconds …)`), so a view that takes 75 s reads as 15,000 ms. Read the wall time of such a call. 0109's functions give the whole elapsed time.

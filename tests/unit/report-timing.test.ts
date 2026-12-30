@@ -5,7 +5,8 @@
  *   (a) the job starts by hand only, may only read the repository, names no
  *       secret, no hosted address and no Supabase tool, and runs Postgres 17
  *       with both timers: the gate from 1,000 to 60,000 attempts and on the
- *       seeds with many enrolments, the scoring views without and with 0109;
+ *       seeds with many enrolments, the scoring views without and with 0109,
+ *       each run alone (one job, no matrix, nothing in the background);
  *   (b) the timers' real-server path connects to 127.0.0.1 only, reads no
  *       connection string, and refuses a hosted server or one that holds a
  *       database of its own;
@@ -45,6 +46,8 @@ const jobProblems = (yml: string) => {
     .map((x) => `scripts/refresh-timing/run.mjs --server --with-0109 --gate --scale ${x}`)
     .concat("scripts/scoring-timing/run.mjs --server", "scripts/scoring-timing/run.mjs --server --with-0109");
   if (JSON.stringify(runs) !== JSON.stringify(want)) out.push(`it runs ${JSON.stringify(runs)}`);
+  const jobs = [...(/^jobs:\n([\s\S]*)$/m.exec(s)?.[1] ?? "").matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
+  if (jobs.length !== 1 || /^\s*(strategy|matrix):/m.test(s) || /^\s*run:.*(?<![&>])&(?!&)/m.test(s)) out.push("its runs are not taken alone");
   return out;
 };
 
@@ -77,6 +80,9 @@ async function main() {
   eq("by hand only, read only, no secret, Postgres 17, both timers", jobProblems(yml), []);
   eq("control: a push trigger is caught", jobProblems(yml.replace("  workflow_dispatch: {}\n", "  workflow_dispatch: {}\n  push: {}\n")).length, 1);
   eq("control: a size left out is caught", jobProblems(yml.replace(/^.*--scale 4000 --wide paths.*\n/m, "")).length, 1);
+  eq("control: a second job, a matrix or a run in the background is caught", [`${yml}\n  more:\n    runs-on: ubuntu-latest\n`,
+    yml.replace("    timeout-minutes:", "    strategy:\n      matrix: { n: [1, 2] }\n    timeout-minutes:"), yml.replace("scripts/scoring-timing/run.mjs --server\n", "scripts/scoring-timing/run.mjs --server &\n")]
+    .map((y) => jobProblems(y).includes("its runs are not taken alone")), [true, true, true]);
   eq("control: a secret is caught", jobProblems(yml.replace("PGPASSWORD: throwaway", "PGPASSWORD: ${{ secrets.X }}")), ['it holds "secrets."']);
 
   console.log("\n(b) the throwaway database");
