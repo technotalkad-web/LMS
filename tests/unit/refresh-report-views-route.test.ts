@@ -225,7 +225,19 @@ async function main() {
       // the functions before 0109 answer the database's whole message
       answer = { body: [view(VIEWS[0].view, 'relation "public.marker_view" does not exist'), ...VIEWS.slice(1)] };
       const quoted = await call();
-      eq("…the top-level error stops at the first quoted value", [quoted.status, quoted.body.error], [500, "mv_course_enrollment_status: relation"]);
+      eq("…the top-level error stops at the first quoted value, and so does its entry", [quoted.status, quoted.body.error, (entries(quoted.body)[0] as { error: string }).error], [500, "mv_course_enrollment_status: relation", "relation"]);
+      eq("…the quoted value is in neither the body nor the heartbeat", /marker_view/.test(JSON.stringify([quoted.body, quoted.beats])), false);
+      answer = { body: [view(VIEWS[0].view, `cannot refresh ${"x".repeat(200)} Marker end`), ...VIEWS.slice(1)] };
+      const long = await call();
+      eq("…a long message is cut at 120 characters", [(entries(long.body)[0] as { error: string }).error.length, /Marker/.test(JSON.stringify([long.body, long.beats]))], [120, false]);
+      answer = { body: [...VIEWS, sweepEntry('invalid input syntax for type boolean: "Marker statement"')] };
+      const swept = await call();
+      eq("…the sweep's own error is cut the same way", [swept.status, swept.body.error, /Marker/.test(JSON.stringify([swept.body, swept.beats]))],
+        [500, "completion_sweep: invalid input syntax for type boolean:", false]);
+      answer = { error: { code: "22P02", message: 'invalid input syntax for type boolean: "Marker statement"' } };
+      const failed = await call();
+      eq("…and so is the error of the whole call", [failed.status, failed.body.error, /Marker/.test(JSON.stringify([failed.body, failed.beats]))],
+        [500, "invalid input syntax for type boolean:", false]);
     }
     for (const [label, body] of [["null", null], ["an empty list", []], ["an object, no list (0031's own answer)", { refreshed_at: "2026-02-01T00:00:00Z", results: [view("mv_course_performance", "boom")] }]] as const) {
       answer = { body };
@@ -387,6 +399,10 @@ async function main() {
       const r = await call();
       eq("an error's quoted value is in neither the body nor the heartbeat", [r.status, errorsOf(r.body)?.[3], /Marker/.test(JSON.stringify([r.body, r.beats]))],
         [500, [4, "22P02 invalid input syntax for type uuid:"], false]);
+      partScript = { ...goodParts(), 1: { body: PART_VIEWS[1].map((v, i) => view(v, i === 0 ? 'invalid input syntax for type uuid: "Marker learner"' : null)) } };
+      const inEntry = await call();
+      eq("…nor is the quoted value of an entry's own error", [inEntry.status, (entries(inEntry.body)[0] as { error: string }).error, /Marker/.test(JSON.stringify([inEntry.body, inEntry.beats]))],
+        [500, "invalid input syntax for type uuid:", false]);
     }
     {
       partScript = { ...goodParts(), 3: { body: [view("mv_course_interaction_breakdown", "55000 cannot refresh materialized view"), ...PART_VIEWS[3].slice(1).map((v) => view(v))] } };

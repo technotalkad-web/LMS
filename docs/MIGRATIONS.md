@@ -186,7 +186,9 @@ Each file's header is the full rule; this is the cross-file summary.
   `mv_journey_enrollment_status` alone, because both read
   `mv_journey_progress` and would put a new time on its old rows; run
   `select public.refresh_report_views_part(4);` instead. A part called by hand
-  runs no completion sweep.
+  runs no completion sweep. Part 4 also stores the Overview's daily counts for
+  the current UTC day, once: called before the 03:30 UTC run, that night's run
+  cannot replace them.
   Read before the production paste (read-only; the owner runs them, each
   explained first): `select pg_jit_available() as jit_can_run, current_setting('jit') as jit;`
   and the same statement limits as above, for `authenticator` and

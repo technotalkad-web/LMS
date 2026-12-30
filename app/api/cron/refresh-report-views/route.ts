@@ -123,6 +123,14 @@ function unquoted(message: string): string {
   return message.split('"')[0].trim().slice(0, 120);
 }
 
+/** The entries as the body and the heartbeat keep them: an entry's error is unquoted, whichever function wrote it. */
+function keptEntries(entries: readonly unknown[]): unknown[] {
+  return entries.map((entry) => {
+    const error = (entry as { error?: unknown } | null)?.error;
+    return error === null || error === undefined ? entry : { ...(entry as object), error: unquoted(String(error)) };
+  });
+}
+
 /** An error as the parts keep it: its code and its message, unquoted. */
 function partError(e: RpcError): string {
   return `${e.code ? `${e.code} ` : ""}${unquoted(e.message)}`;
@@ -171,7 +179,7 @@ async function run() {
       parts.push({ part, ms, error: UNEXPECTED_SHAPE });
     } else {
       parts.push({ part, ms, error: null });
-      entries.push(...data);
+      entries.push(...keptEntries(data));
       const spent = entriesMs(data);
       if (spent >= SLOW_PART_MS) slow.push({ step: `part ${part}`, ms: spent });
     }
@@ -180,7 +188,7 @@ async function run() {
   const failures = parts.filter((p) => p.error !== null).map((p) => `refresh part ${p.part}: ${p.error}`);
   failures.push(...entryFailures(entries));
   const sweepError = completionSweepFailure(sweepRun, entries, STALL_READS_RED, true);
-  if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
+  if (sweepError !== null) failures.push(`completion_sweep: ${unquoted(sweepError)}`);
   return {
     ok: failures.length === 0,
     total_ms: parts.reduce((sum, p) => sum + p.ms, 0),
@@ -202,18 +210,18 @@ async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
     return {
       ok: false,
       total_ms,
-      error: error.message,
+      error: unquoted(error.message),
       completion_sweep_drain,
     };
   }
 
-  const entries: unknown[] = Array.isArray(data) ? data : [];
+  const entries: unknown[] = Array.isArray(data) ? keptEntries(data) : [];
   const failures: string[] = [];
   if (entries.length === 0) failures.push(`refresh: ${UNEXPECTED_SHAPE}`);
   if (holdsView(data, ONLY_0109)) failures.push("refresh parts not visible");
   failures.push(...entryFailures(entries));
   const sweepError = completionSweepFailure(sweepRun, data);
-  if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
+  if (sweepError !== null) failures.push(`completion_sweep: ${unquoted(sweepError)}`);
   return {
     ok: failures.length === 0,
     total_ms,

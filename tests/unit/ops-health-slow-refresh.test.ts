@@ -123,7 +123,7 @@ async function main() {
     const whole = JSON.stringify(row!.last_detail);
     for (const [label, detail] of [
       ["missing", null], ["cut text", whole.slice(0, whole.length - 5)], ["the whole detail as text", whole], ["an older run's, without the key", { ok: true, total_ms: 9000 }],
-      ["a list", [{ step: "part 1", ms: 2000 }]], ["true", { slow: true }], ["an empty list", { slow: [] }], ["a list of null", { slow: [null] }],
+      ["a list", [{ step: "part 1", ms: 2000 }]], ["true", { slow: true }], ["an empty list", { slow: [] }], ["a list of null", { slow: [null] }], ["one good step beside a bad one", { slow: [{ step: "part 1", ms: 2000 }, { step: "part 2" }] }],
       ["a step without its time", { slow: [{ step: "part 1" }] }], ["a time that is text", { slow: [{ step: "part 1", ms: "2000" }] }], ["a word", { slow: "part 1" }],
     ] as const) {
       stored = { ...row!, last_detail: detail };
