@@ -29,11 +29,25 @@ const pathWriter = (scale, at) => [
 const fullRead = (_scale, _at, old) => (old === undefined ? [] : [{ ms: old * 1.1, name: "1.1 times 0107's body" }]);
 const bySize = (first, second, third) => (scale) => [cap(scale >= THIRD ? third : scale >= SECOND ? second : first)];
 
+// A function plans a statement again at each of its first five calls in a
+// session and may keep one plan after that. The two states cost differently,
+// and in five rounds the middle one falls near the border between them. So the
+// path writer is also timed in each state alone. These figures are reported
+// and carry no limit: they show whether a figure of the rounds that is over a
+// multiple compares one state with the other.
+export const PLANNED = "every statement planned anew", KEPT = "after five calls, as the server chooses";
+const states = (key, name) => [
+  { key: `${key}Planned`, of: key, state: "planned", name: `  ${name}, ${PLANNED}`, limits: () => [] },
+  { key: `${key}Kept`, of: key, state: "kept", name: `  ${name}, ${KEPT}`, limits: () => [] },
+];
+
 export const measures = (with0109) => [
   { key: "official", reps: 3, name: "one official_attempt_in_context call", limits: call(10) },
   { key: "writeIndividual", name: "writer call, Individual row", limits: call(60) },
   { key: "writePath", name: "writer call, path row", limits: pathWriter, record: true },
+  ...states("writePath", "path row"),
   { key: "writeCompleting", name: "writer call, completing path row", limits: pathWriter, record: true },
+  ...states("writeCompleting", "completing row"),
   { key: "launch", name: "launch_context with a path", limits: call(60) },
   { key: "contextSummary", reps: 3, name: "full read, v_context_attempt_summary", limits: fullRead },
   { key: "courseSummary", reps: 3, name: "full read, v_course_attempt_summary", limits: fullRead },

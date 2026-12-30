@@ -244,12 +244,23 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
       for (const body of COMPARED) {
         if (!WITH_0109) await db.exec(BODIES[body]);
         if (setting === SETTINGS[0] && round === 0 && !WITH_0109) hashes[body] = await hashRows(db);
-        for (const m of MEASURES) {
+        for (const m of MEASURES.filter((x) => !x.of)) {
           for (let i = 0; i < (m.reps ?? 1); i += 1) {
             const ms = await measure[m.key]();
             if (round > 0) (times[setting][body][m.key] ??= []).push(ms); // round 0 warms up
           }
         }
+      }
+    }
+    // the path writer's two plan states, 0122's bodies (in place now): first
+    // every call planned anew, then calls past the first five
+    await newSession(setting);
+    for (const state of ["planned", "kept"]) {
+      await db.exec(state === "planned" ? "set plan_cache_mode = force_custom_plan" : "reset plan_cache_mode");
+      const warm = state === "planned" ? 1 : 6;
+      for (let i = 0; i < warm + ROUNDS; i += 1) for (const m of MEASURES.filter((x) => x.state === state)) {
+        const ms = await measure[m.of]();
+        if (i >= warm) (times[setting].new[m.key] ??= []).push(ms);
       }
     }
   }
@@ -265,7 +276,7 @@ for (let runNo = 1; runNo <= RUNS; runNo += 1) for (const scale of SCALES) {
   check(has(stepScans, WITH_0109 ? "user_id = " : pat.user_id), "explain, v_path_step_status for one path and learner: the learner on that scan");
 
   const row = { run: runNo, scale, seenJit, natural, figures: empty() };
-  for (const s of SETTINGS) for (const m of MEASURES) for (const body of COMPARED) row.figures[s][body][m.key] = median(times[s][body][m.key]);
+  for (const s of SETTINGS) for (const m of MEASURES) for (const body of COMPARED) if (times[s][body][m.key]) row.figures[s][body][m.key] = median(times[s][body][m.key]);
   perRun.push(row);
   await db.close();
 }
@@ -285,9 +296,9 @@ for (const setting of SETTINGS) {
       const { limit, over } = judge(m, scale, figure, (n) => middle(setting, n, "new", m.key), old);
       if (over.length) failures += 1;
       const runs = RUNS > 1 ? ` [${each(setting, scale, "new", m.key).map(f).join(" ")}]` : "";
-      return `${scale}: ${WITH_0109 ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
+      return `${scale}: ${WITH_0109 || m.of ? "" : `${f(old)} -> `}${f(figure)}${runs} (${limit === null ? "recorded" : f(limit)}${over.length ? ` OVER ${over.join(", ")}` : ""})`;
     });
-    console.log(`  ${m.name.padEnd(44)} ${cells.join(" | ")}`);
+    console.log(`  ${m.name.padEnd(58)} ${cells.join(" | ")}`);
   }
   // reported only: no line here touches `failures`
   for (const m of MEASURES.filter((x) => x.record && SCALES.includes(1000))) {

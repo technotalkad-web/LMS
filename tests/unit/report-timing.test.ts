@@ -161,7 +161,7 @@ async function main() {
   const readme = read("scripts/scoring-timing/README.md");
   eq("the README says so", ["each time on new databases, and the middle figure of the three counts", "holds 200 attempts at every size", "At most four of them stand on any one path step"]
     .filter((x) => !readme.includes(x)), []);
-  type Measure = { key: string; record?: boolean; limits: (scale: number, at: (n: number) => number | undefined, old?: number) => { ms: number; name: string }[] };
+  type Measure = { key: string; record?: boolean; of?: string; limits: (scale: number, at: (n: number) => number | undefined, old?: number) => { ms: number; name: string }[] };
   const lim = (await import(pathToFileURL(path.join(root, "scripts/scoring-timing/limits.mjs")).href)) as {
     OWN: number; PER_STEP: number; median: (a: number[]) => number; measures: (with0109: boolean) => Measure[];
     judge: (m: Measure, scale: number, figure: number, at: (n: number) => number | undefined, old?: number) => { limit: number | null; over: string[] };
@@ -177,6 +177,10 @@ async function main() {
   // figures of one learner's call: 20 ms at 1,000 and 30 at 20,000, unless said otherwise
   const at = (first: number | undefined, second: number | undefined) => (n: number) => (n === 1000 ? first : n === 20000 ? second : undefined);
   const over = (key: string, scale: number, figure: number, first: number | undefined = 20, second: number | undefined = 30) => lim.judge(by[key], scale, figure, at(first, second)).over;
+  eq("the path writer's two plan states are reported, without a limit", lim.measures(true).filter((m) => m.of).map((m) => [m.key, over(m.key, 60000, 999)]),
+    ["writePathPlanned", "writePathKept", "writeCompletingPlanned", "writeCompletingKept"].map((x) => [x, []]));
+  eq("one state plans every call anew, the other leaves the choice to the server after five calls", ['"set plan_cache_mode = force_custom_plan" : "reset plan_cache_mode"', 'state === "planned" ? 1 : 6']
+    .filter((x) => !scoring.includes(x)), []);
   for (const key of ["writePath", "writeCompleting"]) {
     eq(`${key}: at its limits it passes`, [over(key, 1000, 100), over(key, 20000, 40), over(key, 60000, 40)], [[], [], []]);
     eq(`${key}: planted, over the cap at each size`, [over(key, 1000, 100.1), over(key, 20000, 100.1, 60), over(key, 60000, 100.1, 60, 60)], [["the cap"], ["the cap"], ["the cap"]]);

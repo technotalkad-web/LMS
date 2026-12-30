@@ -20,6 +20,8 @@ A writer call reads the learner's own attempts, and the seed gives a learner abo
 
 Everything is measured twice in each database, one pass after the other: with the server's own just-in-time setting (printed) and with `jit` off for the session. A database without that compiler gives the second figure. Every limit is judged under both. Each pass starts with the functions as a new session finds them, or the second would read faster only because the first had left its plans behind.
 
+The path row and the row that completes a path are also timed in two plan states, on 0122's bodies. A function plans a statement again at each of its first five calls in a session and may keep one plan after that; the first calls cost several times as much, and the middle one of five rounds falls near the border between the two. So the timer prints both states alone: every statement planned anew (`plan_cache_mode = force_custom_plan`, the worst case), and calls after the first five with the plan the server chooses. These two lines are reported and have no limit. They show whether a figure over a multiple compares one state with the other.
+
 0109 replaces `v_path_step_status`, which the writer call, the launch and the step trigger read. `--with-0109` measures them on the schema with it (0122, 0108 and 0109 after 0112): 0122's bodies only, so the comparison of the two bodies, the control and the limits that are a multiple of 0107's time do not apply; the plans and the fixed limits do.
 
 It fails (exit 1) when:
