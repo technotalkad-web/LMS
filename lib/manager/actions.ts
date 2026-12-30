@@ -49,7 +49,8 @@ import { readCourseReminderLines } from "./insights";
  * reporting line here), each call where it is made, every page and
  * fallback of the reminder's reads included, so the reminders' mail is
  * sized on the calls really made and stops at the limit: the rest is
- * answered as not sent for room ("try again"). A course reminder decides
+ * answered as not sent for room ("try again"; where the reads alone leave no
+ * room for one mail, that trying again will not help). A course reminder decides
  * who is due with its own read, narrowed to the named learners and the
  * course (readCourseReminderLines, ADR 0029 note of 2026-11-25, part 1),
  * not with the Report Card's reader of the whole organisation; each press
@@ -154,6 +155,8 @@ async function orgCourse(svc: SupabaseClient, orgId: string, courseId: string | 
 
 /** A reminder the request had no room for: not attempted, and said so. */
 const NO_ROOM_REASON = "not sent: the request had no room left; try again";
+/** The same when the reads alone used the room: the next press reads the same and stops at the same place. */
+const TOO_MUCH_TO_CHECK_REASON = "not sent: there is too much to check in one go, so trying again will not help. Please tell your administrator";
 
 /**
  * Whether the request has room for its run's first send (ADR 0029 rule
@@ -163,8 +166,12 @@ const NO_ROOM_REASON = "not sent: the request had no room left; try again";
  * are made whatever they cost; with no room left after them the run is not
  * opened and every learner due is answered as left for room.
  */
-const roomForFirstSend = (budget: MailBudget, hookCalls: number) =>
-  hasRoom(budget, MAIL_CALL_COSTS.open + MAIL_CALL_COSTS.template + MAIL_CALL_COSTS.send + GROUP_TAIL_CALLS + hookCalls);
+const firstSendCalls = (hookCalls: number) =>
+  MAIL_CALL_COSTS.open + MAIL_CALL_COSTS.template + MAIL_CALL_COSTS.send + GROUP_TAIL_CALLS + hookCalls;
+const roomForFirstSend = (budget: MailBudget, hookCalls: number) => hasRoom(budget, firstSendCalls(hookCalls));
+/** Why no run was opened: the calls are the same at the next press, so only a request stopped by its clock says "try again". */
+const noFirstSendReason = (budget: MailBudget, hookCalls: number) =>
+  budget.calls + firstSendCalls(hookCalls) > budget.callLimit ? TOO_MUCH_TO_CHECK_REASON : NO_ROOM_REASON;
 /** The course reminder's own call around a group: the reminder state's write after it. */
 const COURSE_HOOK_CALLS = 1;
 /** The journey reminder's own calls around a group: the day's claim before it, and up to one give-back a mail after it. */
@@ -274,7 +281,8 @@ export async function sendReminders(
     // WAS emailed. The run is on the request's budget, so the mail stops
     // where the request's calls do, and the rest is answered as left.
     if (due.length > 0 && !roomForFirstSend(budget, COURSE_HOOK_CALLS)) {
-      for (const d of due) byUser.set(d.uid, { userId: d.uid, status: "failed", reason: NO_ROOM_REASON });
+      const reason = noFirstSendReason(budget, COURSE_HOOK_CALLS);
+      for (const d of due) byUser.set(d.uid, { userId: d.uid, status: "failed", reason });
     } else if (due.length > 0) {
       const run = await openRun({ organizationId: a.org.id, budget, db: a.svc });
       const unrecorded = new Set<string>();
@@ -441,7 +449,8 @@ export async function sendReminders(
     };
   });
   if (mails.length > 0 && !roomForFirstSend(budget, JOURNEY_HOOK_CALLS)) {
-    for (const d of mails) byUser.set(d.uid, { userId: d.uid, status: "failed", reason: NO_ROOM_REASON });
+    const reason = noFirstSendReason(budget, JOURNEY_HOOK_CALLS);
+    for (const d of mails) byUser.set(d.uid, { userId: d.uid, status: "failed", reason });
   } else if (mails.length > 0) {
     // One run (ADR 0029 rules T2, T4 and FP7). Today's reminder is claimed for
     // each group in one conditional update just before its sends, so the
