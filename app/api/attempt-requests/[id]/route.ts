@@ -15,10 +15,16 @@ import {
   approvalDecision,
   resultStands,
 } from "@/lib/attempts/request-decision";
-import { computeScoring, type ScorableAttempt, type ScoringResult } from "@/lib/scoring/policy";
-import { resolvePolicy } from "@/lib/scoring/resolve";
-import { grantSnapshotFor, isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import {
+  CONTEXT_MESSAGES,
+  ROW_CONTEXT_COLUMNS,
+  contextOfRow,
+  readPathStepRule,
+  readRecordsInContext,
+  type ContextRow,
+} from "@/lib/attempts/request-context";
+import { isMissingColumn, type PgError } from "@/lib/scoring/attempt-kind";
+import { isMissingContextColumn } from "@/lib/scoring/context-read";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { recordRecipientsUnreadable } from "@/lib/notifications/smtp-state";
 import { RECIPIENTS_UNREADABLE } from "@/lib/notifications/send";
@@ -42,16 +48,18 @@ import { RECIPIENTS_UNREADABLE } from "@/lib/notifications/send";
  * marker consume_grant's `stands` refusal reads); a database without that
  * column refuses with 503, never an approval without the marker.
  *
- * ADR 0024 P2-5: the official result is the learner's real attempts only.
- * The attempts read drops `context_kind = 'preview'` rows
- * (readWithContextFilter and withoutPreviews), as the course page and the
- * queue page do, so an earlier Preview never decides whether the result
- * stands. On a database without 0107 the filter's missing-column error
- * reads today's select once; any other error answers 503 as before. Phase 4
- * (step 37) moves this read to readContextResult.
+ * ADR 0024 step 37: the request is decided in its own product context, read
+ * from the stored row and never from this request's body or address
+ * (contextOfRow, lib/attempts/request-context.ts). The official result is
+ * that context's alone (readRecordsInContext; a Preview is never one), and
+ * for a path row the pass rule is the step's. A path row whose path is
+ * inactive, or whose course left the path, is not approved (409): the grant
+ * could not be used. It can still be rejected. On a database without 0107
+ * every row is Individual and is decided as before.
  */
-/** `status` is a 0002 column; only `is_revision` (0103) can be missing (the narrower-select fallback). */
-const ATTEMPT_COLUMNS = "id, score, started_at, completed_at, completion_status, success_status, status";
+const REQUEST_COLUMNS = "id, organization_id, course_id, user_id, status";
+type RequestRow = ContextRow & { id: string; organization_id: string; course_id: string; user_id: string; status: string };
+
 function svc() {
   return createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -106,11 +114,14 @@ export async function PATCH(
 
   const s = svc();
   // Load the request and confirm it's a pending one in THIS org.
-  const { data: reqRow } = await s
-    .from("attempt_requests")
-    .select("id, organization_id, course_id, user_id, status")
-    .eq("id", id)
-    .maybeSingle();
+  // Its context comes with it; a database without 0107 has Individual rows only.
+  const readRow = (columns: string) =>
+    s.from("attempt_requests").select(columns).eq("id", id).maybeSingle() as unknown as PromiseLike<{ data: RequestRow | null; error: PgError }>;
+  let rowRead = await readRow(`${REQUEST_COLUMNS}, ${ROW_CONTEXT_COLUMNS}`);
+  if (rowRead.error && isMissingContextColumn(rowRead.error)) rowRead = await readRow(REQUEST_COLUMNS);
+  // A row that cannot be read is not "not found". An id that is not a uuid (22P02) names no row.
+  if (rowRead.error && rowRead.error.code !== "22P02") return NextResponse.json({ error: CHECK_FAILED }, { status: 503 });
+  const reqRow = rowRead.data;
   if (!reqRow || reqRow.organization_id !== org.id) {
     return NextResponse.json({ error: "Request not found" }, { status: 404 });
   }
@@ -118,34 +129,28 @@ export async function PATCH(
     return NextResponse.json({ error: "This request has already been decided." }, { status: 409 });
   }
 
-  // ADR 0014 step 11 (3): the approval rule, on the learner's official result.
+  // ADR 0014 step 11 (3): the approval rule, on the learner's official result
+  // in the row's own context.
   let override = false;
   if (body.action === "approve") {
-    let attempts: ScorableAttempt[] = [];
-    let scoring: ScoringResult;
-    let passRequired = false;
-    try {
-      const { data: verRows, error: verErr } = await s.from("course_versions").select("id").eq("course_id", reqRow.course_id);
-      if (verErr || !verRows) throw new Error("versions");
-      const vIds = (verRows as Array<{ id: string }>).map((v) => v.id);
-      if (vIds.length > 0) {
-        // One decision of the preview filter for this request, never kept between requests.
-        const previews: ContextFilterState = { applies: null };
-        const { data: attRows, error: attErr } = await readWithOptionalColumn<ScorableAttempt[]>(
-          "is_revision",
-          (columns) =>
-            readWithContextFilter(previews, (apply) =>
-              withoutPreviews(s.from("course_attempts").select(columns).eq("user_id", reqRow.user_id).in("course_version_id", vIds), apply)
-            ) as unknown as PromiseLike<{
-              data: ScorableAttempt[] | null;
-              error: PgError;
-            }>,
-          ATTEMPT_COLUMNS
-        );
-        if (attErr || !attRows) throw new Error("attempts");
-        attempts = attRows;
+    const unreadable = (read: string) => {
+      console.warn(JSON.stringify({ event: "attempt_request_records_unreadable", request_id: id, read }));
+      return NextResponse.json({ error: "records_unreadable" }, { status: 503 });
+    };
+    const stored = contextOfRow(reqRow);
+    if (!stored) return unreadable("context");
+    // No request is made on a journey day yet, and its rule is not read here.
+    if (!stored.context) return NextResponse.json({ error: CONTEXT_MESSAGES.journey }, { status: 409 });
+    let passRequired: boolean;
+    if (stored.context.kind === "path") {
+      const rule = await readPathStepRule(s, org.id, stored.context.pathId, reqRow.course_id);
+      if (!rule.ok) {
+        return rule.reason === "path_unavailable" || rule.reason === "not_a_step"
+          ? NextResponse.json({ error: CONTEXT_MESSAGES.path_closed }, { status: 409 })
+          : unreadable("path_step");
       }
-      const snapshot = await grantSnapshotFor(s, reqRow.user_id, reqRow.course_id);
+      passRequired = rule.passRequired;
+    } else {
       // The module's pass mark (0081), error-checked: a database without the
       // column has no pass mark; any other error is a 503.
       const { data: courseRow, error: courseErr } = await s
@@ -153,16 +158,12 @@ export async function PATCH(
         .select("pass_required")
         .eq("id", reqRow.course_id)
         .maybeSingle();
-      if (courseErr && !isMissingColumn(courseErr, "pass_required")) throw new Error("course");
+      if (courseErr && !isMissingColumn(courseErr, "pass_required")) return unreadable("course");
       passRequired = !courseErr && (courseRow as { pass_required?: boolean | null } | null)?.pass_required === true;
-      const policy = await resolvePolicy(s, reqRow.course_id);
-      scoring = computeScoring(attempts, policy, snapshot.retakeIds);
-    } catch (e) {
-      console.warn(
-        JSON.stringify({ event: "attempt_request_records_unreadable", request_id: id, read: e instanceof Error ? e.message : "error" })
-      );
-      return NextResponse.json({ error: "records_unreadable" }, { status: 503 });
     }
+    const records = await readRecordsInContext(s, { userId: reqRow.user_id, courseId: reqRow.course_id, key: stored.key, passRequired });
+    if (!records.ok) return unreadable(records.reason);
+    const { scoring, officialRows: attempts } = records.result;
     const stands = resultStands(scoring, passRequired);
     // 3 to 2000 characters on the override path only; the
     // queue's textarea stops at 2000, so this answers an API caller.

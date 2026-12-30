@@ -195,17 +195,16 @@ console.log("\nPOST /api/attempt-requests: the page's rule, strict reads, before
 {
   const src = code(POST);
   eq("authenticates through the cookie-bound server client (why this is a source check)", /from "@\/lib\/supabase\/server"/.test(src), true);
-  eq("the attempts columns name status", /const ATTEMPT_COLUMNS = "[^"]*\bstatus\b[^"]*";/.test(src), true);
-  eq("the attempts read adds is_revision through the narrower-select fallback",
-    /readWithOptionalColumn<ScorableAttempt\[\]>\(\s*"is_revision",[\s\S]*?\.from\("course_attempts"\)[\s\S]*?ATTEMPT_COLUMNS\s*\)/.test(src), true);
-  eq("ADR 0024 P2-5: the query sits in the preview filter, one fresh decision for the request (ADR 0029 rule FP2: each call counted where it is built)",
-    /const previews: ContextFilterState = \{ applies: null \};\s*const \{ data: attRows, error: attErr \} = await readWithOptionalColumn<ScorableAttempt\[\]>\(\s*"is_revision",\s*\(columns\) =>\s*readWithContextFilter\(previews, \(apply\) => \{\s*spendCalls\(budget, 1\);\s*return withoutPreviews\(s\.from\("course_attempts"\)\.select\(columns\)\.eq\("user_id", user\.id\)\.in\("course_version_id", vIds\), apply\);/.test(src), true);
-  eq("versions, attempts and grants are error-checked inside one try: grantSnapshotFor (its reads counted), then computeScoring",
-    inOrder(src, ["try {", 'from("course_versions")', "if (verErr || !verRows) throw", "if (attErr || !attRows) throw", "grantSnapshotFor(s, user.id, course.id, undefined, countCalls(budget))", "computeScoring(attempts, policy, snapshot.retakeIds)", "} catch (e) {", '{ error: "records_unreadable" }, { status: 503 }']), true);
+  eq("ADR 0024 step 37: the official result is one context's, by the parsed context's key, and an unreadable one answers 503",
+    /const records = await readRecordsInContext\(s, \{ userId: user\.id, courseId: course\.id, key: contextKeyOf\(context\), passRequired \}\);\s*if \(!records\.ok\) return unreadable\(records\.reason\);\s*const \{ scoring, officialRows: attempts \} = records\.result;/.test(src), true);
+  eq("…its most calls are counted before it runs", inOrder(src, ["spendCalls(budget, RECORDS_CALLS);", "readRecordsInContext("]), true);
+  eq("the context is parsed before the session is read", inOrder(src, ["parseRequestContext(body.context)", "supabase.auth.getUser()"]), true);
+  eq("a path: the entitlement, then the step's rule, then the result, then the insert",
+    inOrder(src, ['rpc("launch_context"', "contextEntitlement({", "readPathStepRule(s, org.id, context.pathId, course.id", "readRecordsInContext(", ".insert({"]), true);
   eq("requestDecision( and both 409s come before the insert",
     inOrder(src, ["requestDecision({ scoring, attempts })", "REQUEST_MESSAGES.no_official_result }, { status: 409 }", "REQUEST_MESSAGES.retake_live }, { status: 409 }", ".insert({"]), true);
-  eq("the fail-soft grantRetakeIdsFor is gone, and one attempts read remains (attempts_used reuses the scoring)",
-    [/grantRetakeIdsFor\(/.test(src), (src.match(/\.from\("course_attempts"\)/g) ?? []).length, /attempts_used: scoring\.scoredAttempts/.test(src)], [false, 1, true]);
+  eq("the route reads no attempts of its own, and attempts_used reuses the scoring",
+    [(src.match(/\.from\("course_attempts"\)/g) ?? []).length, /attempts_used: scoring\.scoredAttempts/.test(src)], [0, true]);
   eq("the one-open index keeps its 409", /"23505"[\s\S]*?You already have an open attempt request for this course\.[\s\S]*?status: 409/.test(src), true);
   eq("a pass is not a refusal: no resultStands or officialStatus test in POST", [/resultStands\(/.test(src), /officialStatus/.test(src)], [false, false]);
 }
@@ -217,12 +216,12 @@ console.log("\nPATCH /api/attempt-requests/{id}: the approval rule, the override
   eq("the body names override_passed", /override_passed\?: boolean;/.test(src) && /overridePassed: body\.override_passed === true/.test(src), true);
   eq("the non-override note keeps today's cut to 2000; the untruncated trimmed note is kept beside it",
     /const noteFull = \(body\.note \?\? ""\)\.trim\(\);\s*const note = noteFull\.slice\(0, 2000\) \|\| null;/.test(src), true);
-  eq("ADR 0024 P2-5: the attempts query sits in the preview filter, one fresh decision for the request",
-    /const previews: ContextFilterState = \{ applies: null \};\s*const \{ data: attRows, error: attErr \} = await readWithOptionalColumn<ScorableAttempt\[\]>\(\s*"is_revision",\s*\(columns\) =>\s*readWithContextFilter\(previews, \(apply\) =>\s*withoutPreviews\(s\.from\("course_attempts"\)\.select\(columns\)\.eq\("user_id", reqRow\.user_id\)\.in\("course_version_id", vIds\), apply\)/.test(src), true);
-  eq("the strict reads run for approve only, after the pending check, in one try answering 503",
-    inOrder(src, ['reqRow.status !== "pending"', 'if (body.action === "approve") {', "try {", 'from("course_versions")', "grantSnapshotFor(s, reqRow.user_id, reqRow.course_id)", 'select("pass_required")', "computeScoring(attempts, policy, snapshot.retakeIds)", "} catch (e) {", '{ error: "records_unreadable" }, { status: 503 }']), true);
-  eq("the pass mark read is error-checked: a missing column reads false, any other error throws",
-    /if \(courseErr && !isMissingColumn\(courseErr, "pass_required"\)\) throw/.test(src), true);
+  eq("ADR 0024 step 37: the official result is one context's, by the stored row's key, never the body's",
+    /const stored = contextOfRow\(reqRow\);/.test(src) && /readRecordsInContext\(s, \{ userId: reqRow\.user_id, courseId: reqRow\.course_id, key: stored\.key, passRequired \}\)/.test(src) && !/body\.(context|learning_path_id)|parseRequestContext/.test(src), true);
+  eq("the strict reads run for approve only, after the pending check, each answering 503",
+    inOrder(src, ['reqRow.status !== "pending"', 'if (body.action === "approve") {', '{ error: "records_unreadable" }, { status: 503 }', "readPathStepRule(", 'select("pass_required")', "readRecordsInContext(", "if (!records.ok) return unreadable(records.reason);", "resultStands("]), true);
+  eq("the pass mark read is error-checked: a missing column reads false, any other error answers 503",
+    /if \(courseErr && !isMissingColumn\(courseErr, "pass_required"\)\) return unreadable\("course"\)/.test(src), true);
   eq("source order: resultStands( → the 2000-character 400 (override path only) → approvalDecision(",
     inOrder(src, ["const stands = resultStands(scoring, passRequired);", "if (stands && noteFull.length > OVERRIDE_NOTE_MAX)", '{ error: "note must be at most 2000 characters" }, { status: 400 }', "approvalDecision({"]), true);
   eq("approvalDecision gets the untruncated note", /approvalDecision\(\{[\s\S]*?note: noteFull,[\s\S]*?\}\)/.test(src), true);
@@ -244,8 +243,8 @@ console.log("\nPOST /api/attempt-requests/bulk: fail closed, skip a live retake 
   eq("authenticates through the cookie-bound server client", /from "@\/lib\/supabase\/server"/.test(src), true);
   eq("the attempts columns name status, and the read adds is_revision through readPagedWithOptionalColumn (the first page decides)",
     /const ATTEMPT_COLUMNS = "[^"]*\bstatus\b[^"]*";/.test(src) &&
-      // ADR 0024 P2-5: the query sits in the preview filter, one decision for every page.
-      /const previews: ContextFilterState = \{ applies: null \};\s*const attemptsRead = await readPagedWithOptionalColumn<Att>\(\s*"is_revision",\s*\(cols, from, to\) =>\s*readWithContextFilter\(previews, \(apply\) => \{\s*spendCalls\(budget, 1\);\s*return withoutPreviews\(s\.from\("course_attempts"\)\.select\(cols\)[\s\S]*?, apply\)\s*\.order\("id"\)\s*\.range\(from, to\);\s*\}\)[^,]*,\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);\s*if \(attemptsRead\.error\) return unreadable\("attempts"\);/.test(src), true);
+      // ADR 0024 step 37: the query reads one context's rows, one decision for every page.
+      /const inContext: ContextFilterState = \{ applies: null \};\s*const attemptsRead = await readPagedWithOptionalColumn<Att>\(\s*"is_revision",\s*individualContextOnly<Att>\(inContext, \(cols, from, to, apply\) => \{\s*spendCalls\(budget, 1\);\s*return inRequestContext\(s\.from\("course_attempts"\)\.select\(cols\)[^;]*?, context, apply\)\s*\.order\("id"\)\s*\.range\(from, to\)[^\n]*;\s*\}\),\s*ATTEMPT_COLUMNS,\s*\{ nullIsError: true \}\s*\);\s*if \(attemptsRead\.error\) return unreadable\("attempts"\);/.test(src), true);
   eq("…a failed page or an empty answer still answers 503 (nullIsError), and no local copy of the first-page closure remains",
     [/\{ nullIsError: true \}/.test(src), /= used;|readWithOptionalColumn\b/.test(src)], [true, false]);
   eq("eligibility is bulkEligibility(…) === \"grant\"; a live retake is counted in skipped_live_retake",
@@ -566,7 +565,7 @@ async function ticketCases() {
   };
   const ticketOf = (db: SupabaseClient) =>
     grantExtraAttempts(db, { orgId: ORG, orgName: "Org", orgSlug: "org", origin: "", decidedBy: "admin-1", source: "ticket", courseId: COURSE, userIds: ["u1", "u4", "u5", "u6"], expiresInDays: 30 });
-  const filterOf = (q: FQ) => q.ops.find((o) => o.op === "neq" && o.args[0] === "context_kind")?.args[1] ?? null;
+  const filterOf = (q: FQ) => q.ops.find((o) => o.op === "eq" && o.args[0] === "context_kind")?.args[1] ?? null;
   const NO_CONTEXT = { code: "42703", message: "column course_attempts.context_kind does not exist" };
   {
     const f = fakeDb(withPreviews(true));
@@ -574,7 +573,7 @@ async function ticketCases() {
     eq("with 0107: only the learners who failed for real are granted; a Preview alone or a failed Preview beside a real pass is not a failure",
       byUid(out), { u1: "granted", u4: "skipped: has not failed this module", u5: "granted", u6: "skipped: has not failed this module" });
     eq("…attempts_used counts the real attempt only", insertedRows(f).map((r) => [r.user_id, r.attempts_used]), [["u1", 1], ["u5", 1]]);
-    eq("…one attempts read, with context_kind neq preview", f.queries.filter(isAttempts).map(filterOf), ["preview"]);
+    eq("…one attempts read, the Individual course's rows", f.queries.filter(isAttempts).map(filterOf), ["individual"]);
   }
   {
     // ADR 0030 rule 10: two grants in one call read the organisation's
@@ -654,7 +653,7 @@ async function ticketCases() {
     // A database without 0107: the filter answers 42703 naming context_kind.
     const f = fakeDb(withPreviews(false), (q) => (isAttempts(q) && filterOf(q) !== null ? NO_CONTEXT : null));
     const out = await ticketOf(f.db);
-    eq("without 0107: the filter's 42703, then today's read once without it", f.queries.filter(isAttempts).map(filterOf), ["preview", null]);
+    eq("without 0107: the filter's 42703, then today's read once without it", f.queries.filter(isAttempts).map(filterOf), ["individual", null]);
     eq("…today's outcome: the earliest completed row is the official result, whatever it was",
       byUid(out), { u1: "granted", u4: "granted", u5: "skipped: has not failed this module", u6: "granted" });
   }
@@ -663,6 +662,62 @@ async function ticketCases() {
     const out = await ticketOf(f.db);
     eq("any other error on the filtered read: every named learner failed, after one attempts read, nothing inserted",
       [Object.values(byUid(out)).every((v) => v === "failed: could not read the learner's records"), f.queries.filter(isAttempts).length, f.inserts.length], [true, 1, 0]);
+  }
+
+  console.log("\ngrantExtraAttempts: the Individual course only (ADR 0024 step 37)");
+  const PATH_ID = "20000000-0000-4000-8000-00000000000a";
+  const inPath: FRow = { context_kind: "path", context_key: `path:${PATH_ID}`, learning_path_id: PATH_ID };
+  const inLibrary: FRow = { context_kind: "individual", context_key: "individual", learning_path_id: null };
+  // u1: failed the course. u4: failed it in a path only. u5: failed the
+  // course, passed it in a path, and has an open request in that path. u6:
+  // failed the course and has an open request on it.
+  const products = (): Record<string, FRow[]> => ({
+    ...TABLES(),
+    course_attempts: [
+      attemptRow("a1", "u1", 1, "failed", inLibrary),
+      attemptRow("p4", "u4", 1, "failed", inPath),
+      attemptRow("a5", "u5", 2, "failed", inLibrary),
+      attemptRow("p5", "u5", 1, "passed", inPath),
+      attemptRow("a6", "u6", 1, "failed", inLibrary),
+    ],
+    attempt_requests: [
+      { ...grantRow("r5", "u5", null), status: "pending", ...inPath },
+      { ...grantRow("r6", "u6", null), status: "pending", ...inLibrary },
+    ],
+  });
+  const isSweep = (q: FQ) => q.table === "attempt_requests" && q.ops.some((o) => o.op === "update" && (o.args[0] as FRow).status === "expired");
+  const isReadBack = (q: FQ) => q.table === "attempt_requests" && q.ops.some((o) => o.op === "select" && o.args[0] === "user_id");
+  {
+    const f = fakeDb(products());
+    const out = await ticketOf(f.db);
+    eq("a fail in a path only is not a failed course; an open request in a path holds nobody back, one on the course does",
+      byUid(out), { u1: "granted", u4: "skipped: has not failed this module", u5: "granted", u6: "already: already has an open request or grant" });
+    eq("…the grants name no context column (0107 labels them Individual)", insertedRows(f).flatMap((r) => Object.keys(r)).filter((k) => /context|learning_path|journey/.test(k)), []);
+    eq("…the expiry sweep closes the Individual course's lapsed grants only", f.queries.filter(isSweep).map(filterOf), ["individual"]);
+    eq("…the open rows are read the same way", f.queries.filter(isOpenRows).map(filterOf), ["individual"]);
+  }
+  {
+    // The insert's answer is lost: the rows are read back in the same context.
+    const f = fakeDb(products(), (q) => (q.ops.some((o) => o.op === "insert") ? { code: "", message: "TypeError: fetch failed" } : null));
+    await ticketOf(f.db);
+    eq("a lost reply: the read-back is the Individual course's rows, so a grant in a path never confirms one here", f.queries.filter(isReadBack).map(filterOf), ["individual"]);
+  }
+  {
+    // Without 0107 the attempts read decides, and no later read or update names the column.
+    const f = fakeDb(products(), (q) => (filterOf(q) !== null ? NO_CONTEXT : q.ops.some((o) => o.op === "insert") ? { code: "", message: "TypeError: fetch failed" } : null));
+    await ticketOf(f.db);
+    eq("without 0107: one failed read, then every read and update as today",
+      [f.queries.filter(isAttempts).map(filterOf), f.queries.filter(isSweep).map(filterOf), f.queries.filter(isOpenRows).map(filterOf), f.queries.filter(isReadBack).map(filterOf)],
+      [["individual", null], [null], [null], [null]]);
+  }
+  {
+    // A course with no version reads no attempts, so the sweep is the first to meet the missing column.
+    const t = products();
+    t.course_versions = [];
+    const f = fakeDb(t, (q) => (filterOf(q) !== null ? { code: "42703", message: "column attempt_requests.context_kind does not exist" } : null));
+    const out = await ticketOf(f.db);
+    eq("…with no version to read, the sweep decides it: tried again once without the column, the open rows read as today",
+      [f.queries.filter(isSweep).map(filterOf), f.queries.filter(isOpenRows).map(filterOf), byUid(out).u1], [["individual", null], [null], "skipped: has not failed this module"]);
   }
 }
 

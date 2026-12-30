@@ -137,12 +137,12 @@ let calls: Call[] = [];
 const SINGLE_INSERTS: Record<string, string> = { org_groups: "0e100000", help_tickets: "0e200000", attempt_requests: "0e300000" };
 /**
  * The unique keys the server holds for the two tables a ticket's action
- * writes (attempt_requests_one_open_idx, course_assignments_unique_user_idx):
+ * writes (attempt_requests_one_open_ctx_idx, course_assignments_unique_user_idx):
  * a row's key, or null when no index covers it. An insert with a row whose
  * key is taken, or taken twice in the insert, is refused whole with 23505.
  */
 const UNIQUE: Record<string, (r: Row) => string | null> = {
-  attempt_requests: (r) => (r.status === "pending" || (r.status === "approved" && (r.used_at ?? null) === null) ? `${r.user_id}|${r.course_id}` : null),
+  attempt_requests: (r) => (r.status === "pending" || (r.status === "approved" && (r.used_at ?? null) === null) ? `${r.user_id}|${r.course_id}|${r.context_kind ?? "individual"}|${r.learning_path_id ?? ""}` : null),
   course_assignments: (r) => (r.assignee_type === "user" ? `${r.course_id}|${r.user_id}` : null),
 };
 /**
@@ -163,8 +163,8 @@ let failRead: ((c: Call) => boolean) | null = null;
  */
 let refuse: ((c: Call, rows: Row[]) => Row | null) | null = null;
 let dropWrite: ((c: Call) => boolean) | null = null;
-/** The nullable columns with no default (0083) that the grant's insert leaves out and its open-grant read selects. */
-const COLUMN_NULLS: Record<string, Row> = { attempt_requests: { used_at: null, used_attempt_id: null } };
+/** What the server stores for the columns the grant's insert leaves out: nulls (0083), and the context (0107: Individual). */
+const COLUMN_NULLS: Record<string, Row> = { attempt_requests: { used_at: null, used_attempt_id: null, context_kind: "individual" } };
 const json = (body: unknown, status: number) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const fetchAll = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = new URL(input instanceof Request ? input.url : String(input));
@@ -280,7 +280,7 @@ function seed(over: { attempts?: boolean; ticket?: Row } = {}) {
         ? LEARNERS.map((user_id, i) => ({
             id: `0a100000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, user_id, organization_id: ORG, course_version_id: VERSION,
             status: "completed", score: 0.4, started_at: "2026-10-01T09:00:00Z", completed_at: "2026-10-01T10:00:00Z",
-            completion_status: "completed", success_status: "failed", is_revision: false, context_kind: "individual",
+            completion_status: "completed", success_status: "failed", is_revision: false, context_kind: "individual", context_key: "individual",
           }))
         : [],
       attempt_requests: [],
@@ -335,7 +335,7 @@ function seedAdmins(others = 0) {
       course_attempts: [{
         id: "0a100000-0000-4000-8000-0000000000ad", user_id: ADMIN, organization_id: ORG, course_version_id: VERSION,
         status: "completed", score: 0.4, started_at: "2026-10-01T09:00:00Z", completed_at: "2026-10-01T10:00:00Z",
-        completion_status: "completed", success_status: "failed", is_revision: false, context_kind: "individual",
+        completion_status: "completed", success_status: "failed", is_revision: false, context_kind: "individual", context_key: "individual",
       }],
       attempt_requests: [],
     },
@@ -881,7 +881,7 @@ async function main() {
           if (done || c.table !== table || !Array.isArray(c.body)) return;
           done = true;
           world.tables[table].push(action === "grant_retry"
-            ? { organization_id: ORG, course_id: COURSE, user_id: raced, status: "pending", used_at: null, decided_by: null, decided_at: null, expires_at: null }
+            ? { organization_id: ORG, course_id: COURSE, user_id: raced, status: "pending", context_kind: "individual", used_at: null, decided_by: null, decided_at: null, expires_at: null }
             : { organization_id: ORG, course_id: COURSE, assignee_type: "user", user_id: raced, team_id: null, due_at: null, release_at: null, assigned_by: MANAGER });
         };
       }, dueAt);
@@ -946,7 +946,7 @@ async function main() {
         beforeWrite = (c) => {
           if (done || c.table !== "attempt_requests" || !Array.isArray(c.body)) return;
           done = true;
-          world.tables.attempt_requests.push({ organization_id: ORG, course_id: COURSE, user_id: people[6], status: "pending", used_at: null, decided_by: null, decided_at: null, expires_at: null });
+          world.tables.attempt_requests.push({ organization_id: ORG, course_id: COURSE, user_id: people[6], status: "pending", context_kind: "individual", used_at: null, decided_by: null, decided_at: null, expires_at: null });
         };
       });
       const t = world.tables.help_tickets[0];
@@ -1019,7 +1019,7 @@ async function main() {
           raced = true;
           for (const u of five.slice(0, 4)) {
             world.tables[table].push(action === "grant_retry"
-              ? { organization_id: ORG, course_id: COURSE, user_id: u, status: "pending", used_at: null, decided_by: null, decided_at: null, expires_at: null }
+              ? { organization_id: ORG, course_id: COURSE, user_id: u, status: "pending", context_kind: "individual", used_at: null, decided_by: null, decided_at: null, expires_at: null }
               : { organization_id: ORG, course_id: COURSE, assignee_type: "user", user_id: u, team_id: null, due_at: null, release_at: null, assigned_by: MANAGER });
           }
         };
@@ -1112,13 +1112,67 @@ async function main() {
       const body = (await res.json()) as Row;
       eq("200, the request saved, the administrators' mail in one run", [res.status, body.ok, world.tables.attempt_requests.map((x) => [x.user_id, x.status]), runsOpened()], [200, true, [[ADMIN, "pending"]], 1]);
       // The session, the membership 2, the course, its versions, the
-      // attempts, the grants, the policy, the insert, attempts_used, the
-      // name, the administrators that count 2, their addresses, the run's
-      // opening 3: 17 before the first send.
-      // One more call than before the waiting list (36): its insert, which finds no list here.
-      eq("the whole request, with the middleware's call: 37 calls, within 40 (44 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [37, true]);
-      eq("…17 calls before the first send and the one insert that finds no waiting list; 13 of the 25 administrators emailed, the rest left (19 before)",
-        [beforeFirstSendLessList(), listInserts(), adminSends()], [17, 1, 13]);
+      // attempts, the grants, the insert, attempts_used, the name, the
+      // administrators that count 2, their addresses, the run's opening 3:
+      // 16 before the first send. The three reads of the official result are
+      // counted as their most, 5 (ADR 0024 step 37: readContextResult has no
+      // counter), so one administrator fewer is emailed than before it (13).
+      // One more call than before the waiting list: its insert, which finds no list here.
+      eq("the whole request, with the middleware's call: 35 calls, within 40 (44 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [35, true]);
+      eq("…16 calls before the first send and the one insert that finds no waiting list; 12 of the 25 administrators emailed, the rest left (19 before)",
+        [beforeFirstSendLessList(), listInserts(), adminSends()], [16, 1, 12]);
+    }
+    // ADR 0024 step 37: the same two requests on a learning path's step, with
+    // the mail working, so the whole of each is counted.
+    const pathWorld = () => {
+      world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: true }];
+      world.tables.learning_path_courses = [{ path_id: PATH, course_id: COURSE, step_number: 1, pass_required: null }];
+      for (const a of world.tables.course_attempts) Object.assign(a, { context_kind: "path", context_key: `path:${PATH}`, learning_path_id: PATH });
+      world.rpc.launch_context = () => ({
+        v: 1, member: { active: true }, course: { found: true, is_active: true, visibility: "private", individual: { enrolled: false, upcoming_at: null } },
+        path: { found: true, is_active: true, visibility: "private", sequence_mode: null, enrolled: true, self_row: false, course_step: 1, steps: [{ course_id: COURSE, step_number: 1, release_at: null, done: false }] },
+        journey: null, holders: { paths: [], journey_days: [] }, run: null,
+      });
+    };
+    {
+      const requestRoute = await import("../../app/api/attempt-requests/route");
+      seedAdmins();
+      pathWorld();
+      const res = await requestRoute.POST(new Request("http://lms.test/api/attempt-requests", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ orgSlug: "tenant-a", courseId: COURSE, reason: "One more, please", context: { kind: "path", path_id: PATH } }) }));
+      eq("…on a learning path's step: 200, the request saved with the path's tags", [res.status, world.tables.attempt_requests.map((x) => [x.user_id, x.status, x.context_kind, x.learning_path_id])], [200, [[ADMIN, "pending", "path", PATH]]]);
+      // launch_context and the step's three reads more: 20 before the first send.
+      eq("…the whole request, with the middleware's call: 35 calls, within 40; 20 before the first send, 9 administrators emailed, the rest left",
+        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSendLessList(), adminSends()], [35, true, 20, 9]);
+    }
+    {
+      console.log("\nPATCH /api/attempt-requests/{id}: an administrator approves a request on a learning path's step");
+      const approveRoute = await import("../../app/api/attempt-requests/[id]/route");
+      seed({ attempts: true });
+      pathWorld();
+      const REQUEST = "0e300000-0000-4000-8000-0000000000aa";
+      world.tables.attempt_requests = [{
+        id: REQUEST, organization_id: ORG, course_id: COURSE, user_id: LEARNERS[0], status: "pending", used_at: null, used_attempt_id: null,
+        context_kind: "path", learning_path_id: PATH, journey_enrollment_id: null, journey_day: null, journey_day_id: null,
+      }];
+      const res = await approveRoute.PATCH(
+        new Request(`http://lms.test/api/attempt-requests/${REQUEST}?orgSlug=tenant-a`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "approve" }) }),
+        { params: Promise.resolve({ id: REQUEST }) }
+      );
+      eq("200, the row approved, the learner emailed", [res.status, world.tables.attempt_requests.map((x) => x.status), learnerSends()], [200, ["approved"], 1]);
+      eq("…the whole request, with the middleware's call: 22 calls, within 40", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [22, true]);
+    }
+    {
+      console.log(`\nPOST /api/attempt-requests/bulk on a learning path's step: ${N} learners who failed it`);
+      const bulk = await import("../../app/api/attempt-requests/bulk/route");
+      seed({ attempts: true });
+      pathWorld();
+      const res = await bulk.POST(new Request("http://lms.test/api/attempt-requests/bulk?orgSlug=tenant-a", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ courseId: COURSE, expires_in_days: 30, context: { kind: "path", path_id: PATH } }) }));
+      const body = (await res.json()) as Row;
+      eq(`200, all ${N} granted in one insert with the path's tags`,
+        [res.status, body.granted, insertsInto("attempt_requests").length, rowsOf(insertsInto("attempt_requests")).every((r) => r.context_kind === "path" && r.learning_path_id === PATH)], [200, N, 1, true]);
+      // The step's three reads more, the course's pass mark one fewer.
+      eq("…the whole request, with the middleware's call: within 40; 19 calls before the first send",
+        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSend()], [37, true, 19]);
     }
     {
       // With the waiting list present the administrators' mail is only
