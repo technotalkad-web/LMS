@@ -386,6 +386,15 @@ async function main() {
         [500, "canceling statement due to statement timeout", ["drain", "part 1", "refresh", "heartbeat"]]);
     }
     {
+      // production until its sitting: neither 0112 nor 0109, the six views of before and no sweep entry
+      drainScript = [DRAIN_ABSENT];
+      answer = { body: VIEWS };
+      const r = await call();
+      eq("a database with neither the drain nor the parts: 200, ok, heartbeat ok, one fall-back call", [r.status, r.body.ok, "error" in r.body, r.order, r.beats.map((b) => b.last_status)],
+        [200, true, false, ["drain", "part 1", "refresh", "heartbeat"], ["ok"]]);
+      eq("…the body is the one of before: the six entries, no parts key", [names(r.body), "parts" in r.body, r.body.completion_sweep_drain?.stopped], [VIEWS.map((v) => v.view), false, "absent"]);
+    }
+    {
       drainScript = [DRAIN_ABSENT];
       partScript = goodParts();
       const r = await call();

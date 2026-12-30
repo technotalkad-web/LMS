@@ -171,7 +171,9 @@ Each file's header is the full rule; this is the cross-file summary.
   what the scheduler's refresh job calls and as which role,
   `select jobname, schedule, command, username, active from cron.job order by jobname;`,
   and the statement limit of that role and of the Data API's roles,
-  `select coalesce(r.rolname, '(every role)') as role, coalesce(d.datname, '(every database)') as database, c as setting from pg_db_role_setting s left join pg_roles r on r.oid = s.setrole left join pg_database d on d.oid = s.setdatabase cross join lateral unnest(s.setconfig) as c where c like 'statement_timeout=%' or c like 'jit%' order by 1, 2;`.
+  `select coalesce(r.rolname, '(every role)') as role, coalesce(d.datname, '(every database)') as database, c as setting from pg_db_role_setting s left join pg_roles r on r.oid = s.setrole left join pg_database d on d.oid = s.setdatabase cross join lateral unnest(s.setconfig) as c where c like 'statement_timeout=%' or c like 'jit%' order by 1, 2;`,
+  with `select current_setting('statement_timeout');` beside it: a role with no
+  row has no limit of its own and takes the server's.
   After the staging paste and the deploy: the staging database refreshes from
   its own scheduler, so its nights never make the four calls. Call the route
   once by hand (`node scripts/staging-cron-post.mjs refresh-report-views --once`)
