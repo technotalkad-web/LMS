@@ -1,6 +1,7 @@
 import { createHmac } from "crypto";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { fetchReferenceCodes } from "@/lib/reference-codes";
+import { crmEnabled } from "./flag";
 import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/scoring/attempt-kind";
 
 /**
@@ -61,6 +62,24 @@ import { isMissingColumn, readWithOptionalColumn, type PgError } from "@/lib/sco
  * latch is taken whether or not the organisation has a webhook URL, so a null
  * latch without a marker keeps meaning "the decision to fire was never taken"
  * and an organisation without a URL is not re-swept.
+ *
+ * The CRM switch (ADR 0033 step 3; lib/integrations/flag.ts) is read in the one
+ * function that sends, after the latch. Off therefore behaves as an
+ * organisation without a URL does: the completion takes its latch or its
+ * marker and no request leaves. What has a latch or a marker is not sent when
+ * the switch goes on later, with one exception: an attempt that becomes passed
+ * only after that sends its second message (the re-fire above).
+ *
+ * A held row has neither, and it does wait for the sweep, switched off or on:
+ * a completion with no result yet, or one whose writer call, or a read before
+ * the latch, failed. The sweep takes at most SWEEP_MAX_FIRES (2) rows a run,
+ * newest first, so a backlog can last many hours. If the switch goes on, and
+ * the organisation has a URL, during a backlog, the rows still held ARE sent.
+ * So before the switch goes on, the number of complete rows with neither a
+ * latch nor a marker must be 0. Count rows the writer has not stamped yet and
+ * rows held for less than 15 minutes too; leave out abandoned rows, previews,
+ * revision visits and rows completed before the start dates in
+ * lib/integrations/webhook-hold.ts, which keep both empty and are never sent.
  */
 
 export type CompletionWebhookPayload = {
@@ -342,8 +361,9 @@ export async function fireCompletionWebhookForAttempt(
   }
 }
 
-/** The POST itself. `cfg` is the organisation's settings row as the caller read it; null when it has none. */
+/** The POST itself; nothing while the CRM is switched off. `cfg` is the organisation's settings row as the caller read it; null when it has none. */
 async function fireCompletionWebhook(payload: CompletionWebhookPayload, cfg: WebhookSettings | null): Promise<void> {
+  if (!crmEnabled()) return;
   try {
     const url = cfg?.webhook_url?.trim();
     // https only — except loopback, so integration tests can run a local

@@ -103,6 +103,8 @@ type AttemptRow = {
   units?: unknown;
   /** 0103 (ADR 0014): a revision visit's row; absent on a database without the column (= false). */
   is_revision?: boolean | null;
+  /** The Learning Path the attempt was made in; read for the reminder only. */
+  learning_path_id?: string | null;
 };
 type CourseAssign = {
   course_id: string;
@@ -192,10 +194,11 @@ const ATTEMPT_COLUMNS =
  * ADR 0029, note of 2026-11-25, part 1: the manager's reminder reads the
  * named learners' rows on one course through this same read, narrowed to
  * the course's versions (`versionIds`, at most 100 a call beside at most 50
- * learners). For that caller an answer that is not a list is an error too
- * (`strict`): it decides who is mailed. The Report Card passes no versions
- * and reads as before. `countCall` (ADR 0029 rule FP2), when given, is
- * called before each call, every chunk, page and fallback included.
+ * learners), each with its path (`learning_path_id`, 0034). For that caller
+ * an answer that is not a list is an error too (`strict`): it decides who is
+ * mailed. The Report Card passes no versions and reads as before.
+ * `countCall` (ADR 0029 rule FP2), when given, is called before each call,
+ * every chunk, page and fallback included.
  */
 async function fetchAttemptRows(svc: SupabaseClient, orgId: string, userIds: string[], countCall?: () => unknown, versionIds?: string[]): Promise<AttemptRow[]> {
   const strict = versionIds !== undefined;
@@ -212,7 +215,7 @@ async function fetchAttemptRows(svc: SupabaseClient, orgId: string, userIds: str
             const q = withoutPreviews(svc.from("course_attempts").select(cols).in("user_id", part).eq("organization_id", orgId), apply);
             return (versions ? q.in("course_version_id", versions) : q).order("id").range(from, to);
           }),
-        ATTEMPT_COLUMNS,
+        strict ? `${ATTEMPT_COLUMNS}, learning_path_id` : ATTEMPT_COLUMNS,
         { state: decided, nullIsError: strict }
       );
       if (res.error) throw new Error(`course_attempts: ${res.error.message ?? ""}`);
@@ -747,7 +750,16 @@ const IDS_BESIDE_LEARNERS = 100;
  * works out an official result (tests/unit/revision-listing.test.ts, part
  * (vii)); the status is scoreLine's, the Report Card's own.
  *
- * The rules are the Report Card's (computeLearnerInsights above):
+ * Inactive content reminds nobody (ADR 0024, note of 2026-11-14, O5-f (2)):
+ * its launch is refused, so the mail's link would open nothing. The Report
+ * Card still shows those records; the reminder gives them no line:
+ *   - an inactive course gives nobody a line, whatever they have opened, and
+ *     nothing is read for it;
+ *   - a row made in an inactive path gives none. The learner keeps the line
+ *     another row or an active assignment gives, and the status counts every
+ *     row, as on the Report Card.
+ *
+ * The other rules are the Report Card's (computeLearnerInsights above):
  *   - a line exists when an assignment gives the learner the course, or the
  *     learner has any row on a version of it (a preview is not a row; an
  *     abandoned row and a revision visit's row are);
@@ -769,18 +781,18 @@ const IDS_BESIDE_LEARNERS = 100;
  * is made; a learner who has a line needs no more, so the assignment steps
  * stop once every learner has one:
  *   a. the course's versions; b. the learners' rows on them (only when a
- *   version exists), through the file's one attempts read; then, for an
- *   active course only: c. the course's own rows for the learners without a
- *   line; d. its rows for a team, a group or the organisation; e. the path
- *   steps that hold it; f. those paths (released steps), the active ones of
- *   this organisation; g. those paths' own rows for the learners without a
+ *   version exists), through the file's one attempts read, and the paths of
+ *   those rows, for the learners whose every row was made in one; c. the
+ *   course's own rows for the learners without a line; d. its rows for a
+ *   team, a group or the organisation; e. the path steps that hold it;
+ *   f. those paths (released steps), the active ones of this organisation; g. those paths' own rows for the learners without a
  *   line; h. their rows for a team, a group or the organisation; i to l. one
  *   call of namedMembershipStrict (lib/org/groups.ts) for the teams and
  *   groups of d and h together, for the learners without a line; and m. the
  *   approved grants on the course of the learners who have a completed row
  *   (without one nobody has an official attempt, whatever the grants say).
- *   An inactive course makes a, b and m only. Pages of 1,000 rows; a longer
- *   list or a later page is a call more, and is counted.
+ *   Pages of 1,000 rows; a longer list or a later page is a call more, and
+ *   is counted.
  *
  * Every read is strict (stage 2's one rule): an error, a call that throws or
  * an answer that is not a list throws, and the caller answers 503 and sends
@@ -793,6 +805,7 @@ export async function readCourseReminderLines(
   svc: SupabaseClient,
   opts: { orgId: string; courseId: string; courseActive: boolean; userIds: string[]; countCall?: () => unknown; now?: Date }
 ): Promise<Map<string, ReminderLine>> {
+  if (!opts.courseActive) return new Map();
   const { orgId, courseId } = opts;
   const count = opts.countCall;
   const gate = () => {
@@ -829,72 +842,77 @@ export async function readCourseReminderLines(
   const versions = await all<{ id: string }>("course_versions", (from, to) =>
     svc.from("course_versions").select("id").eq("course_id", courseId).order("id").range(from, to)
   );
-  // b. The learners' rows on them: any row gives a line (previews are not read).
+  // b. The learners' rows on them: any row gives a line (previews are not read), but one made in an inactive path.
   const rowsOf = new Map<string, AttemptRow[]>();
   if (versions.length > 0) {
     for (const r of await fetchAttemptRows(svc, orgId, users, count, versions.map((v) => v.id))) {
       if (!named.has(r.user_id)) continue;
       (rowsOf.get(r.user_id) ?? rowsOf.set(r.user_id, []).get(r.user_id)!).push(r);
-      hasLine.add(r.user_id);
+      if (!r.learning_path_id) hasLine.add(r.user_id);
+    }
+    const onPaths = open().flatMap((u) => (rowsOf.get(u) ?? []).map((r) => ({ user: u, path: r.learning_path_id as string })));
+    for (const part of chunk([...new Set(onPaths.map((r) => r.path))], 150)) {
+      const rows = await all<{ id: string; is_active: boolean | null }>("learning_paths", (from, to) =>
+        svc.from("learning_paths").select("id, is_active").eq("organization_id", orgId).in("id", part).order("id").range(from, to)
+      );
+      const active = new Set(rows.filter((p) => p.is_active !== false).map((p) => p.id));
+      for (const r of onPaths) if (active.has(r.path)) hasLine.add(r.user);
     }
   }
 
-  // An inactive course's assignment rows count for nothing, as on the Report Card.
-  if (opts.courseActive) {
-    // c. The course's own rows of the learners without a line: released only.
-    if (open().length > 0) {
-      const who = open();
-      const own = await all<{ user_id: string; release_at: string | null }>("course_assignments", (from, to) =>
-        svc.from("course_assignments").select("user_id, release_at").eq("organization_id", orgId).eq("course_id", courseId).eq("assignee_type", "user").in("user_id", who).order("id").range(from, to)
+  // c. The course's own rows of the learners without a line: released only.
+  if (open().length > 0) {
+    const who = open();
+    const own = await all<{ user_id: string; release_at: string | null }>("course_assignments", (from, to) =>
+      svc.from("course_assignments").select("user_id, release_at").eq("organization_id", orgId).eq("course_id", courseId).eq("assignee_type", "user").in("user_id", who).order("id").range(from, to)
+    );
+    for (const r of own) if (isReleased(r.release_at, nowMs)) reach({ assignee_type: "user", user_id: r.user_id });
+  }
+  // d. Its rows for a team, a group or the organisation ("*" keeps a database without group_id working): released only.
+  if (open().length > 0) {
+    const other = await all<AssigneeRow & { release_at?: string | null }>("course_assignments", (from, to) =>
+      svc.from("course_assignments").select("*").eq("organization_id", orgId).eq("course_id", courseId).neq("assignee_type", "user").order("id").range(from, to)
+    );
+    for (const r of other) if (r.assignee_type !== "user" && isReleased(r.release_at ?? null, nowMs)) reach(r);
+  }
+  // e and f. The paths that give the course: a released step, an active path of this organisation.
+  const paths: string[] = [];
+  if (open().length > 0) {
+    const steps = await all<{ path_id: string; release_at: string | null }>("learning_path_courses", (from, to) =>
+      svc.from("learning_path_courses").select("path_id, release_at").eq("course_id", courseId).order("path_id").range(from, to)
+    );
+    const released = [...new Set(steps.filter((s) => isReleased(s.release_at, nowMs)).map((s) => s.path_id))];
+    for (const part of chunk(released, 150)) {
+      const rows = await all<{ id: string; is_active: boolean | null }>("learning_paths", (from, to) =>
+        svc.from("learning_paths").select("id, is_active").eq("organization_id", orgId).in("id", part).order("id").range(from, to)
       );
-      for (const r of own) if (isReleased(r.release_at, nowMs)) reach({ assignee_type: "user", user_id: r.user_id });
+      paths.push(...rows.filter((p) => p.is_active !== false).map((p) => p.id));
     }
-    // d. Its rows for a team, a group or the organisation ("*" keeps a database without group_id working): released only.
-    if (open().length > 0) {
-      const other = await all<AssigneeRow & { release_at?: string | null }>("course_assignments", (from, to) =>
-        svc.from("course_assignments").select("*").eq("organization_id", orgId).eq("course_id", courseId).neq("assignee_type", "user").order("id").range(from, to)
+  }
+  // g. Those paths' own rows of the learners without a line (a path's row has no release of its own).
+  if (paths.length > 0 && open().length > 0) {
+    const who = open();
+    for (const part of chunk(paths, IDS_BESIDE_LEARNERS)) {
+      const own = await all<{ user_id: string }>("learning_path_assignments", (from, to) =>
+        svc.from("learning_path_assignments").select("user_id").eq("organization_id", orgId).in("path_id", part).eq("assignee_type", "user").in("user_id", who).order("id").range(from, to)
       );
-      for (const r of other) if (r.assignee_type !== "user" && isReleased(r.release_at ?? null, nowMs)) reach(r);
+      for (const r of own) reach({ assignee_type: "user", user_id: r.user_id });
     }
-    // e and f. The paths that give the course: a released step, an active path of this organisation.
-    const paths: string[] = [];
-    if (open().length > 0) {
-      const steps = await all<{ path_id: string; release_at: string | null }>("learning_path_courses", (from, to) =>
-        svc.from("learning_path_courses").select("path_id, release_at").eq("course_id", courseId).order("path_id").range(from, to)
+  }
+  // h. Their rows for a team, a group or the organisation.
+  if (paths.length > 0 && open().length > 0) {
+    for (const part of chunk(paths, 150)) {
+      const other = await all<AssigneeRow>("learning_path_assignments", (from, to) =>
+        svc.from("learning_path_assignments").select("*").eq("organization_id", orgId).in("path_id", part).neq("assignee_type", "user").order("id").range(from, to)
       );
-      const released = [...new Set(steps.filter((s) => isReleased(s.release_at, nowMs)).map((s) => s.path_id))];
-      for (const part of chunk(released, 150)) {
-        const rows = await all<{ id: string; is_active: boolean | null }>("learning_paths", (from, to) =>
-          svc.from("learning_paths").select("id, is_active").eq("organization_id", orgId).in("id", part).order("id").range(from, to)
-        );
-        paths.push(...rows.filter((p) => p.is_active !== false).map((p) => p.id));
-      }
+      for (const r of other) if (r.assignee_type !== "user") reach(r);
     }
-    // g. Those paths' own rows of the learners without a line (a path's row has no release of its own).
-    if (paths.length > 0 && open().length > 0) {
-      const who = open();
-      for (const part of chunk(paths, IDS_BESIDE_LEARNERS)) {
-        const own = await all<{ user_id: string }>("learning_path_assignments", (from, to) =>
-          svc.from("learning_path_assignments").select("user_id").eq("organization_id", orgId).in("path_id", part).eq("assignee_type", "user").in("user_id", who).order("id").range(from, to)
-        );
-        for (const r of own) reach({ assignee_type: "user", user_id: r.user_id });
-      }
-    }
-    // h. Their rows for a team, a group or the organisation.
-    if (paths.length > 0 && open().length > 0) {
-      for (const part of chunk(paths, 150)) {
-        const other = await all<AssigneeRow>("learning_path_assignments", (from, to) =>
-          svc.from("learning_path_assignments").select("*").eq("organization_id", orgId).in("path_id", part).neq("assignee_type", "user").order("id").range(from, to)
-        );
-        for (const r of other) if (r.assignee_type !== "user") reach(r);
-      }
-    }
-    // i to l. Which of the learners still without a line the teams and groups of d and h hold now.
-    if ((teams.size > 0 || groups.size > 0) && open().length > 0) {
-      const held = await namedMembershipStrict(svc, orgId, { teamIds: teams, groupIds: groups, userIds: open() }, gate);
-      if (held === "unreadable") throw new Error("team_members, org_groups: a team's or a group's members could not be read");
-      for (const set of [...held.teams.values(), ...held.groups.values()]) for (const u of set) if (named.has(u)) hasLine.add(u);
-    }
+  }
+  // i to l. Which of the learners still without a line the teams and groups of d and h hold now.
+  if ((teams.size > 0 || groups.size > 0) && open().length > 0) {
+    const held = await namedMembershipStrict(svc, orgId, { teamIds: teams, groupIds: groups, userIds: open() }, gate);
+    if (held === "unreadable") throw new Error("team_members, org_groups: a team's or a group's members could not be read");
+    for (const set of [...held.teams.values(), ...held.groups.values()]) for (const u of set) if (named.has(u)) hasLine.add(u);
   }
 
   // m. The approved grants on the course, of the learners who have a completed row.

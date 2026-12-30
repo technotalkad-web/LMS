@@ -32,7 +32,12 @@
  *   (vi)  the keyset URL: heldWebhookPage called directly with a cursor, its
  *         decoded query asserted. The cron route never sends a cursor while the
  *         caps are at or below HELD_PAGE_SIZE, so this is the only proof of how
- *         supabase-js encodes it.
+ *         supabase-js encodes it;
+ *   (vii) the CRM switched off (ADR 0033 step 3): a completion is latched and
+ *         not sent, the sweep empties its list without a request, a few rows a
+ *         run, and the Attention item is not raised. What the sweep has latched
+ *         is not sent when the switch goes on; what it has not reached is. The
+ *         other parts run with it on.
  *
  * "No latch PATCH" means no PATCH whose body carries completion_webhook_at, as
  * revision-gate.test.ts counts them; processStatement's own PATCHes are expected
@@ -54,6 +59,7 @@ import {
   SCORM_LATCH_FROM,
   WEBHOOK_HOLD_SWEEP_FROM,
   WORKERS_SUBREQUEST_BUDGET,
+  heldWebhookItem,
   heldWebhookPage,
   heldWebhookSummary,
   type SweepResult,
@@ -373,6 +379,7 @@ async function main() {
   process.env.NEXT_PUBLIC_SUPABASE_URL = SUPABASE;
   process.env.SUPABASE_SERVICE_ROLE_KEY = "stub-service-key";
   process.env.CRON_SECRET = "stub-cron-secret";
+  process.env.CRM_INTEGRATION = "on";
   const realFetch = globalThis.fetch;
   globalThis.fetch = stub as typeof fetch;
   const realWarn = console.warn;
@@ -1222,6 +1229,43 @@ async function main() {
       eq("a cursor with an offset decodes to itself", raw.searchParams.getAll("or")[1], `(completed_at.lt."${pgStamp}",and(completed_at.eq."${pgStamp}",id.lt."${cursor.id}"))`);
       eq("…its + is percent-encoded in the URL, so PostgREST does not read a space", /%2B00(%3A|:)00/.test(raw.search) && !raw.search.includes("+00"), true);
       eq("…the organisation restriction", raw.searchParams.get("organization_id"), "eq.o1");
+    }
+
+    console.log("\n(vii) the CRM switched off");
+    {
+      const day = 86_400_000;
+      const summary = () => heldWebhookSummary(svc, "o1", { classify: classifyAttemptInContext, now: () => new Date(Date.parse(T0) + 3 * day) });
+      const item = (s: { count: number; oldestCompletedAt: string | null }) => heldWebhookItem({ ...s, orgSlug: "acme", priority: "normal" });
+      delete process.env.CRM_INTEGRATION;
+      reset(attemptRow());
+      await post([stmt("completed"), stmt("passed", AU, SCORED_PASS)]);
+      eq("a completion with its result: latched in the request, no CRM POST", [latches().length, typeof attempts.get(BOUND)?.completion_webhook_at, crm().length], [1, "string", 0]);
+
+      const ids = ["w1", "w2", "w3", "w4", "w5"];
+      reset(...ids.map((id) => heldRow(id)));
+      held = [...ids];
+      eq("control: five held rows raise the Attention item", item(await summary())?.type, "held-webhooks");
+      const runs: number[] = [];
+      for (let i = 0; i < Math.ceil(ids.length / SWEEP_MAX_FIRES); i++) runs.push((await cronBody(await cronPost())).webhook_sweep.fired.length);
+      eq("the sweep latches them at its usual pace, and no CRM POST leaves", [runs, ids.filter((id) => (attempts.get(id)?.completion_webhook_at ?? null) === null), crm().length], [[2, 2, 1], [], 0]);
+      const idle = await cronBody(await cronPost());
+      eq("…the next run finds nothing, and the cron is green", [idle.ok, idle.webhook_sweep.scanned], [true, 0]);
+      const after = await summary();
+      eq("…nothing is held, so the Attention item is not raised", [after.count, after.error, item(after)], [0, null, null]);
+
+      process.env.CRM_INTEGRATION = "on";
+      const on = await cronBody(await cronPost());
+      eq("switched on later: the sweep finds none of them, no CRM POST", [on.webhook_sweep.scanned, on.webhook_sweep.fired, crm().length], [0, [], 0]);
+
+      reset(...ids.map((id) => heldRow(id)));
+      held = [...ids];
+      delete process.env.CRM_INTEGRATION;
+      const before = await cronBody(await cronPost());
+      const none = crm().length;
+      process.env.CRM_INTEGRATION = "on";
+      const during = await cronBody(await cronPost());
+      eq("switched on while rows are still held: those latched before are not sent, the next two are", [before.webhook_sweep.fired.length, none, during.webhook_sweep.fired.length, crm().length], [2, 0, 2, 2]);
+      eq("…and none is both", during.webhook_sweep.fired.filter((id: string) => before.webhook_sweep.fired.includes(id)), []);
     }
 
     console.log("\nthe stub");

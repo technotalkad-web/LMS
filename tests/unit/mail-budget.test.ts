@@ -89,7 +89,7 @@
  *
  * Under the stubbed fetch of tests/unit/mail-world.ts. No database, no network.
  *
- * Run:  npx tsx tests/unit/mail-budget.test.ts   (or npm run test:unit)
+ * Run:  node scripts/run-unit-tests.mjs mail-budget   (or npm run test:unit)
  */
 import Module from "node:module";
 import { ORG, OTHER_ORG, PLATFORM_ENV, SERVER_ROW_CAP, captureLogs, claims, eq, finish, freshWorld, installStub, logRows, outbound, outboxInserts, removeStub, requests, sends, stub as worldStub, world, type Row } from "./mail-world";

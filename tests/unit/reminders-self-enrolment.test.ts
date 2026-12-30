@@ -15,6 +15,12 @@
  *     (preview-isolation-sites.test.ts pins it; phase 7 moves it) but for
  *     its pages of 1000 rows (ADR 0029, the house rule of lib/db/chunked.ts).
  *
+ * And ADR 0024 O5-f (2), the same job: an inactive course reminds nobody and
+ * reads nothing more, its reminder state is not written (so a paused course
+ * goes on from there), another course's reminders go on, no call is added, a
+ * failed read of the settings stops the run, and no path is read: only a
+ * course's own assignments remind.
+ *
  * Who is reminded is read from the reminder_state upsert (one entry per
  * learner the run nudged) and the notification_log rows, not from `sent`:
  * the stub's org has email paused, so nothing leaves.
@@ -39,9 +45,15 @@ const SERVICE = "stub-service-role-key";
 const SECRET = "stub-cron-secret";
 const ORG = "org-1";
 const COURSE = "c-course";
+const PAUSED = "c-paused";
 
 let assignmentRows: Row[] = [];
 let requests: Req[] = [];
+/** The courses with reminders on, each with its is_active. */
+let settings: Array<[string, boolean]> = [[COURSE, true]];
+let settingsFail = false;
+/** The stored reminder state. */
+let stateRows: Row[] = [];
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -56,9 +68,15 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const query = decodeURIComponent(url.search);
   requests.push({ method, table, select: url.searchParams.get("select") ?? "", query, body });
   if (table === "course_reminder_settings") {
-    return json([{ course_id: COURSE, enabled: true, cadence_days: 1, cap_days: 30, courses: { id: COURSE, title: "Course K", organization_id: ORG, organizations: { name: "Org", slug: "org", deleted_at: null } } }]);
+    if (settingsFail) return json({ code: "XX000", message: "stub read failure" }, 500);
+    // is_active is answered only when the select asks for it, as PostgREST does.
+    const asked = /\bis_active\b/.test(url.searchParams.get("select") ?? "");
+    return json(settings.map(([id, active]) => ({
+      course_id: id, enabled: true, cadence_days: 1, cap_days: 30,
+      courses: { id, title: "Course K", organization_id: ORG, ...(asked ? { is_active: active } : {}), organizations: { name: "Org", slug: "org", deleted_at: null } },
+    })));
   }
-  if (table === "course_assignments") return json(assignmentRows);
+  if (table === "course_assignments") return json(assignmentRows.filter((r) => query.includes(String(r.course_id))));
   if (table === "team_members") return json([{ team_id: "t-1", user_id: "u-both" }]);
   // ADR 0030 rule 10: the run reminds only members that count, so every
   // learner here holds an active row in a live organisation.
@@ -66,7 +84,7 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     return json(["u-adm", "u-both", "u-self"].map((user_id) => ({ user_id, role: "user", status: "active" })));
   }
   if (table === "course_attempts") return json([]);
-  if (table === "reminder_state" && method === "GET") return json([]);
+  if (table === "reminder_state" && method === "GET") return json(stateRows.filter((r) => query.includes(String(r.course_id))));
   if (table === "reminder_state") return json([], 201);
   if (table === "profiles") {
     const inList = /id=in\.\(([^)]*)\)/.exec(query)?.[1] ?? "";
@@ -113,6 +131,10 @@ async function main() {
         reminded: upserts.flatMap((q) => (q.body ?? []) as Row[]).map((r) => r.user_id as string).sort(),
         logged: requests.filter((q) => q.table === "notification_log").flatMap((q) => (Array.isArray(q.body) ? (q.body as Row[]) : [q.body as Row])).map((r) => r.to_user_id as string).sort(),
         resolved: requests.filter((q) => q.table === "profiles").flatMap((q) => (/id=in\.\(([^)]*)\)/.exec(q.query)?.[1] ?? "").split(",")).sort(),
+        courses: upserts.flatMap((q) => (q.body ?? []) as Row[]).map((r) => r.course_id as string),
+        nudges: upserts.flatMap((q) => (q.body ?? []) as Row[]).map((r) => [r.first_assigned_at, r.nudge_count]),
+        tables: requests.map((q) => q.table).filter((t) => t !== "ops_heartbeats"),
+        calls: requests.length,
         reads: requests.filter((q) => q.method === "GET" && (q.table === "course_assignments" || q.table === "course_attempts")).map((q) => `${q.table} ${q.query}`),
       };
     };
@@ -133,6 +155,31 @@ async function main() {
       const r = await run([user("u-self"), user("u-adm"), user("u-both"), team()]);
       eq("every user row reminds, as before", [r.status, r.reminded], [200, ["u-adm", "u-both", "u-self"]]);
       eq("…one notification each", r.logged, ["u-adm", "u-both", "u-self"]);
+    }
+
+    console.log("\nan inactive course (O5-f (2))");
+    {
+      const DAY = 86_400_000;
+      const assigned = new Date(Date.now() - 5 * DAY).toISOString();
+      stateRows = [{ user_id: "u-adm", course_id: COURSE, first_assigned_at: assigned, last_nudge_at: new Date(Date.now() - 2 * DAY).toISOString(), nudge_count: 2, stopped: false }];
+      const active = await run([user("u-adm", "admin")]);
+      eq("active: reminded, the state going on from the stored one", [active.status, active.reminded, active.nudges], [200, ["u-adm"], [[assigned, 3]]]);
+      settings = [[COURSE, false]];
+      const paused = await run([user("u-adm", "admin")]);
+      eq("inactive: a clean run, nobody reminded, no state written, nothing read after the settings", [paused.status, paused.reminded, paused.logged, paused.tables], [200, [], [], ["course_reminder_settings"]]);
+      settings = [[COURSE, true]];
+      eq("active again: the state goes on from where it was", (await run([user("u-adm", "admin")])).nudges, [[assigned, 3]]);
+      settings = [[COURSE, true], [PAUSED, false]];
+      const both = await run([user("u-adm", "admin"), { ...user("u-both", "admin"), course_id: PAUSED }]);
+      eq("beside an active course: only the active one reminds, only its rows are asked for, and no call is added", [both.reminded, both.courses, both.reads.some((q) => q.includes(PAUSED)), both.calls], [["u-adm"], [COURSE], false, active.calls]);
+      eq("no path is read", both.tables.filter((t) => t.startsWith("learning_path")), []);
+      console.log(`  measured: ${active.calls} calls for one active course and one learner due, ${paused.calls} when it is inactive`);
+      settingsFail = true;
+      const failed = await run([user("u-adm", "admin")]);
+      eq("the settings cannot be read: the run fails and stops there, neither all active nor all inactive", [failed.status, failed.reminded, failed.tables], [500, [], ["course_reminder_settings"]]);
+      settingsFail = false;
+      settings = [[COURSE, true]];
+      stateRows = [];
     }
 
     console.log("\nthe reads");
