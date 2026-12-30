@@ -170,13 +170,13 @@
 --       undone with the savepoint), and an insert, an update and a delete
 --       on the daily table raise 42501 for it; in a savepoint of its own,
 --       with one row written as postgres, authenticated granted select reads
---       no row of it (the access rule). Then the two refresh functions (ADR
+--       no row of it (the access rule). Then the three refresh functions (ADR
 --       0024 steps 16, 21 and 71), from the catalog: one of each name, no
---       argument, jsonb, plpgsql, volatile, security definer, the pinned
---       search_path, a comment that names the three steps, execute for
+--       argument (the part function: one integer), jsonb, plpgsql, volatile, security definer, the pinned
+--       search_path, a comment that names its steps, execute for
 --       service_role only and nothing for PUBLIC; as anon and as
 --       authenticated a call of each raises 42501, and service_role calls
---       both (undone with the savepoint). 104 role cases (pinned)
+--       all three (undone with the savepoint). 110 role cases (pinned)
 --   (1) the view on the 0107 seed: learner I (Individual), learner B (the
 --       Individual side only: a live granted retake after a pass, which
 --       keeps its completed_at) and learner S read the status the six tests
@@ -381,9 +381,9 @@
 --       owner too; the two checks, the key and the instance default hold;
 --       removing an organisation takes its daily rows and no other. Its rows
 --       are undone, so (14) starts with an empty daily table
---   (14) the two refresh functions (ADR 0024 steps 16, 21 and 71): the
+--   (14) the three refresh functions (ADR 0024 steps 16, 21 and 71): the
 --       15-minute run answers its two matviews and the sweep and stores no
---       day; the nightly run answers its eleven matviews in order, works
+--       day; the nightly run in one call answers its eleven matviews in the order of the parts, works
 --       each journey out once (the engine's count of the calls), the
 --       snapshot with the aggregate's row count and the sweep last, and a
 --       course assigned just before it is in the aggregate (the dashboard is
@@ -393,8 +393,8 @@
 --       snapshot is not run, no day is stored, the rest is refreshed);
 --       another matview cannot (the day is stored); the snapshot raises
 --       (only its entry carries the error, its message and not its detail);
---       the run log cannot be written (one more entry says so, nothing else
---       is undone); a stored time zone name the database does not know, put
+--       the run log cannot be written (one more entry says so, for the part
+--       it stops, and nothing else is undone); a stored time zone name the database does not know, put
 --       there past the guard (only the journey rows fail, the two that read
 --       them are not run, and neither that name nor a learner's value is in
 --       the log or the answer); the journey rows cannot refresh (the two
@@ -402,7 +402,16 @@
 --       control: without the test they pass old rows off as new); a
 --       result.success that is no JSON boolean stops no question matview;
 --       an enrolment whose organisation is not its program's is in no
---       journey count, no overdue count and no Overview row
+--       journey count, no overdue count and no Overview row. Then the four
+--       parts, each called alone: from the same state they leave the same
+--       rows in the eleven matviews and the same day as one nightly call,
+--       compared both ways, each with its own log rows and no sweep; a
+--       second part 4 the same day stores nothing; with the journey rows
+--       unable to refresh parts 1 to 3 are as before and part 4 does not run
+--       the two that read them and stores no day; any other number is 22023;
+--       and, from the catalog, no matview of parts 1 to 3 reads another one,
+--       itself or through views (the controls: the three such pairs of part
+--       4, and two planted matviews placed in part 1)
 --   (15) a path whose last open step was removed (ADR 0024 step 14; the
 --       owner's answer to P2-Q3): organisations OF and OG, paths X, Y, W and
 --       V, eleven learners. Before the step goes, and after the delete alone,
@@ -1865,19 +1874,20 @@ begin
 end
 $$;
 
--- (0) the two refresh functions (ADR 0024 steps 16, 21 and 71), from the
+-- (0) the three refresh functions (ADR 0024 steps 16, 21 and 71), from the
 -- catalog; and the functions that run without just-in-time compilation:
--- exactly 0109's five, of every function in the schema
+-- exactly 0109's six, of every function in the schema
 do $$
 declare
   bad text[] := '{}';
   m   record;
   v   text;
 begin
-  for m in select unnest(array['refresh_report_views', 'refresh_gamification_views']) as name loop
+  for m in select * from (values ('refresh_report_views', '', 'steps 16, 21 and 71'), ('refresh_report_views_part', 'integer', 'steps 21 and 71'),
+                                 ('refresh_gamification_views', '', 'steps 16, 21 and 71')) as t(name, args, steps) loop
     select string_agg(concat_ws('|', p.oid::regprocedure::text, pg_get_function_result(p.oid), l.lanname, p.provolatile,
                                 p.prosecdef::text, p.proretset::text, p.proconfig::text,
-                                (coalesce(obj_description(p.oid, 'pg_proc'), '') ~ 'ADR 0024 steps 16, 21 and 71')::text,
+                                (coalesce(obj_description(p.oid, 'pg_proc'), '') ~ ('ADR 0024 ' || m.steps))::text,
                                 (select string_agg(coalesce(ro.rolname, 'PUBLIC'), ',' order by ro.rolname)
                                    from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) x
                                    left join pg_roles ro on ro.oid = x.grantee
@@ -1886,13 +1896,13 @@ begin
       from pg_proc p
       join pg_language l on l.oid = p.prolang
      where p.pronamespace = 'public'::regnamespace and p.proname = m.name;
-    if v is distinct from format('%s()|jsonb|plpgsql|v|true|false|{"search_path=pg_catalog, public",jit=off}|true|service_role', m.name) then
+    if v is distinct from format('%s(%s)|jsonb|plpgsql|v|true|false|{"search_path=pg_catalog, public",jit=off}|true|service_role', m.name, m.args) then
       bad := bad || format('%s reads %s', m.name, coalesce(v, 'none'));
     end if;
   end loop;
   select string_agg(p.proname, ',' order by p.proname) into v
     from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proconfig::text ~ 'jit';
-  if v is distinct from 'attention_overdue_count,journey_enrollment_state,learning_path_complete_finished,refresh_gamification_views,refresh_report_views' then
+  if v is distinct from 'attention_overdue_count,journey_enrollment_state,learning_path_complete_finished,refresh_gamification_views,refresh_report_views,refresh_report_views_part' then
     bad := bad || format('the functions with a jit setting are %s', coalesce(v, 'none'));
   end if;
   if cardinality(bad) > 0 then
@@ -1942,6 +1952,7 @@ from (values
   ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
   ('call the daily snapshot', 'select public.snapshot_product_metrics()'),
   ('call the nightly refresh', 'select public.refresh_report_views()'),
+  ('call one part of the nightly refresh', 'select public.refresh_report_views_part(1)'),
   ('call the 15-minute refresh', 'select public.refresh_gamification_views()'),
   ('call the path completion', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
@@ -1977,6 +1988,7 @@ from (values
   ('call the unique learner count', 'select public.overview_unique_learners(''00000000-0000-0000-0000-00000000000a'')'),
   ('call the daily snapshot', 'select public.snapshot_product_metrics()'),
   ('call the nightly refresh', 'select public.refresh_report_views()'),
+  ('call one part of the nightly refresh', 'select public.refresh_report_views_part(1)'),
   ('call the 15-minute refresh', 'select public.refresh_gamification_views()'),
   ('call the path completion', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
@@ -2177,6 +2189,7 @@ from (values
   ('update the daily table', 'update public.product_metrics_daily set overdue = overdue'),
   ('delete from the daily table', 'delete from public.product_metrics_daily'),
   ('call the nightly refresh (control)', 'select public.refresh_report_views()'),
+  ('call one part of the nightly refresh (control)', 'select public.refresh_report_views_part(1)'),
   ('call the 15-minute refresh (control)', 'select public.refresh_gamification_views()'),
   ('call the path completion (control)', 'select * from public.learning_path_complete_finished(''00000000-0000-0000-0000-000109999999'')')
 ) as s(what, stmt);
@@ -2217,8 +2230,8 @@ declare
   r   record;
   exp text;
 begin
-  if (select count(*) from pg_temp.r0109_roles) <> 107 then
-    bad := bad || format('%s of the 107 role cases ran', (select count(*) from pg_temp.r0109_roles));
+  if (select count(*) from pg_temp.r0109_roles) <> 110 then
+    bad := bad || format('%s of the 110 role cases ran', (select count(*) from pg_temp.r0109_roles));
   end if;
   for r in select * from pg_temp.r0109_roles loop
     exp := case r.who || '/' || r.what
@@ -2261,6 +2274,7 @@ begin
       when 'service_role/call the unique learner count (control)' then 'no error, 1 row(s)'
       when 'service_role/call the daily snapshot (control)' then 'no error, 1 row(s)'
       when 'service_role/call the nightly refresh (control)' then 'no error, 1 row(s)'
+      when 'service_role/call one part of the nightly refresh (control)' then 'no error, 1 row(s)'
       when 'service_role/call the 15-minute refresh (control)' then 'no error, 1 row(s)'
       when 'service_role/call the path completion (control)' then 'no error, 0 row(s)'
       else '42501'
@@ -7038,10 +7052,10 @@ $$;
 rollback to savepoint s13_daily;
 
 -- ---------------------------------------------------------------------------
--- (14) the two refresh functions (steps 16, 21 and 71)
+-- (14) the three refresh functions (steps 16, 21 and 71)
 -- ---------------------------------------------------------------------------
--- refresh_report_views() and refresh_gamification_views() on the fixtures of
--- (1) to (13), with no daily row stored. Each case is its own savepoint. A
+-- refresh_report_views(), refresh_gamification_views() and
+-- refresh_report_views_part(integer) on the fixtures of (1) to (13), with no daily row stored. Each case is its own savepoint. A
 -- matview "cannot refresh" here because its unique index is dropped, which a
 -- concurrent refresh needs. now() is the transaction's, so a refresh cannot
 -- be told by refreshed_at: C3 of OV, assigned just before the call, is what
@@ -7052,8 +7066,17 @@ rollback to savepoint s13_daily;
 -- entry other than the sweep's has the four keys and a duration of 0 or
 -- more; the sweep's is last, with five; an entry with no error carries the
 -- rows its matview holds; the log rows the call added equal the entries but
--- the sweep's, or none are there when the answer says the log failed.
-create function pg_temp.run_0109(p_fn text, out entries text, out faults text, out added bigint) language plpgsql as $$
+-- the sweep's, and but those of a part whose log could not be written: the
+-- answer says so in an entry right after that part's. With p_part the
+-- function takes that number and answers no entry of the sweep.
+create temporary table t14_parts as select * from (values
+  ('mv_leaderboard', 0), ('mv_learner_metrics', 0),
+  ('mv_course_enrollment_status', 1), ('mv_course_performance', 1),
+  ('mv_path_enrollment_status', 2), ('mv_path_performance', 2),
+  ('mv_course_interaction_breakdown', 3), ('mv_course_interaction_top_wrong', 3), ('mv_product_leaderboard', 3),
+  ('mv_journey_progress', 4), ('mv_journey_enrollment_status', 4), ('mv_product_dashboard', 4),
+  ('mv_product_dashboard_agg', 4), ('product_metrics_snapshot', 4)) as t(view_name, part);
+create function pg_temp.run_0109(p_fn text, p_part integer default null, out entries text, out faults text, out added bigint) language plpgsql as $$
 declare
   bad    text[] := '{}';
   before uuid[];
@@ -7061,18 +7084,25 @@ declare
   last   jsonb;
   e      record;
   n      bigint;
-  logged boolean;
+  views  integer;
+  unlogged integer[];
 begin
   select coalesce(array_agg(l.id), '{}') into before from public.report_refresh_log l;
-  execute format('select public.%I()', p_fn) into res;
+  execute format('select public.%I(%s)', p_fn, p_part) into res;
   last := res -> (jsonb_array_length(res) - 1);
-  if last ->> 'view' is distinct from 'completion_sweep'
+  views := jsonb_array_length(res) - (p_part is null)::int;
+  if p_part is not null then
+    if position('completion_sweep' in res::text) > 0 then
+      bad := bad || 'a part answers for the sweep'::text;
+    end if;
+  elsif last ->> 'view' is distinct from 'completion_sweep'
      or (select string_agg(k, ',' order by k) from jsonb_object_keys(last) k) is distinct from 'error,ms,rows,sweep,view'
      or last ->> 'error' is not null or last -> 'sweep' ->> 'stopped' is distinct from 'done' then
     bad := bad || format('the last entry is %s, not the sweep''s', last);
   end if;
-  logged := not exists (select 1 from jsonb_array_elements(res) x where x ->> 'view' = 'report_refresh_log');
-  for e in select x.v, x.i from jsonb_array_elements(res) with ordinality as x(v, i) where x.i < jsonb_array_length(res)
+  select coalesce(array_agg((select t.part from pg_temp.t14_parts t where t.view_name = res -> (x.i::int - 2) ->> 'view')), '{}') into unlogged
+    from jsonb_array_elements(res) with ordinality as x(v, i) where x.v ->> 'view' = 'report_refresh_log';
+  for e in select x.v, x.i from jsonb_array_elements(res) with ordinality as x(v, i) where x.i <= views
   loop
     if (select string_agg(k, ',' order by k) from jsonb_object_keys(e.v) k) is distinct from 'error,ms,rows,view'
        or jsonb_typeof(e.v -> 'ms') <> 'number' or (e.v ->> 'ms')::numeric < 0 then
@@ -7086,27 +7116,25 @@ begin
     end if;
   end loop;
   select count(*) into added from public.report_refresh_log l where l.id <> all (before);
-  if logged then
-    with want as (
-      select x ->> 'view' as view_name, (x ->> 'ms')::numeric as duration_ms, (x ->> 'rows')::bigint as rows,
-             x ->> 'error' as error, now() as refreshed_at
-        from jsonb_array_elements(res) x where x ->> 'view' <> 'completion_sweep'
-    ),
-    have as (
-      select l.view_name, l.duration_ms, l.rows, l.error, l.refreshed_at
-        from public.report_refresh_log l where l.id <> all (before)
-    )
-    select count(*) into n
-      from ((select * from want except all select * from have) union all (select * from have except all select * from want)) x;
-    if n <> 0 then
-      bad := bad || format('%s row(s) differ between the answer and the run log', n);
-    end if;
-  elsif added <> 0 then
-    bad := bad || format('the answer says the log failed and %s row(s) were added', added);
+  with want as (
+    select x ->> 'view' as view_name, (x ->> 'ms')::numeric as duration_ms, (x ->> 'rows')::bigint as rows,
+           x ->> 'error' as error, now() as refreshed_at
+      from jsonb_array_elements(res) x left join pg_temp.t14_parts t on t.view_name = x ->> 'view'
+     where x ->> 'view' not in ('completion_sweep', 'report_refresh_log')
+       and coalesce(t.part <> all (unlogged), true)
+  ),
+  have as (
+    select l.view_name, l.duration_ms, l.rows, l.error, l.refreshed_at
+      from public.report_refresh_log l where l.id <> all (before)
+  )
+  select count(*) into n
+    from ((select * from want except all select * from have) union all (select * from have except all select * from want)) x;
+  if n <> 0 then
+    bad := bad || format('%s row(s) differ between the answer and the run log', n);
   end if;
   select string_agg(format('%s %s %s', x.v ->> 'view', coalesce(x.v ->> 'rows', '-'), coalesce(x.v ->> 'error', 'ok')), E'\n' order by x.i)
     into entries
-    from jsonb_array_elements(res) with ordinality as x(v, i) where x.i < jsonb_array_length(res);
+    from jsonb_array_elements(res) with ordinality as x(v, i) where x.i <= views;
   faults := nullif(array_to_string(bad, '; '), '');
 end
 $$;
@@ -7121,9 +7149,9 @@ create function pg_temp.errors_0109(p_entries text) returns text language sql im
 $$;
 
 create temporary table t14_names as select
-  'mv_course_enrollment_status,mv_path_enrollment_status,mv_course_performance,mv_path_performance,'
-  || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_journey_progress,mv_journey_enrollment_status,'
-  || 'mv_product_leaderboard,mv_product_dashboard,mv_product_dashboard_agg,product_metrics_snapshot' as nightly,
+  'mv_course_enrollment_status,mv_course_performance,mv_path_enrollment_status,mv_path_performance,'
+  || 'mv_course_interaction_breakdown,mv_course_interaction_top_wrong,mv_product_leaderboard,mv_journey_progress,'
+  || 'mv_journey_enrollment_status,mv_product_dashboard,mv_product_dashboard_agg,product_metrics_snapshot' as nightly,
   'mv_leaderboard,mv_learner_metrics' as quarter_hour;
 
 -- C3 of OV, assigned before every call below: 7 Individual enrolments of OV
@@ -7309,9 +7337,10 @@ end
 $$;
 rollback to savepoint s14c;
 
--- the log cannot be written (one of its rows breaks a check): no log row, one
--- more entry with the start of the error's message and not its detail, which
--- holds the row's values; every matview stays refreshed and the day is stored
+-- the log cannot be written (one of its rows breaks a check): no log row of
+-- that part (the seven of parts 1 to 3 stand), one more entry with the start
+-- of the error's message and not its detail, which holds the row's values;
+-- every matview stays refreshed and the day is stored
 savepoint s14d;
 alter table public.report_refresh_log add constraint report_refresh_log_plant_0109
   check (view_name not in ('mv_product_dashboard_agg', 'mv_learner_metrics'));
@@ -7328,9 +7357,9 @@ begin
   end if;
   select * into r from pg_temp.run_0109('refresh_report_views');
   if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from (select nightly || ',report_refresh_log' from t14_names)
-     or pg_temp.errors_0109(r.entries) is distinct from want or r.added <> 0 or pg_temp.ov14() is distinct from 7
+     or pg_temp.errors_0109(r.entries) is distinct from want or r.added <> 7 or pg_temp.ov14() is distinct from 7
      or (select count(*) from public.product_metrics_daily) <> (select count(*) from public.mv_product_dashboard_agg) then
-    bad := bad || format('the nightly run answers %s; %s log rows (expected 0); the aggregate reads %s (expected 8); faults: %s',
+    bad := bad || format('the nightly run answers %s; %s log rows (expected 7); the aggregate reads %s (expected 8); faults: %s',
                          r.entries, r.added, pg_temp.ov14(), coalesce(r.faults, 'none'));
   end if;
   if cardinality(bad) > 0 then
@@ -7427,7 +7456,7 @@ begin
     bad := bad || format('the two hold other rows than before, the aggregate reads %s (expected 6) or a day is stored', pg_temp.ov14());
   end if;
 
-  src := pg_get_functiondef('public.refresh_report_views()'::regprocedure);
+  src := pg_get_functiondef('public.refresh_report_views_part(integer)'::regprocedure);
   if position('if journeys_failed and view_name in' in src) = 0 then
     bad := bad || 'control: the test was not found in the function'::text;
   end if;
@@ -7542,6 +7571,176 @@ begin
 end
 $$;
 rollback to savepoint s14g;
+
+-- the four parts, each called alone, against one nightly call from the same
+-- state: the sweep is run once before, as the nightly route runs it, then the
+-- single call's rows are kept and the call undone. Every row of the eleven
+-- matviews and of the day is compared, both ways
+create function pg_temp.state14() returns text[] language plpgsql as $$
+declare
+  v   text;
+  one text[];
+  res text[] := '{}';
+begin
+  for v in select t.view_name from pg_temp.t14_parts t where t.part between 1 and 4 and t.view_name like 'mv\_%'
+           union all select 'product_metrics_daily' loop
+    execute format('select coalesce(array_agg(%L || t::text), ''{}'') from public.%I t', v || ' ', v) into one;
+    res := res || one;
+  end loop;
+  return res;
+end
+$$;
+create function pg_temp.differ14(a text[], b text[]) returns bigint language sql immutable as $$
+  select count(*) from ((select unnest(a) except all select unnest(b)) union all (select unnest(b) except all select unnest(a))) x
+$$;
+savepoint s14i;
+do $$
+declare
+  bad   text[] := '{}';
+  r     record;
+  stale text[];
+  one   text[];
+  got   text[];
+  names text;
+  k     integer;
+  days  bigint;
+begin
+  perform public.sweep_completion_side_effects_timed(200, 1500);
+  stale := pg_temp.state14();
+  begin
+    select * into r from pg_temp.run_0109('refresh_report_views');
+    one := pg_temp.state14();
+    raise exception using errcode = 'R0109', message = 'undo';
+  exception when sqlstate 'R0109' then
+    null;
+  end;
+  if pg_temp.differ14(pg_temp.state14(), stale) <> 0 or pg_temp.differ14(stale, one) = 0 then
+    bad := bad || 'control: the single call is not undone, or it moved no row'::text;
+  end if;
+  for k in 1 .. 4 loop
+    select * into r from pg_temp.run_0109('refresh_report_views_part', k);
+    select string_agg(t.view_name, ',') into names from pg_temp.t14_parts t where t.part = k;
+    if r.faults is not null or pg_temp.names_0109(r.entries) is distinct from names or pg_temp.errors_0109(r.entries) <> 'none'
+       or r.added <> (select count(*) from pg_temp.t14_parts t where t.part = k) then
+      bad := bad || format('part %s answers %s (expected %s); %s log rows; faults: %s', k, r.entries, names, r.added, coalesce(r.faults, 'none'));
+    end if;
+    if k = 3 and pg_temp.differ14(pg_temp.state14(), one) = 0 then
+      bad := bad || 'control: parts 1 to 3 alone give the single call''s rows'::text;
+    end if;
+  end loop;
+  got := pg_temp.state14();
+  if pg_temp.differ14(got, one) <> 0 or cardinality(one) = 0 then
+    bad := bad || format('%s row(s) of %s differ between the four parts and the single call', pg_temp.differ14(got, one), cardinality(one));
+  end if;
+  days := (select count(*) from public.product_metrics_daily);
+  select * into r from pg_temp.run_0109('refresh_report_views_part', 4);
+  if r.faults is not null or r.entries !~ E'\nproduct_metrics_snapshot 0 ok$' or days = 0
+     or (select count(*) from public.product_metrics_daily) <> days
+     or (select count(distinct p.snapshot_date) from public.product_metrics_daily p) <> 1 then
+    bad := bad || format('a second part 4 the same day answers %s and leaves %s daily rows (before: %s); faults: %s', r.entries,
+                         (select count(*) from public.product_metrics_daily), days, coalesce(r.faults, 'none'));
+  end if;
+  -- any other number is refused, and nothing is refreshed or logged
+  days := (select count(*) from public.report_refresh_log);
+  foreach k in array array[0, 5, 9, -1, null]::integer[] loop
+    names := 'no error';
+    begin
+      perform public.refresh_report_views_part(k);
+    exception when others then
+      names := sqlstate;
+    end;
+    if names <> '22023' or (select count(*) from public.report_refresh_log) <> days then
+      bad := bad || format('part %s gives %s (expected 22023)', coalesce(k::text, 'null'), names);
+    end if;
+  end loop;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) the four parts: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14i;
+
+-- the journey rows cannot refresh, part by part: parts 1 to 3 answer as
+-- before; part 4 says "not run" for the two that read those rows, stores no
+-- day and logs its five entries
+savepoint s14j;
+drop index public.mv_journey_progress_idx;
+do $$
+declare
+  bad text[] := '{}';
+  r   record;
+  k   integer;
+begin
+  for k in 1 .. 4 loop
+    select * into r from pg_temp.run_0109('refresh_report_views_part', k);
+    if r.faults is not null or r.added <> (select count(*) from pg_temp.t14_parts t where t.part = k)
+       or pg_temp.errors_0109(r.entries) is distinct from (case when k < 4 then 'none' else
+          'mv_journey_progress - 55000 cannot refresh materialized view | '
+          || 'mv_journey_enrollment_status - not run: mv_journey_progress did not refresh | '
+          || 'mv_product_dashboard - not run: mv_journey_progress did not refresh | product_metrics_snapshot - not run: '
+          || 'mv_product_dashboard or mv_product_dashboard_agg did not refresh' end) then
+      bad := bad || format('part %s: the errors read %s; %s log rows; faults: %s', k, pg_temp.errors_0109(r.entries), r.added, coalesce(r.faults, 'none'));
+    end if;
+  end loop;
+  if (select count(*) from public.product_metrics_daily) <> 0 then
+    bad := bad || 'a day is stored'::text;
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) the parts, the journey rows cannot refresh: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14j;
+
+-- which matviews of a part read another matview, itself or through views,
+-- from the catalog; the lists are read from the function's own body
+create function pg_temp.reads14(p_src text) returns table (part integer, view_name text, reads_matview text) language sql stable as $$
+  with recursive listed as (
+    select m[1]::integer as part, trim(both ' ''' from x) as view_name
+      from regexp_matches(p_src, 'when (\d) then array\[([^]]*)\]', 'g') m, unnest(string_to_array(m[2], ',')) x
+  ),
+  walk (part, view_name, rel) as (
+    select l.part, l.view_name, to_regclass('public.' || l.view_name)::oid from listed l
+    union
+    select w.part, w.view_name, d.refobjid
+      from walk w
+      join pg_class c on c.oid = w.rel and (c.relkind = 'v' or w.view_name = c.relname)
+      join pg_rewrite rw on rw.ev_class = w.rel
+      join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = rw.oid
+                      and d.refclassid = 'pg_class'::regclass and d.refobjid <> w.rel
+  )
+  select w.part, w.view_name, c.relname::text
+    from walk w join pg_class c on c.oid = w.rel and c.relkind = 'm'
+   where c.relname <> w.view_name
+$$;
+savepoint s14k;
+create materialized view public.mv_plant_direct_0109 as select course_id from public.mv_course_performance;
+create view public.v_plant_0109 as select course_id from public.mv_course_enrollment_status;
+create materialized view public.mv_plant_through_0109 as select course_id from public.v_plant_0109;
+do $$
+declare
+  bad text[] := '{}';
+  src text := (select p.prosrc from pg_proc p where p.oid = 'public.refresh_report_views_part(integer)'::regprocedure);
+  got text;
+begin
+  select string_agg(format('%s %s > %s', x.part, x.view_name, x.reads_matview), ', ' order by x.part, x.view_name, x.reads_matview) into got
+    from pg_temp.reads14(src) x;
+  if got is distinct from '4 mv_journey_enrollment_status > mv_journey_progress, 4 mv_product_dashboard > mv_journey_progress, '
+     || '4 mv_product_dashboard_agg > mv_product_dashboard' then
+    bad := bad || format('the matviews that read a matview are %s (expected three pairs, all of part 4)', coalesce(got, 'none'));
+  end if;
+  select string_agg(format('%s > %s', x.view_name, x.reads_matview), ', ' order by x.view_name) into got
+    from pg_temp.reads14(replace(src, 'when 1 then array[', 'when 1 then array[''mv_plant_direct_0109'', ''mv_plant_through_0109'', ')) x
+   where x.part < 4;
+  if got is distinct from 'mv_plant_direct_0109 > mv_course_performance, mv_plant_through_0109 > mv_course_enrollment_status' then
+    bad := bad || format('control: two planted matviews of part 1 read as %s', coalesce(got, 'none'));
+  end if;
+  if cardinality(bad) > 0 then
+    raise exception 'assert-0109: (14) a matview that reads a matview: %', array_to_string(bad, '; ');
+  end if;
+end
+$$;
+rollback to savepoint s14k;
 
 -- ---------------------------------------------------------------------------
 -- (15) a path whose last open step was removed (step 14; the owner's answer
