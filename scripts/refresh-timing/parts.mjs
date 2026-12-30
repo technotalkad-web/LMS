@@ -12,7 +12,7 @@ export const PART_LIMITS = { 20000: 1250, 60000: 3750 };
 export const WIDE_PART_LIMITS = { 20000: 3750 };
 /** The four parts together, without those seeds. */
 export const SUM_LIMITS = { 1000: 500 };
-/** The scale at which the single call must be cancelled and the parts must not. */
+/** The scale at which the single call must be cancelled and the parts must not, under a cancel of half the single call's own time. */
 export const PROOF_SCALE = 60000;
 
 const middle = (all) => [...all].sort((x, y) => x - y)[Math.floor(all.length / 2)];
@@ -48,33 +48,45 @@ async function stateOf(db, views) {
 }
 
 /**
- * Under the 8 s cancel the single call must end with 57014 and leave every
- * refreshed_at and the run log as they were; then the four parts must answer
- * the eleven matviews with no error and move every refreshed_at. Answers what is wrong, and one line to print.
+ * `singleMs`: the single call's measured time on this machine. The cancel of
+ * the proof is half of it, so the proof does not depend on the machine's speed.
+ * Under it the single call must end with 57014 and leave every refreshed_at and
+ * the run log as they were; then each of the four parts must answer with no
+ * error, eleven matviews in all, and move every refreshed_at. A part that
+ * needs more than half of the single call fails the proof, and that is a
+ * finding. Answers what is wrong, and one line to print.
  */
-export async function cancelProof(db) {
+export async function cancelProof(db, singleMs) {
   const wrong = [];
+  const half = Math.floor(singleMs / 2);
+  if (!(half >= 1)) return { wrong: ["the single call has no measured time, so the proof has no cancel"], text: "the proof of the cancel was not run" };
+  const cancel = async (who) => {
+    await db.exec(`set statement_timeout = '${half}ms'`);
+    const now = String((await db.query("select setting from pg_settings where name = 'statement_timeout'")).rows[0].setting);
+    if (now !== String(half)) wrong.push(`the cancel of ${half} ms is not in force for ${who}: the session has ${now}`);
+  };
   const views = (await db.query(NIGHTLY)).rows.map((r) => r.view);
   if (views.length !== 10) wrong.push(`${views.length} nightly matviews carry refreshed_at, not 10`);
   const before = await stateOf(db, views);
   let ended = "no error";
+  await cancel("the single call");
   const t0 = performance.now();
-  await db.exec(`set statement_timeout = '${CANCEL}'`);
+  let ms;
   try {
     await db.query("select public.refresh_report_views()");
   } catch (e) {
     ended = String(e?.code ?? e?.message ?? e);
   } finally {
+    ms = performance.now() - t0;
     await db.exec("reset statement_timeout");
   }
-  const ms = performance.now() - t0;
   if (ended !== "57014") wrong.push(`the single call ended with ${ended} after ${ms.toFixed(0)} ms, not with 57014`);
   const after = await stateOf(db, views);
   const moved = views.filter((v) => after.at[v] !== before.at[v]);
   if (moved.length) wrong.push(`the single call moved the refreshed_at of ${moved.join(", ")}`);
   if (after.log !== before.log) wrong.push(`the single call added ${after.log - before.log} row(s) to the run log`);
   let refreshed = 0;
-  await db.exec(`set statement_timeout = '${CANCEL}'`);
+  await cancel("the four parts");
   try {
     for (const p of PARTS) {
       try {
@@ -83,7 +95,7 @@ export async function cancelProof(db) {
         refreshed += rows[0].r.filter((e) => e.error == null && e.view.startsWith("mv_")).length;
         if (failed.length) wrong.push(`part ${p}: ${failed.map((e) => `${e.view} ${e.error}`).join(", ")}`);
       } catch (e) {
-        wrong.push(`part ${p} ended with ${e?.code ?? e?.message ?? e}`);
+        wrong.push(e?.code === "57014" ? `part ${p} needs more than half of the single call (${half} ms) and was cancelled` : `part ${p} ended with ${e?.code ?? e?.message ?? e}`);
       }
     }
   } finally {
@@ -95,6 +107,6 @@ export async function cancelProof(db) {
   if (refreshed !== 11) wrong.push(`the four parts answer ${refreshed} matview(s) with no error, not 11`);
   return {
     wrong,
-    text: `under the ${CANCEL} cancel the single call ended with ${ended} after ${ms.toFixed(0)} ms and moved ${moved.length} of ${views.length} refresh times; the four parts then refreshed ${refreshed} of 11 matviews and moved ${views.length - still.length} of ${views.length}`,
+    text: `under a cancel of ${half} ms, half of its own time, the single call ended with ${ended} after ${ms.toFixed(0)} ms and moved ${moved.length} of ${views.length} refresh times; the four parts then refreshed ${refreshed} of 11 matviews and moved ${views.length - still.length} of ${views.length}`,
   };
 }
