@@ -1,6 +1,6 @@
 -- 0109_product_reporting.sql — reports per product (ADR 0024 phase 7, step 21).
--- STATUS: complete, not pasted anywhere yet. It waits for the timed run (TIME,
--- below), staging first.
+-- STATUS: complete, not pasted anywhere yet. The timed run passed on 30
+-- December 2026 (the fourth run; TIME, below). Staging first.
 --
 -- What it is: the one file that makes every report follow each product's own
 -- rule (ADR 0024 step 21, section I, steps 49 to 52; ADR 0033 section 1 and
@@ -276,9 +276,8 @@
 -- and the overdue count of the largest organisation, which the
 -- Attention Center reads while a person waits, within 250 ms from 1,000 to
 -- 20,000 and 500 ms at 60,000, without statistics, with fresh ones and with old
--- ones, under a normal and a generic plan. The figures of the run that passes
--- and the time of the paste itself are written here, with the date, before
--- the first paste.
+-- ones, under a normal and a generic plan. The fourth run passed; its figures and
+-- the time of the paste itself stand below.
 -- The first run (30 December 2026, Postgres 17.12) did not pass. The server
 -- compiles a costly query to machine code before it runs it (jit, on by
 -- default), and it compiles a function's query again at every call: with one
@@ -291,13 +290,29 @@
 -- and learning_path_complete_finished. It holds for every query inside the
 -- function, whoever calls it, so a read of v_journey_progress is covered. A
 -- direct read of another view is not: the steps of one path took 92 to 102
--- ms with jit and 8 to 9 without. No page makes such a read today. The
+-- ms with jit and 8 to 9 without. No page makes such a read until the path
+-- report pages are merged; they read the steps of one path, and with jit that
+-- read took 0.1 s up to 20,000 attempts and 1.3 s at 60,000 and with many
+-- enrolments (the fourth run). The
 -- staging database has no JIT compiler (read 2026-12-30): there the figures
 -- without jit are the ones that count, and the setting changes nothing.
 -- Production's own setting is read, read-only, before this file is pasted there.
 -- The second run (30 December 2026, with the setting) took 0.5 s at 1,000
 -- attempts, 3.3 s at 20,000 and 9.5 s at 60,000 for the nightly run in one
 -- call. No view leads, so the work was cut into the four parts.
+-- The fourth run (30 December 2026, Postgres 17.12, Intel Xeon 6973P-C, the
+-- server's own settings) passed every limit. The middle one of three, at
+-- 1,000, 20,000 and 60,000 attempts: the slowest part 0.15, 0.74 and 2.2 s;
+-- the four parts together 0.34, 2.4 and 6.8 s; the nightly run in one call
+-- 0.33, 2.3 and 6.8 s; the 15-minute run 0.05, 0.58 and 1.7 s; the overdue
+-- count of the largest organisation, its slowest state, 17, 58 and 151 ms.
+-- With many enrolments at 20,000: the slowest part 1.2 s, one call 2.9 and
+-- 3.4 s, the overdue count 296 ms. A cancel at half of the single call's time
+-- ended that call with nothing refreshed, and each part finished under it.
+-- The time of the paste itself (30 December 2026, PGlite, Postgres 18 in
+-- WebAssembly on a PC: not a server's figure): 0.8 s at 1,000 attempts and
+-- 6.3 s at 20,000, nearly all of it from section 2b to the commit, which is
+-- how long its locks are held (Locks, below).
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the

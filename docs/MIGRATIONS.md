@@ -156,9 +156,13 @@ Each file's header is the full rule; this is the cross-file summary.
   `0109-refused-without-0108-or-0112`, `0109-production-order-empty` and
   the end of `0121-then-0105-0107-0112-0122-0108`). **Not pasted on staging
   or production.**
-  Before any paste: the timed run on Postgres 17 passes
-  (`.github/workflows/report-timing.yml`, started by hand; the limits are in
-  `scripts/refresh-timing/README.md`); its figures go into the file's header.
+  The timed run it waited for passed on 2026-12-30: the fourth run, Postgres
+  17.12, every step (`.github/workflows/report-timing.yml`, started by hand;
+  the limits are in `scripts/refresh-timing/README.md`). At 20,000 and 60,000
+  attempts: the slowest of the four nightly parts 0.74 s and 2.2 s (limits
+  1.25 s and 3.75 s), the four together 2.4 s and 6.8 s, the 15-minute refresh
+  0.58 s and 1.7 s, the overdue count at most 58 ms and 151 ms. The file's
+  header holds the figures. A change to its statements needs a new run.
   The nightly refresh in four calls: `refresh_report_views_part(1)` to `(4)`
   hold the eleven nightly matviews and the day's snapshot, because the Data
   API cancels a statement at 8 s and the whole takes longer at 60,000
