@@ -106,9 +106,17 @@ Each file's header is the full rule; this is the cross-file summary.
   relation, no row write): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-0112-then-0122` and
   `0121-then-0105-0107-0112-0122-0108`; the times, `scripts/scoring-timing`).
-  **Not pasted on staging or production.** The file compares both views' rows
-  before and after itself and changes nothing if one differs; an attempt
-  written meanwhile can cause that, so paste it again once. Staging
+  **On staging** since 2026-12-29, between 17:24 and 17:28 UTC: the owner
+  pasted it in the SQL editor on Postgres 17.6 with 1,487 attempts; its own
+  guard passed. Read-only reads before and after: the keyed read of one
+  official result shows the learner on 0 of 1 scans of `course_attempts`
+  before and 1 of 1 after, a learner's path steps on 1 of 3 and 2 of 3; the
+  official call took about 67 ms before and 2.2 ms after, the path view's
+  read about 73 ms and 8 ms. One nightly run green is still to be recorded.
+  Spec 78 was changed for the faster sweep. **Not pasted on production.**
+  The file compares both views' rows before and after itself and changes
+  nothing if one differs; an attempt written meanwhile can cause that, so
+  paste it again once. Staging
   first, after 0112 and before 0109. Before the production paste, on staging
   (Postgres 17): the file's own guard passed, the plans of the two keyed
   reads show the key on the scan of `course_attempts`, the times of the
