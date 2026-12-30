@@ -732,6 +732,9 @@ export default async function ReportsPage({
             rows={atRiskCsvRows}
           />
         </div>
+        <p className="text-xs text-muted mb-3">
+          The Attention Center counts overdue learning differently, so its number may not match this list.
+        </p>
         {atRisk.length === 0 ? (
           <Card className="p-0">
             <EmptyState
