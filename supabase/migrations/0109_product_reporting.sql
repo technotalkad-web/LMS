@@ -85,8 +85,9 @@
 --      (v_path_progress.overdue), or an active journey enrolment past its
 --      program's live deadline (decision D17), read in the organisation's
 --      timezone, when the program is the organisation's own; latest_due is the latest due moment among them. It reads
---      no attempt row itself. The same signature, columns, attributes and
---      grants as 0087 (execute for service_role only).
+--      no attempt row itself. The same signature, columns and grants as 0087
+--      (execute for service_role only), and its attributes with one more,
+--      `set jit = off` (TIME, below).
 --   8. public.v_course_feedback_responses, last defined in 0106 (ADR 0021),
 --      replaced in place (steps 21 and 50, decision D12): is_latest marks a
 --      learner's newest response to a question within one product context
@@ -256,9 +257,21 @@
 -- 60,000, and the overdue count of the largest organisation, which the
 -- Attention Center reads while a person waits, within 250 ms from 1,000 to
 -- 20,000 and 500 ms at 60,000, without statistics, with fresh ones and with old
--- ones, under a normal and a generic plan. That job has not run yet: its
--- figures and the time of the paste itself are written here, with the date,
--- before the first paste.
+-- ones, under a normal and a generic plan. The figures of the run that passes
+-- and the time of the paste itself are written here, with the date, before
+-- the first paste.
+-- The first run (30 December 2026, Postgres 17.12) did not pass. The server
+-- compiles a costly query to machine code before it runs it (jit, on by
+-- default), and it compiles a function's query again at every call: with one
+-- call for each journey enrolment the nightly run took 10.2 s at 1,000
+-- attempts and 27.3 s at 20,000, and 0.5 s and 3.1 s with jit off for the
+-- session. So the five functions here that read a scoring or progress view
+-- or refresh a matview carry `set jit = off`: attention_overdue_count,
+-- journey_enrollment_state, refresh_report_views, refresh_gamification_views
+-- and learning_path_complete_finished. It holds for every query inside the
+-- function, whoever calls it, so a read of v_journey_progress is covered. A
+-- direct read of another view is not: the steps of one path took 92 to 102
+-- ms with jit and 8 to 9 without. No page makes such a read today.
 -- journey_enrollment_state reads the official result of the open day through
 -- a lateral subquery that ends in offset 0. Joined in the usual way, the
 -- planner filled the whole context summary once for every enrolment, and the
@@ -1577,8 +1590,9 @@ grant select on public.mv_product_leaderboard to service_role;
 -- due moment among the counted rows: the due date of a course or a path,
 -- and for a journey the end of its deadline day in the organisation's
 -- timezone. The membership test is 0087's (the same organisation, status
--- 'active'). The function reads no attempt row itself. Its signature,
--- attributes and grants are 0087's; it is replaced in place, so its oid and
+-- 'active'). The function reads no attempt row itself. Its signature and
+-- grants are 0087's, and so are its attributes but for `set jit = off`
+-- (TIME, in the header); it is replaced in place, so its oid and
 -- privileges stay. It comes after section 2, because a SQL function's body
 -- is checked when it is created. The body holds no comment (the catalog
 -- keeps the body's text).
@@ -1588,6 +1602,7 @@ language sql
 stable
 security definer
 set search_path = public
+set jit = off
 as $$
   with z as (
     select coalesce((select gs.timezone
@@ -1930,6 +1945,7 @@ language sql
 stable
 security invoker
 set search_path = pg_catalog, public
+set jit = off
 as $$
   with e as (
     select en.id, en.user_id, en.status, en.start_date,
@@ -2507,6 +2523,7 @@ returns jsonb
 language plpgsql
 security definer
 set search_path = pg_catalog, public
+set jit = off
 as $$
 declare
   result jsonb := '[]'::jsonb;
@@ -2619,7 +2636,7 @@ grant execute on function public.refresh_report_views() to service_role;
 
 create or replace function public.refresh_gamification_views()
 returns jsonb
-language plpgsql security definer set search_path = pg_catalog, public as $$
+language plpgsql security definer set search_path = pg_catalog, public set jit = off as $$
 declare
   view_name text;
   t0 timestamptz;
@@ -2710,6 +2727,7 @@ language sql
 volatile
 security definer
 set search_path = pg_catalog, public
+set jit = off
 as $$
   with done as (
     select st.organization_id, st.path_id, st.user_id,
@@ -3181,8 +3199,8 @@ begin
       from pg_proc p
       join pg_language l on l.oid = p.prolang
      where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
-    if v is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public' then
-      bad := bad || format('public.attention_overdue_count reads %s, not the signature and attributes of 0087', coalesce(v, 'none'));
+    if v is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public,jit=off' then
+      bad := bad || format('public.attention_overdue_count reads %s, not the signature and attributes of 0087 with jit off', coalesce(v, 'none'));
     end if;
     select regexp_replace(regexp_replace(p.prosrc, '/\*.*?\*/', ' ', 'g'), '-{2}.*$', ' ', 'gn') into v
       from pg_proc p where p.oid = to_regprocedure('public.attention_overdue_count(uuid)');
@@ -3903,6 +3921,18 @@ begin
                 where p.oid = to_regprocedure('public.learning_path_complete_finished(uuid)') and x.grantee = 0) then
       bad := bad || 'public.learning_path_complete_finished(uuid): PUBLIC holds a privilege'::text;
     end if;
+  end if;
+
+  -- the functions that read a scoring or progress view or refresh a matview
+  -- run without just-in-time compilation (TIME, in the header)
+  select string_agg(f.sig, ', ') into v
+    from unnest(array['public.attention_overdue_count(uuid)', 'public.journey_enrollment_state(uuid)',
+                      'public.refresh_report_views()', 'public.refresh_gamification_views()',
+                      'public.learning_path_complete_finished(uuid)']) as f(sig)
+   where not exists (select 1 from pg_proc p
+                      where p.oid = to_regprocedure(f.sig) and 'jit=off' = any(p.proconfig));
+  if v is not null then
+    bad := bad || format('without set jit = off: %s', v);
   end if;
 
   -- the time zone guard (section 12): one function of that name with its

@@ -37,6 +37,12 @@ export function refusal(names, address, hosted) {
   return other.length ? `the server holds ${other.length} database(s) of its own` : null;
 }
 
+/** The server's own just-in-time settings, printed with every result: no timer changes them (0109 turns jit off on its own functions). */
+async function jitOf(query) {
+  const j = (await query("select current_setting('jit') as jit, current_setting('jit_above_cost') as cost, pg_jit_available() as available")).rows[0];
+  return `jit ${j.jit}, jit_above_cost ${j.cost}, pg_jit_available ${j.available}`;
+}
+
 async function openPglite() {
   const dir = process.env.PGLITE_DIR
     ? path.resolve(process.env.PGLITE_DIR)
@@ -58,7 +64,7 @@ async function openPglite() {
   const version = (await db.query("show server_version")).rows[0].server_version;
   return {
     version,
-    engine: `PGlite ${PGLITE_VERSION} (Postgres ${version})`,
+    engine: `PGlite ${PGLITE_VERSION} (Postgres ${version}; ${await jitOf((sql) => db.query(sql))})`,
     exec: (sql) => db.exec(sql),
     query: (sql, params) => db.query(sql, params),
     close: () => db.close(),
@@ -95,7 +101,7 @@ async function openServer() {
   const version = (await db.query("show server_version")).rows[0].server_version;
   return {
     version,
-    engine: `Postgres ${version} (a server on this machine)`,
+    engine: `Postgres ${version} (a server on this machine; ${await jitOf((sql) => db.query(sql))})`,
     exec: (sql) => db.query(sql),
     query: (sql, params) => db.query(sql, params),
     close: async () => {

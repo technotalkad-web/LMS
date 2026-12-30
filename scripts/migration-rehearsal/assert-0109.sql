@@ -60,7 +60,8 @@
 --       21, last defined in 0087), from the catalog: one function of that
 --       name, its argument, result, language, volatility, security definer,
 --       set-returning and pinned search_path, each equal to the row
---       before-0109.sql kept in pg_temp.pre_0109_functions, the same oid
+--       before-0109.sql kept in pg_temp.pre_0109_functions, with jit off
+--       added, the same oid
 --       (it is replaced in place), and a definition other than the one
 --       before-0109.sql found: 0109's, whose comment names step 21 and whose
 --       body (comments dropped) reads v_individual_enrollment_status,
@@ -859,8 +860,8 @@ $$;
 -- (ADR 0024 step 21), last defined in 0087, from the catalog: exactly one
 -- function of that name; its argument, result, language, volatility,
 -- security definer, set-returning and pinned search_path, each read here
--- and equal to the row before-0109.sql kept (pg_temp.pre_0109_functions),
--- and the same oid; kept is whether its definition must be the one
+-- and equal to the row before-0109.sql kept (pg_temp.pre_0109_functions)
+-- with jit off added, and the same oid; kept is whether its definition must be the one
 -- before-0109.sql found (0087's, with no comment) or 0109's, replaced in
 -- place: a definition other than the one kept, a comment that names step
 -- 21, a body (comments dropped) that reads v_individual_enrollment_status,
@@ -904,12 +905,12 @@ begin
   end if;
 
   if concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config)
-     is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public' then
+     is distinct from 'p_org uuid|TABLE(overdue_count integer, latest_due timestamp with time zone)|sql|s|true|true|search_path=public,jit=off' then
     bad := bad || format('attention_overdue_count reads %s',
                          concat_ws('|', f.args, f.result, f.lang, f.volatile, f.secdef::text, f.retset::text, f.config));
   end if;
   if (f.fn_oid, f.args, f.result, f.lang, f.volatile, f.secdef, f.retset, f.config)
-     is distinct from (p.fn_oid, p.args, p.result, p.lang, p.volatile, p.secdef, p.retset, p.config) then
+     is distinct from (p.fn_oid, p.args, p.result, p.lang, p.volatile, p.secdef, p.retset, p.config || ',jit=off') then
     bad := bad || format('attention_overdue_count: its oid or an attribute differs from the row before-0109.sql kept (%s)',
                          concat_ws('|', p.fn_oid, p.args, p.result, p.lang, p.volatile, p.secdef::text, p.retset::text, p.config));
   end if;
@@ -1436,12 +1437,13 @@ begin
     end if;
   end loop;
   -- the state function's settings are journey_credit_state's (0107's form)
+  -- and jit off
   if (select array_to_string(pr.proconfig, ',') from pg_proc pr
        where pr.oid = to_regprocedure('public.journey_enrollment_state(uuid)'))
      is distinct from
-     (select array_to_string(pr.proconfig, ',') from pg_proc pr
+     (select array_to_string(pr.proconfig, ',') || ',jit=off' from pg_proc pr
        where pr.oid = to_regprocedure('public.journey_credit_state(uuid[])')) then
-    bad := bad || 'journey_enrollment_state: its settings differ from journey_credit_state''s'::text;
+    bad := bad || 'journey_enrollment_state: its settings are not journey_credit_state''s and jit off'::text;
   end if;
 
   -- the view
@@ -1821,7 +1823,8 @@ end
 $$;
 
 -- (0) the two refresh functions (ADR 0024 steps 16, 21 and 71), from the
--- catalog
+-- catalog; and the functions that run without just-in-time compilation:
+-- exactly 0109's five, of every function in the schema
 do $$
 declare
   bad text[] := '{}';
@@ -1840,10 +1843,15 @@ begin
       from pg_proc p
       join pg_language l on l.oid = p.prolang
      where p.pronamespace = 'public'::regnamespace and p.proname = m.name;
-    if v is distinct from format('%s()|jsonb|plpgsql|v|true|false|{"search_path=pg_catalog, public"}|true|service_role', m.name) then
+    if v is distinct from format('%s()|jsonb|plpgsql|v|true|false|{"search_path=pg_catalog, public",jit=off}|true|service_role', m.name) then
       bad := bad || format('%s reads %s', m.name, coalesce(v, 'none'));
     end if;
   end loop;
+  select string_agg(p.proname, ',' order by p.proname) into v
+    from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proconfig::text ~ 'jit';
+  if v is distinct from 'attention_overdue_count,journey_enrollment_state,learning_path_complete_finished,refresh_gamification_views,refresh_report_views' then
+    bad := bad || format('the functions with a jit setting are %s', coalesce(v, 'none'));
+  end if;
   if cardinality(bad) > 0 then
     raise exception 'assert-0109: (0) %', array_to_string(bad, '; ');
   end if;

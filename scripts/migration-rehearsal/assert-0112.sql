@@ -178,7 +178,10 @@ begin
       continue;
     end if;
     if g.args <> r.args or g.ret <> 'jsonb' or g.lang <> r.lang or g.vol <> r.vol or not g.prosecdef
-       or g.proconfig is distinct from r.cfg or g.cmt is null then
+       -- 0109 turns jit off on the two refresh functions
+       or g.proconfig is distinct from (r.cfg || case when r.fn like 'public.refresh\_%' and to_regclass('public.report_refresh_log') is not null
+                                                      then array['jit=off'] else '{}'::text[] end)
+       or g.cmt is null then
       bad := bad || format('%s: (%s) %s %s %s definer %s config %s comment %s', r.fn, g.args, g.ret, g.lang, g.vol,
                            g.prosecdef, g.proconfig, g.cmt is not null);
     end if;

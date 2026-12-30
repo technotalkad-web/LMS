@@ -83,9 +83,9 @@
  *   (l) the overdue count keeps 0087's signature and grants and reads the
  *       product views (ADR 0024 steps 21 and 49): the migration holds one
  *       `create or replace function public.attention_overdue_count(`
- *       statement and no drop of the function; its raw text up to `as $$`
- *       and its grant and revoke statements on the function equal 0087's,
- *       character for character; its raw body holds no `--`, and
+ *       statement and no drop of the function; its raw text up to `as $$`,
+ *       without `set jit = off`, and its grant and revoke statements on the
+ *       function equal 0087's, character for character; its raw body holds no `--`, and
  *       collapsed and lower case it reads the overdue column of
  *       v_individual_enrollment_status and of v_path_progress, the active
  *       journey enrolments whose program has a deadline, and the active
@@ -248,7 +248,11 @@
  *       replace, before the first matview is made, and raises on a
  *       difference, with a hint that names the learner and the job; the
  *       reverse holds 0107's five statements without a
- *       change.
+ *       change;
+ *  (aa) every function 0109 creates whose body names a scoring or progress
+ *       view, or refreshes a matview, carries `set jit = off` beside its
+ *       search_path (TIME, in the header): the five the after-checks name,
+ *       and no other function has the setting.
  * Statements are read with comments dropped (also inside a dollar-quoted
  * body), split at a semicolon outside string literals and dollar-quoted
  * bodies. Each rule has a control: a planted text that must fail it.
@@ -843,7 +847,7 @@ const overdueProblems = (sql: string) => {
   }
   const st = rawFnStatement(sql);
   if (st === null || STMT_0087 === null) return [...out, "no create statement read"];
-  if (fnHead(st) !== fnHead(STMT_0087)) out.push("its text up to as $$ differs from 0087's");
+  if (fnHead(st) !== fnHead(STMT_0087).replace(/\nas \$\$$/, () => "\nset jit = off\nas $$")) out.push("its text up to as $$ differs from 0087's with jit off");
   const grants = fnGrants(stmts);
   if (JSON.stringify(grants) !== JSON.stringify(GRANTS_0087)) out.push(`its grants read ${JSON.stringify(grants)}`);
   const raw = fnBody(st);
@@ -2061,6 +2065,31 @@ console.log("\n(z) the path steps view keeps 0107's rows, and its reverse gives 
   eq("control: a guard without its first reading is caught", stepsProblems(plant("  perform set_config('lms_0109.path_progress'", "  -- perform set_config('lms_0109.path_progress'")).length, 1);
   eq("control: a reverse with 0109's join is caught",
     JSON.stringify(stepsStatements(rev.replace("left join public.v_context_attempt_summary s\n  on s.course_id = lpc.course_id", () => "left join public.v_context_attempt_summary s\n  on s.course_id = c.id"))) === JSON.stringify(STEPS_0107), false);
+}
+
+/** (aa): the functions the file creates, each with its settings and whether its body is judged costly. */
+const COSTLY = /\b(v_context_attempt_(scoring|summary)|v_course_attempt_(scoring|summary)|v_path_step_status|v_path_progress|v_journey_progress|v_individual_enrollment_status|v_product_enrollments)\b|\brefresh materialized view\b/i;
+const jitProblems = (sql: string) => {
+  const fns = [...sql.matchAll(/^create or replace function public\.(\w+)\(([\s\S]*?)\bas \$\$\n([\s\S]*?)\n\$\$;$/gm)]
+    .map((m) => ({ name: m[1], off: /\bset search_path = [\w, ]+?\s+set jit = off\s*$/.test(m[2]), jit: /\bjit\b/.test(m[2]), costly: COSTLY.test(m[3].replace(/--.*$/gm, "")) }));
+  const named = /unnest\(array\[([^\]]*)\]\) as f\(sig\)\n\s+where not exists[^;]*'jit=off' = any\(p\.proconfig\)/.exec(sql)?.[1] ?? "";
+  const listed = [...named.matchAll(/'public\.(\w+)\(/g)].map((m) => m[1]).sort();
+  const costly = fns.filter((f) => f.costly).map((f) => f.name).sort();
+  return [
+    ...fns.filter((f) => f.costly && !f.off).map((f) => `${f.name} lacks set jit = off`),
+    ...fns.filter((f) => !f.costly && f.jit).map((f) => `${f.name} sets jit`),
+    ...(costly.length === 5 && fns.length === 12 ? [] : [`${costly.length} of ${fns.length} functions are judged`]),
+    ...(JSON.stringify(listed) === JSON.stringify(costly) ? [] : [`the after-check names ${listed.join(", ")}`]),
+  ];
+};
+console.log("\n(aa) no function that reads a scoring or progress view is compiled at every call");
+{
+  eq("the five functions, and no other, carry the setting", jitProblems(mig), []);
+  const names = ["attention_overdue_count", "journey_enrollment_state", "refresh_report_views", "refresh_gamification_views", "learning_path_complete_finished"];
+  const without = (n: string) => mig.replace(new RegExp(`(create or replace function public\\.${n}\\([\\s\\S]*?)\\s+set jit = off`), (_m, a: string) => a);
+  eq("control: the setting taken off one of them is caught", names.map((n) => jitProblems(without(n))), names.map((n) => [`${n} lacks set jit = off`]));
+  const more = mig.replace("  select count(distinct d.user_id)", () => "  select count(distinct d.user_id) + 0 * (select count(*) from public.v_path_progress)");
+  eq("control: a sixth function that reads such a view is caught", more !== mig && jitProblems(more).length > 0, true);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

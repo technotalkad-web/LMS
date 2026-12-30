@@ -14,7 +14,9 @@
  *       README, and the overdue count is read five times;
  *   (d) the reads a person waits for run without statistics, with fresh and
  *       with old ones, under a normal and a generic plan, with their limits
- *       and the cap of 60 s; the seed takes no statistics itself.
+ *       and the cap of 60 s; the seed takes no statistics itself;
+ *   (e) both timers run at the server's own just-in-time settings: they print
+ *       them and set none, and neither does the job.
  *
  * No database.
  *
@@ -74,6 +76,9 @@ const orderProblems = (timer: string, seeds: string[]) => {
   return out;
 };
 
+/** (e): a text that sets jit for a session, a database, a role or a server. */
+const SETS_JIT = /\bset\s+(local\s+|session\s+)?jit|set_config\(\s*'jit|\bjit\w*\s*(=|\bto\b)|PGOPTIONS/i;
+
 async function main() {
   console.log("\n(a) the job");
   const yml = read(".github/workflows/report-timing.yml");
@@ -130,6 +135,15 @@ async function main() {
   eq("control: a seed that takes statistics is caught", orderProblems(timer, [`${seeds[0]}\nanalyze;\n`]).length, 1);
   eq("control: statistics before the first state are caught", orderProblems(timer.replace("await keepStatistics(db);", 'await db.exec("analyze");'), seeds).length, 1);
   eq("control: a read over 60 s let through is caught", orderProblems(timer.replace("c.over60 || ", ""), seeds).length, 1);
+
+  console.log("\n(e) the server's own just-in-time settings");
+  const parts = ["scripts/refresh-timing/run.mjs", "scripts/refresh-timing/reads.mjs", "scripts/refresh-timing/local-db.mjs", "scripts/scoring-timing/run.mjs",
+    "scripts/refresh-timing/seed.sql", "scripts/refresh-timing/seed-wide.sql", "scripts/refresh-timing/seed-0109.sql"].map((f) => [f, read(f)]).concat([["the job", code(yml)]]);
+  eq("no timer, seed or job sets one", parts.filter(([, s]) => SETS_JIT.test(s)).map(([f]) => f), []);
+  eq("both engines read the three", [src.split("await jitOf(").length - 1, ["current_setting('jit')", "current_setting('jit_above_cost')", "pg_jit_available()"].filter((x) => !src.includes(x))], [2, []]);
+  eq("both timers print the engine", [timer, read("scripts/scoring-timing/run.mjs")].map((s) => /console\.log\(`[^`]*\$\{db\.engine\}/.test(s)), [true, true]);
+  eq("control: a timer or a server that turns it off is caught",
+    ["set jit = off", "set local jit to off", "select set_config('jit', 'off', false)", "options: --shm-size=1g -c jit=off"].map((s) => SETS_JIT.test(s)), [true, true, true, true]);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   if (fail) process.exit(1);
