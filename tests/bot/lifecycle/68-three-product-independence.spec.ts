@@ -266,10 +266,12 @@
  *         figures and confirmation;
  *   (at4) approval: a Library launch does not use the grant; the path's launch
  *         opens the retake there; the Library's result is unchanged;
- *   (at5) a path not held is refused; two requests at once make one row; a
- *         declined request opens no retake and the step shows the note;
- *   (at6) a bulk grant in the path reaches those who failed there and nobody
- *         who failed the Library only; two launches at once use a grant once;
+ *   (at5) a path not held is refused; a grant that lapsed unused holds nobody
+ *         back; two requests at once make one row; a declined request opens no
+ *         retake and the step shows the note;
+ *   (at6) a bulk grant in the path reaches those who failed there, a learner
+ *         whose grant lapsed included, and nobody who failed the Library only;
+ *         two launches at once use a grant once;
  *   (at7) a passed step needs the confirmation; its failed retake keeps the
  *         step done and the path completed;
  *   (at8) a view-only entry shows no button.
@@ -1394,7 +1396,8 @@ async function pathAttempt(o: {
 /**
  * An approved, unused grant of one retake in a path's context (context_key
  * path:<id>, generated). `confirmed` is the admin's confirmation over a result
- * that stands, without which consume_grant expires the grant.
+ * that stands, without which consume_grant expires the grant. `expiresAt` in
+ * the past makes one that lapsed unused.
  */
 async function pathGrant(o: {
   orgId: string;
@@ -1404,6 +1407,7 @@ async function pathGrant(o: {
   decidedBy: string;
   decidedAt: string;
   confirmed?: boolean;
+  expiresAt?: string;
 }): Promise<string> {
   const { data, error } = await svc()
     .from("attempt_requests")
@@ -1415,6 +1419,7 @@ async function pathGrant(o: {
       source: "bulk",
       decided_by: o.decidedBy,
       decided_at: o.decidedAt,
+      expires_at: o.expiresAt ?? null,
       context_kind: "path",
       learning_path_id: o.pathId,
       override_confirmed: o.confirmed ?? false,
@@ -3978,10 +3983,18 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     expect(forged.status(), `a path not held: ${await forged.text()}`).toBe(400);
     expect(await requestsOf(u.id, s.m!.id), "nothing written").toEqual([]);
 
+    // A grant nobody used by its end date: the step offers the request, and the request is taken.
+    const lapsed = await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: u.id, pathId: s.p!, decidedBy: s.admin!.id, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
+    const offered = await pathPage("two", s.p!);
+    await expect(askButton(offered), "the grant lapsed: the learner may ask").toHaveCount(1);
+    await expect(startGranted(offered)).toHaveCount(0);
+    await offered.close();
+
     const both = await Promise.all([ask("two", inPath(s.p!)), ask("two", inPath(s.p!))]);
     expect(both.map((r) => r.status()).sort(), "one accepted, one refused").toEqual([200, 409]);
     expect((await both.find((r) => r.status() === 409)!.json()).error).toContain("already have an open attempt request");
-    const [row, ...more] = await requestsOf(u.id, s.m!.id);
+    const [closed, row, ...more] = await requestsOf(u.id, s.m!.id);
+    expect([closed.id, closed.status, closed.used_at], "the lapsed grant is closed, never used").toEqual([lapsed, "expired", null]);
     expect([row.status, row.context_key, more.length]).toEqual(["pending", keyOf(s.p!), 0]);
 
     const page = await queue();
@@ -3990,7 +4003,7 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     const decided = await press(page, card.getByRole("button", { name: "Decline", exact: true }), "PATCH", `/api/attempt-requests/${row.id}`);
     expect(decided.status, JSON.stringify(decided.answer)).toBe(200);
     await page.close();
-    expect((await requestsOf(u.id, s.m!.id)).map((r) => [r.status, r.decision_note, r.used_at])).toEqual([["rejected", "Please read module 2 first", null]]);
+    expect((await requestsOf(u.id, s.m!.id)).map((r) => [r.status, r.decision_note, r.used_at])).toEqual([["expired", null, null], ["rejected", "Please read module 2 first", null]]);
 
     const step = await pathPage("two", s.p!);
     await expect(step.getByText("A previous attempt request was declined. Note: Please read module 2 first", { exact: true })).toBeVisible();
@@ -4006,6 +4019,8 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
     const libraryFail = await take("three", undefined, "failed", 0.2);
     await take("four", undefined, "failed", 0.2);
     await take("three", s.p!, "failed", 0.4);
+    // Learner two holds a lapsed grant again: the bulk grant closes it and grants anew.
+    await pathGrant({ orgId: s.org!.id, courseId: s.m!.id, userId: s.users.two!.id, pathId: s.p!, decidedBy: s.admin!.id, decidedAt: hoursAgo(3), expiresAt: hoursAgo(1) });
     const libraryBefore = await resultOf(libraryFail);
     const oneBefore = await requestsOf(s.users.one!.id, s.m!.id);
 
@@ -4022,7 +4037,8 @@ test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path,
 
     const open = async (who: Who) => (await requestsOf(s.users[who]!.id, s.m!.id)).map((r) => [r.status, r.source, r.context_key]);
     const grantInPath = ["approved", "bulk", keyOf(s.p!)];
-    expect(await open("two"), "asked and declined before, granted now").toEqual([["rejected", "request", keyOf(s.p!)], grantInPath]);
+    const lapsedInPath = ["expired", "bulk", keyOf(s.p!)];
+    expect(await open("two"), "lapsed, declined, lapsed again; granted now").toEqual([lapsedInPath, ["rejected", "request", keyOf(s.p!)], lapsedInPath, grantInPath]);
     expect(await open("three"), "failed in both: the path's grant only").toEqual([grantInPath]);
     expect(await open("four"), "failed the Library only: nothing").toEqual([]);
     expect(await requestsOf(s.users.one!.id, s.m!.id), "passed the path's retake: nothing new").toEqual(oneBefore);
