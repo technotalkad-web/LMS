@@ -14,8 +14,9 @@ import {
   type PgError,
 } from "@/lib/scoring/attempt-kind";
 import { individualContextOnly, readWithContextFilter, type ContextFilterState } from "@/lib/scoring/context-read";
+import { contextKeyOf } from "@/lib/scoring/context";
 import { bulkEligibility } from "@/lib/attempts/request-decision";
-import { CONTEXT_MESSAGES, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, wireContext, type RequestPlace } from "@/lib/attempts/request-context";
+import { CONTEXT_MESSAGES, closeLapsedGrants, contextInsertTags, inRequestContext, parseRequestContext, readPathStepRule, wireContext, type RequestPlace } from "@/lib/attempts/request-context";
 import { resolveEmailsStrict } from "@/lib/users/emails";
 import { MIDDLEWARE_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls } from "@/lib/notifications/smtp-state";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, type MailCounts, type MailOutcome } from "@/lib/notifications/send";
@@ -33,7 +34,8 @@ import {
  * result on this module and did not pass — no individual request needed.
  * Each grant is an approved `source='bulk'` row the learner's next launch
  * consumes. Learners who already hold an open request or an unused grant are
- * skipped (the partial unique index would reject a second one), and so are
+ * skipped (the partial unique index would reject a second one; a grant that
+ * lapsed unused is closed first and holds nobody back), and so are
  * learners whose granted retake is still in progress (ADR 0014 step 11 (5),
  * counted in `skipped_live_retake`). A learner who passed is never granted
  * here: they ask from the course page and the admin approves with the
@@ -214,6 +216,16 @@ export async function POST(request: Request) {
   if (failedUserIds.length === 0) {
     return NextResponse.json({ ok: true, context: wireContext(context), granted: 0, skipped: 0, skipped_live_retake: skippedLiveRetake, failed_total: 0 });
   }
+
+  // A grant that lapsed unused still holds the one open place of this
+  // context: closed first. When that fails the read below still shows it and
+  // the learner is skipped, never granted.
+  await closeLapsedGrants(
+    s,
+    { orgId: org.id, courseId: course.id, userIds: failedUserIds, key: contextKeyOf(context) },
+    inContext,
+    countCalls(budget)
+  );
 
   // Skip learners who already hold an OPEN row (pending, or approved+unused)
   // in this context — the partial unique index enforces one open row per

@@ -73,6 +73,7 @@ import { enqueueAbandonedStatements } from "@/lib/lrs/abandoned";
 import { DEFAULT_GRANT_EXPIRY_DAYS } from "@/lib/attempts/constants";
 import {
   ROW_CONTEXT_COLUMNS,
+  closeLapsedGrants,
   contextOfRow,
   readPathStepRule,
   readRecordsInContext,
@@ -82,7 +83,7 @@ import {
 } from "@/lib/attempts/request-context";
 import { resultStands } from "@/lib/attempts/request-decision";
 import { isMissingColumn, isSchemaMissing } from "@/lib/scoring/attempt-kind";
-import { isMissingContextColumn } from "@/lib/scoring/context-read";
+import { isMissingContextColumn, type ContextFilterState } from "@/lib/scoring/context-read";
 import { countingMemberIds } from "@/lib/auth/org-membership";
 
 /**
@@ -618,6 +619,8 @@ async function approvePendingRequest(
  * without it), or the 23505 path. On a database without 0103 nothing is
  * inserted and every re-issue fails closed (an approved grant without its
  * link and marker would misread a post-pass re-issue once 0103 lands).
+ * A grant that lapsed unused in the same context is closed on the way
+ * (closeLapsedGrants), so it never costs the learner the re-issue.
  * The grant is written in the reset attempt's own context (ADR 0024 step
  * 38); an attempt whose context no grant can carry gets none, and is counted
  * as failed, never as an Individual grant.
@@ -632,6 +635,7 @@ async function reissueGrants(
   const out: Regrant = { reissued: 0, reissueFailed: 0, reissuePending: 0, notices: [] };
   const note = `re-issued by forced restart of version ${args.versionNumber}`;
   const attemptOf = new Map(selected.map((r) => [r.id, r]));
+  const contextFilter: ContextFilterState = { applies: null };
   for (const id of resetIds) {
     const link = links.byAttempt.get(id);
     if (!link) continue;
@@ -665,7 +669,8 @@ async function reissueGrants(
       ...stored.tags,
     };
     let { error } = await svc.from("attempt_requests").insert(row);
-    for (let i = 0; error && i < 2; i++) {
+    let lapsedClosed = false;
+    for (let i = 0; error && i < 3; i++) {
       const code = codeOf(error);
       const msg = (error as { message?: string }).message ?? "";
       if (code === "23514" && row.source !== "bulk") row = { ...row, source: "bulk" };
@@ -673,6 +678,13 @@ async function reissueGrants(
         const { attempts_used: _dropped, ...rest } = row;
         void _dropped;
         row = rest;
+      } else if (code === "23505" && !lapsedClosed) {
+        // The one open place of the context is taken: by a second grant that
+        // lapsed unused while the retake ran (closed here, and the insert
+        // tried once more), or by a request (below).
+        lapsedClosed = true;
+        const place = { orgId: args.org.id, courseId: link.course_id, userIds: [link.user_id], key: stored.key };
+        if (!(await closeLapsedGrants(svc, place, contextFilter))) break;
       } else break;
       ({ error } = await svc.from("attempt_requests").insert(row));
     }

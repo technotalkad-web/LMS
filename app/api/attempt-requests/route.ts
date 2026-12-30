@@ -9,6 +9,7 @@ import { REQUEST_MESSAGES, requestDecision } from "@/lib/attempts/request-decisi
 import {
   CONTEXT_MESSAGES,
   RECORDS_CALLS,
+  closeLapsedGrants,
   contextInsertTags,
   parseRequestContext,
   readPathStepRule,
@@ -33,7 +34,8 @@ import { MIDDLEWARE_CALLS, countCalls, requestBudget, spendCalls } from "@/lib/n
  * inserted on the service-role client after the session check
  * (attempt_requests has read-only RLS). The partial unique index allows
  * only one OPEN request per learner, course and context, so a duplicate
- * returns a friendly 409 rather than a constraint error. Admins are emailed
+ * returns a friendly 409 rather than a constraint error; a grant that lapsed
+ * unused there is closed first, so it never blocks a new request. Admins are emailed
  * in the background.
  *
  * ADR 0024 step 37: the attempt is asked for in one product context
@@ -174,6 +176,16 @@ export async function POST(request: Request) {
   if (decision === "retake_live") {
     return NextResponse.json({ error: REQUEST_MESSAGES.retake_live }, { status: 409 });
   }
+
+  // A grant that lapsed unused still holds the one open place of this
+  // context: closed first, or the insert below would be refused for it. When
+  // the update fails the insert is refused as before (409).
+  await closeLapsedGrants(
+    s,
+    { orgId: org.id, courseId: course.id, userIds: [user.id], key: contextKeyOf(context) },
+    { applies: null },
+    countCalls(budget)
+  );
 
   spendCalls(budget, 1);
   const { data: inserted, error } = await s

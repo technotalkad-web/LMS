@@ -1085,8 +1085,9 @@ async function main() {
       const res = await bulk.POST(new Request("http://lms.test/api/attempt-requests/bulk?orgSlug=tenant-a", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ courseId: COURSE, expires_in_days: 30 }) }));
       const body = (await res.json()) as Row;
       eq(`200, all ${N} granted in one insert, one run`, [res.status, body.granted, insertsInto("attempt_requests").length, runsOpened()], [200, N, 1, 1]);
-      eq("the whole request, with the middleware's call: 37 calls, within 40 (41 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [37, true]);
-      eq(`…17 calls before the first send; 9 learners emailed, ${N - 9} reported as not emailed`, [beforeFirstSend(), learnerSends(), ...counts(body.email)], [17, 9, 9, N - 9, 0, null]);
+      // One call more before the mail than before the close of lapsed grants, so one learner fewer is emailed.
+      eq("the whole request, with the middleware's call: 36 calls, within 40 (41 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [36, true]);
+      eq(`…18 calls before the first send; 8 learners emailed, ${N - 8} reported as not emailed`, [beforeFirstSend(), learnerSends(), ...counts(body.email)], [18, 8, 8, N - 8, 0, null]);
     }
 
     // A learner's request for another attempt (POST /api/attempt-requests)
@@ -1112,15 +1113,15 @@ async function main() {
       const body = (await res.json()) as Row;
       eq("200, the request saved, the administrators' mail in one run", [res.status, body.ok, world.tables.attempt_requests.map((x) => [x.user_id, x.status]), runsOpened()], [200, true, [[ADMIN, "pending"]], 1]);
       // The session, the membership 2, the course, its versions, the
-      // attempts, the grants, the insert, attempts_used, the name, the
-      // administrators that count 2, their addresses, the run's opening 3:
-      // 16 before the first send. The three reads of the official result are
-      // counted as their most, 5 (ADR 0024 step 37: readContextResult has no
-      // counter), so one administrator fewer is emailed than before it (13).
-      // One more call than before the waiting list: its insert, which finds no list here.
+      // attempts, the grants, the close of a lapsed one, the insert,
+      // attempts_used, the name, the administrators that count 2, their
+      // addresses, the run's opening 3: 17 before the first send. The three
+      // reads of the official result are counted as their most, 5 (ADR 0024
+      // step 37: readContextResult has no counter). One more call than before
+      // the waiting list: its insert, which finds no list here.
       eq("the whole request, with the middleware's call: 35 calls, within 40 (44 before)", [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40], [35, true]);
-      eq("…16 calls before the first send and the one insert that finds no waiting list; 12 of the 25 administrators emailed, the rest left (19 before)",
-        [beforeFirstSendLessList(), listInserts(), adminSends()], [16, 1, 12]);
+      eq("…17 calls before the first send and the one insert that finds no waiting list; 11 of the 25 administrators emailed, the rest left (19 before)",
+        [beforeFirstSendLessList(), listInserts(), adminSends()], [17, 1, 11]);
     }
     /** The first mail to a person `pick` takes: the links it carries, and its text without the tags. */
     const mailTo = (pick: (to: string) => boolean) => {
@@ -1145,9 +1146,9 @@ async function main() {
       pathWorld();
       const res = await requestRoute.POST(new Request("http://lms.test/api/attempt-requests", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ orgSlug: "tenant-a", courseId: COURSE, reason: "One more, please", context: { kind: "path", path_id: PATH } }) }));
       eq("…on a learning path's step: 200, the request saved with the path's tags", [res.status, world.tables.attempt_requests.map((x) => [x.user_id, x.status, x.context_kind, x.learning_path_id])], [200, [[ADMIN, "pending", "path", PATH]]]);
-      // launch_context and the step's three reads more: 20 before the first send.
-      eq("…the whole request, with the middleware's call: 35 calls, within 40; 20 before the first send, 9 administrators emailed, the rest left",
-        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSendLessList(), adminSends()], [35, true, 20, 9]);
+      // launch_context and the step's three reads more: 21 before the first send.
+      eq("…the whole request, with the middleware's call: 35 calls, within 40; 21 before the first send, 8 administrators emailed, the rest left",
+        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSendLessList(), adminSends()], [35, true, 21, 8]);
       const mail = mailTo((to) => to.startsWith("admin-"));
       eq("…the administrators' mail names the path and links to the queue", [mail.text.includes("another attempt at Course K in the Learning Path Path P."), mail.links], [true, ["/tenant-a/attempt-requests"]]);
     }
@@ -1216,8 +1217,8 @@ async function main() {
       eq(`200, all ${N} granted in one insert with the path's tags`,
         [res.status, body.granted, insertsInto("attempt_requests").length, rowsOf(insertsInto("attempt_requests")).every((r) => r.context_kind === "path" && r.learning_path_id === PATH)], [200, N, 1, true]);
       // The step's three reads more, the course's pass mark one fewer.
-      eq("…the whole request, with the middleware's call: within 40; 19 calls before the first send",
-        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSend()], [37, true, 19]);
+      eq("…the whole request, with the middleware's call: within 40; 20 calls before the first send",
+        [calls.length + MIDDLEWARE_CALLS, calls.length + MIDDLEWARE_CALLS <= 40, beforeFirstSend()], [36, true, 20]);
       const mail = mailTo(() => true);
       eq("…each learner's mail names the path and opens it", [mail.text.includes("in the Learning Path Path P."), mail.links], [true, [`/tenant-a/paths/${PATH}`]]);
     }
