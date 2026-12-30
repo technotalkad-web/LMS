@@ -768,21 +768,23 @@ async function reminderReadCases() {
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "user", user_id: "u5" }));
       }, card: [null, "in_progress", "passed", null, null], reader: [null, null, null, null, null] },
     // u1 has opened the course in the inactive path only; u2 has finished it there; u3 in the active path; u4 in both;
-    // u5 in the inactive path, and holds the course directly; u6 in the inactive path and once in the Library; u7 is only assigned the inactive path.
-    { label: "an inactive path: what was opened only there reminds nobody; another row, an active path or a direct assignment still does", users: usersOf(7),
+    // u5 in the inactive path, and holds the course directly; u6 in the inactive path and once in the Library; u7 is only assigned the inactive path;
+    // u8's only row names an active path of another organisation, which is not read as this one's.
+    { label: "an inactive path: what was opened only there reminds nobody; another row, an active path or a direct assignment still does; another organisation's active path does not", users: usersOf(8),
       patch: (t) => {
-        t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true }, { id: "p3", organization_id: "org1", name: "P3", is_active: false });
+        t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true }, { id: "p3", organization_id: "org1", name: "P3", is_active: false }, { id: "p9", organization_id: "org2", name: "P9", is_active: true });
         t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: null }, { path_id: "p3", course_id: "c1", step_number: 1, release_at: null });
         const inPath = (p: string): Row => ({ ...inProgress, context_kind: "path", learning_path_id: p });
         t.course_attempts.push(
           att("u1", inPath("p3")), att("u2", { context_kind: "path", learning_path_id: "p3" }), att("u3", inPath("p1")),
           att("u4", inPath("p3")), att("u4", { ...inPath("p1"), started_at: iso("2026-10-20T09:00:00Z") }),
           att("u5", inPath("p3")), att("u6", inPath("p3")), att("u6", { ...inProgress, started_at: iso("2026-10-20T09:00:00Z") }),
+          att("u8", inPath("p9")),
         );
         t.learning_path_assignments.push(...["u1", "u2", "u5", "u7"].map((u) => pathRow("p3", { assignee_type: "user", user_id: u })));
         t.course_assignments.push(ownRow("u5"));
-      }, card: ["in_progress", "passed", "in_progress", "in_progress", "in_progress", "in_progress", null],
-      reader: [null, null, "in_progress", "in_progress", "in_progress", "in_progress", null] },
+      }, card: ["in_progress", "passed", "in_progress", "in_progress", "in_progress", "in_progress", null, "in_progress"],
+      reader: [null, null, "in_progress", "in_progress", "in_progress", "in_progress", null, null] },
   ];
   /**
    * The attempts, with no assignment row (a line from the rows alone) and
