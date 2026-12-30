@@ -44,6 +44,12 @@ import {
  * "refresh parts not visible". PGRST202 on part 2, 3 or 4 is an error of
  * that part.
  *
+ * Each entry of an answer carries its own error, because one view that fails
+ * does not stop the others. An entry with one ("not run" and
+ * report_refresh_log among them) reads red as well, in the parts and in the
+ * single call: 500, a heartbeat that reads "error", and the view named in
+ * `error`. The views without an error are refreshed all the same.
+ *
  * Subrequests: at most REPORT_DRAIN_MAX_CALLS (8) drain calls, four part
  * calls (or the first and the fall-back) and the heartbeat, 13.
  *
@@ -81,21 +87,42 @@ function unauthorized() {
  * counted in `failed` and retried by the next run; it is not an error of the
  * refresh. The parts of 0109 run no sweep and answer no such entry: there the
  * drain is the sweep, and a drain that read PGRST202 while part 1 was found
- * reads red the same way (0109 needs 0112). Every other entry keeps today's behaviour (a view's error is
- * reported in its entry and the route answers 200), and a database without
- * 0107 has no such entry. The answer has no entry for Preview data: nothing
+ * reads red the same way (0109 needs 0112). A database without 0107 has no
+ * such entry. The answer has no entry for Preview data: nothing
  * deletes it on a schedule (step 81).
  */
 const PARTS = [1, 2, 3, 4] as const;
 /** The matview only 0109 adds: its entry in the single call's answer proves the parts exist. */
 const ONLY_0109 = "mv_journey_progress";
 
+/** An answer without entries cannot say that a view was refreshed, so it never reads green. */
+const UNEXPECTED_SHAPE = "answered an unexpected shape";
+
 type PartRun = { part: number; ms: number; error: string | null };
 type RpcError = { code?: string; message: string };
 
-/** An error as the parts keep it: its code and its message up to the first double quote (Postgres quotes stored values there). */
+/** A message up to its first double quote (Postgres quotes stored values there), at most 120 characters. */
+function unquoted(message: string): string {
+  return message.split('"')[0].trim().slice(0, 120);
+}
+
+/** An error as the parts keep it: its code and its message, unquoted. */
 function partError(e: RpcError): string {
-  return `${e.code ? `${e.code} ` : ""}${e.message.split('"')[0].trim().slice(0, 120)}`;
+  return `${e.code ? `${e.code} ` : ""}${unquoted(e.message)}`;
+}
+
+/**
+ * The entries that carry an error, as "<view>: <error>". The completion
+ * sweep's entry is left out: completionSweepFailure reads it.
+ */
+function entryFailures(entries: readonly unknown[]): string[] {
+  const failures: string[] = [];
+  for (const entry of entries) {
+    const e = (entry ?? {}) as { view?: unknown; error?: unknown };
+    if (e.view === "completion_sweep" || e.error === null || e.error === undefined) continue;
+    failures.push(`${String(e.view)}: ${unquoted(String(e.error))}`);
+  }
+  return failures;
 }
 
 function holdsView(data: unknown, view: string): boolean {
@@ -123,7 +150,7 @@ async function run() {
     if (error) {
       parts.push({ part, ms, error: partError(error) });
     } else if (!Array.isArray(data) || data.length === 0) {
-      parts.push({ part, ms, error: "answered an unexpected shape" });
+      parts.push({ part, ms, error: UNEXPECTED_SHAPE });
     } else {
       parts.push({ part, ms, error: null });
       entries.push(...data);
@@ -131,6 +158,7 @@ async function run() {
   }
 
   const failures = parts.filter((p) => p.error !== null).map((p) => `refresh part ${p.part}: ${p.error}`);
+  failures.push(...entryFailures(entries));
   const sweepError = completionSweepFailure(sweepRun, entries, STALL_READS_RED, true);
   if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
   return {
@@ -143,7 +171,7 @@ async function run() {
   };
 }
 
-/** A database without 0109: the whole refresh in one call, read as before. */
+/** A database without 0109: the whole refresh in one call, its entries read by the same rule. */
 async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
   const completion_sweep_drain = sweepRun.drain;
   const t0 = Date.now();
@@ -159,14 +187,17 @@ async function runInOneCall(svc: SupabaseClient, sweepRun: DrainRun) {
     };
   }
 
+  const entries: unknown[] = Array.isArray(data) ? data : [];
   const failures: string[] = [];
+  if (entries.length === 0) failures.push(`refresh: ${UNEXPECTED_SHAPE}`);
   if (holdsView(data, ONLY_0109)) failures.push("refresh parts not visible");
+  failures.push(...entryFailures(entries));
   const sweepError = completionSweepFailure(sweepRun, data);
   if (sweepError !== null) failures.push(`completion_sweep: ${sweepError}`);
   return {
     ok: failures.length === 0,
     total_ms,
-    ...(data as Record<string, unknown>),
+    ...entries,
     completion_sweep_drain,
     ...(failures.length === 0 ? {} : { error: failures.join("; ") }),
   };

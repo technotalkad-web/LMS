@@ -56,7 +56,7 @@
  *   4. with STALL_READS_RED (the note's D-S4), the drain stopped on two
  *      consecutive stalled calls ("stalled (N failed, 0 handled, 2 calls)").
  * Not an error: a call that stopped on its box, its limit or 'busy'; rows in
- * `failed`; a view entry's error; an answer without the entry (a database
+ * `failed`; a view entry's error (the report route reads those red itself); an answer without the entry (a database
  * without 0107); a PGRST202 drain on a database whose refresh carries no
  * timed sweep.
  *

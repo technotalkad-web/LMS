@@ -14,8 +14,9 @@
  *   (ii)  with its error set the route answers 500, ok false, an `error`
  *         naming the sweep, and the heartbeat reads "error" with the whole
  *         answer as its detail;
- *   (iii) everything else keeps today's behaviour: a view entry's error
- *         (200, ok true), rows that failed inside the sweep with the sweep's
+ *   (iii) a view entry's error reads red: 500, ok false, the view named,
+ *         the heartbeat "error", the other entries kept; so does an answer
+ *         without entries. Everything else is as before: rows that failed inside the sweep with the sweep's
  *         own error null (200: they are counted in sweep.failed and retried
  *         by the next run), an answer without the sweep's entry (a database
  *         without 0107: 200), an RPC error (500, as today), a wrong or
@@ -39,7 +40,8 @@
  *         `total_ms` their sum. A cancelled part reads red and the parts
  *         after it are still called; an error that is not PGRST202 never
  *         falls back; PGRST202 on a later part is that part's error; an
- *         empty answer is an error; a fall-back whose answer holds the
+ *         empty answer is an error; an entry's own error, "not run" and
+ *         report_refresh_log included, reads red; a fall-back whose answer holds the
  *         matview only 0109 adds reads red; so does a drain that is not
  *         found beside parts that are. The request count is held to 13.
  *
@@ -199,12 +201,22 @@ async function main() {
       eq("…and the view entries are still in the body", entries(r.body).slice(0, 6).map((e) => (e as { view: string }).view), VIEWS.map((v) => v.view));
     }
 
-    console.log("\n(iii) every other entry keeps today's behaviour");
+    console.log("\n(iii) a view's own error, and every other answer");
     {
       answer = { body: [...VIEWS.slice(0, 2), view("mv_course_performance", "could not refresh"), ...VIEWS.slice(3), sweepEntry(null)] };
       const r = await call();
-      eq("a view entry's error: 200, ok true, heartbeat ok (today's rule), the error kept in its entry",
-        [r.status, r.body.ok, r.beats.map((b) => b.last_status), (entries(r.body)[2] as { error: string }).error], [200, true, ["ok"], "could not refresh"]);
+      eq("a view entry's error: 500, ok false, heartbeat error, the view named, the error kept in its entry",
+        [r.status, r.body.ok, r.beats.map((b) => b.last_status), r.body.error, (entries(r.body)[2] as { error: string }).error, entries(r.body).length],
+        [500, false, ["error"], "mv_course_performance: could not refresh", "could not refresh", 7]);
+      // the functions before 0109 answer the database's whole message
+      answer = { body: [view(VIEWS[0].view, 'relation "public.marker_view" does not exist'), ...VIEWS.slice(1)] };
+      const quoted = await call();
+      eq("…the top-level error stops at the first quoted value", [quoted.status, quoted.body.error], [500, "mv_course_enrollment_status: relation"]);
+    }
+    for (const [label, body] of [["null", null], ["an empty list", []], ["an object, no list (0031's own answer)", { refreshed_at: "2026-02-01T00:00:00Z", results: [view("mv_course_performance", "boom")] }]] as const) {
+      answer = { body };
+      const r = await call();
+      eq(`the single call answers ${label}: 500, heartbeat error`, [r.status, r.body.error, r.beats.map((b) => b.last_status)], [500, "refresh: answered an unexpected shape", ["error"]]);
     }
     {
       answer = { body: [...VIEWS, sweepEntry(null, { candidates: 5, handled: 3, failed: 2, errors: [{ attempt_id: "a1", sqlstate: "23505" }, { attempt_id: "a2", sqlstate: "40P01" }] })] };
@@ -365,8 +377,20 @@ async function main() {
     {
       partScript = { ...goodParts(), 3: { body: [view("mv_course_interaction_breakdown", "55000 cannot refresh materialized view"), ...PART_VIEWS[3].slice(1).map((v) => view(v))] } };
       const r = await call();
-      eq("a view entry's error inside a part: 200, ok true, the error kept in its entry (the rule of (iii))",
-        [r.status, r.body.ok, (entries(r.body)[4] as { error: string }).error], [200, true, "55000 cannot refresh materialized view"]);
+      eq("a view entry's error inside a part: 500, heartbeat error, the view named, the part itself without an error",
+        [r.status, r.body.ok, r.body.error, r.beats.map((b) => b.last_status), errorsOf(r.body)?.[2], (entries(r.body)[4] as { error: string }).error],
+        [500, false, "mv_course_interaction_breakdown: 55000 cannot refresh materialized view", ["error"], [3, null], "55000 cannot refresh materialized view"]);
+      eq("…and every part was called", r.order, ["drain", "part 1", "part 2", "part 3", "part 4", "heartbeat"]);
+    }
+    {
+      const NOT_RUN = "not run: mv_product_dashboard or mv_product_dashboard_agg did not refresh";
+      partScript = { ...goodParts(), 4: { body: PART_VIEWS[4].map((v) => view(v, v === "product_metrics_snapshot" ? NOT_RUN : null)) } };
+      const r = await call();
+      eq("a snapshot that did not run in part 4: 500, heartbeat error", [r.status, r.body.error, r.beats.map((b) => b.last_status)], [500, `product_metrics_snapshot: ${NOT_RUN}`, ["error"]]);
+      partScript = { ...goodParts(), 2: { body: [...PART_VIEWS[2].map((v) => view(v)), view("report_refresh_log", "42501 permission denied for table report_refresh_log")] } };
+      const log = await call();
+      eq("the run log that could not be written: 500, heartbeat error", [log.status, log.body.error, log.beats.map((b) => b.last_status)],
+        [500, "report_refresh_log: 42501 permission denied for table report_refresh_log", ["error"]]);
     }
     {
       partScript = null;
