@@ -1173,10 +1173,10 @@ async function main() {
         [granted.text.includes("another official attempt at Course K in the Learning Path Path P."), granted.text.includes("Relaunch the course from this Learning Path"), granted.text.includes("Open path"), granted.links],
         [true, true, true, [`/tenant-a/paths/${PATH}`]]);
 
-      const decide = async (action: "approve" | "reject", row: Row, o: { nameFails?: boolean } = {}) => {
+      const decide = async (action: "approve" | "reject", row: Row, o: { pathOrg?: string; nameFails?: boolean } = {}) => {
         seed({ attempts: true });
         if (o.nameFails) failRead = (c) => c.table === "learning_paths";
-        world.tables.learning_paths = [{ id: PATH, organization_id: ORG, name: "Path P", is_active: false }];
+        world.tables.learning_paths = [{ id: PATH, organization_id: o.pathOrg ?? ORG, name: "Path P", is_active: false }];
         world.tables.attempt_requests = [{ id: REQUEST, organization_id: ORG, course_id: COURSE, user_id: LEARNERS[0], status: "pending", used_at: null, used_attempt_id: null, ...row }];
         const answer = await approveRoute.PATCH(
           new Request(`http://lms.test/api/attempt-requests/${REQUEST}?orgSlug=tenant-a`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) }),
@@ -1196,6 +1196,9 @@ async function main() {
       eq("…its name cannot be read: declined, the mail goes without the name, one log line with the path's id and the code",
         [noName.status, noName.text.includes("at Course K in a Learning Path was not approved."), warned.filter((l) => l.includes("path_name")).map((l) => JSON.parse(l) as unknown)],
         [200, true, [{ event: "attempt_decision_path_name_unreadable", path_id: PATH, code: "XX000" }]]);
+      const foreign = await decide("reject", PATH_ROW, { pathOrg: "0f000000-0000-4000-8000-0000000000ff" });
+      eq("…a path of another organisation is read by the organisation too: its name is never in the mail",
+        [foreign.status, foreign.names, foreign.text.includes("at Course K in a Learning Path was not approved."), foreign.text.includes("Path P")], [200, 1, true, false]);
       const library = await decide("approve", { ...NO_TAGS, context_kind: "individual" });
       eq("a Library request approved: the course's own page, as before, and no path read",
         [library.status, library.text.includes("another official attempt at Course K.") && library.text.includes("Relaunch the course to start"), library.text.includes("Go to course"), library.links, library.names], [200, true, true, [`/tenant-a/courses/${COURSE}`], 0]);
