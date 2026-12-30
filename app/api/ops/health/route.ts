@@ -127,11 +127,13 @@ const SUBDAILY_STALE_DEGRADED_MIN = 26 * 60;
  * part 2). lrs-forward reports not-OK when its preview check or its park
  * write fails (app/api/cron/lrs-forward/route.ts); reminders and
  * journey-nudges when one of their own database reads or writes failed or
- * they met the platform's call limit, never for a tenant's failed send. Any
- * other job's errored run still reads "ok". Production only, as every
+ * they met the platform's call limit, never for a tenant's failed send;
+ * refresh-report-views when a part, a view's own refresh, the day's snapshot
+ * or the completion sweep failed (ADR 0024 phase 7). Any other job's errored
+ * run still reads "ok". Production only, as every
  * heartbeat rule. tests/unit/cron-cadence.test.ts checks the list.
  */
-const ERRORED_WARN = ["lrs-forward", "reminders", "journey-nudges"];
+const ERRORED_WARN = ["lrs-forward", "reminders", "journey-nudges", "refresh-report-views"];
 
 const OUTBOX_BACKLOG_WARN = 50; // overdue-but-undelivered statements
 const EMAIL_FAILURES_WARN = 5; // failed sends in the last 24h

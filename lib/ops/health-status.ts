@@ -14,8 +14,9 @@
  *   - any other stale job reads "fail".
  *
  * An errored last run (the owner's decision of 2026-11-15; ADR 0024, the note
- * of that date; widened by ADR 0029, the owner's answer of 2026-11-20): a job
- * in `erroredWarn` (lrs-forward, reminders and journey-nudges) whose
+ * of that date; widened by ADR 0029, the owner's answer of 2026-11-20, and in
+ * phase 7 of ADR 0024): a job in `erroredWarn` (lrs-forward, reminders,
+ * journey-nudges and refresh-report-views) whose
  * heartbeat is not stale and whose last_status is not "ok" reads "warn", on
  * production only. Staleness is read first and keeps its rules. Any other
  * job's errored last run still reads "ok"; its state says last-run-errored.
