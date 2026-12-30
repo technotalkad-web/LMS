@@ -223,7 +223,7 @@ const isR2 = (q: Query) => q.table === "course_attempts" && R2_SELECTS.includes(
 /** ADR 0014 step 8: what every forced restart now carries (the admin, the org, the course, the injected notifier). */
 type NotifyCall = { userId: string; approved: boolean; note: string | null | undefined; expiresAt: string | null | undefined; email: string };
 /** Where each notice says the grant is used, beside notifyCalls. */
-let notifyPlaces: unknown[] = [];
+const notifyPlaces: unknown[] = [];
 let notifyCalls: NotifyCall[] = [];
 const runArgs = () => ({
   packageId: PKG,

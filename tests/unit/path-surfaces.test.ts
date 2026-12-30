@@ -94,6 +94,11 @@ const load = (Module as unknown as { _load: (...a: unknown[]) => unknown })._loa
   const real = load.call(this, request, ...rest);
   // The request button is a browser component: its router is never used while rendering.
   if (request === "next/navigation") return { ...(real as Row), useRouter: () => ({ push() {}, replace() {}, refresh() {} }) };
+  // The real button, inside a mark of the product it is given: what it sends is not in its markup.
+  if (typeof request === "string" && request.endsWith("/request-attempt-button")) {
+    const button = (real as { RequestAttemptButton: React.ComponentType<Row> }).RequestAttemptButton;
+    return { RequestAttemptButton: (p: Row) => React.createElement("span", { "data-asks": `${p.courseId} in ${p.pathId ?? "the course on its own"}` }, React.createElement(button, p)) };
+  }
   if (request === "@/lib/auth/require-org-access") {
     const gate = real as { requireOrgAccess: (slug: string) => Promise<Row> };
     return { ...gate, requireOrgAccess: async (slug: string) => ({ ...(await gate.requireOrgAccess(slug)), ...(world.viewOnly ? { impersonation: { reason: "stub" } } : {}) }) };
@@ -415,6 +420,7 @@ async function main() {
 
       const ask = await see({});
       eq("not passed, nothing asked: the button, once, and the banner points to it", [ask.says, count(ask.html, BUTTON), ask.banner], [[BUTTON, "Not passed"], 1, "ask"]);
+      eq("…for this step's course, in this path", [...ask.html.matchAll(/data-asks="([^"]+)"/g)].map((m) => m[1]), [`${C2} in ${PATH}`]);
       eq("…from one read of the learner's own requests in this path, on their session, no fallback",
         ask.reads.map((q) => [q.query.get("user_id"), q.query.get("context_key"), q.apikey === SERVICE_KEY]), [[`eq.${USER.id}`, `eq.${PKEY}`, false]]);
       const pending = await see({ asked: [asked("rejected"), asked("pending")] });
@@ -454,7 +460,7 @@ async function main() {
       const noVerdict = await see({ attempts: [row("a1", C1, "passed", 1), row("a2", C2, "completed", 2)] });
       eq("a must-pass step completed with no verdict: no button (only after a failed result), the banner names the administrator", [noVerdict.says, noVerdict.banner], [[], "administrator"]);
       const locked = await see({ attempts: [row("a2", C2, "failed", 2)] });
-      eq("a failed step behind a locked one: nothing until it can be started", locked.says, []);
+      eq("a failed step behind a locked one: nothing until it can be started, and no read of requests", [locked.says, locked.reads.length], [[], 0]);
 
       const viewOnly = await see({ viewOnly: true });
       eq("a view-only entry: no button and no read of requests; the banner as before", [viewOnly.says, viewOnly.banner, viewOnly.reads.length], [["Not passed"], "administrator", 0]);
