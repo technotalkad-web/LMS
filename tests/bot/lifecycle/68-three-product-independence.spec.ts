@@ -252,19 +252,41 @@
  *         a granted retake adds nothing;
  *   (sc4) an admin's Preview: its result is saved and nothing else happens.
  *
+ * Phase 4, another attempt in one learning path (steps 37 and 38), through the
+ * screens in a browser and the app's own routes. One organisation, no SMTP
+ * settings, so its mail is recorded and none leaves; the mail's words and link
+ * are not checked here.
+ *   (at1) no "Request another attempt" on a path step that is not started or
+ *         in progress, also when the Library's result passed; one after a
+ *         failed result, on that path's page only; asked early, the route
+ *         refuses;
+ *   (at2) the dialog names the path; one pending row under the path's key;
+ *         the other path and the Library say nothing until asked themselves;
+ *   (at3) the queue shows the learner's two rows, each with its product's name,
+ *         figures and confirmation;
+ *   (at4) approval: a Library launch does not use the grant; the path's launch
+ *         opens the retake there; the Library's result is unchanged;
+ *   (at5) a path not held is refused; two requests at once make one row; a
+ *         declined request opens no retake and the step shows the note;
+ *   (at6) a bulk grant in the path reaches those who failed there and nobody
+ *         who failed the Library only; two launches at once use a grant once;
+ *   (at7) a passed step needs the confirmation; its failed retake keeps the
+ *         step done and the path completed;
+ *   (at8) a view-only entry shows no button.
+ *
  * Needs 0107 on the target database: every seed FAILS without it. By hand on
  * staging after the code is deployed, never while another lifecycle run is in
  * progress. It joined PRODUCT_SPECS in scripts/lifecycle-nightly.sh (step 73)
  * with P2-6, after its green hand run of 2026-11-15 (36 of 36); (f2) and the
  * block "journey review links" came after that run, from the slice's review,
- * and were type-checked only when they joined, as were phase 3's blocks.
- * Those need the app on this machine (scripts/lifecycle-nightly.sh, or a
- * local build) and LIFECYCLE_CRON_SECRET, which that script sets: a missing
- * secret or a remote app fails them, never a skip. Data stays in the lifecycle-*
- * namespace; the two platform-owner marks are removed in afterAll. Logs carry
- * ids and counts only.
+ * and were type-checked only when they joined, as were phase 3's blocks
+ * and phase 4's. Phase 3's need the app on this machine
+ * (scripts/lifecycle-nightly.sh, or a local build) and LIFECYCLE_CRON_SECRET,
+ * which that script sets: a missing secret or a remote app fails them, never a
+ * skip. Data stays in the lifecycle-* namespace; the platform-owner marks are
+ * removed in afterAll. Logs carry ids and counts only.
  */
-import { test, expect, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Browser, type BrowserContext, type Locator, type Page, type Request as PageRequest } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -3613,5 +3635,486 @@ test.describe.serial("ADR 0024 phase 3 — the same effects from the SCORM commi
     expect([row.context_kind, row.completion_status, row.success_status], "a completed preview").toEqual(["preview", "completed", "passed"]);
     expect(await effectsOn(att), "no stamp, no message, no marker").toEqual({ stamped: false, latch: null, marker: null });
     expect([await xpCount(att), (await claimsFor(u.id)).length, (await completionMails(u.id)).length, messagesOf(s.w!.hooks, u.id).length], "no points, claim, mail or message").toEqual([0, 0, 0, 0]);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Phase 4: another attempt in one learning path, through the screens (steps 37
+// and 38). Every request, decision and bulk grant is made by the app; only the
+// organisation, the paths and the enrolments are seeded.
+// ════════════════════════════════════════════════════════════════════════════
+
+type RequestRow = {
+  id: string;
+  status: string;
+  source: string;
+  reason: string | null;
+  decision_note: string | null;
+  context_key: string | null;
+  used_at: string | null;
+  used_attempt_id: string | null;
+  override_confirmed: boolean | null;
+  attempts_used: number | null;
+};
+
+/** A learner's requests and grants on one course, in every product, oldest first. */
+async function requestsOf(userId: string, courseId: string): Promise<RequestRow[]> {
+  const { data, error } = await svc()
+    .from("attempt_requests")
+    .select("id, status, source, reason, decision_note, context_key, used_at, used_attempt_id, override_confirmed, attempts_used")
+    .eq("user_id", userId)
+    .eq("course_id", courseId)
+    .order("created_at");
+  expect(error, `requests read: ${error?.message}`).toBeNull();
+  return (data ?? []) as RequestRow[];
+}
+
+/** An attempt's result and place: what no other product's request, grant or retake may change. */
+async function resultOf(attemptId: string) {
+  const r = await fullRow(attemptId);
+  return {
+    status: r.status,
+    completion: r.completion_status,
+    success: r.success_status,
+    score: r.score,
+    completed_at: r.completed_at,
+    context_key: r.context_key,
+    is_revision: r.is_revision,
+  };
+}
+
+/**
+ * Clicks a button that sends one request, and returns what was sent and the
+ * answer. The click is repeated until hydration has attached the handler, and
+ * never once the request is out.
+ */
+async function press(page: Page, button: Locator, method: string, path: string): Promise<{ sent: Record<string, unknown>; status: number; answer: Record<string, unknown> }> {
+  const out: PageRequest[] = [];
+  const listen = (r: PageRequest) => {
+    if (r.method() === method && new URL(r.url()).pathname === path) out.push(r);
+  };
+  page.on("request", listen);
+  await expect(async () => {
+    if (out.length === 0) await button.click({ timeout: 5_000 });
+    expect(out.length, `${method} ${path} was sent`).toBeGreaterThan(0);
+  }).toPass({ timeout: 30_000 });
+  const res = await out[0].response();
+  expect(res, `${method} ${path}: an answer`).toBeTruthy();
+  const answer = (await res!.json().catch(() => ({}))) as Record<string, unknown>;
+  page.off("request", listen);
+  expect(out.length, `${method} ${path} was sent once`).toBe(1);
+  return { sent: out[0].postDataJSON() as Record<string, unknown>, status: res!.status(), answer };
+}
+
+const askButton = (page: Page) => page.getByRole("button", { name: "Request another attempt", exact: true });
+const startGranted = (page: Page) => page.getByRole("link", { name: "Start granted attempt", exact: true });
+const UNDER_REVIEW = "Your request for another attempt is under review.";
+const NEEDS_A_PASS = "This module needs a pass to complete this step.";
+
+test.describe.serial("ADR 0024 phase 4 — another attempt in one learning path, through the screens", () => {
+  const PATH = "Retake Path";
+  const OTHER = "Retake Other Path";
+  type Who = "one" | "two" | "three" | "four" | "five" | "view";
+  const s: {
+    org?: { id: string; slug: string };
+    adminCtx?: BrowserContext;
+    /** M: step 1 of both paths, which needs a pass there. N: step 2 of P. */
+    m?: Course;
+    n?: Course;
+    p?: string;
+    q?: string;
+    users: Partial<Record<Who, User>>;
+    ctx: Partial<Record<Who, BrowserContext>>;
+    platformOwner?: string;
+    /** Learner one's Library pass, and the failed attempt in P. */
+    library?: string;
+    failed?: string;
+    libraryResult?: Awaited<ReturnType<typeof resultOf>>;
+  } = { users: {}, ctx: {} };
+  const slug = () => s.org!.slug;
+  const launchOf = (c: Course, pathId?: string) => `/${slug()}/courses/${c.id}/launch${pathId ? `?lp=${pathId}` : ""}`;
+  const keyOf = (pathId: string) => `path:${pathId}`;
+  const inPath = (pathId: string) => ({ kind: "path", path_id: pathId });
+  const ask = (who: Who, context: Record<string, unknown>) =>
+    s.ctx[who]!.request.post("/api/attempt-requests", { data: { orgSlug: slug(), courseId: s.m!.id, reason: `Lifecycle: ${who} asks`, context } });
+
+  /** Launches, sends the result and returns the attempt. */
+  async function take(who: Who, pathId: string | undefined, outcome: "passed" | "failed", scaled: number): Promise<string> {
+    const req = s.ctx[who]!.request;
+    const id = await openedBy(req, s.users[who]!, launchOf(s.m!, pathId));
+    await finish(req, s.users[who]!, id, outcome, scaled);
+    expect((await fullRow(id)).success_status, `${who}: the result is stored`).toBe(outcome);
+    return id;
+  }
+
+  async function pathPage(who: Who, pathId: string, q = ""): Promise<Page> {
+    const page = await s.ctx[who]!.newPage();
+    const res = await page.goto(`/${slug()}/paths/${pathId}${q}`, { timeout: 120_000 });
+    expect(res?.status(), `path page → ${res?.status()}`).toBe(200);
+    await expect(page.getByRole("heading", { name: "Courses in this path", exact: true }), "the path page with its steps").toBeVisible({ timeout: 60_000 });
+    return page;
+  }
+
+  async function libraryPage(who: Who): Promise<string> {
+    const res = await s.ctx[who]!.request.get(`/${slug()}/courses/${s.m!.id}`, { timeout: 120_000 });
+    expect(res.status(), "the Library course page").toBe(200);
+    return text(await res.text());
+  }
+
+  /** The queue, hydrated: the bulk panel's second list opens once a module is chosen (M, which sends nothing). */
+  async function queue(): Promise<Page> {
+    const page = await s.adminCtx!.newPage();
+    const res = await page.goto(`/${slug()}/attempt-requests`, { timeout: 120_000 });
+    expect(res?.status(), `queue → ${res?.status()}`).toBe(200);
+    const course = page.locator("select").filter({ has: page.locator("option", { hasText: "Choose a module" }) });
+    await expect(async () => {
+      await course.selectOption("");
+      await course.selectOption(s.m!.id);
+      await expect(page.getByTestId("bulk-grant-in")).toBeEnabled({ timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
+    return page;
+  }
+
+  /** One learner's cards in the open tab, all or those of one product. */
+  function cards(page: Page, who: Who, product?: string): Locator {
+    const mine = page.locator("article").filter({ hasText: s.users[who]!.email });
+    return product === undefined ? mine : mine.filter({ has: page.getByText(product, { exact: true }) });
+  }
+
+  test.afterAll(async () => {
+    for (const c of Object.values(s.ctx)) await c?.close().catch(() => {});
+    await s.adminCtx?.close().catch(() => {});
+    // No platform owner is left behind by this block.
+    if (s.platformOwner) await svc().from("platform_owners").delete().eq("user_id", s.platformOwner);
+  });
+
+  test("seed: courses M and N; a strict path P (M, which needs a pass there, then N) and a path Q (M, the same); six learners", async ({ browser, baseURL }) => {
+    test.setTimeout(600_000);
+    expect(await has0107(), "0107 is not applied on this database: requests carry a context").toBe(true);
+    const org = await createOrg({ name: "Lifecycle Attempt In A Path" });
+    s.org = org;
+    const admin = (await createAuthUser({ profile: { first_name: "Contexts", last_name: "Admin", must_change_password: false } })) as User;
+    await addMember({ organizationId: org.id, userId: admin.id, role: "admin" });
+    s.adminCtx = await authedContext(browser, baseURL!, admin.email, admin.password);
+    const areq = s.adminCtx.request;
+    const tag = rand(6);
+    s.m = await cmi5Course(areq, org.slug, tag, "m", "QA Retake M");
+    s.n = await cmi5Course(areq, org.slug, tag, "n", "QA Retake N");
+    s.p = await newPath(org.id, PATH, { visibility: "private", sequence: "strict" }, [s.m.id, s.n.id]);
+    s.q = await newPath(org.id, OTHER, { visibility: "private", sequence: "strict" }, [s.m.id]);
+    // The steps' own rule; the course itself needs no pass.
+    const { data: ruled, error } = await svc()
+      .from("learning_path_courses")
+      .update({ pass_required: true })
+      .in("path_id", [s.p, s.q])
+      .eq("course_id", s.m.id)
+      .select("path_id");
+    expect([error?.message ?? null, ruled?.length], "M needs a pass in both paths").toEqual([null, 2]);
+    const on: Record<Who, { library?: boolean; paths: string[] }> = {
+      one: { library: true, paths: [s.p, s.q] },
+      two: { paths: [s.p] },
+      three: { library: true, paths: [s.p] },
+      four: { library: true, paths: [s.p] },
+      five: { paths: [s.q] },
+      view: { paths: [s.p] },
+    };
+    for (const key of Object.keys(on) as Who[]) {
+      const u = await newLearner(org.id, key);
+      s.users[key] = u;
+      if (on[key].library) await assignCourse(areq, org.slug, s.m.id, u.id);
+      for (const pathId of on[key].paths) await assignPath(org.id, pathId, u.id);
+      s.ctx[key] = await authedContext(browser, baseURL!, u.email, u.password);
+    }
+  });
+
+  test("(at1) no button before a failed result in that path, whatever the Library says; one after it, on that path's page only", async () => {
+    test.setTimeout(300_000);
+    s.library = await take("one", undefined, "passed", 0.9);
+    s.libraryResult = await resultOf(s.library);
+    expect(s.libraryResult, "the Library's pass").toMatchObject({ context_key: "individual", success: "passed", score: 0.9 });
+
+    const fresh = await pathPage("one", s.p!);
+    await expect(fresh.getByRole("link", { name: "Launch", exact: true }), "step 1 can be started").toHaveCount(1);
+    await expect(askButton(fresh), "not started: no button").toHaveCount(0);
+    await fresh.close();
+
+    const attempt = await openedBy(s.ctx.one!.request, s.users.one!, launchOf(s.m!, s.p!));
+    s.failed = attempt;
+    const running = await pathPage("one", s.p!);
+    await expect(running.getByRole("link", { name: "Resume", exact: true }), "step 1 is in progress").toHaveCount(1);
+    await expect(askButton(running), "in progress: no button").toHaveCount(0);
+    await running.close();
+    const early = await ask("one", inPath(s.p!));
+    expect(early.status(), `asked before a result: ${await early.text()}`).toBe(409);
+    expect(await requestsOf(s.users.one!.id, s.m!.id), "nothing written").toEqual([]);
+
+    await finish(s.ctx.one!.request, s.users.one!, attempt, "failed", 0.3);
+    const failed = await pathPage("one", s.p!, "?failed=1");
+    await expect(askButton(failed), "failed: one button").toHaveCount(1);
+    await expect(failed.getByText("Not passed", { exact: true })).toHaveCount(1);
+    await expect(failed.getByTestId("step-locked"), "step 2 stays locked").toHaveCount(1);
+    await expect(failed.getByTestId("continue-failed-banner")).toHaveText(`${NEEDS_A_PASS} You can ask for another attempt below.`);
+    await failed.close();
+
+    const other = await pathPage("one", s.q!);
+    await expect(other.getByRole("link", { name: "Launch", exact: true }), "the other path: the same course, not started").toHaveCount(1);
+    await expect(askButton(other), "the other path: no button").toHaveCount(0);
+    await other.close();
+  });
+
+  test("(at2) the learner asks on the step: the dialog names the path, one pending row in that path, and only that path's page says so", async () => {
+    test.setTimeout(300_000);
+    const page = await pathPage("one", s.p!, "?failed=1");
+    const dialog = page.getByRole("dialog").filter({ hasText: "Request another attempt" });
+    await expect(async () => {
+      if (!(await dialog.isVisible())) await askButton(page).click({ timeout: 5_000 });
+      await expect(dialog).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 30_000 });
+    await expect(dialog.getByText("This request is for this Learning Path only.", { exact: true })).toBeVisible();
+    await dialog.getByRole("textbox").fill("I misread the last question");
+    const asked = await press(page, dialog.getByRole("button", { name: "Send request", exact: true }), "POST", "/api/attempt-requests");
+    expect(asked.sent, "the page names the course and the path").toMatchObject({ courseId: s.m!.id, context: inPath(s.p!) });
+    expect([asked.status, asked.answer.context], "the answer says the context decided").toEqual([200, inPath(s.p!)]);
+    await expect(page.getByText(UNDER_REVIEW, { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(askButton(page), "one open request: no button").toHaveCount(0);
+    await expect(page.getByTestId("continue-failed-banner"), "nothing more to ask for").toHaveText(NEEDS_A_PASS);
+    await page.close();
+
+    const rows = await requestsOf(s.users.one!.id, s.m!.id);
+    expect(rows.map((r) => [r.status, r.source, r.context_key, r.reason, r.attempts_used])).toEqual([
+      ["pending", "request", keyOf(s.p!), "I misread the last question", 1],
+    ]);
+    const other = await pathPage("one", s.q!);
+    await expect(other.getByText(UNDER_REVIEW, { exact: true }), "the other path says nothing").toHaveCount(0);
+    await other.close();
+    expect(await libraryPage("one"), "the Library says nothing").not.toContain(UNDER_REVIEW);
+
+    // The same learner asks in the Library too: a second open row, and now its page says so.
+    const second = await ask("one", { kind: "individual" });
+    expect(second.status(), await second.text()).toBe(200);
+    expect(await libraryPage("one"), "the Library's own request").toContain(UNDER_REVIEW);
+    expect((await requestsOf(s.users.one!.id, s.m!.id)).map((r) => r.context_key).sort()).toEqual(["individual", keyOf(s.p!)]);
+  });
+
+  test("(at3) the queue: one learner and one course, two rows; each names its product and shows that product's result", async () => {
+    test.setTimeout(300_000);
+    const page = await queue();
+    await expect(cards(page, "one"), "two rows").toHaveCount(2);
+    const path = cards(page, "one", `Learning Path: ${PATH}`);
+    await expect(path).toHaveCount(1);
+    await expect(path.getByText("30% · failed", { exact: true })).toBeVisible();
+    await expect(path).toContainText("1st attempt failed → Requesting 2nd attempt");
+    await expect(path.getByText(`This attempt can be used only inside ${PATH}.`, { exact: true })).toBeVisible();
+    await expect(path.getByRole("checkbox"), "a failed result does not stand: nothing to confirm").toHaveCount(0);
+    await expect(path.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
+
+    const library = cards(page, "one", "Library");
+    await expect(library).toHaveCount(1);
+    await expect(library.getByText("90% · passed", { exact: true })).toBeVisible();
+    await expect(library.getByRole("checkbox"), "the Library's pass stands: the confirmation").toHaveCount(1);
+    await expect(library.getByRole("button", { name: "Approve", exact: true })).toBeDisabled();
+    await expect(library, "no path named").not.toContainText("only inside");
+    await page.close();
+  });
+
+  test("(at4) approval opens a retake in that path only: a Library launch does not use the grant, and the Library's result never changes", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.one!;
+    const req = s.ctx.one!.request;
+    const asked = (await requestsOf(u.id, s.m!.id)).find((r) => r.context_key === keyOf(s.p!))!;
+    const page = await queue();
+    const card = cards(page, "one", `Learning Path: ${PATH}`);
+    const decided = await press(page, card.getByRole("button", { name: "Approve", exact: true }), "PATCH", `/api/attempt-requests/${asked.id}`);
+    expect(decided.status, JSON.stringify(decided.answer)).toBe(200);
+    await expect(card, "the row leaves the pending tab").toHaveCount(0, { timeout: 60_000 });
+    await expect(cards(page, "one", "Library"), "the Library's row still waits").toHaveCount(1);
+    await page.close();
+    const after = await requestsOf(u.id, s.m!.id);
+    expect(after.map((r) => [r.context_key, r.status, r.used_at]).sort()).toEqual([["individual", "pending", null], [keyOf(s.p!), "approved", null]]);
+
+    const granted = await pathPage("one", s.p!, "?failed=1");
+    await expect(startGranted(granted)).toHaveAttribute("href", launchOf(s.m!, s.p!));
+    await expect(askButton(granted)).toHaveCount(0);
+    await expect(granted.getByTestId("continue-failed-banner")).toHaveText(NEEDS_A_PASS);
+    await granted.close();
+    const other = await pathPage("one", s.q!);
+    await expect(startGranted(other), "the other path has no grant").toHaveCount(0);
+    await other.close();
+
+    // The Library: a review visit, with the grant still unused.
+    await openedBy(req, u, launchOf(s.m!), true);
+    expect((await grantRow(asked.id)).used_at, "a Library launch does not use it").toBeNull();
+    const failedBefore = await resultOf(s.failed!);
+
+    const retake = await openedBy(req, u, launchOf(s.m!, s.p!));
+    expect(await fullRow(retake)).toMatchObject({ context_kind: "path", context_key: keyOf(s.p!), learning_path_id: s.p, is_revision: false });
+    expect((await grantRow(asked.id)).used_attempt_id, "the grant is used on it").toBe(retake);
+    await finish(req, u, retake, "passed", 0.8);
+
+    const done = await pathPage("one", s.p!);
+    await expect(done.getByText("Score: 80%", { exact: true })).toBeVisible();
+    await expect(done.getByTestId("step-locked"), "step 2 opens").toHaveCount(0);
+    await expect(done.getByRole("link", { name: "Launch", exact: true })).toHaveAttribute("href", launchOf(s.n!, s.p!));
+    await expect(askButton(done), "passed: no button").toHaveCount(0);
+    await done.close();
+    expect(await resultOf(s.library!), "the Library's result as it was").toEqual(s.libraryResult);
+    expect(await resultOf(s.failed!), "the first attempt in the path as it was").toEqual(failedBefore);
+    expect((await ctxRows(u.id, s.m!.v)).map((r) => `${r.context_key} ${r.is_revision === true ? "visit" : "official"}`).sort(), "two in the Library, two in the path, none in the other")
+      .toEqual(["individual official", "individual visit", `${keyOf(s.p!)} official`, `${keyOf(s.p!)} official`]);
+
+    const history = await queue();
+    await history.getByRole("button", { name: /^Granted/ }).click();
+    const used = cards(history, "one", `Learning Path: ${PATH}`);
+    await expect(used.getByRole("link", { name: "Opened retake: passed · 80%", exact: true })).toHaveAttribute("href", `/${slug()}/courses/${s.m!.id}/attempts/${retake}`);
+    await expect(used.getByText("30% · failed", { exact: true }), "the result when it was asked for").toBeVisible();
+    await history.close();
+  });
+
+  test("(at5) a path the learner does not hold is refused; two requests at once make one; a declined one opens no retake, and the step says why", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.two!;
+    await take("two", s.p!, "failed", 0.4);
+    const forged = await ask("two", inPath(s.q!));
+    expect(forged.status(), `a path not held: ${await forged.text()}`).toBe(400);
+    expect(await requestsOf(u.id, s.m!.id), "nothing written").toEqual([]);
+
+    const both = await Promise.all([ask("two", inPath(s.p!)), ask("two", inPath(s.p!))]);
+    expect(both.map((r) => r.status()).sort(), "one accepted, one refused").toEqual([200, 409]);
+    expect((await both.find((r) => r.status() === 409)!.json()).error).toContain("already have an open attempt request");
+    const [row, ...more] = await requestsOf(u.id, s.m!.id);
+    expect([row.status, row.context_key, more.length]).toEqual(["pending", keyOf(s.p!), 0]);
+
+    const page = await queue();
+    const card = cards(page, "two", `Learning Path: ${PATH}`);
+    await card.getByPlaceholder("Optional note to the learner").fill("Please read module 2 first");
+    const decided = await press(page, card.getByRole("button", { name: "Decline", exact: true }), "PATCH", `/api/attempt-requests/${row.id}`);
+    expect(decided.status, JSON.stringify(decided.answer)).toBe(200);
+    await page.close();
+    expect((await requestsOf(u.id, s.m!.id)).map((r) => [r.status, r.decision_note, r.used_at])).toEqual([["rejected", "Please read module 2 first", null]]);
+
+    const step = await pathPage("two", s.p!);
+    await expect(step.getByText("A previous attempt request was declined. Note: Please read module 2 first", { exact: true })).toBeVisible();
+    await expect(startGranted(step)).toHaveCount(0);
+    await expect(askButton(step), "the learner may ask again").toHaveCount(1);
+    await step.close();
+    // openedBy checks the row: a review visit, not an official attempt.
+    await openedBy(s.ctx.two!.request, u, launchOf(s.m!, s.p!), true);
+  });
+
+  test("(at6) a bulk grant in the path: the learners who failed there, and no one who failed the Library only; two launches at once use a grant once", async () => {
+    test.setTimeout(300_000);
+    const libraryFail = await take("three", undefined, "failed", 0.2);
+    await take("four", undefined, "failed", 0.2);
+    await take("three", s.p!, "failed", 0.4);
+    const libraryBefore = await resultOf(libraryFail);
+    const oneBefore = await requestsOf(s.users.one!.id, s.m!.id);
+
+    const page = await queue();
+    const where = page.getByTestId("bulk-grant-in");
+    await expect(where.locator("option"), "the products that hold M").toHaveText(["Grant in: Library", `Grant in: Learning Path: ${OTHER}`, `Grant in: Learning Path: ${PATH}`]);
+    await where.selectOption(s.p!);
+    const bulk = await press(page, page.getByRole("button", { name: "Grant all failed", exact: true }), "POST", "/api/attempt-requests/bulk");
+    expect(bulk.sent).toMatchObject({ courseId: s.m!.id, context: inPath(s.p!) });
+    expect(bulk.status, JSON.stringify(bulk.answer)).toBe(200);
+    expect(bulk.answer, "learners two and three").toMatchObject({ context: inPath(s.p!), granted: 2, skipped: 0, skipped_live_retake: 0, failed_total: 2 });
+    await expect(page.getByText(`Learning Path: ${PATH} · Granted 2 extra attempts.`)).toBeVisible();
+    await page.close();
+
+    const open = async (who: Who) => (await requestsOf(s.users[who]!.id, s.m!.id)).map((r) => [r.status, r.source, r.context_key]);
+    const grantInPath = ["approved", "bulk", keyOf(s.p!)];
+    expect(await open("two"), "asked and declined before, granted now").toEqual([["rejected", "request", keyOf(s.p!)], grantInPath]);
+    expect(await open("three"), "failed in both: the path's grant only").toEqual([grantInPath]);
+    expect(await open("four"), "failed the Library only: nothing").toEqual([]);
+    expect(await requestsOf(s.users.one!.id, s.m!.id), "passed the path's retake: nothing new").toEqual(oneBefore);
+
+    const u = s.users.three!;
+    const req = s.ctx.three!.request;
+    const [grant] = await requestsOf(u.id, s.m!.id);
+    await openedBy(req, u, launchOf(s.m!), true);
+    expect((await grantRow(grant.id)).used_at, "a Library launch does not use the path's grant").toBeNull();
+    const known = new Set(await attemptIds(u.id));
+    const answers = await Promise.all([served(req, launchOf(s.m!, s.p!)), served(req, launchOf(s.m!, s.p!))]);
+    const opened = (await ctxRows(u.id)).filter((r) => !known.has(r.id));
+    expect(opened.map((r) => [r.context_key, r.is_revision, r.status]), "one retake").toEqual([[keyOf(s.p!), false, "in_progress"]]);
+    expect(answers.map((a) => registrationOf(a.src)), "both launches run it").toEqual([opened[0].id, opened[0].id]);
+    expect((await grantRow(grant.id)).used_attempt_id).toBe(opened[0].id);
+    expect(await resultOf(libraryFail), "the Library's result as it was").toEqual(libraryBefore);
+
+    // The same button for the Library finds the other two, so the path's count above was the path's own.
+    const library = await s.adminCtx!.request.post(`/api/attempt-requests/bulk?orgSlug=${slug()}`, { data: { courseId: s.m!.id, context: { kind: "individual" } } });
+    expect(library.status(), await library.text()).toBe(200);
+    expect(await library.json(), "learners three and four").toMatchObject({ context: { kind: "individual" }, granted: 2, failed_total: 2 });
+    expect(await open("four")).toEqual([["approved", "bulk", "individual"]]);
+  });
+
+  test("(at7) a passed step: the administrator confirms; the failed retake keeps the step done and the path completed", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.five!;
+    await take("five", s.q!, "passed", 0.9);
+    const completion = await pathCompletions(s.q!, u.id);
+    expect(completion.length, "the path is completed").toBe(1);
+    const passed = await pathPage("five", s.q!);
+    await expect(passed.getByText("Completed", { exact: true })).toBeVisible();
+    await expect(askButton(passed), "a passed step offers no button").toHaveCount(0);
+    await passed.close();
+
+    const asked = await ask("five", inPath(s.q!));
+    expect(asked.status(), await asked.text()).toBe(200);
+    const [row] = await requestsOf(u.id, s.m!.id);
+    const page = await queue();
+    const card = cards(page, "five", `Learning Path: ${OTHER}`);
+    await expect(card).toContainText("This learner passed (90 %).");
+    const approve = card.getByRole("button", { name: "Approve", exact: true });
+    await expect(approve, "not before the confirmation").toBeDisabled();
+    await card.getByRole("checkbox").check();
+    await expect(approve, "nor without a reason").toBeDisabled();
+    await card.getByRole("textbox").fill("Yearly refresher");
+    const decided = await press(page, approve, "PATCH", `/api/attempt-requests/${row.id}`);
+    expect(decided.status, JSON.stringify(decided.answer)).toBe(200);
+    await page.close();
+    expect((await requestsOf(u.id, s.m!.id)).map((r) => [r.status, r.override_confirmed, r.decision_note])).toEqual([["approved", true, "Yearly refresher"]]);
+
+    // The done step starts and resumes its retake in the path.
+    const granted = await pathPage("five", s.q!);
+    await expect(startGranted(granted)).toHaveAttribute("href", launchOf(s.m!, s.q!));
+    await granted.close();
+    const retake = await take("five", s.q!, "failed", 0.2);
+    expect((await grantRow(row.id)).used_attempt_id).toBe(retake);
+
+    const after = await pathPage("five", s.q!);
+    await expect(after.getByText("Completed", { exact: true }), "the step stays done").toBeVisible();
+    await expect(after.getByTestId("path-step-label")).toHaveText("Passed Earlier");
+    await expect(after.getByRole("heading", { name: /^You finished this path/ }), "the path stays completed").toBeVisible();
+    await expect(askButton(after), "its latest result failed: the learner may ask").toHaveCount(1);
+    await after.close();
+    expect(await pathCompletions(s.q!, u.id), "the one completion row").toEqual(completion);
+  });
+
+  // Last in its block: it alone depends on the target's configuration (IMPERSONATION_SECRET on the app server), as (3c).
+  test("(at8) a view-only entry shows the failed step and no button; the learner's own session shows it", async () => {
+    test.setTimeout(300_000);
+    const u = s.users.view!;
+    const ctx = s.ctx.view!;
+    await take("view", s.p!, "failed", 0.3);
+    await markPlatformOwner(u.id);
+    s.platformOwner = u.id;
+    const own = await pathPage("view", s.p!);
+    await expect(askButton(own), "their own session").toHaveCount(1);
+    await own.close();
+    const start = await ctx.request.post("/api/super/impersonate", { data: { org_id: s.org!.id, reason: "lifecycle spec 68, a view-only path page" } });
+    expect(start.status(), `impersonate → ${start.status()} (the target needs IMPERSONATION_SECRET): ${await start.text()}`).toBeLessThan(400);
+    try {
+      expect(await (await ctx.request.get("/api/super/impersonate")).text(), "the entry is active for this organisation").toContain(s.org!.id);
+      const page = await pathPage("view", s.p!);
+      await expect(page.getByText("Not passed", { exact: true }), "the same failed step").toHaveCount(1);
+      await expect(askButton(page), "view-only: no button").toHaveCount(0);
+      await page.close();
+    } finally {
+      const end = await ctx.request.delete("/api/super/impersonate");
+      expect(end.status(), `end impersonation → ${end.status()}`).toBeLessThan(400);
+    }
+    const back = await pathPage("view", s.p!);
+    await expect(askButton(back), "the entry over").toHaveCount(1);
+    await back.close();
   });
 });
