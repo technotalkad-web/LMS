@@ -493,7 +493,7 @@ console.log("\n(b) each one is a link that says Preview; on a learner page, only
   const pathPage = sources.get("app/[org]/(learner)/paths/[pathId]/page.tsx") ?? "";
   eq("the path page hands canPreview to every StepCard", /<StepCard[\s\S]{0,400}?canPreview=\{canPreview\}[\s\S]{0,40}?\/>/.test(pathPage), true);
   eq("the path page's step Preview sits outside the Start/Locked/Coming soon choice (every step)",
-    /\{inProgress \? "Resume" : "Launch"\}\s*<\/Link>\s*\)\}(?:[\s\S]{0,400}?\{step\.official_attempt_id !== null && [\s\S]{0,800}?View your answers\s*<\/Link>\s*\)\})?[\s\S]{0,300}?\{canPreview && \(\s*<Link\s+href=\{`\/\$\{orgSlug\}\/courses\/\$\{step\.course_id\}\/launch\?mode=preview`\}/.test(pathPage), true);
+    /\{retry\.kind === "granted" \? "Start granted attempt" : inProgress \? "Resume" : "Launch"\}\s*<\/Link>\s*\)\}(?:\s*\{\(retry\.kind === "ask" \|\| retry\.kind === "rejected"\) && \(\s*<RequestAttemptButton [^>]*\/>\s*\)\})?(?:[\s\S]{0,400}?\{step\.official_attempt_id !== null && [\s\S]{0,800}?View your answers\s*<\/Link>\s*\)\})?[\s\S]{0,300}?\{canPreview && \(\s*<Link\s+href=\{`\/\$\{orgSlug\}\/courses\/\$\{step\.course_id\}\/launch\?mode=preview`\}/.test(pathPage), true);
 }
 
 console.log("\n(c) a launch link that says Preview carries the mode");

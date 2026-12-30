@@ -29,7 +29,9 @@
  *       state); the shown steps numbered without a gap; a step locked only by
  *       a hidden step carries the plain "Locked" (no reason); the lock is the
  *       launch's rule (strict and random order, release dates, D14);
- *   (g) resolvedStepRule: the step's own rule, else the course's (step 8).
+ *   (g) resolvedStepRule: the step's own rule, else the course's (step 8);
+ *   (h) stepRetry: a step that cannot be started now says nothing about
+ *       another attempt, whatever waits on it (step 37).
  *
  * No database. The SQL twin is asserted on the same readings in the
  * rehearsal (assert-0107-*.sql).
@@ -38,7 +40,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { pathDisplay, pathProgress, pathStepStatus, resolvedStepRule, type PathAttempt, type PathGrant, type PathProgressInput, type PathStepFact, type PathStepInput } from "../../lib/paths/progress";
+import { pathDisplay, pathProgress, pathStepStatus, resolvedStepRule, stepMayAsk, stepRetry, type PathAttempt, type PathGrant, type PathProgressInput, type PathStepFact, type PathStepInput } from "../../lib/paths/progress";
 import { contextKindOfKey } from "../../lib/scoring/context";
 
 let pass = 0, fail = 0;
@@ -506,6 +508,26 @@ eq("a step's true over a course's false, and false over true",
   [resolvedStepRule(true, false), resolvedStepRule(false, true)], [true, false]);
 eq("no step rule (null, or absent without 0107): the course's; a course's null reads false",
   [resolvedStepRule(null, true), resolvedStepRule(undefined, true), resolvedStepRule(null, null), resolvedStepRule(undefined, undefined)], [true, true, false, false]);
+
+console.log("\n(h) stepRetry: only a step that can be started now says anything");
+{
+  // C2 failed in the path and an attempt on it is granted; what comes before it decides.
+  const second = (over: { attempts?: PathAttempt[]; releaseAt?: string; grants?: PathGrant[] } = {}) =>
+    pathDisplay(
+      run({ steps: [step(C1, 1), step(C2, 2, true, over.releaseAt ?? null)], attempts: over.attempts ?? [row(2, C2, P, "failed", 2)], grants: over.grants ?? [grant(1, C2, P, null, 3)] }),
+      [C1, C2], "strict"
+    ).steps[1];
+  const locked = second();
+  eq("locked behind an open step, a granted attempt waiting: nothing", [locked.state, locked.grant_available, stepRetry(locked, null)], ["locked", true, { kind: "none" }]);
+  const early = second({ attempts: [row(1, C1, P, "passed", 1), row(2, C2, P, "failed", 2)], releaseAt: "2099-01-01T00:00:00Z" });
+  eq("not released yet, a granted attempt waiting: nothing", [early.state, stepRetry(early, null)], ["unreleased", { kind: "none" }]);
+  const running = second({ attempts: [row(2, C2, P, "failed", 2), row(3, C2, P, "open", 4)], grants: [grant(1, C2, P, A(3), 4)] });
+  eq("locked, a granted retake running: nothing", [running.state, running.retake_live, stepRetry(running, null)], ["locked", true, { kind: "none" }]);
+  const failed = second({ grants: [] });
+  eq("locked and failed: nothing, and the page need not read the requests", [stepRetry(failed, null), stepMayAsk(failed)], [{ kind: "none" }, false]);
+  const open = second({ attempts: [row(1, C1, P, "passed", 1), row(2, C2, P, "failed", 2)] });
+  eq("…the step before it done: the granted attempt", [open.state, stepRetry(open, null)], ["current", { kind: "granted", expiresAt: null }]);
+}
 
 // The fact rows are a required input with no default (O1-i): leaving them out
 // is a type error, so no caller judges every step by today's rule by accident.

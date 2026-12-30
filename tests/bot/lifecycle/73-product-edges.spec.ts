@@ -474,7 +474,7 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
     expect(redirectTarget(next), `Continue: ${describe(next)}`).toBe(`${pathUrl(three)}?failed=1`);
     await onPage(s.fCtx!, redirectTarget(next)!, async (page) => {
       await expect(page.getByTestId("continue-failed-banner")).toHaveText(
-        "This module needs a pass to complete this step. To try again, contact your administrator."
+        "This module needs a pass to complete this step. You can ask for another attempt below."
       );
       expect(await launchLinks(page, slug(), M), "step 1 opens again").toEqual([launchUrl(M, three)]);
       await expect(page.getByTestId("step-locked"), "step 2 stays locked").toHaveCount(1);

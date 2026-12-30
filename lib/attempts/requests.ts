@@ -22,6 +22,7 @@ import { resolveEmailsStrict } from "@/lib/users/emails";
 import { RECIPIENTS_UNREADABLE, addMailOutcome, mailCounts, sendMany, sendNotification, type MailOutcome } from "@/lib/notifications/send";
 import { ADMIN_REQUEST_OWN_CALLS, countCalls, openRun, recordRecipientsUnreadable, requestBudget, spendCalls, type MailBudget, type MailRun } from "@/lib/notifications/smtp-state";
 import { countingMemberIds, resolveOrgMembership } from "@/lib/auth/org-membership";
+import type { RequestPlace } from "./request-context";
 // Type only: the forced restart takes its notifier as an argument.
 import type { ForceRestartNotify } from "./force-restart";
 
@@ -64,6 +65,8 @@ export async function notifyAdminsOfRequest(
     orgSlug: string;
     origin: string;
     courseTitle: string;
+    /** The product the learner asked in: a path is named. */
+    place: RequestPlace;
     learnerEmail: string;
     learnerName?: string | null;
     reason: string | null;
@@ -92,7 +95,7 @@ export async function notifyAdminsOfRequest(
     const link = args.origin ? `${args.origin}/${args.orgSlug}/attempt-requests` : "";
     const who = args.learnerName ? `${args.learnerName} (${args.learnerEmail})` : args.learnerEmail;
     const body =
-      `**${who}** has requested another attempt at **${args.courseTitle}**.\n\n` +
+      `**${who}** has requested another attempt at **${args.courseTitle}**${whereUsed(args.place).words}.\n\n` +
       (args.reason ? `> ${args.reason}\n\n` : "") +
       `Review and approve or decline it in the Attempt Requests queue.`;
     const run = await openRun({ organizationId: args.orgId, budget, db: svc });
@@ -139,9 +142,31 @@ async function recipientCounts(
 }
 
 /**
+ * Where an extra attempt is used (ADR 0024 step 37): the page the learner
+ * opens it from and the words that name it. A grant for a path or a journey
+ * can be used nowhere else, so its mail never points at the Library course. A
+ * journey's mail has no link: whether its page is open is the journey
+ * switch's to say, which this file does not read.
+ */
+function whereUsed(place: RequestPlace): { words: string; relaunch: string; button: { label: string; page: (courseId: string) => string } | null } {
+  if (place.kind === "path") {
+    return {
+      words: place.name ? ` in the Learning Path **${place.name}**` : " in a Learning Path",
+      relaunch: "Relaunch the course from this Learning Path",
+      button: { label: "Open path", page: () => `paths/${place.pathId}` },
+    };
+  }
+  if (place.kind === "journey") {
+    return { words: " in your journey", relaunch: "Relaunch the course from your journey", button: null };
+  }
+  return { words: "", relaunch: "Relaunch the course", button: { label: "Go to course", page: (courseId) => `courses/${courseId}` } };
+}
+
+/**
  * Email a learner that their attempt request was approved or declined (or
  * that an administrator granted them an attempt), when their membership in
- * the org counts. Fail-soft.
+ * the org counts. Fail-soft. The mail names and links the product the row
+ * belongs to (`place`), which every caller states.
  *
  * The outcome is for the administrator at the screen (ADR 0029 rule T4):
  * emailed or not, or nobody emailed because the learner's membership could
@@ -157,6 +182,8 @@ export async function notifyLearnerOfDecision(
     origin: string;
     courseId: string;
     courseTitle: string;
+    /** The row's own context: where the attempt is used. */
+    place: RequestPlace;
     learner: { id: string; email: string };
     approved: boolean;
     note?: string | null;
@@ -172,7 +199,8 @@ export async function notifyLearnerOfDecision(
     const counts = await recipientCounts(svc, args.orgId, args.learner.id, args.counting);
     if (counts === "unreadable") return RECIPIENTS_UNREADABLE;
     if (!counts) return mailCounts([]);
-    const courseLink = args.origin ? `${args.origin}/${args.orgSlug}/courses/${args.courseId}` : "";
+    const where = whereUsed(args.place);
+    const link = args.origin && where.button ? `${args.origin}/${args.orgSlug}/${where.button.page(args.courseId)}` : "";
     const note = args.note?.trim();
     let body: string;
     let subject: string;
@@ -182,13 +210,13 @@ export async function notifyLearnerOfDecision(
         ? `\n\nPlease use it before **${new Date(args.expiresAt).toLocaleDateString()}**.`
         : "";
       body =
-        `Good news — you've been granted another official attempt at **${args.courseTitle}**.\n\n` +
-        `Relaunch the course to start a fresh attempt. Your first result stays on record; this new attempt becomes your official one.${when}` +
+        `Good news — you've been granted another official attempt at **${args.courseTitle}**${where.words}.\n\n` +
+        `${where.relaunch} to start a fresh attempt. Your first result stays on record; this new attempt becomes your official one.${when}` +
         (note ? `\n\n_Note from your administrator:_ ${note}` : "");
     } else {
       subject = `Attempt request declined: ${args.courseTitle}`;
       body =
-        `Your request for another attempt at **${args.courseTitle}** was not approved.` +
+        `Your request for another attempt at **${args.courseTitle}**${where.words} was not approved.` +
         (note ? `\n\n_Note from your administrator:_ ${note}` : "");
     }
     const sent = await sendNotification(
@@ -200,12 +228,12 @@ export async function notifyLearnerOfDecision(
           org_name: args.orgName,
           course_name: args.courseTitle,
           course_id: args.courseId,
-          direct_link: courseLink,
+          direct_link: link,
         },
         override: {
           subject,
           body_md: body,
-          buttons: args.approved && courseLink ? [{ label: "Go to course", url: courseLink }] : [],
+          buttons: args.approved && where.button && link ? [{ label: where.button.label, url: link }] : [],
         },
       },
       args.run ? { run: args.run } : {}

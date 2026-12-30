@@ -125,11 +125,11 @@ console.log("\nthe 503 codes are plain sentences; the bulk panel prints skipped_
   const grant = queue.slice(queue.indexOf("async function grant()"), queue.indexOf("return (", queue.indexOf("async function grant()")));
   eq("the bulk answer's type reads skipped_live_retake", /skipped\?: number;\s*skipped_live_retake\?: number;\s*failed_total\?: number;/.test(grant), true);
   eq("\"nothing to grant\" only when failed_total is 0 AND no learner was skipped for a live retake", [
-    /const liveRetake = j\.skipped_live_retake \?\? 0;\s*if \(\(j\.failed_total \?\? 0\) === 0 && liveRetake === 0\) \{\s*setMsg\("No learners have failed this module's official attempt — nothing to grant\."\);\s*\} else \{/.test(grant),
+    /const liveRetake = j\.skipped_live_retake \?\? 0;\s*if \(\(j\.failed_total \?\? 0\) === 0 && liveRetake === 0\) \{\s*setMsg\(`\$\{where\}No learners have failed this module's official attempt — nothing to grant\.`\);\s*\} else \{/.test(grant),
     count(queue, "nothing to grant"),
   ], [true, 1]);
   eq("the result line prints the live-retake count beside the open-grant count", inOrderIn(grant, [
-    "`Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? \"\" : \"s\"}`",
+    "`${where}Granted ${j.granted ?? 0} extra attempt${j.granted === 1 ? \"\" : \"s\"}`",
     "((j.skipped ?? 0) > 0 ? ` · ${j.skipped} already had an open grant` : \"\")",
     "(liveRetake > 0 ? ` · ${liveRetake} had a granted retake in progress` : \"\")",
   ]), true);

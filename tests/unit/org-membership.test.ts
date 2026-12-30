@@ -2038,7 +2038,7 @@ async function main() {
 
         // ---- the attempt request, to the administrators ----
         const asked = (org: typeof LIVE) => notifyAdminsOfRequest(svc(), {
-          orgId: org.id, orgName: org.name, orgSlug: org.slug, origin: "", courseTitle: "Course L",
+          orgId: org.id, orgName: org.name, orgSlug: org.slug, origin: "", courseTitle: "Course L", place: { kind: "individual" as const },
           learnerEmail: "learner@example.test", learnerName: "Learner", reason: null,
         });
         mailWorld();
@@ -2053,7 +2053,7 @@ async function main() {
 
         // ---- one person's mail: an attempt decision, a ticket reply ----
         const decide = (org: typeof LIVE, who: string, counting?: ReadonlySet<string>) => notifyLearnerOfDecision(svc(), {
-          orgId: org.id, orgName: org.name, orgSlug: org.slug, origin: "", courseId: "c-live", courseTitle: "Course L",
+          orgId: org.id, orgName: org.name, orgSlug: org.slug, origin: "", courseId: "c-live", courseTitle: "Course L", place: { kind: "individual" as const },
           learner: { id: who, email: `${who}@example.test` }, approved: true, note: null, expiresAt: null, ...(counting ? { counting } : {}),
         });
         const reply = (org: typeof LIVE, who: string) => notifyRequesterOfTicket(svc(), {
@@ -2107,7 +2107,7 @@ async function main() {
           // A forced restart's notifier keeps its mails' outcome for the
           // upload's answer (beside the restart's report, never inside it).
           const regrant = (who: string) => ({
-            orgId: LIVE.id, orgName: LIVE.name, orgSlug: LIVE.slug, origin: "", courseId: "c-live", courseTitle: "Course L",
+            orgId: LIVE.id, orgName: LIVE.name, orgSlug: LIVE.slug, origin: "", courseId: "c-live", courseTitle: "Course L", place: { kind: "individual" as const },
             learner: { id: who, email: `${who}@example.test` }, approved: true, note: null, expiresAt: null, counting: new Set(["u-act", "u-act2"]),
           });
           mailWorld();

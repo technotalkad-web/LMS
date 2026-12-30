@@ -27,16 +27,21 @@ import {
   pathProgress,
   pathStepLabel,
   resolvedStepRule,
+  stepMayAsk,
+  stepRetry,
   type PathDisplayStep,
+  type StepRetry,
 } from "@/lib/paths/progress";
 import {
   NO_PATH_TERMS,
   readGrantRows,
   readPathAttempts,
   readPathCompletions,
+  readPathRequests,
   readPathStepFacts,
   readPathTerms,
 } from "@/lib/paths/facts-read";
+import { RequestAttemptButton } from "../../courses/[courseId]/request-attempt-button";
 
 type PathRow = {
   id: string;
@@ -88,6 +93,8 @@ type StepView = {
   multiLanguage: boolean;
   /** The course hides its attempts from the learners (0072): no link to the answers, whose page would refuse it. */
   answersHidden: boolean;
+  /** Another attempt on this step in this path: asked for, granted, running, or none (stepRetry). */
+  retry: StepRetry;
 };
 
 /**
@@ -110,6 +117,12 @@ type StepView = {
  * shows a notice instead of the steps: a step is never shown locked or not
  * done on a guess. On a database without 0107 the facts read as none, and
  * the terms and the completion read as none (no due date, never Completed).
+ *
+ * Another attempt (ADR 0024 step 37): a step whose latest result failed
+ * offers "Request another attempt", in this path only. The learner's requests
+ * in the path are one read more, made only when a step can ask. When it
+ * fails, and on a database without 0107, no step offers anything and the rest
+ * of the page is as before. A view-only entry shows none of it.
  */
 export default async function LearningPathDetailPage({
   params,
@@ -124,7 +137,7 @@ export default async function LearningPathDetailPage({
   const sp = await searchParams;
   const continueBanner: "failed" | "saving" | "end" | null =
     sp.failed === "1" ? "failed" : sp.saving === "1" ? "saving" : sp.end === "1" ? "end" : null;
-  const { user, org, role } = await requireOrgAccess(orgSlug);
+  const { user, org, role, impersonation } = await requireOrgAccess(orgSlug);
   // ADR 0024 step 23 ("Buttons"): each step offers the report-viewing roles
   // a Preview beside Start. It opens the course outside this path (no
   // ?lp=), so it has no Continue and leaves the path's record alone.
@@ -273,8 +286,18 @@ export default async function LearningPathDetailPage({
         label: label === null ? null : PATH_STEP_LABEL_TEXT[label],
         multiLanguage: false,
         answersHidden: course?.show_attempts_history === false,
+        retry: { kind: "none" },
       };
     });
+    if (impersonation === null) {
+      const requests = display.steps.some(stepMayAsk) ? await readPathRequests(supabase, user.id, pathId) : null;
+      // 42703: a database without 0107, a known state and not a failure to log on every view.
+      if (requests && !requests.ok && requests.code !== "42703") console.warn(JSON.stringify({ event: "path_requests_unreadable", path_id: pathId, code: requests.code }));
+      views = views.map((v) => ({
+        ...v,
+        retry: stepRetry(v.step, requests?.ok ? requests.byCourse.get(v.step.course_id.toLowerCase()) ?? null : "unread"),
+      }));
+    }
     // ADR 0024 P2-9 (step 27 (c)): a step the learner can launch whose course
     // has two or more active languages offers "Change language", which opens
     // the launch's own picker in this path's context (the course page's menu
@@ -304,6 +327,15 @@ export default async function LearningPathDetailPage({
   }
 
   const pct = total === 0 ? 0 : Math.round((done / total) * 100);
+  // The banner's second sentence follows the steps that still need a pass: ask
+  // below when one can, nothing more while an attempt is asked for or granted,
+  // else the administrator, as before.
+  const retries = views.filter((v) => !v.step.done).map((v) => v.retry.kind);
+  const failedNext = retries.some((k) => k === "ask" || k === "rejected")
+    ? " You can ask for another attempt below."
+    : retries.some((k) => k !== "none")
+      ? ""
+      : " To try again, contact your administrator.";
   const dueLabel = dueAt ? new Date(dueAt).toISOString().slice(0, 10) : null;
 
   return (
@@ -321,9 +353,7 @@ export default async function LearningPathDetailPage({
           className="border border-amber-200 bg-amber-50 text-amber-900 rounded-xl px-4 py-3 text-sm flex items-start gap-2"
         >
           <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
-          <span>
-            This module needs a pass to complete this step. To try again, contact your administrator.
-          </span>
+          <span>{`This module needs a pass to complete this step.${failedNext}`}</span>
         </div>
       )}
       {continueBanner === "saving" && (
@@ -505,6 +535,8 @@ function StepCard({
   // official rows only, ADR 0014 steps 6 and 12).
   const inProgress = step.open_attempt && !isCompleted;
   const score = step.latest_score;
+  const retry = view.retry;
+  const launchHref = `/${orgSlug}/courses/${step.course_id}/launch?lp=${pathId}`;
   // Show the schedule on every future-dated step — including ones that are
   // also prereq-locked — so learners can see the whole upcoming calendar.
   const showsReleaseDate =
@@ -565,9 +597,24 @@ function StepCard({
                 {view.label}
               </span>
             )}
-            {inProgress && (
+            {inProgress && retry.kind !== "running" && (
               <span className="text-[10px] uppercase tracking-wide font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
                 In progress
+              </span>
+            )}
+            {retry.kind === "running" && (
+              <span className="text-[10px] uppercase tracking-wide font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                Official retake in progress
+              </span>
+            )}
+            {retry.kind === "granted" && (
+              <span className="text-[10px] uppercase tracking-wide font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                Official retake
+              </span>
+            )}
+            {step.failed && isCurrent && (
+              <span className="text-[10px] uppercase tracking-wide font-bold px-2 py-0.5 rounded bg-red-50 text-red-700">
+                Not passed
               </span>
             )}
             {showsReleaseDate && (
@@ -603,6 +650,28 @@ function StepCard({
               </span>
             )}
           </div>
+          {/* The course page's words for the same states. */}
+          {retry.kind === "granted" && (
+            <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 mt-3">
+              You&apos;ve been granted another attempt. Launch the course to start fresh — your new result replaces the
+              previous one.
+              {retry.expiresAt ? (
+                <> Use it before{" "}
+                  <strong>{new Date(retry.expiresAt).toLocaleDateString()}</strong>.</>
+              ) : null}
+            </p>
+          )}
+          {retry.kind === "pending" && (
+            <p className="text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 mt-3">
+              Your request for another attempt is under review.
+            </p>
+          )}
+          {retry.kind === "rejected" && (
+            <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 mt-3">
+              A previous attempt request was declined.
+              {retry.note ? <> Note: {retry.note}</> : null}
+            </p>
+          )}
         </div>
 
         {/* CTA */}
@@ -629,6 +698,16 @@ function StepCard({
             >
               <Lock className="w-4 h-4" /> Locked
             </button>
+          ) : isCompleted && (retry.kind === "granted" || retry.kind === "running") ? (
+            // A done step's retake is started and resumed here: the course
+            // page is the course on its own.
+            <Link
+              href={launchHref}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-lg text-sm font-semibold transition-colors shadow-sm"
+            >
+              <PlayCircle className="w-4 h-4" />
+              {retry.kind === "granted" ? "Start granted attempt" : "Resume"}
+            </Link>
           ) : isCompleted ? (
             <Link
               href={`/${orgSlug}/courses/${step.course_id}`}
@@ -638,12 +717,15 @@ function StepCard({
             </Link>
           ) : (
             <Link
-              href={`/${orgSlug}/courses/${step.course_id}/launch?lp=${pathId}`}
+              href={launchHref}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-lg text-sm font-semibold transition-colors shadow-sm"
             >
               <PlayCircle className="w-4 h-4" />
-              {inProgress ? "Resume" : "Launch"}
+              {retry.kind === "granted" ? "Start granted attempt" : inProgress ? "Resume" : "Launch"}
             </Link>
+          )}
+          {(retry.kind === "ask" || retry.kind === "rejected") && (
+            <RequestAttemptButton orgSlug={orgSlug} courseId={step.course_id} pathId={pathId} />
           )}
           {/* The path's attempts are not on the course page (ADR 0024 step 42),
               so the way to the learner's answers is here: the attempt the

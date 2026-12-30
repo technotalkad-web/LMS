@@ -162,7 +162,7 @@ function shapes() {
 async function stepRule() {
   console.log("\n4. readPathStepRule: the path, the step and its rule");
   const world = (over: { path?: Row; step?: Row | null; course?: Row } = {}) => ({
-    learning_paths: [{ id: PATH, organization_id: ORG, is_active: true, ...over.path }],
+    learning_paths: [{ id: PATH, organization_id: ORG, is_active: true, name: "Path P", ...over.path }],
     learning_path_courses: over.step === null ? [] : [{ path_id: PATH, course_id: COURSE, pass_required: null, ...over.step }],
     courses: [{ id: COURSE, organization_id: ORG, pass_required: false, ...over.course }],
   });
@@ -182,11 +182,11 @@ async function stepRule() {
   r = await ask(world({ course: { organization_id: OTHER_ORG } }));
   eq("a course of another organisation refuses", r.answer, no("not_a_step"));
   r = await ask(world({ step: { pass_required: true }, course: { pass_required: false } }));
-  eq("the step requires a pass, the course does not: required", r.answer, { ok: true, passRequired: true });
+  eq("the step requires a pass, the course does not: required", r.answer, { ok: true, passRequired: true, pathName: "Path P" });
   r = await ask(world({ step: { pass_required: false }, course: { pass_required: true } }));
-  eq("the step requires none, the course does: not required", r.answer, { ok: true, passRequired: false });
+  eq("the step requires none, the course does: not required", r.answer, { ok: true, passRequired: false, pathName: "Path P" });
   r = await ask(world({ course: { pass_required: true } }));
-  eq("the step sets no rule: the course's", r.answer, { ok: true, passRequired: true });
+  eq("the step sets no rule: the course's", r.answer, { ok: true, passRequired: true, pathName: "Path P" });
   eq(`…in ${PATH_STEP_RULE_CALLS} calls, each counted`, [r.tables.length, r.counted], [PATH_STEP_RULE_CALLS, PATH_STEP_RULE_CALLS]);
   r = await ask(world({ course: { pass_required: true } }), { missing: ["learning_path_courses.pass_required"] });
   eq("a database without the step's rule refuses: the course's rule never stands in", r.answer, no("no_context_schema"));
