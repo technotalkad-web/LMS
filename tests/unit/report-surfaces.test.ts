@@ -15,14 +15,14 @@
  *   (i)   the course learners CSV: the strict grant read and its 503, the
  *         eight new columns in order, the strict grants into
  *         officialStatuses, the retake-aware progress, the visit reader;
- *   (ii)  the path learners CSV (PX): the standing verdict, the per-step
- *         progress without retakeIds, the revision-aware folds;
+ *   (ii)  the path Learners and Reports pages, the path learners CSV and the
+ *         paths index: path reports, not attempt folds (ADR 0024 step 43);
  *   (iii) the admin Learners page: the strict read used two ways, the
  *         "retake reset, no grant" predicate, the History expander;
- *   (iv)  the path Learners and path Reports pages, the org Reports page (its
+ *   (iv)  the org Reports page (its
  *         paged read in id order, and its score folds evaluated from the
  *         source against rows), the
- *         Course Reports tile, the journey-admin and learning-paths selects;
+ *         Course Reports tile, the journey-admin select;
  *   (v)   Analytics: the mapper, the folds, step 10 on the row and the lens,
  *         the roll-ups without retakeIds, the Due cell, the visit reads.
  *
@@ -169,17 +169,11 @@ console.log("\n(i) the course learners CSV (cookie-client route; twins grantSnap
   eq("Attempts and Last activity come from excludeAbandoned (revision rows dropped once the select carries the flag)", /const liveAttempts = excludeAbandoned\(myAttempts\);/.test(src) && /String\(liveAttempts\.length\)/.test(src), true);
 }
 
-console.log("\n(ii) the path learners CSV, PX (cookie-client route; twin standingVerdictOf)");
-{
-  const src = code(PX);
-  eq("the attempts select names is_revision with the fallback", fallbackSelect(src, "ATTEMPT_COLUMNS"), true);
-  eq("the final step's verdict is the STANDING one (standingVerdictOf), never statusOf", /standingVerdictOf\(official, uid, lastStepCourseId\)/.test(src) && !/\bstatusOf\(/.test(src), true);
-  const cp = callArgs(src, "courseProgress");
-  eq("the per-step courseProgress (it feeds pathProgress) passes exactly two arguments, no retakeIds", cp.map((a) => a.length), [2]);
-  eq("the not-started test is the courseStatus rule (excludeAbandoned)", /coursesDone === 0 && excludeAbandoned\(myAttempts\)\.length === 0/.test(src), true);
-  eq("the done-steps fold skips revision rows", /for \(const a of myAttempts\) \{\s*if \(isRevisionAttempt\(a\)\) continue;/.test(src), true);
-  eq("lastTouched folds excludeAbandoned rows (the select carries the flag)", /excludeAbandoned\(myAttempts\)\s*\.map\(\(a\) => a\.completed_at \?\? a\.started_at\)/.test(src), true);
-  eq("officialStatuses reads its grants through the service client, fail-soft (no { grants })", callArgs(src, "officialStatuses").map((a) => [a[0], a.length]), [["svc", 3]]);
+console.log("\n(ii) the path surfaces read the path's own report (lib/paths/report-read.ts; their behaviour: path-report-read.test.ts)");
+for (const f of [PL, PR, PX, PATHS_LIST]) {
+  const src = code(f);
+  eq(`${f}: the loader, no attempts read and no attempt fold`,
+    [/from "@\/lib\/paths\/report-read"/.test(src), /"course_attempts"|\b(?:officialStatuses|standingVerdictOf|statusOf|courseProgress|computeScoring)\(/.test(src)], [true, false]);
 }
 
 console.log("\n(iii) the admin Learners page, LP");
@@ -212,17 +206,8 @@ console.log("\n(iii) the admin Learners page, LP");
   eq("…deciders resolved to emails in one read (resolveEmails over the page's decider ids)", /resolveEmails\(svc, deciderIds\)/.test(src), true);
 }
 
-console.log("\n(iv) the path pages, the org Reports page, the Course Reports tile, journey-admin, the learning-paths list");
+console.log("\n(iv) the org Reports page, the Course Reports tile, journey-admin");
 {
-  const pl = code(PL);
-  eq("PL: the select names is_revision with the fallback", fallbackSelect(pl, "ATTEMPT_COLUMNS"), true);
-  eq("PL: the final step's STANDING verdict, never statusOf", /standingVerdictOf\(official, uid, lastStepCourseId\)/.test(pl) && !/\bstatusOf\(/.test(pl), true);
-  eq("PL: the not-started test is excludeAbandoned; the done fold skips revision rows", /coursesDone === 0 && excludeAbandoned\(myAttempts\)\.length === 0/.test(pl) && /for \(const a of myAttempts\) \{\s*if \(isRevisionAttempt\(a\)\) continue;/.test(pl), true);
-  const pr = code(PR);
-  eq("PR: both selects name is_revision with the fallback", fallbackSelect(pr, "PATH_ATTEMPT_COLUMNS") && fallbackSelect(pr, "ALL_ATTEMPT_COLUMNS"), true);
-  eq("PR: the aggregation loop skips revision rows first", /for \(const a of attempts\) \{\s*if \(isRevisionAttempt\(a\)\) continue;/.test(pr), true);
-  eq("PR: per-step passed / failed from the STANDING verdict, never statusOf", /const verdict = standingVerdictOf\(official, uid, cid\);\s*agg\.passed = verdict === "passed";\s*agg\.failed = verdict === "failed";/.test(pr) && !/\bstatusOf\(/.test(pr), true);
-
   const or = code(ORG_REPORTS);
   eq("org Reports: the select names is_revision with the fallback, the first page deciding", /const ATTEMPT_COLUMNS =\s*"[^"]*\bstatus\b[^"]*";/.test(or) && /readPagedWithOptionalColumn<unknown>\(\s*"is_revision",[\s\S]{0,400}?ATTEMPT_COLUMNS,\s*\{ maxPages: 500 \}\s*\)/.test(or), true);
   eq("org Reports: the pages are taken in id order, so they are disjoint (the preview filter inside, ADR 0024 P2-3)",
@@ -279,8 +264,6 @@ console.log("\n(iv) the path pages, the org Reports page, the Course Reports til
 
   const ja = code(JOURNEY_ADMIN);
   eq("journey-admin: the select names is_revision with the fallback; courseProgress takes two arguments", fallbackSelect(ja, "ATTEMPT_COLUMNS") && JSON.stringify(callArgs(ja, "courseProgress").map((a) => a.length)) === "[2]", true);
-  const lp = code(PATHS_LIST);
-  eq("learning-paths: the select names is_revision with the fallback; courseProgress takes two arguments", fallbackSelect(lp, "ATTEMPT_COLUMNS") && JSON.stringify(callArgs(lp, "courseProgress").map((a) => a.length)) === "[2]", true);
 }
 
 console.log("\n(v) Analytics");

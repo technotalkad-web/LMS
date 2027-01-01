@@ -27,7 +27,8 @@ export function LearnersFilters({
     not_started: number;
     in_progress: number;
     completed: number;
-    passed: number;
+    /** Left out where a learner is never "passed": a learning path. Then there is no such chip. */
+    passed?: number;
     failed: number;
   };
 }) {
@@ -73,7 +74,9 @@ export function LearnersFilters({
     { key: "not_started", label: "Not started", count: counts.not_started, tone: "border-line text-muted" },
     { key: "in_progress", label: "In progress", count: counts.in_progress, tone: "border-amber-300 text-amber-800" },
     { key: "completed", label: "Completed", count: counts.completed, tone: "border-indigo-300 text-indigo-800" },
-    { key: "passed", label: "Passed", count: counts.passed, tone: "border-emerald-300 text-emerald-800" },
+    ...(counts.passed === undefined
+      ? []
+      : [{ key: "passed", label: "Passed", count: counts.passed, tone: "border-emerald-300 text-emerald-800" }]),
     { key: "failed", label: "Failed", count: counts.failed, tone: "border-red-300 text-red-800" },
   ];
 

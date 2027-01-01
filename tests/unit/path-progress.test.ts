@@ -19,7 +19,7 @@
  *   (e) ruling A5 of the ADR's note of 2026-11-14: the older roll-up of the
  *       same name in lib/courses/progress-view.ts is deprecated (a pointer to
  *       step 43), its importers under app/, lib/ and components/ are exactly
- *       the three files of the dated list OLD_PATH_PROGRESS_IMPORTERS, and
+ *       the files of the dated list OLD_PATH_PROGRESS_IMPORTERS, and
  *       no file imports both functions;
  *   (f) pathDisplay (ADR 0024 P2-7; the owner's P2-Q1 answer, "Leave the
  *       step out", ruled in section 2 of the phase 2 plan): a hidden middle
@@ -349,8 +349,6 @@ const OLD_PATH_PROGRESS_IMPORTERS = {
   until: "the pull request that moves the last of these files onto the path views or lib/paths/progress.ts (ADR 0024 step 43, O1-k)",
   files: [
     "app/[org]/(admin)/analytics/page.tsx",
-    "app/[org]/(admin)/learning-paths/page.tsx",
-    "app/api/learning-paths/[id]/learners/export/route.ts",
   ],
 };
 
@@ -408,8 +406,7 @@ console.log(`\n(e) ruling A5: the old pathProgress (lib/courses/progress-view.ts
   const product = [...sources.keys()].filter((f) => /^(app|lib|components)\//.test(f));
   eq("its importers under app/, lib/ and components/ are exactly the dated list",
     product.filter(takesOld).sort(), [...OLD_PATH_PROGRESS_IMPORTERS.files].sort());
-  eq("the dated list holds at most the three files of ruling A5 and no duplicate",
-    [OLD_PATH_PROGRESS_IMPORTERS.files.length <= 3, new Set(OLD_PATH_PROGRESS_IMPORTERS.files).size === OLD_PATH_PROGRESS_IMPORTERS.files.length], [true, true]);
+  eq("of the three files of ruling A5 the dated list still holds one", OLD_PATH_PROGRESS_IMPORTERS.files.length, 1);
   // this file is left out: its control below holds import lines as strings
   eq("no file under app/, lib/, components/ or tests/ imports both pathProgress functions",
     [...sources.keys()].filter((f) => f !== "tests/unit/path-progress.test.ts" && takesOld(f) && takesNew(f)), []);

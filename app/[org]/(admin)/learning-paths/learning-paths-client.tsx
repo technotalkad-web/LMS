@@ -86,12 +86,15 @@ export function LearningPathsClient({
   scoringRules = {},
   scopesByPath = {},
   scopeOptions,
+  enrolledNotes,
 }: {
   orgSlug: string;
   paths: PathRow[];
   pathCourses: PathCourseRow[];
   pathAssignments: PathAssignmentRow[];
   pathEnrollees: PathEnrollee[];
+  /** By path id, when its enrolled learners could not be read, or not all of them: the words to show. */
+  enrolledNotes?: Record<string, string>;
   courseOptions: CourseOption[];
   memberOptions: MemberOption[];
   teamOptions: TeamOption[];
@@ -1268,12 +1271,8 @@ export function LearningPathsClient({
                         className="w-full text-left text-[11px] uppercase tracking-wider font-semibold text-muted hover:text-ink flex items-center justify-between"
                       >
                         <span>
-                          Enrolled learners (
-                          {
-                            pathEnrollees.filter((e) => e.path_id === p.id)
-                              .length
-                          }
-                          )
+                          Enrolled learners
+                          {enrolledNotes?.[p.id] ? "" : ` (${pathEnrollees.filter((e) => e.path_id === p.id).length})`}
                         </span>
                         <span>{showEnrollees[p.id] ? "Hide" : "Show"}</span>
                       </button>
@@ -1282,6 +1281,7 @@ export function LearningPathsClient({
                           enrollees={pathEnrollees.filter(
                             (e) => e.path_id === p.id
                           )}
+                          note={enrolledNotes?.[p.id]}
                         />
                       )}
                     </div>
@@ -1296,12 +1296,13 @@ export function LearningPathsClient({
   );
 }
 
-function PathEnrolledTable({ enrollees }: { enrollees: PathEnrollee[] }) {
+/** `note`: the learners could not be read, or not all of them; `enrollees` are those that were. */
+export function PathEnrolledTable({ enrollees, note }: { enrollees: PathEnrollee[]; note?: string }) {
   if (enrollees.length === 0) {
     return (
       <div className="mt-3 text-sm text-muted">
-        Nobody is enrolled yet. Add an assignee in the Assignments section
-        above.
+        {note ??
+          "Nobody is enrolled yet. Add an assignee in the Assignments section above."}
       </div>
     );
   }
@@ -1310,6 +1311,7 @@ function PathEnrolledTable({ enrollees }: { enrollees: PathEnrollee[] }) {
   );
   return (
     <div className="mt-3 border border-line rounded-xl overflow-x-auto bg-paper">
+      {note && <p className="px-4 py-2 text-xs text-muted">{note}</p>}
       <table className="w-full text-sm">
         <thead className="bg-canvas text-xs uppercase tracking-wide text-muted">
           <tr>
@@ -1322,26 +1324,12 @@ function PathEnrolledTable({ enrollees }: { enrollees: PathEnrollee[] }) {
         </thead>
         <tbody className="divide-y divide-line">
           {sorted.map((e) => {
-            // Overall = completed steps plus the current step's partial (0075).
-            const pct =
-              typeof e.overallPct === "number"
-                ? e.overallPct
-                : e.total === 0
-                  ? 0
-                  : Math.round((e.completed / e.total) * 100);
+            const pct = e.total === 0 ? 0 : Math.round((e.done / e.total) * 100);
             return (
               <tr key={e.user_id} className="hover:bg-canvas/40">
                 <td className="px-4 py-3 text-sm">{e.email}</td>
                 <td className="px-4 py-3 text-xs text-muted">
-                  {e.via
-                    .map((v) =>
-                      v === "user"
-                        ? "Direct"
-                        : v === "team"
-                          ? "Team"
-                          : "Org-wide"
-                    )
-                    .join(" · ")}
+                  {e.via.join(" · ")}
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex items-center gap-2 max-w-[200px]">
@@ -1359,20 +1347,21 @@ function PathEnrolledTable({ enrollees }: { enrollees: PathEnrollee[] }) {
                   </div>
                 </td>
                 <td className="px-4 py-3 text-xs">
-                  {e.current ? (
+                  {e.completed ? (
+                    <span className="text-emerald-700">Completed</span>
+                  ) : e.current ? (
                     <span>
                       <span className="text-muted">Step {e.current.index}:</span>{" "}
-                      <span className="truncate">{e.current.title}</span>{" "}
-                      <span className="tabular-nums font-medium">
-                        {e.current.pct === null ? "not started" : `${e.current.pct}%`}
-                      </span>
+                      <span className="truncate">{e.current.title}</span>
                     </span>
+                  ) : e.total > 0 ? (
+                    <span className="text-emerald-700">All current steps done</span>
                   ) : (
-                    <span className="text-emerald-700">All steps done</span>
+                    "—"
                   )}
                 </td>
                 <td className="px-4 py-3 text-right text-xs tabular-nums">
-                  {e.completed}/{e.total}
+                  {e.done}/{e.total}
                 </td>
               </tr>
             );

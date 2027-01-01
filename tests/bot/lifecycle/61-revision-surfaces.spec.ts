@@ -19,9 +19,11 @@
  *   (d) learner A's retake opens through consume_grant (the marker passes
  *       `stands`): every course-level surface reads "in progress" (the course
  *       page, the admin Learners row, the CSV, learner-summary and progress,
- *       completed_at the first attempt's, overdue false), while the path
- *       Learners page, the path learners CSV and the CRM path object keep the
- *       standing result (ADR 0014:195);
+ *       completed_at the first attempt's, overdue false), while the CRM path
+ *       object keeps the standing result (ADR 0014:195). A holds the course
+ *       on its own too and launches it there, so the path Learners page and
+ *       the path learners CSV read "Not started": they count what was done in
+ *       the path (ADR 0024 steps 43 and 44);
  *   (e) A fails the retake: "Not passed" everywhere with the previous pass in
  *       the history (the learner block, the expander, the CSV's Previous
  *       official columns, the CRM's previous_official_*, completed_at the
@@ -283,7 +285,7 @@ test.describe.serial("ADR 0014 — the revision surfaces and step 11 (PR 1b)", (
     expect(after, "no new grant for B").toBe(before);
   });
 
-  test("(d) A's retake opens: in progress on every course-level surface; the path surfaces keep the standing pass", async () => {
+  test("(d) A's retake opens: in progress on every course-level surface; the path pages count only the path", async () => {
     await launchCourse(s.aCtx!, s.org!.slug, s.courseId!);
     const atts = await attemptsOf(s.a!.id);
     const retake = atts.find((x) => x.id !== s.a1 && x.is_revision !== true);
@@ -319,13 +321,13 @@ test.describe.serial("ADR 0014 — the revision surfaces and step 11 (PR 1b)", (
 
     const plp = await s.adminCtx!.newPage();
     await plp.goto(`/${s.org!.slug}/learning-paths/${s.pathId}/learners`, { timeout: 120_000 });
-    await expect(plp.locator("tbody tr", { hasText: s.a!.email })).toContainText("Passed", { timeout: 60_000 });
+    await expect(plp.locator("tbody tr", { hasText: s.a!.email })).toContainText("Not started", { timeout: 60_000 });
     await plp.close();
     const px = await s.adminCtx!.request.get(`/api/learning-paths/${s.pathId}/learners/export?orgSlug=${encodeURIComponent(s.org!.slug)}`);
     expect(px.status()).toBe(200);
     const pxRows = csvRows(await px.text());
     const pxRow = pxRows.find((r) => r.some((cell) => cell.toLowerCase() === s.a!.email.toLowerCase())) ?? [];
-    expect(pxRow.map((x) => x.toLowerCase()), "the path learners CSV reads the standing pass").toContain("passed");
+    expect(pxRow, "the path learners CSV: nothing was done in the path").toContain("not_started");
   });
 
   test("(e) A fails the retake: Not passed everywhere, the previous pass in the history", async () => {

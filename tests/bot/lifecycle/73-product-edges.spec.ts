@@ -1,9 +1,10 @@
 /**
  * ADR 0024 (three independent learning products), spec 73 `product-edges`:
  * the learner pages of phase 6 (step 42) on the real app. Phase 6 creates it
- * with the course and path cases ADR 0033 keeps for the pilot; the CSV and
- * feedback cases per product join with the reporting work, the journey cases
- * with release 2. The seed goes through the upload and assignment routes and,
+ * with the course and path cases ADR 0033 keeps for the pilot; the path report
+ * cases (m) to (o) came with the path pages of steps 43 and 44; the course CSV
+ * and feedback cases per product join with their reporting work, the journey
+ * cases with release 2. The seed goes through the upload and assignment routes and,
  * for paths, the service role; every attempt is launched through the app and
  * finished on its own launch token. What is asserted is what the screen shows.
  *
@@ -42,7 +43,15 @@
  *        P is held no longer. Both are made active again whatever happens;
  *   (l)  another organisation's learner: no page of this organisation opens,
  *        neither by its own address nor under the learner's own organisation,
- *        and no answer carries a course title or a path name.
+ *        and no answer carries a course title or a path name;
+ *   (m)  the admin's path pages after all that: path One counts R's pass in the
+ *        path and nothing R did elsewhere; path Three lists F as Failed and
+ *        learner G, who comes through a Custom Group only, as Not started; the
+ *        Reports page, the Learners page, the CSV and the paths page agree;
+ *   (n)  R finishes path Two, then a step is added to it: R stays Completed,
+ *        with 1 of 2 steps done. The step is taken out again whatever happens;
+ *   (o)  an assignment that does not count, of a team of the other
+ *        organisation: that team's learner is on none of the path's pages.
  *
  * Redirects are read from a 3xx Location or Next's redirect marker, never as a
  * bare substring of a body. Dates are read from the served page, which shows
@@ -161,6 +170,10 @@ async function onPage(ctx: BrowserContext, url: string, look: (page: Page) => Pr
 /** A course card or a path tile of the grid the dashboard and the Library share, by its heading. */
 const cardOf = (page: Page, title: string): Locator =>
   page.locator("div.rounded-2xl.flex-col").filter({ has: page.getByRole("heading", { level: 3, name: title, exact: true }) });
+
+/** The admin's path pages: the row of a learner, a tile's figure on the Reports page. */
+const rowOf = (page: Page, who: User): Locator => page.locator("tbody tr", { hasText: who.email });
+const tileOf = (page: Page, label: string): Locator => page.getByText(label, { exact: true }).first().locator("xpath=following-sibling::div[1]");
 
 const linkIn = (at: Page | Locator, name: string): Locator => at.getByRole("link", { name, exact: true });
 
@@ -630,5 +643,124 @@ test.describe.serial("ADR 0024 step 42 - the learner pages, product by product",
       for (const name of [B.title, T.title, one.name]) expect(r.body, `${url}: names nothing`).not.toContain(name);
     }
     expect(await attemptsOf(s.x!.id), "nothing written").toEqual([]);
+  });
+
+  /** The path learners CSV as rows by the learner's address, each by its column's name. No cell of this spec holds a comma. */
+  const csvOf = async (p: PathRef): Promise<Map<string, Record<string, string>>> => {
+    const res = await s.adminCtx!.request.get(`/api/learning-paths/${p.id}/learners/export?orgSlug=${slug()}`, { timeout: 120_000 });
+    expect(res.status(), `the CSV of ${p.name}`).toBe(200);
+    const [head, ...lines] = (await res.text()).replace(/^\uFEFF/, "").trim().split("\r\n").map((l) => l.split(",").map((c) => c.replace(/^"|"$/g, "")));
+    return new Map(lines.map((l) => [l[head.indexOf("Email")], Object.fromEntries(head.map((h, i) => [h, l[i]]))]));
+  };
+  const reportUrl = (p: PathRef, page: "reports" | "learners") => `/${slug()}/learning-paths/${p.id}/${page}`;
+
+  test("(m) the admin's path pages: what was done in the path and nowhere else, a failed step, a learner of a Custom Group", async () => {
+    const [P, M, one, three] = [s.P!, s.M!, s.one!, s.three!];
+    const g = (await createAuthUser({ profile: { first_name: "Edges", last_name: "G", must_change_password: false } })) as User;
+    await addMember({ organizationId: s.org!.id, userId: g.id, role: "user" });
+    const { data: group, error } = await svc().from("org_groups").insert({ organization_id: s.org!.id, name: `Edges group ${rand(4)}`, group_type: "static", rules: null, is_active: true }).select("id").single();
+    expect(error, `the group: ${error?.message}`).toBeNull();
+    const groupId = (group as { id: string }).id;
+    const { error: me } = await svc().from("org_group_members").insert({ group_id: groupId, organization_id: s.org!.id, user_id: g.id });
+    expect(me, `the group's member: ${me?.message}`).toBeNull();
+    const { error: ae } = await svc().from("learning_path_assignments").insert({ organization_id: s.org!.id, path_id: three.id, assignee_type: "group", group_id: groupId });
+    expect(ae, `the group's assignment: ${ae?.message}`).toBeNull();
+
+    // Path One: R passed B in it; the pass of B on its own and T in path Two are no part of it.
+    await onPage(s.adminCtx!, reportUrl(one, "reports"), async (page) => {
+      await expect(tileOf(page, "Assigned learners")).toHaveText("1");
+      await expect(tileOf(page, "In progress")).toHaveText("1");
+      await expect(rowOf(page, s.r!)).toContainText("In progress");
+      await expect(rowOf(page, s.r!)).toContainText("1 / 3");
+      await expect(page.getByText("Avg time")).toHaveCount(0);
+    });
+    const r = (await csvOf(one)).get(s.r!.email);
+    expect(r, "R in the CSV of path One").toMatchObject({ Status: "in_progress", "Overall progress (%)": "33", "Current step": `Step 1: ${P.title}`, "Current step progress (%)": "", "Courses done": "1", "Courses total": "3", "Enrolled via": "user" });
+
+    // Path Three: F failed its must-pass step; G has not started.
+    await onPage(s.adminCtx!, reportUrl(three, "reports"), async (page) => {
+      await expect(tileOf(page, "Assigned learners")).toHaveText("2");
+      await expect(tileOf(page, "Failed")).toHaveText("1");
+      await expect(tileOf(page, "Not started")).toHaveText("1");
+      await expect(rowOf(page, s.f!)).toContainText("0 / 2");
+    });
+    await onPage(s.adminCtx!, reportUrl(three, "learners"), async (page) => {
+      await expect(rowOf(page, s.f!)).toContainText("Failed");
+      await expect(rowOf(page, g)).toContainText("Custom Group");
+      await expect(rowOf(page, g)).toContainText("Not started");
+    });
+    await onPage(s.adminCtx!, `${reportUrl(three, "learners")}?via=group`, async (page) => {
+      await expect(rowOf(page, g)).toHaveCount(1);
+      await expect(rowOf(page, s.f!)).toHaveCount(0);
+    });
+    const csv = await csvOf(three);
+    expect(csv.get(s.f!.email), "F in the CSV").toMatchObject({ Status: "failed", "Current step": `Step 1: ${M.title}`, "Courses done": "0" });
+    expect(csv.get(g.email), "G in the CSV").toMatchObject({ Status: "not_started", "Last activity (ISO)": "", "Enrolled via": "group" });
+
+    // The paths page lists the same learners.
+    await onPage(s.adminCtx!, `/${slug()}/learning-paths`, async (page) => {
+      expect(await page.content(), "the learners were read").not.toContain("This report could not be read");
+      // A path opens with "Manage"; the button answers only once the page is interactive.
+      const head = page.locator("h3", { hasText: three.name }).locator("xpath=ancestor::div[.//button][1]");
+      const report = page.locator(`a[href="${reportUrl(three, "reports")}"]`);
+      await expect(async () => {
+        if (!(await report.isVisible())) await head.getByRole("button", { name: "Manage", exact: true }).click({ timeout: 2_000 });
+        await expect(report).toBeVisible({ timeout: 2_000 });
+      }).toPass({ timeout: 30_000 });
+      const learners = page.getByRole("button", { name: /^Enrolled learners/ });
+      await expect(learners).toContainText("(2)");
+      await learners.click();
+      await expect(rowOf(page, s.f!)).toContainText("0/2");
+      await expect(rowOf(page, g)).toContainText("Custom Group");
+    });
+  });
+
+  test("(n) a step added after the learner finished: Completed stays, the added step is not done", async () => {
+    const [T, I, two, req] = [s.T!, s.I!, s.two!, s.rCtx!.request];
+    const open = (await attemptsOf(s.r!.id, T.v)).find((a) => a.context_key === `path:${two.id}`);
+    expect(open, "R's attempt on T in path Two").toBeTruthy();
+    await finish(req, s.r!, open!.id, "passed", 0.9);
+    await expect.poll(async () => (await csvOf(two)).get(s.r!.email)?.Status, { timeout: 60_000 }).toBe("completed");
+    let restoreError: string | null = null;
+    try {
+      const { error } = await svc().from("learning_path_courses").insert({ path_id: two.id, course_id: I.id, step_number: 2 });
+      expect(error, `the added step: ${error?.message}`).toBeNull();
+      expect((await csvOf(two)).get(s.r!.email), "the CSV").toMatchObject({ Status: "completed", "Overall progress (%)": "50", "Current step": `Step 2: ${I.title}`, "Courses done": "1", "Courses total": "2" });
+      await onPage(s.adminCtx!, reportUrl(two, "reports"), async (page) => {
+        await expect(tileOf(page, "Completed")).toHaveText("100%");
+        await expect(rowOf(page, s.r!)).toContainText("Completed");
+        await expect(rowOf(page, s.r!)).toContainText("1 / 2");
+        await expect(page.getByText("All current steps done:")).toContainText("0 of 1");
+      });
+    } finally {
+      const { error } = await svc().from("learning_path_courses").delete().eq("path_id", two.id).eq("course_id", I.id);
+      restoreError = error?.message ?? null;
+    }
+    expect(restoreError, "the step taken out again").toBeNull();
+  });
+
+  test("(o) the path's pages and its CSV hold this organisation's learners only", async () => {
+    const [one, x] = [s.one!, s.x!];
+    const { data: team, error } = await svc().from("teams").insert({ organization_id: s.other!.id, name: "Edges far team", slug: `edges-far-${rand(4)}` }).select("id").single();
+    expect(error, `the team: ${error?.message}`).toBeNull();
+    const teamId = (team as { id: string }).id;
+    const { error: me } = await svc().from("team_members").insert({ team_id: teamId, user_id: x.id });
+    expect(me, `the team's member: ${me?.message}`).toBeNull();
+    const { error: ae } = await svc().from("learning_path_assignments").insert({ organization_id: s.org!.id, path_id: one.id, assignee_type: "team", team_id: teamId });
+    // A database may refuse such a row (23514); the pages are read the same either way.
+    if (ae?.code !== "23514") expect(ae, `the assignment: ${ae?.message}`).toBeNull();
+    await onPage(s.adminCtx!, reportUrl(one, "reports"), async (page) => {
+      await expect(tileOf(page, "Assigned learners")).toHaveText("1");
+      await expect(rowOf(page, s.r!)).toHaveCount(1);
+      expect(await page.content(), "Reports").not.toContain(x.email);
+    });
+    await onPage(s.adminCtx!, reportUrl(one, "learners"), async (page) => {
+      await expect(rowOf(page, s.r!)).toHaveCount(1);
+      expect(await page.content(), "Learners").not.toContain(x.email);
+    });
+    expect([...(await csvOf(one)).keys()], "the CSV").toEqual([s.r!.email]);
+    await onPage(s.adminCtx!, `/${slug()}/learning-paths`, async (page) => {
+      expect(await page.content(), "the paths page").not.toContain(x.email);
+    });
   });
 });
