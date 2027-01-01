@@ -597,6 +597,8 @@ What this note does not change. The six answers of 2026-11-25. No role or permis
 
 This narrows the row for phase 7 in the table of section 1: the pilot has the course and path reports without these five items. The six answers of 2026-11-25 stand. No role or permission changes. No production action is approved by this note.
 
+**Note 2027-01-01 (pointer: Preview's share of step 6 as built, and one case of spec 75 that moved).** ADR 0024's note of the same date says how the pilot's share of Preview Reports and the manual delete was built, and where it differs from ADR 0024's steps. For this record: the share ships without a flag, as step 6 says. One case of part 4's table moved to release 2 under step 6's own rule: the path delete with a by-role row that carries an old path tag, whose seed `tests/unit/attempt-insert-sites.test.ts` refuses. The owner was told on 2027-01-01. Release 2 runs it with the path cases on a real test run (section 8, item 4), and also owes the standing "Kept for review" list of ADR 0024's step 84. Spec 75's first run on staging, on 2027-01-01, was green. The six answers of 2026-11-25 stand. No role or permission changes. No production action is approved by this note.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

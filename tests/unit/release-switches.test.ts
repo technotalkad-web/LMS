@@ -63,6 +63,7 @@ const SWITCHES = [
     // As above.
     readers: [
       "app/[org]/(admin)/integrations/page.tsx",
+      "app/[org]/(admin)/preview-reports/[attemptId]/page.tsx",
       "app/api/integrations/enter/route.ts",
       "app/api/integrations/exit/route.ts",
       "app/api/org/api-keys/route.ts",

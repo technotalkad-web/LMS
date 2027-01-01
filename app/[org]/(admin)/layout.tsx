@@ -181,6 +181,7 @@ export default async function AdminLayout({
             {reports && <NavGroup label="Insights" />}
             {reports && <NavItem href={`/${org.slug}/analytics`} label="Learner Analytics" />}
             {reports && <NavItem href={`/${org.slug}/reports`} label="Reports" />}
+            {reports && <NavItem href={`/${org.slug}/preview-reports`} label="Preview Reports" />}
 
             {manage && <NavGroup label="Configure" />}
             {manage && <NavItem href={`/${org.slug}/groups`} label="Custom Groups" />}

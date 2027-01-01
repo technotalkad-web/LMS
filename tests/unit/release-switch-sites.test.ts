@@ -216,6 +216,7 @@ const CRM: Half = {
     [`${ADMIN}layout.tsx`]: "the menu item stays: its page says the integration is off",
     [`${LEARNER}layout.tsx`]: "hides the menu on a cookie that only the closed entry sets; its link leaves through the exit",
     "app/auth/callback/route.ts": "reads the organisation's name out of a sign-in link's address, for its error page",
+    "lib/preview/runs.ts": "reads whether an address is saved, for one line of a preview's page; its one caller asks the switch first",
     "lib/supabase/middleware.ts": "lets the folder's routes answer without a session, as before: each refuses for itself",
   },
 };

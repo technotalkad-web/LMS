@@ -16,6 +16,7 @@ const LABELS: Record<string, string> = {
   upload: "Upload",
   "learning-paths": "Learning paths",
   reports: "Reports",
+  "preview-reports": "Preview Reports",
   announcements: "Announcements",
   teams: "Teams",
   tickets: "Tickets",
