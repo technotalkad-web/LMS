@@ -9,6 +9,9 @@
  *     signed-in user holding the same cookie gets none; signed out, a forged,
  *     malformed, expired, ended or revoked cookie gets none; no cookie costs
  *     no request at all;
+ *   - readImpersonation(): "none" for each of those, "unreadable" when the
+ *     user check or the row read failed; getImpersonation() answers null for
+ *     every one of them;
  *   - requireOrgAccess(): a member holding the owner's cookie keeps their own
  *     membership role; the owner is answered super_owner on top of their own
  *     membership that counts (ADR 0030), and an owner with no membership row
@@ -108,6 +111,8 @@ const rows = new Map<string, Row>();
 let nextId = 1;
 let ignoreActorFilter = false;
 let authDown = false;
+/** The session row's read answers an error, or nothing at all. */
+let sessionRowDown: false | "error" | "no answer" = false;
 let passwordUpdateFails = false;
 let adminPasswordUpdateFails = false;
 const roles: Record<string, string> = {};
@@ -180,6 +185,8 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       return json(object ? row : [row], 201);
     }
     if (method === "GET") {
+      if (sessionRowDown === "error") return json({ code: "57014", message: "canceling statement due to statement timeout" }, 500);
+      if (sessionRowDown === "no answer") throw new TypeError("fetch failed");
       const id = eqParam(q, "id");
       const actor = eqParam(q, "actor_user_id");
       const found = [...rows.values()].filter((r) => r.id === id && (ignoreActorFilter || actor === null || r.actor_user_id === actor));
@@ -263,7 +270,7 @@ const fresh = () => {
   audits = [];
   setupLinks = [];
   requests = []; deleted = []; errors = [];
-  ignoreActorFilter = false; authDown = false; passwordUpdateFails = false; adminPasswordUpdateFails = false;
+  ignoreActorFilter = false; authDown = false; sessionRowDown = false; passwordUpdateFails = false; adminPasswordUpdateFails = false;
 };
 const writes = () => requests.filter((r) => r.path === "/rest/v1/platform_impersonation_sessions" && r.method === "PATCH");
 const indexOf = (pred: (r: Req) => boolean) => requests.findIndex(pred);
@@ -355,6 +362,32 @@ async function main() {
       rows.get(id)!.ended_at = null;
       rows.get(id)!.revoked_at = new Date().toISOString();
       eq("a revoked row: null", (await read()).s, null);
+    }
+
+    console.log("\nreadImpersonation: none, or unreadable; getImpersonation answers null for both");
+    {
+      const stamp = (o: Row) => (id: string) => void Object.assign(rows.get(id)!, o);
+      const reasons: Array<[string, "none" | "unreadable", (id: string) => void]> = [
+        ["no cookie", "none", () => browser.delete(IMP_COOKIE)],
+        ["a badly signed cookie", "none", (id) => browser.set(IMP_COOKIE, `${id}.${"0".repeat(64)}`)],
+        ["another person's", "none", () => signIn("tok-member")],
+        ["another person's, the row read all the same", "none", () => { signIn("tok-member"); ignoreActorFilter = true; }],
+        ["nobody signed in", "none", () => signIn(null)],
+        ["ended", "none", stamp({ ended_at: "2026-01-01T00:00:00Z" })],
+        ["revoked", "none", stamp({ revoked_at: "2026-01-01T00:00:00Z" })],
+        ["expired", "none", stamp({ expires_at: "2026-01-01T00:00:00Z" })],
+        ["the user check gets no answer", "unreadable", () => { authDown = true; }],
+        ["the sign-in itself has ended", "none", () => void revoked.add("tok-owner")],
+        ["the row read answers an error", "unreadable", () => { sessionRowDown = "error"; }],
+        ["the row read gets no answer", "unreadable", () => { sessionRowDown = "no answer"; }],
+      ];
+      for (const [name, strict, make] of reasons) {
+        make(await ownerStarts());
+        eq(`${name}: ${strict}, and null`, [await imp.readImpersonation(), await imp.getImpersonation()], [strict, null]);
+      }
+      const id = await ownerStarts();
+      const [strict, plain] = [await imp.readImpersonation(), await imp.getImpersonation()];
+      eq("the control: both answer the owner's session", [typeof strict === "string" ? strict : strict.id, plain?.id, JSON.stringify(strict) === JSON.stringify(plain)], [id, id, true]);
     }
 
     console.log("\nrequireOrgAccess: every caller inherits the check");

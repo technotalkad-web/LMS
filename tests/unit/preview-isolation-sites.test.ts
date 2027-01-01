@@ -51,8 +51,9 @@
  *       literal writes under app/, lib/ and components/ is `null`, and only
  *       the fallback (lib/scoring/attempt-kind.ts) assigns `.applies`.
  *   (e) step 81: only lib/preview/purge.ts names purge_preview_data; the
- *       product-delete routes alone import it, never runs.ts; no workflow and
- *       no script outside the migration rehearsal names the function.
+ *       product-delete routes and the manual delete's route alone import it,
+ *       never runs.ts; no workflow and no script outside the migration
+ *       rehearsal names the function.
  *   (e2) step 85: the course's and the language's own delete run on the
  *       caller's session (the learner-history guard lets the service role
  *       through), and the course route counts and purges inside its admin
@@ -79,9 +80,11 @@
  *       read), with no fallback on a database without 0107 (A19); the scan
  *       pins its one read and its abandon to that key.
  *
- * Phase P adds its Preview Reports scans here (no file outside lib/preview/,
- * the launch page, the two preview routes and Preview Reports reads
- * preview_runs or asks contextResult for a preview key).
+ *   (h) phase P, the course part (steps 62, 84 and 99): only lib/preview/
+ *       reads the two preview tables or judges a preview by the official
+ *       rule; every report read of lib/preview/runs.ts names the
+ *       organisation; Preview Reports reads through that file alone and links
+ *       to no official page, and no page outside it links to it but the menu.
  *
  * Run:  npx tsx tests/unit/preview-isolation-sites.test.ts   (or npm run test:unit)
  */
@@ -584,10 +587,10 @@ console.log("\n(e) step 81: only lib/preview/purge.ts may name purge_preview_dat
     return fs.readFileSync(path.join(root, f), "utf8").includes("purge_preview_data") ? [f] : [];
   });
   eq("no script outside the migration rehearsal names it", inScripts("scripts"), []);
-  /** The product-delete routes (step 85). The manual delete's route joins them in phase P (step 99). */
-  const PURGE_CALLERS = ["app/api/courses/[courseId]/route.ts", "app/api/learning-paths/[id]/route.ts"];
+  /** The product-delete routes (step 85) and the manual delete's route (step 99). */
+  const PURGE_CALLERS = ["app/api/courses/[courseId]/route.ts", "app/api/learning-paths/[id]/route.ts", "app/api/preview/purge/route.ts"];
   const importers = (all: Map<string, string>) => [...all].filter(([file, src]) => /["'`](?:@\/lib\/preview|\.{1,2}(?:\/[\w.-]+)*|\.)\/purge(?:\.ts)?["'`]/.test(code(file, src))).map(([f]) => f).sort();
-  eq("only the product-delete routes import it", importers(sources), PURGE_CALLERS);
+  eq("only the product-delete routes and the manual delete's route import it", importers(sources), PURGE_CALLERS);
   eq("planted: runs.ts, or a cron route, that imports it is found",
     importers(new Map([["lib/preview/runs.ts", 'import { purgeBeforeDelete } from "./purge";'], ["app/api/cron/x/route.ts", 'const p = await import("@/lib/preview/purge");'], ["lib/x.ts", "// @/lib/preview/purge\nexport const a = 1;"]])),
     ["app/api/cron/x/route.ts", "lib/preview/runs.ts"]);
@@ -635,6 +638,57 @@ console.log("\n(e2) step 85: the course and language deletes stay on the caller'
   eq("planted: a purge call after the branch, or in its else, is found",
     guarded("a.ts", "async function f() { if (admin) { await purgeBeforeDelete(a); } else { await purgeBeforeDelete(b); } await purgeBeforeDelete(c); }"),
     ["purgeBeforeDelete: admin", "purgeBeforeDelete: anyone", "purgeBeforeDelete: anyone"]);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\n(h) phase P, the course part: Preview Reports stays apart from every official page (steps 62, 84 and 99)");
+{
+  const SECTION = "app/[org]/(admin)/preview-reports/";
+  const code = (file: string, src: string) => ts.createPrinter({ removeComments: true }).printFile(parse(file, src));
+  const having = (all: Map<string, string>, hint: string, re: RegExp) => [...all].filter(([f, src]) => src.includes(hint) && re.test(code(f, src))).map(([f]) => f).sort();
+
+  const tables = (all: Map<string, string>) => [...having(all, "preview_runs", /["'`]preview_runs["'`]/), ...having(all, "preview_purge_log", /["'`]preview_purge_log["'`]/)];
+  eq("only lib/preview/runs.ts reads a preview table", [...new Set(tables(sources))], ["lib/preview/runs.ts"]);
+  /** A preview key built for the official rule: contextKeyOf({ kind: "preview" }) beside a contextResult call. */
+  const judges = (all: Map<string, string>) =>
+    having(all, "contextResult", /contextResult(?:<[^(]*>)?\(/).filter((f) => !f.startsWith("lib/scoring/context.ts") && /kind:\s*["']preview["']|key:\s*["'`]preview/.test(code(f, all.get(f)!)));
+  eq("only lib/preview/runs.ts asks contextResult for a preview", judges(sources), ["lib/preview/runs.ts"]);
+  eq("planted: an official reader that does is found",
+    judges(new Map([["lib/reports/x.ts", 'const r = contextResult({ key: contextKeyOf({ kind: "preview" }), attempts });'], ["lib/reports/y.ts", 'const r = contextResult({ key: "individual", attempts });']])),
+    ["lib/reports/x.ts"]);
+
+  /** The table of each `.from(…)` read or write of a file that names no organisation, in a function (or a nested one) given `orgId`. */
+  const unscoped = (file: string, src: string): { seen: number; without: string[] } => {
+    const sf = parse(file, src);
+    let seen = 0;
+    const without: string[] = [];
+    const givenOrg = (n: ts.Node) => {
+      for (let p: ts.Node | undefined = n.parent; p; p = p.parent) if (isFn(p) && p.parameters.some((q) => ts.isIdentifier(q.name) && q.name.text === "orgId")) return true;
+      return false;
+    };
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n) && calleeName(n) === "from" && isStr(n.arguments[0]) && givenOrg(n)) {
+        seen++;
+        if (!/\.eq\("(?:course_attempts\.)?organization_id", orgId\)/.test(chainOf(n).getText(sf))) without.push(n.arguments[0].text);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return { seen, without };
+  };
+  eq("every report read of lib/preview/runs.ts names organization_id", unscoped("lib/preview/runs.ts", read("lib/preview/runs.ts")), { seen: 9, without: [] });
+  eq("planted: one that does not is found",
+    unscoped("a.ts", 'export function f(svc: X, orgId: string) { return svc.from("course_attempts").select("id").eq("context_kind", "preview"); }'), { seen: 1, without: ["course_attempts"] });
+
+  const section = [...sources].filter(([f]) => f.startsWith(SECTION) || f === "app/api/preview/purge/route.ts");
+  eq("the section and its route are found", section.length >= 8, true);
+  eq("…neither reads a table itself", section.filter(([f, src]) => /\.from\(|\.rpc\(/.test(code(f, src))).map(([f]) => f), []);
+  eq("…nor names an attempt column of the previews' own", section.filter(([f, src]) => /\b(preview_kind|preview_run_id)\b/.test(code(f, src))).map(([f]) => f), []);
+  const OFFICIAL = /\}\/(?:reports|analytics|library|courses|learning-paths|paths|team-performance)\b/;
+  eq("…and links to no official page", section.filter(([f, src]) => OFFICIAL.test(code(f, src))).map(([f]) => f), []);
+  eq("planted: such a link is found", OFFICIAL.test("href={`/${orgSlug}/library/${id}`}"), true);
+  eq("outside it, only the admin menu and the breadcrumb name the section",
+    having(sources, "preview-reports", /preview-reports/).filter((f) => !f.startsWith(SECTION)), ["app/[org]/(admin)/_components/breadcrumbs.tsx", "app/[org]/(admin)/layout.tsx"]);
 }
 
 // ---------------------------------------------------------------------------
