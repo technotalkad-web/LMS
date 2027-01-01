@@ -5,27 +5,41 @@ import { canManage } from "@/lib/auth/permissions";
 import { createClient } from "@/lib/supabase/server";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { LearnersFilters } from "../../../library/[courseId]/learners/learners-filters";
-import { excludeAbandoned, officialStatuses, standingVerdictOf } from "@/lib/scoring/status";
-import { isRevisionAttempt } from "@/lib/scoring/policy";
-import { readWithOptionalColumn } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import {
+  csvHolds,
+  loadPathActivity,
+  loadPathAssignments,
+  loadPathReport,
+  loadPathSources,
+  loadPathStepTitles,
+  loadPeople,
+  keeping,
+  readFailure,
+  reportCutText,
+  reportFailureText,
+  VIA_LABELS,
+  type PathReportStatus,
+  type ReportFailure,
+  type ViaKind,
+} from "@/lib/paths/report-read";
 
 // =============================================================================
 // Dedicated enrolled-learners page for an admin viewing one learning path.
 //
 // Mirrors the structure of /library/[courseId]/learners (#152) — same URL-
 // driven filter / sort / pagination, same StatusPill, same CSV export
-// button. Adapted for paths:
-//   - "completion" = learner has completed every course in the path
-//   - "in_progress" = at least one course done OR in progress
-//   - "not_started" = no course attempts on any step
-//   - "passed" / "failed" = the learner's OFFICIAL attempt on the FINAL
-//     step (decision 1: a practice run never changes it; mostly relevant
-//     for paths whose last course is an assessment)
+// button. Adapted for paths: the status and the steps done are the path rule's
+// (lib/paths/report-read.ts, ADR 0024), counted in this path only: Not started,
+// In progress, Failed or Completed (the stored completion, never undone).
 //
 // Score / attempts aren't meaningful at path level — those columns
-// are dropped from the table. "Last activity" rolls up to the latest
-// attempt across any step.
+// are dropped from the table. "Last activity" is the latest attempt in the
+// path, across any step.
+//
+// The page makes at most 30 requests, 14 of them before the reads of ROOM. It
+// reads names, sources and dates for the 50 learners shown, and for everybody
+// only when a filter or the sort needs them. What does not fit is cut at a
+// whole learner, and the page says so.
 //
 // Companion CSV export: /api/learning-paths/[pathId]/learners/export
 // (parallels /api/courses/[courseId]/learners/export from #155).
@@ -36,6 +50,11 @@ import { readWithContextFilter, withoutPreviews, type ContextFilterState } from 
 export const dynamic = "force-dynamic";
 
 const PAGE_SIZE = 50;
+const ROOM = 16;
+/** The most requests each read of the shown learners makes: names, sources, dates. */
+const NAMES = 1, SOURCES = 3, DATES = 2;
+/** What the path rule leaves when one of them is read for everybody. */
+const KEEP_FOR_ALL = 8;
 
 type Path = {
   id: string;
@@ -43,27 +62,9 @@ type Path = {
   organization_id: string;
 };
 
-type Status =
-  | "not_started"
-  | "in_progress"
-  | "completed"
-  | "passed"
-  | "failed";
-
-type ViaKind = "user" | "team" | "org";
-
-interface EnrichedPathLearner {
-  user_id: string;
-  email: string;
-  first_name: string | null;
-  last_name: string | null;
-  employee_id: string | null;
-  via: ViaKind[];
-  status: Status;
-  coursesDone: number;
-  coursesTotal: number;
-  lastTouched: string | null;
-}
+type Status = PathReportStatus;
+const STATUSES: Status[] = ["not_started", "in_progress", "completed", "failed"];
+const SORTS = ["last_desc", "last_asc", "email_asc", "progress_desc"] as const;
 
 export default async function PathLearnersPage({
   params,
@@ -87,289 +88,112 @@ export default async function PathLearnersPage({
   }
 
   const q = (sp.q ?? "").trim();
-  const statusParam = (sp.status ?? "all") as "all" | Status;
+  const statusParam = STATUSES.find((x) => x === sp.status) ?? "all";
   const viaParam = (sp.via ?? "any") as "any" | ViaKind;
-  const sort = (sp.sort ?? "last_desc") as
-    | "last_desc"
-    | "last_asc"
-    | "email_asc"
-    | "progress_desc";
+  const sort = SORTS.find((x) => x === sp.sort) ?? "last_desc";
   const page = Math.max(1, parseInt(sp.page ?? "1", 10) || 1);
 
   const supabase = await createClient();
 
   // ---- fetch path (verifies tenant scope) ----
-  const { data: pathRow } = await supabase
+  const { data: pathRow, error: pathError } = await supabase
     .from("learning_paths")
     .select("id, name, organization_id")
     .eq("id", pathId)
     .eq("organization_id", org.id)
     .maybeSingle();
-  if (!pathRow) redirect(`/${orgSlug}/learning-paths`);
-  const p = pathRow as Path;
+  if (!pathRow && !pathError) redirect(`/${orgSlug}/learning-paths`);
+  const p = (pathRow ?? { id: pathId, name: "Learning paths", organization_id: org.id }) as Path;
 
-  // ---- fetch the path's steps (courses) ----
-  const { data: stepRows } = await supabase
-    .from("learning_path_courses")
-    .select("course_id, step_number")
-    .eq("path_id", p.id)
-    .order("step_number", { ascending: true });
-  const steps = (stepRows ?? []) as Array<{
-    course_id: string;
-    step_number: number;
-  }>;
-  const stepCourseIds = steps.map((s) => s.course_id);
-  const coursesTotal = steps.length;
+  const unread = (f: ReportFailure) => (
+    <div className="max-w-6xl space-y-6">
+      <div>
+        <Link
+          href={`/${orgSlug}/learning-paths`}
+          className="text-muted text-sm hover:text-ink transition-colors"
+        >
+          ← {p.name}
+        </Link>
+        <h1 className="serif text-4xl mt-2 mb-1">Enrolled learners</h1>
+      </div>
+      <div role="alert" className="border border-line rounded-2xl bg-paper p-12 text-muted text-sm text-center">
+        {reportFailureText(f, "path_learners", p.id)}
+      </div>
+    </div>
+  );
 
-  // ---- fetch assignments to this path ----
-  const { data: assignmentRows } = await supabase
-    .from("learning_path_assignments")
-    .select("assignee_type, user_id, team_id")
-    .eq("path_id", p.id);
-  const assignments = (assignmentRows ?? []) as Array<{
-    assignee_type: ViaKind;
-    user_id: string | null;
-    team_id: string | null;
-  }>;
+  if (pathError) return unread(readFailure(pathError));
 
-  // ---- org members + teams (same expansion pattern as course-learners) ----
-  const { data: memberRows } = await supabase
-    .from("organization_members")
-    .select("user_id, employee_id")
-    .eq("organization_id", org.id);
-  const orgMembers = (memberRows ?? []) as Array<{
-    user_id: string;
-    employee_id: string | null;
-  }>;
-  const employeeIdByUser = new Map<string, string | null>();
-  for (const m of orgMembers) employeeIdByUser.set(m.user_id, m.employee_id);
-
-  const assignedTeamIds = assignments
-    .filter((a) => a.assignee_type === "team" && a.team_id)
-    .map((a) => a.team_id as string);
-  const teamUserIds = new Map<string, Set<string>>();
-  if (assignedTeamIds.length > 0) {
-    const { data: teamMemberRows } = await supabase
-      .from("team_members")
-      .select("team_id, user_id")
-      .in("team_id", assignedTeamIds);
-    for (const r of (teamMemberRows ?? []) as Array<{
-      team_id: string;
-      user_id: string;
-    }>) {
-      const s = teamUserIds.get(r.team_id) ?? new Set<string>();
-      s.add(r.user_id);
-      teamUserIds.set(r.team_id, s);
-    }
-  }
-
-  const viaByUser = new Map<string, Set<ViaKind>>();
-  const addVia = (uid: string, v: ViaKind) => {
-    const s = viaByUser.get(uid) ?? new Set<ViaKind>();
-    s.add(v);
-    viaByUser.set(uid, s);
-  };
-  for (const a of assignments) {
-    if (a.assignee_type === "user" && a.user_id) addVia(a.user_id, "user");
-    else if (a.assignee_type === "team" && a.team_id) {
-      for (const uid of teamUserIds.get(a.team_id) ?? []) addVia(uid, "team");
-    } else if (a.assignee_type === "org") {
-      for (const m of orgMembers) addVia(m.user_id, "org");
-    }
-  }
-  const enrolledUserIds = Array.from(viaByUser.keys());
-
-  // ---- resolve emails + profiles ----
+  // ---- everybody: the path rule, and what the filters and the sort need ----
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { persistSession: false } }
   );
+  const room = { left: ROOM };
+  const byName = q !== "" || sort === "email_asc";
+  const bySource = q !== "" || viaParam !== "any"; // the search also finds employee ids
+  const byDate = sort === "last_desc" || sort === "last_asc";
+  const shownOnly = (byName ? 0 : NAMES) + (bySource ? 0 : SOURCES) + (byDate ? 0 : DATES);
 
-  const emailByUser = new Map<string, string>();
-  const profileByUser = new Map<
-    string,
-    { first_name: string | null; last_name: string | null }
-  >();
-  if (enrolledUserIds.length > 0) {
-    let pageNum = 1;
-    while (true) {
-      const { data: authPage } = await svc.auth.admin.listUsers({
-        page: pageNum,
-        perPage: 1000,
-      });
-      const users = authPage?.users ?? [];
-      for (const u of users) if (u.email) emailByUser.set(u.id, u.email);
-      if (users.length < 1000) break;
-      pageNum += 1;
-      if (pageNum > 50) break;
-    }
-    const { data: profileRows } = await svc
-      .from("profiles")
-      .select("id, first_name, last_name")
-      .in("id", enrolledUserIds);
-    for (const pr of (profileRows ?? []) as Array<{
-      id: string;
-      first_name: string | null;
-      last_name: string | null;
-    }>) {
-      profileByUser.set(pr.id, {
-        first_name: pr.first_name,
-        last_name: pr.last_name,
-      });
-    }
-  }
-
-  // ---- fetch attempts across all step courses (via course_versions) ----
-  const { data: versionRows } =
-    stepCourseIds.length > 0
-      ? await supabase
-          .from("course_versions")
-          .select("id, course_id")
-          .in("course_id", stepCourseIds)
-      : { data: [] };
-  const versions = (versionRows ?? []) as Array<{
-    id: string;
-    course_id: string;
-  }>;
-  const courseByVersion = new Map(versions.map((v) => [v.id, v.course_id]));
-  const versionIds = versions.map((v) => v.id);
-
-  // ADR 0014 step 12: the select names is_revision through the narrower-select
-  // fallback, so the folds below drop revision rows (none before 0103).
-  // ADR 0024 steps 49 and 80 (P2-3): and preview rows, `context_kind =
-  // 'preview'` (today's select without 0107, readWithContextFilter).
-  const ATTEMPT_COLUMNS =
-    "id, user_id, course_version_id, status, completion_status, success_status, score, started_at, completed_at";
-  const previews: ContextFilterState = { applies: null };
-  const { data: attemptRows } =
-    enrolledUserIds.length && versionIds.length
-      ? await readWithOptionalColumn<unknown[]>(
-          "is_revision",
-          (columns) =>
-            readWithContextFilter(previews, (apply) =>
-              withoutPreviews(supabase.from("course_attempts").select(columns), apply)
-                .in("user_id", enrolledUserIds)
-                .in("course_version_id", versionIds)
-            ),
-          ATTEMPT_COLUMNS
-        )
-      : { data: [] };
-  type AttemptRow = {
-    id: string;
-    user_id: string;
-    course_version_id: string;
-    /** ADR 0004 step 11: abandoned attempts never make a learner "in progress". */
-    status: string | null;
-    /** ADR 0014 (0103): a revision visit's row never starts, completes or dates a step. */
-    is_revision?: boolean | null;
-    completion_status: string;
-    success_status: string;
-    score: number | null;
-    started_at: string;
-    completed_at: string | null;
-  };
-  const attempts = (attemptRows ?? []) as AttemptRow[];
-
-  const lastStepCourseId = steps[steps.length - 1]?.course_id ?? null;
-  // Decision 1 (Phase 0a): the path's pass/fail comes from the final step's
-  // OFFICIAL attempt — never the latest or a practice run.
-  const official = await officialStatuses(
-    supabase,
-    org.id,
-    attempts.flatMap((a) => {
-      const cid = courseByVersion.get(a.course_version_id);
-      return cid ? [{ ...a, course_id: cid }] : [];
-    })
-  );
-
-  // ---- enrich one row per enrolled user ----
-  const enriched: EnrichedPathLearner[] = enrolledUserIds.map((uid) => {
-    const myAttempts = attempts.filter((a) => a.user_id === uid);
-    // Which step courses has the user completed?
-    const doneCourseIds = new Set<string>();
-    for (const a of myAttempts) {
-      // ADR 0014: a revision visit's row never completes a step.
-      if (isRevisionAttempt(a)) continue;
-      const cid = courseByVersion.get(a.course_version_id);
-      if (!cid) continue;
-      if (
-        a.completion_status === "completed" ||
-        a.success_status === "passed"
-      ) {
-        doneCourseIds.add(cid);
-      }
-    }
-    const coursesDone = stepCourseIds.filter((cid) =>
-      doneCourseIds.has(cid)
-    ).length;
-
-    let status: Status;
-    // ADR 0004 step 11: a learner whose only attempts were reset (abandoned)
-    // has not started; ADR 0014: nor one with only revision visits (the
-    // courseStatus rule).
-    if (coursesDone === 0 && excludeAbandoned(myAttempts).length === 0) {
-      status = "not_started";
-    } else if (coursesDone < coursesTotal) {
-      status = "in_progress";
-    } else {
-      // All done — the FINAL step's OFFICIAL verdict, otherwise "completed".
-      // The path status is a roll-up, so it reads the STANDING verdict, never
-      // step 10's "in_progress" while a granted retake runs (ADR 0014:195; the
-      // CRM path object does the same).
-      const verdict = lastStepCourseId ? standingVerdictOf(official, uid, lastStepCourseId) : "completed";
-      status = verdict === "passed" ? "passed" : verdict === "failed" ? "failed" : "completed";
-    }
-
-    // ADR 0004 step 11: a reset (abandoned) attempt never dates last activity.
-    const lastTouched =
-      excludeAbandoned(myAttempts)
-        .map((a) => a.completed_at ?? a.started_at)
-        .filter((x): x is string => !!x)
-        .sort()
-        .pop() ?? null;
-
-    const profile = profileByUser.get(uid);
-    return {
-      user_id: uid,
-      email: emailByUser.get(uid) ?? uid.slice(0, 8),
-      first_name: profile?.first_name ?? null,
-      last_name: profile?.last_name ?? null,
-      employee_id: employeeIdByUser.get(uid) ?? null,
-      via: Array.from(viaByUser.get(uid) ?? []),
-      status,
-      coursesDone,
-      coursesTotal,
-      lastTouched,
-    };
+  const titles = await loadPathStepTitles(supabase, p.id);
+  if (!titles.ok) return unread(titles);
+  const assignments = await loadPathAssignments(svc, org.id, p.id, room);
+  if (!assignments.ok) return unread(assignments);
+  const report = await loadPathReport(svc, org.id, p.id, {
+    room,
+    assignments,
+    keep: byName || bySource || byDate ? KEEP_FOR_ALL : shownOnly,
+    steps: titles.steps,
   });
+  if (!report.ok) return unread(report);
+  let learners = report.learners;
+  const allPeople = byName
+    ? await loadPeople(svc, learners.map((l) => l.user_id), keeping(room, shownOnly + (bySource ? SOURCES : 0) + (byDate ? DATES : 0)))
+    : null;
+  if (allPeople && !allPeople.ok) return unread(allPeople);
+  const allSources = bySource
+    ? await loadPathSources(svc, org.id, assignments.rows, {
+        room: keeping(room, shownOnly + (byDate ? DATES : 0)),
+        learners: learners.map((l) => l.user_id),
+      })
+    : null;
+  if (allSources && !allSources.ok) return unread(allSources);
+  const allDates = byDate ? await loadPathActivity(svc, org.id, p.id, { room: keeping(room, shownOnly) }) : null;
+  if (allDates && !allDates.ok) return unread(allDates);
+  const reads = [allPeople, allSources, allDates];
+  learners = learners.filter((l) => reads.every((r) => !r || r.covers(l.user_id)));
+  const isCut = report.cut || learners.length < report.learners.length;
 
   // ---- apply filters ----
+  const emailOf = (id: string, people = allPeople) => people?.byId.get(id)?.email ?? id.slice(0, 8);
+  const lastOf = (l: { user_id: string; status: Status }, dates = allDates) =>
+    l.status === "not_started" ? null : (dates?.byId.get(l.user_id)?.at ?? null);
   const qLower = q.toLowerCase();
   const afterQ = qLower
-    ? enriched.filter((r) => {
+    ? learners.filter(({ user_id }) => {
+        const person = allPeople?.byId.get(user_id);
         const haystack = [
-          r.email,
-          r.employee_id ?? "",
-          r.first_name ?? "",
-          r.last_name ?? "",
-          `${r.first_name ?? ""} ${r.last_name ?? ""}`.trim(),
+          emailOf(user_id),
+          allSources?.of(user_id).employee_id ?? "",
+          person?.first_name ?? "",
+          person?.last_name ?? "",
+          `${person?.first_name ?? ""} ${person?.last_name ?? ""}`.trim(),
         ]
           .map((s) => s.toLowerCase())
           .filter(Boolean);
         return haystack.some((s) => s.includes(qLower));
       })
-    : enriched;
+    : learners;
 
   const afterVia =
-    viaParam === "any" ? afterQ : afterQ.filter((r) => r.via.includes(viaParam));
+    viaParam === "any" ? afterQ : afterQ.filter((r) => allSources?.of(r.user_id).via.includes(viaParam));
 
   const statusCounts = {
     all: afterVia.length,
     not_started: afterVia.filter((r) => r.status === "not_started").length,
     in_progress: afterVia.filter((r) => r.status === "in_progress").length,
     completed: afterVia.filter((r) => r.status === "completed").length,
-    passed: afterVia.filter((r) => r.status === "passed").length,
     failed: afterVia.filter((r) => r.status === "failed").length,
   };
 
@@ -382,20 +206,20 @@ export default async function PathLearnersPage({
   const sorted = afterStatus.slice();
   switch (sort) {
     case "email_asc":
-      sorted.sort((a, b) => a.email.localeCompare(b.email));
+      sorted.sort((a, b) => emailOf(a.user_id).localeCompare(emailOf(b.user_id)));
       break;
     case "progress_desc":
-      sorted.sort((a, b) => b.coursesDone - a.coursesDone);
+      sorted.sort((a, b) => b.steps_done - a.steps_done);
       break;
     case "last_asc":
       sorted.sort((a, b) =>
-        (a.lastTouched ?? "").localeCompare(b.lastTouched ?? "")
+        (lastOf(a) ?? "").localeCompare(lastOf(b) ?? "")
       );
       break;
     case "last_desc":
     default:
       sorted.sort((a, b) =>
-        (b.lastTouched ?? "").localeCompare(a.lastTouched ?? "")
+        (lastOf(b) ?? "").localeCompare(lastOf(a) ?? "")
       );
       break;
   }
@@ -405,7 +229,28 @@ export default async function PathLearnersPage({
   const totalPages = Math.max(1, Math.ceil(totalRows / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const startIdx = (safePage - 1) * PAGE_SIZE;
-  const slice = sorted.slice(startIdx, startIdx + PAGE_SIZE);
+  const onPage = sorted.slice(startIdx, startIdx + PAGE_SIZE);
+
+  // ---- the learners shown: what was not read for everybody ----
+  const ids = onPage.map((r) => r.user_id);
+  const people = allPeople ?? (await loadPeople(svc, ids, room));
+  if (!people.ok) return unread(people);
+  const sources = allSources ?? (await loadPathSources(svc, org.id, assignments.rows, { room, ids, learners: ids }));
+  if (!sources.ok) return unread(sources);
+  const dates = allDates ?? (await loadPathActivity(svc, org.id, p.id, { room, ids }));
+  if (!dates.ok) return unread(dates);
+  // One page's names, sources and dates fit in what is left; a list that does not is never shown with gaps.
+  if (![people, sources, dates].every((read) => ids.every(read.covers))) return unread({ ok: false, missing: false, code: "no_room" });
+  const slice = onPage.map((r) => {
+    const person = people.byId.get(r.user_id);
+    return {
+      ...r,
+      ...sources.of(r.user_id),
+      email: emailOf(r.user_id, people),
+      name: [person?.first_name, person?.last_name].filter(Boolean).join(" "),
+      last: lastOf(r, dates),
+    };
+  });
 
   function hrefWith(updates: Record<string, string | number | null>) {
     const next = new URLSearchParams();
@@ -501,8 +346,8 @@ export default async function PathLearnersPage({
             </a>
             <div className="text-sm text-muted tabular-nums">
               {totalRows.toLocaleString()} total
-              {totalRows !== enriched.length && (
-                <> · {enriched.length.toLocaleString()} matching filters cleared</>
+              {totalRows !== learners.length && (
+                <> · {learners.length.toLocaleString()} matching filters cleared</>
               )}
             </div>
           </div>
@@ -512,9 +357,22 @@ export default async function PathLearnersPage({
       {/* Reuse the same URL-driven filter component as course-learners. */}
       <LearnersFilters counts={statusCounts} />
 
+      {isCut && learners.length > 0 && <p className="text-xs text-muted">{reportCutText(learners.length, csvHolds(report.total, titles.steps.length))}</p>}
+
       {slice.length === 0 ? (
         <div className="border border-line rounded-2xl bg-paper p-12 text-muted text-sm text-center">
-          {enriched.length === 0 ? (
+          {learners.length === 0 && isCut ? (
+            <>
+              This path has too many learners for this search or filter.{" "}
+              <Link
+                href={hrefWith({ q: null, status: null, via: null, page: 1 })}
+                className="text-ink underline-offset-4 hover:underline"
+              >
+                Clear filters
+              </Link>
+              .
+            </>
+          ) : learners.length === 0 ? (
             <>
               No learners are enrolled in this path yet. Assign it from the{" "}
               <Link
@@ -559,50 +417,37 @@ export default async function PathLearnersPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {slice.map((r) => {
-                const name = [r.first_name, r.last_name]
-                  .filter(Boolean)
-                  .join(" ");
-                return (
-                  <tr key={r.user_id} className="hover:bg-canvas/40">
-                    <td className="px-4 py-3 text-sm">
-                      <div className="font-medium text-ink truncate">
-                        {name || r.email}
-                      </div>
-                      <div className="text-xs text-muted truncate flex items-center gap-2 mt-0.5">
-                        {r.employee_id && (
-                          <span className="bg-canvas border border-line rounded px-1.5 py-0.5 text-[10px] font-mono shrink-0">
-                            {r.employee_id}
-                          </span>
-                        )}
-                        {name && <span className="truncate">{r.email}</span>}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-muted">
-                      {r.via
-                        .map((v) =>
-                          v === "user"
-                            ? "Direct"
-                            : v === "team"
-                              ? "Team"
-                              : "Org-wide"
-                        )
-                        .join(" · ")}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusPill status={r.status} />
-                    </td>
-                    <td className="px-4 py-3 text-right text-xs tabular-nums whitespace-nowrap">
-                      {r.coursesDone}/{r.coursesTotal} courses
-                    </td>
-                    <td className="px-4 py-3 text-right text-xs text-muted whitespace-nowrap">
-                      {r.lastTouched
-                        ? new Date(r.lastTouched).toISOString().slice(0, 10)
-                        : "—"}
-                    </td>
-                  </tr>
-                );
-              })}
+              {slice.map((r) => (
+                <tr key={r.user_id} className="hover:bg-canvas/40">
+                  <td className="px-4 py-3 text-sm">
+                    <div className="font-medium text-ink truncate">
+                      {r.name || r.email}
+                    </div>
+                    <div className="text-xs text-muted truncate flex items-center gap-2 mt-0.5">
+                      {r.employee_id && (
+                        <span className="bg-canvas border border-line rounded px-1.5 py-0.5 text-[10px] font-mono shrink-0">
+                          {r.employee_id}
+                        </span>
+                      )}
+                      {r.name && <span className="truncate">{r.email}</span>}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-xs text-muted">
+                    {r.via.map((v) => VIA_LABELS[v]).join(" · ")}
+                  </td>
+                  <td className="px-4 py-3">
+                    <StatusPill status={r.status} />
+                  </td>
+                  <td className="px-4 py-3 text-right text-xs tabular-nums whitespace-nowrap">
+                    {r.steps_done}/{r.steps_total} courses
+                  </td>
+                  <td className="px-4 py-3 text-right text-xs text-muted whitespace-nowrap">
+                    {r.last
+                      ? new Date(r.last).toISOString().slice(0, 10)
+                      : "—"}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -661,14 +506,12 @@ function StatusPill({ status }: { status: Status }) {
     not_started: "bg-canvas text-muted border-line",
     in_progress: "bg-amber-50 text-amber-800 border-amber-200",
     completed: "bg-indigo-50 text-indigo-800 border-indigo-200",
-    passed: "bg-emerald-50 text-emerald-800 border-emerald-200",
     failed: "bg-red-50 text-red-800 border-red-200",
   };
   const label: Record<Status, string> = {
     not_started: "Not started",
     in_progress: "In progress",
     completed: "Completed",
-    passed: "Passed",
     failed: "Failed",
   };
   return (

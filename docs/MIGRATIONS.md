@@ -154,8 +154,20 @@ Each file's header is the full rule; this is the cross-file summary.
   row differs): written and rehearsed
   (`scripts/migration-rehearsal`, scenarios `0107-0112-0108-then-0109`,
   `0109-refused-without-0108-or-0112`, `0109-production-order-empty` and
-  the end of `0121-then-0105-0107-0112-0122-0108`). **Not pasted on staging
-  or production.**
+  the end of `0121-then-0105-0107-0112-0122-0108`). **On staging** since
+  2027-01-01, between 16:28 and 16:29 UTC: the owner pasted it in the SQL editor
+  on Postgres 17.6 with 3,140 attempts, in the one clock minute between the
+  two reads around it. The read-only table before it was all as expected, the
+  one after it too: 17 tables and views and 13 functions there, no wrong
+  privilege, no path, question, learner or journey whose report differs from
+  the rows it is made from, no learner waiting for a path completion. The
+  scheduler's jobs, both as `postgres` and active: `sweep_completion_side_effects`
+  at `*/15 * * * *` and `refresh_report_views` at `30 3 * * *`. Statement
+  limits: `anon` 3 s, `authenticated` and `authenticator` 8 s; the editor's
+  window 2 min; the compiler cannot run there (`pg_jit_available()` false).
+  The route called once by hand at 16:31 UTC: `ok=true`, `entries=12`,
+  `entry_errors=0`, `parts` among the keys, 3.6 s in all, with one stored day
+  of counts after it. **Not pasted on production.**
   The timed run it waited for passed on 2026-12-30: the fourth run, Postgres
   17.12, every step (`.github/workflows/report-timing.yml`, started by hand;
   the limits are in `scripts/refresh-timing/README.md`). At 20,000 and 60,000

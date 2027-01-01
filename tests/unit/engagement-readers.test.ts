@@ -137,12 +137,8 @@ console.log("\n(b) every engagement fold and open-row pick under app/ and lib/ s
       { kind: "fold", abandonedOnly: true, guard: /const liveAttempts = excludeAbandoned\(myAttempts\);\s*const lastTouched =\s*liveAttempts\s*\.map\(\(a\) => a\.completed_at \?\? a\.started_at\)/ }),
     S("app/[org]/(admin)/reports/page.tsx", ".map((a) => a.completed_at ?? a.started_at)",
       { kind: "fold", abandonedOnly: true, guard: /const myLive = excludeAbandoned\(myAttempts\);[\s\S]{0,1600}const lastActivity =\s*myLive\s*\.map\(\(a\) => a\.completed_at \?\? a\.started_at\)/ }),
-    S("app/[org]/(admin)/learning-paths/[pathId]/learners/page.tsx", ".map((a) => a.completed_at ?? a.started_at)",
-      { kind: "fold", abandonedOnly: true, guard: /const lastTouched =\s*excludeAbandoned\(myAttempts\)\s*\.map\(\(a\) => a\.completed_at \?\? a\.started_at\)/ }),
-    S("app/api/learning-paths/[id]/learners/export/route.ts", ".map((a) => a.completed_at ?? a.started_at)",
-      { kind: "fold", abandonedOnly: true, guard: /const lastTouched =\s*excludeAbandoned\(myAttempts\)\s*\.map\(\(a\) => a\.completed_at \?\? a\.started_at\)/ }),
-    S("app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx", "const act = a.completed_at ?? a.started_at ?? null;",
-      { kind: "fold", guard: /for \(const a of attempts\) \{\s*if \(isRevisionAttempt\(a\)\) continue;[\s\S]{0,1600}const act = a\.completed_at \?\? a\.started_at \?\? null;/ }),
+    S("lib/paths/report-read.ts", "const at = a.completed_at ?? a.started_at;",
+      { kind: "fold", guard: /\.eq\("is_revision", false\)\s*\.neq\("status", "abandoned"\)[\s\S]{0,600}const at = a\.completed_at \?\? a\.started_at;/ }),
 
     // ---- the open / in-progress row picks and counts ----
     // The dashboard's and the Library's cards share one pick (ADR 0024 phase 6).
@@ -194,7 +190,7 @@ console.log("\n(b) every engagement fold and open-row pick under app/ and lib/ s
   }
   const uniqueFound = [...new Set(found)].sort();
   eq("every fold, maxIso and open-row line under app/ and lib/ is in the hand list (and the list names only such lines)", uniqueFound, [...SITES.keys()].sort());
-  eq("non-vacuous: the scan collects the hand list's lines", uniqueFound.length >= 30, true);
+  eq("non-vacuous: the scan collects the hand list's lines", uniqueFound.length >= 28, true);
 
   for (const [k, site] of SITES) {
     const file = k.split(" :: ")[0];

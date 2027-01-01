@@ -4,10 +4,19 @@ import { createClient } from "@/lib/supabase/server";
 import { createClient as createServiceClient } from "@supabase/supabase-js";
 import { accessUnreadableAnswer, requireOrgAccess } from "@/lib/auth/require-org-access";
 import { canManage } from "@/lib/auth/permissions";
-import { excludeAbandoned, officialStatuses, standingVerdictOf } from "@/lib/scoring/status";
-import { isRevisionAttempt } from "@/lib/scoring/policy";
-import { readWithOptionalColumn } from "@/lib/scoring/attempt-kind";
-import { readWithContextFilter, withoutPreviews, type ContextFilterState } from "@/lib/scoring/context-read";
+import {
+  CSV_ROOM,
+  loadPathActivity,
+  loadPathAssignments,
+  loadPathReport,
+  loadPathSources,
+  loadPathStepTitles,
+  loadPeople,
+  keeping,
+  readFailure,
+  reportFailureText,
+  type ReportFailure,
+} from "@/lib/paths/report-read";
 import { csvEscape } from "@/lib/util/csv";
 
 /**
@@ -15,17 +24,27 @@ import { csvEscape } from "@/lib/util/csv";
  *
  * Mirrors /api/courses/{courseId}/learners/export (shipped in #155) for
  * the path-learners surface. Returns CSV of every enrolled learner with
- * per-course progress within the path.
+ * their status and steps in the path, by the path rule
+ * (lib/paths/report-read.ts, ADR 0024).
  *
  * Columns: Employee ID, Email, First name, Last name, Status,
+ * Overall progress (%), Current step, Current step progress (%),
  * Courses done, Courses total, Last activity (ISO), Enrolled via.
+ * "Overall progress" is the steps done of all steps, whole steps only.
+ * "Current step progress" is what the newest attempt on that step reports, a
+ * figure to look at: no status and no step done comes from it.
+ *
+ * All learners or none: a read that failed, or a path with more learners than
+ * the 40 requests of one download carry (8 of them before the reads of CSV_ROOM),
+ * answers an error, never a shorter file.
  *
  * Admin-only, tenant-scoped. UTF-8 BOM for Excel encoding detection.
  */
 
-type ViaKind = "user" | "team" | "org";
-type Status = "not_started" | "in_progress" | "completed" | "passed" | "failed";
-import { courseProgress, pathProgress, type CourseProgressView } from "@/lib/courses/progress-view";
+/** Requests the names and the sources need after the dates. */
+const SOURCES = 3;
+
+const refused = (error: string) => NextResponse.json({ error }, { status: 503, headers: { "cache-control": "no-store" } });
 
 export async function GET(
   request: Request,
@@ -47,200 +66,42 @@ export async function GET(
 
   const supabase = await createClient();
 
-  const { data: pathRow } = await supabase
+  const { data: pathRow, error: pathError } = await supabase
     .from("learning_paths")
     .select("id, name, organization_id")
     .eq("id", pathId)
     .eq("organization_id", org.id)
     .maybeSingle();
+  if (pathError) return refused(reportFailureText(readFailure(pathError), "path_export", pathId));
   if (!pathRow) {
     return NextResponse.json({ error: "Path not found" }, { status: 404 });
   }
   const p = pathRow as { id: string; name: string; organization_id: string };
-
-  const { data: stepRows } = await supabase
-    .from("learning_path_courses")
-    .select("course_id, step_number")
-    .eq("path_id", p.id)
-    .order("step_number", { ascending: true });
-  const steps = (stepRows ?? []) as Array<{
-    course_id: string;
-    step_number: number;
-  }>;
-  const stepCourseIds = steps.map((s) => s.course_id);
-  const coursesTotal = steps.length;
-
-  const { data: assignmentRows } = await supabase
-    .from("learning_path_assignments")
-    .select("assignee_type, user_id, team_id")
-    .eq("path_id", p.id);
-  const assignments = (assignmentRows ?? []) as Array<{
-    assignee_type: ViaKind;
-    user_id: string | null;
-    team_id: string | null;
-  }>;
-
-  const { data: memberRows } = await supabase
-    .from("organization_members")
-    .select("user_id, employee_id")
-    .eq("organization_id", org.id);
-  const orgMembers = (memberRows ?? []) as Array<{
-    user_id: string;
-    employee_id: string | null;
-  }>;
-  const employeeIdByUser = new Map<string, string | null>();
-  for (const m of orgMembers) employeeIdByUser.set(m.user_id, m.employee_id);
-
-  const assignedTeamIds = assignments
-    .filter((a) => a.assignee_type === "team" && a.team_id)
-    .map((a) => a.team_id as string);
-  const teamUserIds = new Map<string, Set<string>>();
-  if (assignedTeamIds.length > 0) {
-    const { data: teamMemberRows } = await supabase
-      .from("team_members")
-      .select("team_id, user_id")
-      .in("team_id", assignedTeamIds);
-    for (const r of (teamMemberRows ?? []) as Array<{
-      team_id: string;
-      user_id: string;
-    }>) {
-      const s = teamUserIds.get(r.team_id) ?? new Set<string>();
-      s.add(r.user_id);
-      teamUserIds.set(r.team_id, s);
-    }
-  }
-
-  const viaByUser = new Map<string, Set<ViaKind>>();
-  const addVia = (uid: string, v: ViaKind) => {
-    const s = viaByUser.get(uid) ?? new Set<ViaKind>();
-    s.add(v);
-    viaByUser.set(uid, s);
-  };
-  for (const a of assignments) {
-    if (a.assignee_type === "user" && a.user_id) addVia(a.user_id, "user");
-    else if (a.assignee_type === "team" && a.team_id) {
-      for (const uid of teamUserIds.get(a.team_id) ?? []) addVia(uid, "team");
-    } else if (a.assignee_type === "org") {
-      for (const m of orgMembers) addVia(m.user_id, "org");
-    }
-  }
-  const enrolledUserIds = Array.from(viaByUser.keys());
 
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SERVICE_ROLE_KEY!,
     { auth: { persistSession: false } }
   );
-
-  const emailByUser = new Map<string, string>();
-  const profileByUser = new Map<
-    string,
-    { first_name: string | null; last_name: string | null }
-  >();
-  if (enrolledUserIds.length > 0) {
-    let pageNum = 1;
-    while (true) {
-      const { data: authPage } = await svc.auth.admin.listUsers({
-        page: pageNum,
-        perPage: 1000,
-      });
-      const users = authPage?.users ?? [];
-      for (const u of users) if (u.email) emailByUser.set(u.id, u.email);
-      if (users.length < 1000) break;
-      pageNum += 1;
-      if (pageNum > 50) break;
-    }
-    const { data: profileRows } = await svc
-      .from("profiles")
-      .select("id, first_name, last_name")
-      .in("id", enrolledUserIds);
-    for (const pr of (profileRows ?? []) as Array<{
-      id: string;
-      first_name: string | null;
-      last_name: string | null;
-    }>) {
-      profileByUser.set(pr.id, {
-        first_name: pr.first_name,
-        last_name: pr.last_name,
-      });
-    }
-  }
-
-  const { data: versionRows } =
-    stepCourseIds.length > 0
-      ? await supabase
-          .from("course_versions")
-          .select("id, course_id, unit_count:manifest_data->unitCount")
-          .in("course_id", stepCourseIds)
-      : { data: [] };
-  const versions = (versionRows ?? []) as Array<{
-    id: string;
-    course_id: string;
-    unit_count?: number | null;
-  }>;
-  const courseByVersion = new Map(versions.map((v) => [v.id, v.course_id]));
-  const unitCountByVersion = new Map(
-    versions.map((v) => [v.id, typeof v.unit_count === "number" ? v.unit_count : null])
-  );
-  const versionIds = versions.map((v) => v.id);
-
-  // ADR 0014 step 12: the select names is_revision through the narrower-select
-  // fallback, so the folds below drop revision rows (none before 0103).
-  // ADR 0024 steps 49 and 80 (P2-3): and preview rows, `context_kind =
-  // 'preview'` (today's select without 0107, readWithContextFilter).
-  const ATTEMPT_COLUMNS =
-    "id, user_id, course_version_id, status, completion_status, success_status, score, started_at, completed_at, progress_pct, units:cmi_data->cmi5->units";
-  const previews: ContextFilterState = { applies: null };
-  const { data: attemptRows } =
-    enrolledUserIds.length && versionIds.length
-      ? await readWithOptionalColumn<unknown[]>(
-          "is_revision",
-          (columns) =>
-            readWithContextFilter(previews, (apply) =>
-              withoutPreviews(supabase.from("course_attempts").select(columns), apply)
-                .in("user_id", enrolledUserIds)
-                .in("course_version_id", versionIds)
-            ),
-          ATTEMPT_COLUMNS
-        )
-      : { data: [] };
-  const attempts = (attemptRows ?? []) as Array<{
-    id: string;
-    user_id: string;
-    course_version_id: string;
-    /** ADR 0004 step 11: abandoned attempts never make a learner "in progress". */
-    status: string | null;
-    /** ADR 0014 (0103): a revision visit's row never starts, completes or dates a step. */
-    is_revision?: boolean | null;
-    completion_status: string;
-    success_status: string;
-    score: number | null;
-    started_at: string;
-    completed_at: string | null;
-    progress_pct?: number | null;
-    units?: unknown;
-  }>;
-  const lastStepCourseId = steps[steps.length - 1]?.course_id ?? null;
-  // Decision 1 (Phase 0a): the path's pass/fail comes from the final step's
-  // OFFICIAL attempt — never the latest or a practice run.
-  const official = await officialStatuses(
-    svc,
-    org.id,
-    attempts.flatMap((a) => {
-      const cid = courseByVersion.get(a.course_version_id);
-      return cid ? [{ ...a, course_id: cid }] : [];
-    })
-  );
-  // Step titles for the "Current step" column (0075).
-  const { data: stepCourseRows } = stepCourseIds.length
-    ? await supabase.from("courses").select("id, title").in("id", stepCourseIds)
-    : { data: [] };
-  const titleByCourse = new Map(
-    ((stepCourseRows ?? []) as Array<{ id: string; title: string }>).map((c) => [c.id, c.title])
-  );
-  const orderedSteps = [...steps]
-    .sort((a, b) => a.step_number - b.step_number)
-    .map((s) => ({ course_id: s.course_id, title: titleByCourse.get(s.course_id) ?? s.course_id.slice(0, 8) }));
+  const room = { left: CSV_ROOM };
+  const tooMany = () => refused("This path has too many learners for one CSV.");
+  const unread = (f: ReportFailure) => (f.code === "no_room" ? tooMany() : refused(reportFailureText(f, "path_export", p.id)));
+  const titles = await loadPathStepTitles(supabase, p.id);
+  if (!titles.ok) return unread(titles);
+  const steps = titles.steps;
+  const assignments = await loadPathAssignments(svc, org.id, p.id, room);
+  if (!assignments.ok) return unread(assignments);
+  const report = await loadPathReport(svc, org.id, p.id, { room, keep: 0, steps, assignments });
+  if (!report.ok) return unread(report);
+  if (report.cut) return tooMany();
+  const activity = await loadPathActivity(svc, org.id, p.id, { room, progress: true });
+  if (!activity.ok) return unread(activity);
+  const learners = report.learners.map((l) => l.user_id);
+  const people = await loadPeople(svc, learners, keeping(room, SOURCES));
+  if (!people.ok) return unread(people);
+  const sources = await loadPathSources(svc, org.id, assignments.rows, { room, learners });
+  if (!sources.ok) return unread(sources);
+  if (!report.learners.every((l) => [activity, people, sources].every((read) => read.covers(l.user_id)))) return tooMany();
 
   const header = [
     "Employee ID",
@@ -258,76 +119,24 @@ export async function GET(
   ];
   const rows: string[][] = [header];
 
-  for (const uid of enrolledUserIds) {
-    const myAttempts = attempts.filter((a) => a.user_id === uid);
-    const doneCourseIds = new Set<string>();
-    for (const a of myAttempts) {
-      // ADR 0014: a revision visit's row never completes a step.
-      if (isRevisionAttempt(a)) continue;
-      const cid = courseByVersion.get(a.course_version_id);
-      if (!cid) continue;
-      if (
-        a.completion_status === "completed" ||
-        a.success_status === "passed"
-      ) {
-        doneCourseIds.add(cid);
-      }
-    }
-    const coursesDone = stepCourseIds.filter((cid) =>
-      doneCourseIds.has(cid)
-    ).length;
-
-    let status: Status;
-    // ADR 0004 step 11: a learner whose only attempts were reset (abandoned)
-    // has not started; ADR 0014: nor one with only revision visits (the
-    // courseStatus rule).
-    if (coursesDone === 0 && excludeAbandoned(myAttempts).length === 0) {
-      status = "not_started";
-    } else if (coursesDone < coursesTotal) {
-      status = "in_progress";
-    } else {
-      // The path status is a roll-up, so it reads the final step's STANDING
-      // verdict, never step 10's "in_progress" while a granted retake runs
-      // (ADR 0014:195; the CRM path object does the same).
-      const verdict = lastStepCourseId ? standingVerdictOf(official, uid, lastStepCourseId) : "completed";
-      status = verdict === "passed" ? "passed" : verdict === "failed" ? "failed" : "completed";
-    }
-    // ADR 0004 step 11: a reset (abandoned) attempt never dates last activity.
-    const lastTouched =
-      excludeAbandoned(myAttempts)
-        .map((a) => a.completed_at ?? a.started_at)
-        .filter((x): x is string => !!x)
-        .sort()
-        .pop() ?? "";
-    const profile = profileByUser.get(uid);
-    const via = Array.from(viaByUser.get(uid) ?? []).join("+");
-    // Per-step progress feeds pathProgress, a roll-up: no retakeIds, so a
-    // passed step stays done while a granted retake runs (ADR 0014:195).
-    const byCourse = new Map<string, CourseProgressView>();
-    for (const s of orderedSteps) {
-      byCourse.set(
-        s.course_id,
-        courseProgress(
-          myAttempts.filter((a) => courseByVersion.get(a.course_version_id) === s.course_id),
-          unitCountByVersion
-        )
-      );
-    }
-    const pp = pathProgress(orderedSteps, byCourse);
-
+  for (const l of report.learners) {
+    const person = people.byId.get(l.user_id);
+    const source = sources.of(l.user_id);
+    const last = l.status === "not_started" ? undefined : activity.byId.get(l.user_id);
+    const current = steps.findIndex((s) => s.course_id === l.next_course_id);
     rows.push([
-      employeeIdByUser.get(uid) ?? "",
-      emailByUser.get(uid) ?? uid.slice(0, 8),
-      profile?.first_name ?? "",
-      profile?.last_name ?? "",
-      status,
-      String(pp.overallPct),
-      pp.current ? `Step ${pp.current.index}: ${pp.current.title}` : "",
-      pp.current ? (pp.current.pct === null ? "0" : String(pp.current.pct)) : "",
-      String(coursesDone),
-      String(coursesTotal),
-      lastTouched,
-      via,
+      source.employee_id ?? "",
+      person?.email ?? l.user_id.slice(0, 8),
+      person?.first_name ?? "",
+      person?.last_name ?? "",
+      l.status,
+      String(l.steps_total > 0 ? Math.round((l.steps_done / l.steps_total) * 100) : 0),
+      current >= 0 ? `Step ${current + 1}: ${steps[current].title}` : "",
+      String(last?.newest.get(steps[current]?.course_id ?? "") ?? ""),
+      String(l.steps_done),
+      String(l.steps_total),
+      last?.at ?? "",
+      source.via.join("+"),
     ]);
   }
 
