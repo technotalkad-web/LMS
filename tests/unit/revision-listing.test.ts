@@ -275,7 +275,7 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
       // the same paged read, narrowed to the course's versions, where an
       // answer that is not a list is an error (`nullIsError: strict`); the
       // Report Card's read passes no versions and reads as before.
-      pagedFeed(/const decided: OptionalColumnState = \{ columns: null \};[\s\S]{0,300}?readPagedWithOptionalColumn<unknown>\(\s*"is_revision",[\s\S]{0,600}?ATTEMPT_COLUMNS,\s*\{ state: decided(?:, nullIsError: strict)? \}\s*\)/),
+      pagedFeed(/const decided: OptionalColumnState = \{ columns: null \};[\s\S]{0,300}?readPagedWithOptionalColumn<unknown>\(\s*"is_revision",[\s\S]{0,900}?ATTEMPT_COLUMNS,\s*\{ state: decided(?:, nullIsError: strict)? \}\s*\)/),
       mapperFeed("toScorable", /const toScorable = \(a: AttemptRow\) => \(\{[^}]*\bis_revision: a\.is_revision \?\? null,/),
       ["computeScoring gets the mapped rows", /const scorable = list\.map\(toScorable\);\s*const scoring = computeScoring\(scorable,/],
       // One place works out a course line's status (the note's part 1,
@@ -335,13 +335,6 @@ const SCOPED: Record<string, { calls: string[]; feeds: Array<[string, RegExp]> }
       ["the attempt's context is read through readContextResult", /const read = await readContextResult\(supabase, \{ userId: user\.id, courseId, key, passRequired, versionIds \}\);/],
     ],
   },
-  // The learning-path surfaces: no helper call; their selects carry the flag.
-  "app/[org]/(admin)/learning-paths/[pathId]/learners/page.tsx": { calls: [], feeds: columnsFeeds() },
-  "app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx": {
-    calls: [],
-    feeds: [...columnsFeeds("PATH_ATTEMPT_COLUMNS"), ...columnsFeeds("ALL_ATTEMPT_COLUMNS").slice(0, 2)],
-  },
-  "app/api/learning-paths/[id]/learners/export/route.ts": { calls: [], feeds: columnsFeeds() },
 };
 
 /**
@@ -453,9 +446,6 @@ console.log("\n(iv) the officialStatuses / loadEnrolledCourseStatus callers read
     "app/[org]/(admin)/reports/page.tsx": "rows",
     "app/[org]/(admin)/library/[courseId]/page.tsx": "call",
     "app/[org]/(admin)/library/[courseId]/reports/page.tsx": "call",
-    "app/[org]/(admin)/learning-paths/[pathId]/learners/page.tsx": "rows",
-    "app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx": "rows",
-    "app/api/learning-paths/[id]/learners/export/route.ts": "rows",
     "lib/scoring/status.ts": "rows",
   };
   const callerRe = /(?<!function\s)\b(officialStatuses|loadEnrolledCourseStatus)\(/g;
@@ -541,9 +531,7 @@ console.log("\n(vi) the courseProgress feeds and the retakeIds whitelist");
     "app/[org]/(admin)/analytics/page.tsx :: list :: 3",
     "app/[org]/(admin)/analytics/page.tsx :: lensRows :: 3",
     "app/[org]/(admin)/analytics/page.tsx :: attemptsOfCourse.get(cid) ?? [] :: 2",
-    "app/api/learning-paths/[id]/learners/export/route.ts :: myAttempts.filter((a) => courseByVersion.get(a.course_version_id) === s.course_id) :: 2",
     "app/[org]/(admin)/journey-admin/page.tsx :: byUserCourse.get(`${e.user_id}|${m.courseId}`) ?? [] :: 2",
-    "app/[org]/(admin)/learning-paths/page.tsx :: attemptsByUserCourse.get(`${uid}|${s.course_id}`) ?? [] :: 2",
   ].sort();
   const got: string[] = [];
   const thirdArgs: string[] = [];
@@ -562,8 +550,6 @@ console.log("\n(vi) the courseProgress feeds and the retakeIds whitelist");
   const analytics = sources.get("app/[org]/(admin)/analytics/page.tsx") ?? "";
   eq("analytics: progressOf passes no retakeIds (the path and journey roll-ups)",
     /const progressOf = \(cid: string\): CourseProgressView =>\s*courseProgress\(attemptsOfCourse\.get\(cid\) \?\? \[\], unitCountByVersion\);/.test(analytics), true);
-  eq("the path learners export's per-step progress passes no retakeIds",
-    /courseProgress\(\s*myAttempts\.filter\(\(a\) => courseByVersion\.get\(a\.course_version_id\) === s\.course_id\),\s*unitCountByVersion\s*\)/.test(sources.get("app/api/learning-paths/[id]/learners/export/route.ts") ?? ""), true);
 }
 
 /**

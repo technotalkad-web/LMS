@@ -65,11 +65,23 @@ export const EXCEPTION_META: Record<
   failed: { title: (n) => `${n} failed an assessment`, suggestion: "Coach, then ask your admin for a retry" },
   overdue: { title: (n) => `${n} overdue`, suggestion: "Agree a catch-up date this week" },
   behind: { title: (n) => `${n} behind on journey`, suggestion: "Follow up; ask what is blocking" },
-  stuck: { title: (n) => `${n} stuck on a course`, suggestion: "Unblock: content, time or access?" },
+  stuck: { title: (n) => `${n} stuck on a course or learning path`, suggestion: "Unblock: content, time or access?" },
   not_started: { title: (n) => `${n} haven't started`, suggestion: "Nudge to start; confirm access" },
   inactive: { title: (n) => `${n} inactive 7+ days`, suggestion: "Check in; may be on leave or disengaged" },
   needs_support: { title: (n) => `${n} need manager support`, suggestion: "1:1 conversation this week" },
 };
+
+/**
+ * What a manager's reminder is sent for (ADR 0024 step 49). The one place that
+ * decides it for the buttons; the server decides again for each learner
+ * (readCourseReminderLines in insights.ts). A journey has its own reminder.
+ */
+export const canRemind = (f: Pick<ExceptionFlag, "contentKind" | "contentId">): boolean => f.contentKind === "course" && f.contentId !== null;
+/** The words beside flags of a learning path that would carry a reminder button if they were a course's. */
+export const REMINDER_COURSES_ONLY = "Reminders are sent for Library courses only.";
+const REMINDED: ExceptionKind[] = ["overdue", "stuck", "not_started"];
+/** Whether these flags need the words: one of them is a learning path's. */
+export const remindsLess = (flags: ExceptionFlag[]): boolean => flags.some((f) => f.contentKind === "path" && REMINDED.includes(f.kind));
 
 export function toneFor(value: number | null, t: { ok: number; warn: number }): Tone {
   if (value === null) return "none";
@@ -252,9 +264,12 @@ export function buildExceptions(
       cur.n++;
       tally.set(f.contentId, cur);
     }
-    const content = [...tally.values()].sort((a, b) => b.n - a.n || a.title.localeCompare(b.title))[0] ?? null;
+    const byCount = [...tally.values()].sort((a, b) => b.n - a.n || a.title.localeCompare(b.title));
+    const content = byCount[0] ?? null;
+    // The course most of them are flagged on: a reminder and a ticket are about a course, also when a path leads the list.
+    const course = byCount.find((c) => canRemind({ contentKind: c.kind, contentId: c.id })) ?? null;
     const userIds = hits.map((h) => h.l.userId);
-    const actions = actionsFor(kind, content, userIds, all, opts.orgSlug);
+    const actions = actionsFor(kind, content, course, userIds, all, opts.orgSlug);
     groups.push({
       kind,
       severity,
@@ -264,6 +279,7 @@ export function buildExceptions(
       content,
       suggestion: EXCEPTION_META[kind].suggestion,
       actions,
+      ...(remindsLess(all.map((h) => h.f)) ? { note: REMINDER_COURSES_ONLY } : {}),
     });
   }
   groups.sort(
@@ -290,58 +306,59 @@ function uniquePeople(hits: Array<{ l: LearnerInsight }>): TicketPerson[] {
 function actionsFor(
   kind: ExceptionKind,
   content: ExceptionGroup["content"],
+  /** The most common course among the flags; null when they are all about something else. */
+  course: ExceptionGroup["content"],
   userIds: string[],
   all: Array<{ l: LearnerInsight; f: ExceptionFlag }>,
   orgSlug: string
 ): ExceptionAction[] {
   const base = `/${orgSlug}/team-performance`;
   /** Learners with a flag of this kind on exactly this content. */
-  const onContent = (): string[] =>
-    content ? [...new Set(all.filter((h) => h.f.contentId === content.id).map((h) => h.l.userId))] : [];
+  const on = (c: { id: string }): string[] => [...new Set(all.filter((h) => h.f.contentId === c.id).map((h) => h.l.userId))];
+  /** A course's button; it names the course when the group's title names something else (a learning path leads it). */
+  const named = (label: string, c: { id: string; title: string }): string => (c.id === content?.id ? label : `${label} · ${c.title}`);
+  const remind = (label: string, target: "course" | "start"): ExceptionAction[] =>
+    course ? [{ kind: "remind", label: named(label, course), target, contentId: course.id, userIds: on(course) }] : [];
   switch (kind) {
     case "failed": {
       // Ask the admin for a retry on the most common failed module, for the
       // people who failed THAT module, have used their official window and
       // do not already hold an open grant (decision 12: the manager raises a
       // ticket; the admin grants).
-      const eligible = content
+      const eligible = course
         ? uniquePeople(all.filter(({ l, f }) => {
-            if (f.contentId !== content.id) return false;
-            const line = l.courses.find((c) => c.courseId === content.id);
+            if (f.contentId !== course.id) return false;
+            const line = l.courses.find((c) => c.courseId === course.id);
             return !!line && line.limitReached && !line.openGrant;
           }))
         : [];
       return [
-        ...(content && eligible.length
-          ? [{ kind: "ticket" as const, label: `Raise ticket · grant retry`, category: "grant_retry" as const, people: eligible, content: { kind: "course" as const, id: content.id, title: content.title }, exception: "failed" as const }]
+        ...(course && eligible.length
+          ? [{ kind: "ticket" as const, label: named("Raise ticket · grant retry", course), category: "grant_retry" as const, people: eligible, content: { kind: "course" as const, id: course.id, title: course.title }, exception: "failed" as const }]
           : []),
-        ...(content ? [{ kind: "link" as const, label: "View module", href: `${base}?content=course:${content.id}` }] : []),
+        ...(content ? [{ kind: "link" as const, label: content.kind === "path" ? "View learning path" : "View module", href: `${base}?content=${content.kind}:${content.id}` }] : []),
       ];
     }
     case "overdue":
       return [
-        ...(content && content.kind === "course"
-          ? [{ kind: "remind" as const, label: "Send reminder", target: "course" as const, contentId: content.id, userIds: onContent() }]
-          : []),
+        ...remind("Send reminder", "course"),
         { kind: "link", label: "View overdue", href: `${base}?status=overdue` },
-        ...(content && content.kind === "course"
-          ? [{ kind: "ticket" as const, label: "Raise ticket · extend due date", category: "extend_due" as const, people: uniquePeople(all.filter((h) => h.f.contentId === content.id)), content: { kind: "course" as const, id: content.id, title: content.title }, exception: "overdue" as const }]
+        ...(course
+          ? [{ kind: "ticket" as const, label: named("Raise ticket · extend due date", course), category: "extend_due" as const, people: uniquePeople(all.filter((h) => h.f.contentId === course.id)), content: { kind: "course" as const, id: course.id, title: course.title }, exception: "overdue" as const }]
           : []),
       ];
     case "behind":
       return [
-        ...(content ? [{ kind: "remind" as const, label: "Send reminder", target: "journey" as const, contentId: content.id, userIds: onContent() }] : []),
+        ...(content ? [{ kind: "remind" as const, label: "Send reminder", target: "journey" as const, contentId: content.id, userIds: on(content) }] : []),
         { kind: "link", label: "View journey", href: content ? `${base}?content=journey:${content.id}` : base },
       ];
     case "stuck":
       return [
-        ...(content ? [{ kind: "remind" as const, label: "Send reminder", target: "course" as const, contentId: content.id, userIds: onContent() }] : []),
+        ...remind("Send reminder", "course"),
         { kind: "link", label: "View learners", href: `${base}?status=stuck` },
       ];
     case "not_started":
-      return content
-        ? [{ kind: "remind", label: "Send start reminder", target: "start", contentId: content.id, userIds: onContent() }]
-        : [];
+      return remind("Send start reminder", "start");
     case "inactive":
       return [{ kind: "link", label: "View employees", href: `${base}?status=inactive` }];
     case "needs_support": {
@@ -429,15 +446,15 @@ export function buildStruggles(
  */
 export function periodSummary(learners: LearnerInsight[], days: number | null): PeriodSummary {
   const counted = learners.filter((l) => !unreadable(l));
-  const coursesCompleted = counted.reduce((s, l) => s + l.completedInPeriod, 0);
+  const itemsCompleted = counted.reduce((s, l) => s + l.completedInPeriod, 0);
   const prev = counted.reduce((s, l) => s + l.completedInPrevPeriod, 0);
   return {
     days,
-    coursesCompleted,
+    itemsCompleted,
     passedFirstTime: counted.reduce((s, l) => s + l.passedFirstTimeInPeriod, 0),
     assessmentsWithResult: counted.reduce((s, l) => s + l.assessmentsWithResult, 0),
     journeyMissions: counted.reduce((s, l) => s + l.journeyDaysInPeriod, 0),
-    completionsDelta: days === null ? null : coursesCompleted - prev,
+    completionsDelta: days === null ? null : itemsCompleted - prev,
     unavailable: learners.length - counted.length,
   };
 }
@@ -462,10 +479,10 @@ export function teamCards(teams: TeamInput[], byId: Map<string, LearnerInsight>,
     const ls = t.memberIds.map((id) => byId.get(id)).filter((l): l is LearnerInsight => !!l);
     // People with at least one flag of the kind (a person failed on two modules counts once).
     const has = (k: ExceptionKind) => ls.filter((l) => l.flags.some((f) => f.kind === k)).length;
-    const failedTally = new Map<string, { id: string; title: string; n: number }>();
+    const failedTally = new Map<string, NonNullable<TeamCard["topFailed"]>>();
     for (const l of ls) for (const f of l.flags) {
       if (f.kind !== "failed" || !f.contentId) continue;
-      const cur = failedTally.get(f.contentId) ?? { id: f.contentId, title: f.contentTitle ?? "", n: 0 };
+      const cur = failedTally.get(f.contentId) ?? { id: f.contentId, kind: f.contentKind === "path" ? ("path" as const) : ("course" as const), title: f.contentTitle ?? "", n: 0 };
       cur.n++;
       failedTally.set(f.contentId, cur);
     }
@@ -566,7 +583,7 @@ export function buildTeamExceptions(
         { kind: "link", label: c.isOwn ? "Open your team" : "Open team report", href: `/${opts.orgSlug}/team-performance/team/${c.managerId}${opts.query ?? ""}` },
         ...(!c.isOwn && email ? [{ kind: "link" as const, label: `Email ${first}`, href: `mailto:${email}` }] : []),
         ...(c.flagged.length
-          ? [{ kind: "ticket" as const, label: "Raise ticket", category: "other" as const, people: c.flagged.slice(0, 50), content: c.topFailed ? { kind: "course" as const, id: c.topFailed.id, title: c.topFailed.title } : null, exception: c.failed ? ("failed" as const) : null }]
+          ? [{ kind: "ticket" as const, label: "Raise ticket", category: "other" as const, people: c.flagged.slice(0, 50), content: c.topFailed ? { kind: c.topFailed.kind, id: c.topFailed.id, title: c.topFailed.title } : null, exception: c.failed ? ("failed" as const) : null }]
           : []),
       ],
     });

@@ -160,9 +160,11 @@ export default async function CourseReportsPage({
   // reads v_course_attempt_summary, which 0103 restricts to non-revision rows.
   // revision_visits is deny-all, so the service client; course-pinned. Absent
   // on a database without 0103, "—" on a failed read, "N+" past the read cap.
+  // The Library's visits only, as the rest of the page (ADR 0024 step 49).
   const revisits = await fetchCourseRevisitSummary(svc, {
     orgId: org.id,
     courseId: c.id,
+    contextKey: "individual",
     sinceIso: new Date(Date.now() - 30 * 86_400_000).toISOString(),
   });
   const plus = revisits.capped ? "+" : "";

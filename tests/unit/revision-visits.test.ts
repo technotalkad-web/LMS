@@ -7,7 +7,8 @@
  *   - the page cap stops the drain and sets `capped`;
  *   - a missing table (42P01 / PGRST205) is "no visits", failed: false;
  *   - any other error is empty with failed: true and one log line;
- *   - the Course Reports summary; fetchMyRevisits' count and last date.
+ *   - the Course Reports summary, of one context: the filter with 0107, one
+ *     read more without it, any other error failed; fetchMyRevisits' count and last date.
  *
  * Run:  npx tsx tests/unit/revision-visits.test.ts   (or npm run test:unit)
  * (No DB: a recording fake stands in for the supabase-js query builder.)
@@ -155,15 +156,47 @@ async function main() {
       visit("u2", "c1", "2026-10-28T09:00:00Z"),
     ];
     const { client, queries } = fakeClient(() => ({ data: rows }));
-    const s = await fetchCourseRevisitSummary(client, { orgId: "o1", courseId: "c1", sinceIso: "2026-10-05T00:00:00Z" });
+    const s = await fetchCourseRevisitSummary(client, { orgId: "o1", courseId: "c1", contextKey: "individual", sinceIso: "2026-10-05T00:00:00Z" });
     eq("total · learners who revisited · last 30 days", s, { total: 3, learners: 2, recent: 2, capped: false, failed: false, missing: false });
     eq("…one course filter, no user filter", all(queries[0], "in"), [["course_id", ["c1"]]]);
     const missing = fakeClient(() => ({ data: null, error: MISSING_TABLE }));
-    eq("a database without 0103 → zeros, not failed, missing (the tile is not shown)", await fetchCourseRevisitSummary(missing.client, { orgId: "o1", courseId: "c1", sinceIso: "2026-10-05T00:00:00Z" }),
+    eq("a database without 0103 → zeros, not failed, missing (the tile is not shown)", await fetchCourseRevisitSummary(missing.client, { orgId: "o1", courseId: "c1", contextKey: "individual", sinceIso: "2026-10-05T00:00:00Z" }),
       { total: 0, learners: 0, recent: 0, capped: false, failed: false, missing: true });
     const broken = fakeClient(() => ({ data: null, error: TIMEOUT }));
-    const { value: b } = await captureWarn(() => fetchCourseRevisitSummary(broken.client, { orgId: "o1", courseId: "c1", sinceIso: "2026-10-05T00:00:00Z" }));
+    const { value: b } = await captureWarn(() => fetchCourseRevisitSummary(broken.client, { orgId: "o1", courseId: "c1", contextKey: "individual", sinceIso: "2026-10-05T00:00:00Z" }));
     eq("another error → failed (the tile reads \"—\"), not missing", [b.failed, b.missing], [true, false]);
+  }
+
+  console.log("\nfetchCourseRevisitSummary: the visits of one context (ADR 0024 step 49)");
+  {
+    const NO_COLUMN = { code: "42703", message: "column revision_visits.context_key does not exist" };
+    const args = { orgId: "o1", courseId: "c1", contextKey: "individual", sinceIso: "2026-10-05T00:00:00Z" };
+    const keyed = [
+      { ...visit("u1", "c1", "2026-10-25T09:00:00Z"), context_key: "individual" },
+      { ...visit("u1", "c1", "2026-10-26T09:00:00Z"), context_key: "path:p1" },
+      { ...visit("u2", "c1", "2026-10-28T09:00:00Z"), context_key: "path:p1" },
+    ];
+    const filterOf = (q: Query) => arg(q, "eq", "context_key")?.[1];
+    const now = fakeClient((q) => ({ data: keyed.filter((r) => filterOf(q) === undefined || r.context_key === filterOf(q)) }));
+    eq("with 0107: a visit in a path is not the Library's", await fetchCourseRevisitSummary(now.client, args), { total: 1, learners: 1, recent: 1, capped: false, failed: false, missing: false });
+    eq("…in one read, scoped to the organisation and the context", [now.queries.length, all(now.queries[0], "eq")], [1, [["organization_id", "o1"], ["context_key", "individual"]]]);
+    eq("…and the reverse: the path's visits are not the Library's", (({ total, learners }) => [total, learners])(await fetchCourseRevisitSummary(now.client, { ...args, contextKey: "path:p1" })), [2, 2]);
+
+    const full = Array.from({ length: 1000 }, () => visit("u1", "c1", "2026-10-25T09:00:00Z"));
+    const before = fakeClient((q) => (filterOf(q) !== undefined ? { data: null, error: NO_COLUMN } : { data: rangeFrom(q) === 0 ? full : [visit("u2", "c1", "2026-10-28T09:00:00Z")] }));
+    const { value: b, lines } = await captureWarn(() => fetchCourseRevisitSummary(before.client, args));
+    eq("without 0107: every visit, shown and not failed, no log", [b, lines.length], [{ total: 1001, learners: 2, recent: 1001, capped: false, failed: false, missing: false }, 0]);
+    eq("…the first page read once more, the second page at once without the filter", before.queries.map((q) => [filterOf(q) ?? null, rangeFrom(q)]), [["individual", 0], [null, 0], [null, 1000]]);
+
+    const timeout = fakeClient(() => ({ data: null, error: TIMEOUT }));
+    const { value: t } = await captureWarn(() => fetchCourseRevisitSummary(timeout.client, args));
+    eq("another error: failed (\"—\"), never 0, and not read again", [t.failed, t.missing, timeout.queries.length], [true, false, 1]);
+    const late = fakeClient((q) => (rangeFrom(q) === 0 ? { data: full } : { data: null, error: NO_COLUMN }));
+    const { value: l } = await captureWarn(() => fetchCourseRevisitSummary(late.client, args));
+    eq("a missing column after a filtered page answered: failed, no second reading, not \"no table\"", [l.failed, l.missing, late.queries.length], [true, false, 2]);
+    const other = fakeClient(() => ({ data: [] }));
+    await fetchRevisionVisitStats(other.client, { orgId: "o1", userIds: ["u1"] });
+    eq("a reader given no context reads as before", all(other.queries[0], "eq"), [["organization_id", "o1"]]);
   }
 
   console.log("\nfetchMyRevisits: the learner page's one line (service-client read, own id and course)");

@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
+import { withinLimit } from "../_components/within-limit";
 import { l2GroupsOf, loadManagerContext, teamsOf } from "@/lib/manager/access";
 import { loadScopedInsights } from "@/lib/manager/cache";
 import { lensVisible, scopeForManager } from "@/lib/manager/coverage";
@@ -23,24 +24,22 @@ export const dynamic = "force-dynamic";
  * so a team or a city can be read against the whole. ?vertical= / ?branch=
  * narrow the people exactly as on the L3 screen that launched the compare.
  */
-export default async function CompareTeamsPage({
-  params,
-  searchParams,
-}: {
+type Props = {
   params: Promise<{ org: string }>;
   searchParams?: Promise<{
     teams?: string | string[]; cities?: string | string[]; l2s?: string | string[];
     period?: string; content?: string; vertical?: string; branch?: string;
   }>;
-}) {
+};
+
+export default async function CompareTeamsPage(props: Props) {
+  return withinLimit((svc) => compareTeams(props, svc));
+}
+
+async function compareTeams({ params, searchParams }: Props, svc: SupabaseClient) {
   const { org: orgSlug } = await params;
   const sp = (await searchParams) ?? {};
   const { user, org } = await requireOrgAccess(orgSlug);
-  const svc = createServiceClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { persistSession: false } }
-  );
   const ctx = await loadManagerContext(svc, org.id, user.id);
   if (!ctx.isManager || ctx.scope.level < 2) notFound();
 

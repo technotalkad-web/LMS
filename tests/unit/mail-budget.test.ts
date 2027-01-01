@@ -1079,6 +1079,25 @@ async function cronRouteCases() {
     eq("…the count in the line equals the requests the call made", over.noRoom[0]?.calls, callRequests().length);
   }
 
+  console.log("\nthe reminders call on a database without 0107: the finished attempts are read once more, and that call is counted (ADR 0024 step 49)");
+  {
+    reminderWorld({ members: 10, direct: 2 });
+    await remind("profiles");
+    const withColumn = callRequests().length;
+    reminderWorld({ members: 10, direct: 2 });
+    world.noContexts = true;
+    const r = await remind("profiles");
+    eq("one call more than with the column, and the count in the line equals the requests the call made",
+      [readsOf("course_attempts"), callRequests().length - withColumn, r.noRoom[0]?.calls], [2, 1, callRequests().length]);
+    reminderWorld({ members: 10, direct: 2 });
+    world.noContexts = true;
+    const over = await remind("course_attempts");
+    eq("no room for the second read: 500, call_limit in the attempts read, one attempts read, nobody mailed",
+      [over.status, over.body.stopped_before_send, (over.detail.errors as Row | undefined)?.call_limit, over.noRoom.length, over.noRoom[0]?.step, readsOf("course_attempts"), sends().length],
+      [500, true, 1, 1, "progress_read", 1, 0]);
+    eq("…the count in the line equals the requests the call made", over.noRoom[0]?.calls, callRequests().length);
+  }
+
   console.log("\nnobody's people read whole for want of room: the job's own failed step (note of 2026-11-21 (later), point 4)");
   {
     // One organisation; the clock ends at its members' organisation read, so

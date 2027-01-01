@@ -11,9 +11,18 @@
  *     email is not even resolved;
  *   - without it (no row carries source): every user row reminds, today's run;
  *   - the read stays select("*") (the missing-column fallback names no 0107
- *     column), and the completed-pairs read of course_attempts is unchanged
- *     (preview-isolation-sites.test.ts pins it; phase 7 moves it) but for
- *     its pages of 1000 rows (ADR 0029, the house rule of lib/db/chunked.ts).
+ *     column); the completed-pairs read of course_attempts takes the
+ *     Individual context, in pages of 1000 rows (the house rule of
+ *     lib/db/chunked.ts).
+ *
+ * And ADR 0024 step 49, the reminders row: "completed" is the Library
+ * course's. A learner who finished the course in a learning path, or in a
+ * preview, is still reminded of the Library course; one who finished it in
+ * the Library is not. On a database without 0107 any finished attempt stops
+ * the reminder, as before it, at one call more. A failed read stops the run
+ * and is never "nobody finished". Finished attempts can only keep a reminder
+ * back, so the narrower read takes no reminder away; a learner who holds the
+ * course through a path alone gets none, before and after.
  *
  * And ADR 0024 O5-f (2), the same job: an inactive course reminds nobody and
  * reads nothing more, its reminder state is not written (so a paused course
@@ -54,6 +63,11 @@ let settings: Array<[string, boolean]> = [[COURSE, true]];
 let settingsFail = false;
 /** The stored reminder state. */
 let stateRows: Row[] = [];
+/** The finished attempts, each with its context_kind; a database without 0107 (`noContexts`) does not have the column. */
+let attemptRows: Row[] = [];
+let noContexts = false;
+/** The attempts read, counted from 1, that answers a server error; 0: none. */
+let attemptsFailAt = 0;
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -83,7 +97,12 @@ const stub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (table === "organization_members") {
     return json(["u-adm", "u-both", "u-self"].map((user_id) => ({ user_id, role: "user", status: "active" })));
   }
-  if (table === "course_attempts") return json([]);
+  if (table === "course_attempts") {
+    if (requests.filter((q) => q.table === "course_attempts").length === attemptsFailAt) return json({ code: "57014", message: "stub read failure" }, 500);
+    const kind = url.searchParams.get("context_kind");
+    if (kind && noContexts) return json({ code: "42703", message: "column course_attempts.context_kind does not exist" }, 400);
+    return json(attemptRows.filter((r) => !kind || `eq.${String(r.context_kind)}` === kind));
+  }
   if (table === "reminder_state" && method === "GET") return json(stateRows.filter((r) => query.includes(String(r.course_id))));
   if (table === "reminder_state") return json([], 201);
   if (table === "profiles") {
@@ -157,6 +176,35 @@ async function main() {
       eq("…one notification each", r.logged, ["u-adm", "u-both", "u-self"]);
     }
 
+    console.log("\nfinished in the Library, in a path, in a preview (ADR 0024 step 49)");
+    {
+      const finished = (user_id: string, context_kind: string): Row => ({ user_id, context_kind, course_versions: { course_id: COURSE }, completion_status: "completed", success_status: "passed" });
+      const three = [user("u-adm", "admin"), user("u-both", "admin"), user("u-self", "admin")];
+      const attemptsReads = () => requests.filter((q) => q.table === "course_attempts").length;
+      attemptRows = [finished("u-adm", "individual"), finished("u-both", "path"), finished("u-self", "preview")];
+      const r = await run(three);
+      eq("with 0107: the one who finished the Library course is not reminded; the path's and the preview's are", [r.status, r.reminded, attemptsReads()], [200, ["u-both", "u-self"], 1]);
+      attemptRows = [finished("u-both", "individual"), finished("u-both", "path")];
+      eq("…finished in both: not reminded", (await run(three)).reminded, ["u-adm", "u-self"]);
+      attemptRows = [finished("u-adm", "path")];
+      eq("…a learner who holds the course through a path alone has no course assignment: not reminded", (await run([user("u-both", "admin")])).reminded, ["u-both"]);
+
+      attemptRows = [finished("u-adm", "individual"), finished("u-both", "path"), finished("u-self", "preview")];
+      attemptsFailAt = 1;
+      const broken = await run(three);
+      eq("another error of the read: 500, nobody reminded, not read again", [broken.status, broken.reminded, attemptsReads()], [500, [], 1]);
+      noContexts = true;
+      attemptsFailAt = 0;
+      const old = await run(three);
+      eq("without 0107: read once more without the filter, any finished attempt stops the reminder", [old.status, old.reminded, attemptsReads()], [200, [], 2]);
+      attemptsFailAt = 2;
+      const oldBroken = await run(three);
+      eq("…and an error of that second read: 500, nobody reminded", [oldBroken.status, oldBroken.reminded, attemptsReads()], [500, [], 2]);
+      attemptRows = [];
+      noContexts = false;
+      attemptsFailAt = 0;
+    }
+
     console.log("\nan inactive course (O5-f (2))");
     {
       const DAY = 86_400_000;
@@ -187,9 +235,9 @@ async function main() {
       const r = await run([user("u-adm", "admin")]);
       // ADR 0029: both are read in pages of 1000 rows in a stable order (the
       // house rule, lib/db/chunked.ts), so neither set is cut at the server's cap.
-      eq("course_assignments is read with select=* (names no 0107 column), and course_attempts unchanged but for its pages and its finished-rows filter (ADR 0029, note of 2026-11-21, part 2 (b))", r.reads, [
+      eq("course_assignments is read with select=* (names no 0107 column), and course_attempts by its finished rows (an unfinished one keeps no reminder back) of the Individual context (ADR 0024 step 49)", r.reads, [
         `course_assignments ?select=*&course_id=in.(${COURSE})&order=id.asc&offset=0&limit=1000`,
-        `course_attempts ?select=user_id,course_versions!inner(course_id),completion_status,success_status&course_versions.course_id=in.(${COURSE})&or=(completion_status.eq.completed,success_status.eq.passed)&order=id.asc&offset=0&limit=1000`,
+        `course_attempts ?select=user_id,course_versions!inner(course_id),completion_status,success_status&course_versions.course_id=in.(${COURSE})&or=(completion_status.eq.completed,success_status.eq.passed)&context_kind=eq.individual&order=id.asc&offset=0&limit=1000`,
       ]);
     }
   } finally {

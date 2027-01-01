@@ -16,6 +16,9 @@ export function chunk<T>(arr: T[], n: number): T[][] {
   return out;
 }
 
+/** A failed read, for a catch: the table and the message, and the error's own code, which says what failed. */
+const readError = (table: string, error: { message: string; code?: string }) => Object.assign(new Error(`${table}: ${error.message}`), { code: error.code });
+
 /**
  * `countCall` (ADR 0029 rule FP2), when given, is called before each call
  * (every chunk and every page), so a request that counts its calls counts
@@ -39,7 +42,7 @@ export async function fetchByIds<T>(
       let q: any = svc.from(table).select(select).in(col, part).order(orderBy).range(from, from + 999);
       if (apply) q = apply(q);
       const { data, error } = await q;
-      if (error) throw new Error(`${table}: ${error.message}`);
+      if (error) throw readError(table, error);
       const page = (data ?? []) as T[];
       out.push(...page);
       if (page.length < 1000) break;
@@ -63,7 +66,7 @@ export async function fetchAll<T>(
     const { data, error } = await apply(
       svc.from(table).select(select).order(orderBy).range(from, from + 999)
     );
-    if (error) throw new Error(`${table}: ${error.message}`);
+    if (error) throw readError(table, error);
     const page = (data ?? []) as T[];
     out.push(...page);
     if (page.length < 1000) break;

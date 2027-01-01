@@ -102,14 +102,15 @@ export type IndividualFilterState = ContextFilterState;
  * and apply the filter when present"): readWithOptionalFilter on that
  * column. `read(apply)` builds the read and adds the filter when `apply` is
  * true. On a database without 0107 the first answer is a missing-column
- * error naming context_kind, and the same read is made once without the
- * filter: today's select. Any other error is returned as it is.
+ * error naming context_kind, or another column of 0107 the read selects, and
+ * the same read is made once without the filter: today's select. Any other
+ * error is returned as it is.
  */
 export function readWithContextFilter<R extends { error: PgError }>(
   state: ContextFilterState,
   read: (apply: boolean) => PromiseLike<R>
 ): Promise<R> {
-  return readWithOptionalFilter("context_kind", state, read);
+  return readWithOptionalFilter(CONTEXT_COLUMNS_0107, state, read);
 }
 
 /**

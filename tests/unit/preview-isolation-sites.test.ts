@@ -427,6 +427,7 @@ const RAW_SCOPE = (f: string) =>
   f.startsWith("app/[org]/(learner)/team-performance/") ||
   f.startsWith("app/api/integrations/") ||
   f === "app/api/learning-paths/[id]/learners/export/route.ts" ||
+  f === "lib/paths/report-read.ts" ||
   f === "app/api/courses/[courseId]/learners/export/route.ts";
 /** Every reader of items 1 to 1c of the plan (P2-3), and the Individual readers of phase 1. */
 const READERS: Array<[string, string]> = [
@@ -436,16 +437,12 @@ const READERS: Array<[string, string]> = [
   ["app/api/integrations/learner-summary/route.ts :: GET :: preview", "item 1: the CRM learner-summary feed"],
   ["app/[org]/(admin)/analytics/page.tsx :: AnalyticsPage :: preview", "item 1: Learner Analytics' tally and last activity (one read feeds every fold)"],
   ["lib/manager/insights.ts :: fetchAttemptRows :: preview", "item 1: the Report Card's engagement read"],
+  ["lib/manager/insights.ts :: hasContexts :: preview", "item 1: the reminder's one row that says whether attempts carry a context"],
   // Item 1c: step 49's raw-reader row.
   ["app/[org]/(admin)/reports/page.tsx :: ReportsPage :: preview", "item 1c: the org Reports attempts read"],
   ["app/[org]/(admin)/reports/page.tsx :: ReportsPage :: preview", "item 1c: the org Reports ignored-pass read"],
   ["app/[org]/(admin)/attempt-requests/page.tsx :: AttemptRequestsPage :: preview", "item 1c"],
   ["app/[org]/(admin)/journey-admin/page.tsx :: JourneyAdminPage :: preview", "item 1c"],
-  ["app/[org]/(admin)/learning-paths/page.tsx :: LearningPathsPage :: preview", "item 1c"],
-  ["app/[org]/(admin)/learning-paths/[pathId]/learners/page.tsx :: PathLearnersPage :: preview", "item 1c"],
-  ["app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx :: PathReportsPage :: preview", "item 1c: the path-context read"],
-  ["app/[org]/(admin)/learning-paths/[pathId]/reports/page.tsx :: PathReportsPage :: preview", "item 1c: the official-verdict read"],
-  ["app/api/learning-paths/[id]/learners/export/route.ts :: GET :: preview", "item 1c: the path learners CSV"],
   ["lib/attention/collect.ts :: ignoredPassItems :: preview", "item 1c: the Attention Center's ignored-pass items"],
   // P2-5 item 5b: the held-webhook sweep and the Attention count built on it. The filter stays after phase 3: 0107's backfill stamped complete previews.
   ["lib/integrations/webhook-hold.ts :: heldWebhookPage :: preview", "P2-5 item 5b: the hold sweep's and the Attention Center's held selection (one decision per run)"],
@@ -457,6 +454,8 @@ const READERS: Array<[string, string]> = [
 const EXEMPT: Array<[string, string]> = [
   ["lib/integrations/webhook.ts :: readRow :: none",
     "the completion webhook of one attempt, not a feed: the completion writer skips a preview (step 60), so neither write route nor the sweep calls it for one (step 80's webhook row)"],
+  ["lib/paths/report-read.ts :: loadPathActivity :: none",
+    "the dates and the open step's per cent of one path's learners: keyed by context_key 'path:<id>', which a preview's row never holds (checked below)"],
   ["lib/interactions/labels.ts :: readChunk :: none",
     "question labels only: the text a stored statement gives a question id, through an attempts embed by version; no learner identity, no count and no date (no phase: not a learner record)"],
 ];
@@ -465,7 +464,8 @@ const EXEMPT: Array<[string, string]> = [
   const want = [...READERS, ...EXEMPT].map(([k]) => k).sort();
   eq("every course_attempts read in scope, with its filter: READERS and EXEMPT, nothing else", raw.map(key).sort(), want);
   eq("no listed reader reads without a filter", READERS.filter(([k]) => k.endsWith(":: none")).map(([k]) => k), []);
-  eq("non-vacuous: the scan found the plan's item 1 and 1c readers and P2-5's held selection", raw.filter((s) => s.filter === "preview").length, 16);
+  eq("…the path report's read names its path's context key", /\.from\("course_attempts"\)\s*\.select\(columns, counted\)\s*\.eq\("organization_id", orgId\)\s*\.eq\("context_key", `path:\$\{pathId\}`\)/.test(read("lib/paths/report-read.ts")), true);
+  eq("non-vacuous: the scan found the plan's item 1 and 1c readers and P2-5's held selection", raw.filter((s) => s.filter === "preview").length, 12);
   const writes = allSites.filter((s) => s.kind === "write" && RAW_SCOPE(s.file)).map((s) => `${s.file} :: ${s.fn}`);
   eq("the only writes in scope are the webhook latch and the two terminal markers of ADR 0024 step 31 (not reads)", writes, [
     "lib/integrations/webhook-hold.ts :: markNotOfficial",
@@ -490,17 +490,16 @@ console.log("\n(c) the interim limits recorded by P2-3 (item 1c), each with the 
  * one learner page off it early: the learner course page's own attempts read
  * drops previews, item 4's "Request another attempt" rule; see (g). The page
  * stays on PENDING_0024 because it still calls computeScoring itself.)
- *   - the reminders cron's completed-pairs read: a staff member who
- *     previewed an assigned course to completion gets no reminder for it;
- *     phase 7 moves the cron to the Individual rule (step 49's reminders row);
  *   - their own learner pages: the files on PENDING_0024
  *     (tests/unit/revision-listing.test.ts), phase 6.
+ * The reminders cron left it with phase 7: its completed-pairs read takes the
+ * Individual context (step 49's reminders row).
  */
 {
   const reminders = read("app/api/cron/reminders/route.ts");
   const sites = scan("app/api/cron/reminders/route.ts", reminders).filter((s) => s.kind === "read");
-  eq("the reminders cron (phase 7): one course_attempts read, not yet filtered (this entry leaves when phase 7 filters it)",
-    sites.map((s) => `${s.fn} :: ${s.filter}`), ["POST :: none"]);
+  eq("the reminders cron: one course_attempts read, the Individual context only",
+    sites.map((s) => `${s.fn} :: ${s.filter}`), ["POST :: individual"]);
   const listing = read("tests/unit/revision-listing.test.ts");
   eq("the learner pages (phase 6): PENDING_0024 still holds the learner dashboard and course pages",
     ["app/[org]/(learner)/dashboard/page.tsx", "app/[org]/(learner)/courses/[courseId]/page.tsx"].every((f) => listing.includes(`"${f}"`)), true);

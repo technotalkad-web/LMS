@@ -9,6 +9,7 @@ import { isReleased } from "@/lib/learner/release";
 import { countingMemberIds } from "@/lib/auth/org-membership";
 import { isMissingRelation } from "@/lib/scoring/attempt-kind";
 import { resolveManyGroupsStrict } from "@/lib/org/groups";
+import { individualContextOnly, type IndividualFilterState } from "@/lib/scoring/context-read";
 import { chunk, readAllStrict, readByIdsStrict } from "@/lib/db/chunked";
 
 /**
@@ -34,7 +35,10 @@ import { chunk, readAllStrict, readByIdsStrict } from "@/lib/db/chunked";
  *     and reminder state are finished first. A deleted organisation is not
  *     a failure. The organisation's id is in the mail_recipients_unreadable
  *     log line, never in the answer.
- *   - Skip learners who have already completed/passed the course.
+ *   - Skip learners who have already completed/passed the course as a Library
+ *     course (ADR 0024 step 49): the same course finished in a learning path
+ *     or a journey, or in a preview, does not stop its reminders. On a
+ *     database without 0107 any finished attempt does.
  *   - Skip learners whose first_assigned_at is older than cap_days.
  *   - Skip learners whose last_nudge_at is newer than cadence_days ago.
  *   - Read the addresses of the learners still due, and only theirs.
@@ -392,20 +396,33 @@ export async function POST(request: Request) {
   // Only finished rows are asked for, by the attempt row's own columns (ADR
   // 0029, note of 2026-11-21, part 2 (b)): the same test the loop below makes
   // on each row, which it still makes; fewer pages are read.
-  const completedAttempts = await readByIdsStrict<unknown>(
+  // Only the Individual context's rows (ADR 0024 step 49), one decision for
+  // every list and page. A database without 0107 answers a missing column
+  // once and the page is read again without the filter: a call more, which
+  // asks for room as every page does.
+  const individual: IndividualFilterState = { applies: null };
+  let noRoomToReadAgain = false;
+  const finishedRows = await readByIdsStrict<unknown>(
     courseIds,
-    (ids, from, to) =>
-      svc
-        .from("course_attempts")
-        .select(
-          "user_id, course_versions!inner(course_id), completion_status, success_status"
-        )
-        .in("course_versions.course_id", ids)
-        .or("completion_status.eq.completed,success_status.eq.passed")
-        .order("id")
-        .range(from, to),
+    (ids, from, to) => {
+      let asked = false; // the page's own call was asked for by readByIdsStrict
+      return individualContextOnly<unknown>(individual, (columns, first, last, only) => {
+        if (asked && !pageRoom()) {
+          noRoomToReadAgain = true;
+          return Promise.resolve({ data: null, error: { message: "no room" } });
+        }
+        asked = true;
+        const q = svc
+          .from("course_attempts")
+          .select(columns)
+          .in("course_versions.course_id", ids)
+          .or("completion_status.eq.completed,success_status.eq.passed");
+        return (only ? q.eq("context_kind", "individual") : q).order("id").range(first, last);
+      })("user_id, course_versions!inner(course_id), completion_status, success_status", from, to);
+    },
     pageRoom
   );
+  const completedAttempts = noRoomToReadAgain ? "no_room" : finishedRows;
   if (completedAttempts === "unreadable" || completedAttempts === "no_room") {
     readFailed(completedAttempts, "progress_read");
     return finish({ stoppedBeforeSend: true, leftOrgs });

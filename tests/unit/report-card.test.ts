@@ -49,13 +49,13 @@ import {
   toneFor,
   THRESHOLDS,
 } from "../../lib/manager/report-card";
-import type { CourseLine, ExceptionFlag, LearnerInsight } from "../../lib/manager/types";
+import type { CourseLine, ExceptionFlag, LearnerInsight, PathLine } from "../../lib/manager/types";
 import { l2GroupsOf, type ManagerContext } from "../../lib/manager/access";
 import { resolveManagerScope, type HierarchyMember } from "../../lib/org/reporting-line";
-import { deriveLearner } from "../../lib/manager/derive";
+import { deriveLearner, pathWaitsText } from "../../lib/manager/derive";
 import { applyCoverage } from "../../lib/manager/coverage";
 import { computeLearnerInsights, readCourseReminderLines } from "../../lib/manager/insights";
-import { refreshOrgCache } from "../../lib/manager/cache";
+import { CARD_VERSION, loadScopedInsights, readCachedInsights, refreshOrgCache } from "../../lib/manager/cache";
 
 let pass = 0, fail = 0;
 const eq = (n: string, got: unknown, want: unknown) => {
@@ -188,7 +188,7 @@ console.log("\nstruggles (§10): pivot + benchmark diagnosis");
 console.log("\nperiod summary");
 {
   const team = [learner({ userId: "a", completedInPeriod: 3, completedInPrevPeriod: 1, passedFirstTimeInPeriod: 2, assessmentsWithResult: 2, journeyDaysInPeriod: 10 }), learner({ userId: "b", completedInPeriod: 1, completedInPrevPeriod: 2 })];
-  eq("sums + delta", periodSummary(team, 30), { days: 30, coursesCompleted: 4, passedFirstTime: 2, assessmentsWithResult: 2, journeyMissions: 10, completionsDelta: 1, unavailable: 0 });
+  eq("sums + delta", periodSummary(team, 30), { days: 30, itemsCompleted: 4, passedFirstTime: 2, assessmentsWithResult: 2, journeyMissions: 10, completionsDelta: 1, unavailable: 0 });
   eq("all-time has no delta", periodSummary(team, null).completionsDelta, null);
 }
 
@@ -324,6 +324,17 @@ console.log("\nADR 0014:188 — deriveLearner computes no figure for an unreadab
     [null, 0, null, 0, 0, [], 0, "unavailable", 0, 0, 0, 1, 20, false, 3]);
 }
 
+console.log("\nNever active: seven days from the first day something could be started");
+{
+  const path = (over: Partial<PathLine>): PathLine => ({ pathId: "p1", name: "P", stepsTotal: 2, stepsDone: 0, dueAt: null, overdue: false, status: "in_progress", completed: false, assignedAt: daysBefore(20), canStart: true, canStartSince: null, steps: [], ...over });
+  const inactive = (courses: CourseLine[], paths: PathLine[]) => deriveLearner({ courses, paths, journeys: [], lastActive: null, periodDays: 30, nowMs: NOW_MS }).flags.some((f) => f.kind === "inactive");
+  const old = line({ courseId: "c1", status: "completed", assignedAt: daysBefore(20) });
+  const waiting = path({ status: "not_started", canStartSince: daysBefore(3) });
+  eq("a Library course counts from its assignment, also beside a path that opened 3 days ago", [inactive([old], []), inactive([old], [waiting]), inactive([line({ courseId: "c1", status: "completed", assignedAt: daysBefore(3) })], [])], [true, true, false]);
+  eq("a path counts from its assignment, or from the day its step opened, if later", [path({}), path({ canStartSince: daysBefore(8) }), path({ canStartSince: daysBefore(3) }), path({ assignedAt: daysBefore(3), canStartSince: daysBefore(20) }), waiting].map((p) => inactive([], [p])), [true, true, false, false, false]);
+  eq("a path with no assignment date, or with nothing to start, gives no day", [path({ assignedAt: null, canStartSince: daysBefore(20) }), path({ canStart: false })].map((p) => inactive([], [p])), [false, false]);
+}
+
 console.log("\nADR 0014:188 — the team folds leave unreadable learners out and say how many");
 {
   const readable = learner({ userId: "r", name: "Ravi", assigned: 4, completed: 2, completionPct: 50, avgScore: 80, assessmentsWithResult: 1, passedFirstTime: 1, activeLast7d: true,
@@ -344,7 +355,7 @@ console.log("\nADR 0014:188 — the team folds leave unreadable learners out and
     [degraded, onTrack, degradedB, readable].sort(compareWorstFirst).map((l) => l.userId), ["r", "o", "d2", "d"]);
   // Numerator, denominator and journey missions alike.
   eq("periodSummary: one readable plus one unreadable learner with journey days reports the readable figures and unavailable: 1",
-    periodSummary([readable, degraded], 30), { days: 30, coursesCompleted: 2, passedFirstTime: 1, assessmentsWithResult: 1, journeyMissions: 2, completionsDelta: 1, unavailable: 1 });
+    periodSummary([readable, degraded], 30), { days: 30, itemsCompleted: 2, passedFirstTime: 1, assessmentsWithResult: 1, journeyMissions: 2, completionsDelta: 1, unavailable: 1 });
   eq("periodSummary: two readable learners → unavailable 0", periodSummary([readable, learner({ userId: "r2" })], 30).unavailable, 0);
   const st = buildStruggles([readable, degraded], new Map());
   const c1 = st.find((x) => x.id === "c1");
@@ -379,6 +390,13 @@ type Answer = { data?: unknown; error?: unknown };
 type Row = Record<string, unknown>;
 
 /**
+ * Whether the databases made from here on have 0107. Without it the card is
+ * today's: a path gives its courses. The cases before "each product in its own
+ * context" run on such a database.
+ */
+let has0107 = false;
+
+/**
  * Answers every read from `tables` with the eq / neq / in / is filters
  * applied (a filter on a column the row does not carry is ignored), then, as
  * the server does, at most 1,000 rows: the `range` asked, or the first 1,000
@@ -386,6 +404,7 @@ type Row = Record<string, unknown>;
  * first (an error, say). Records every query.
  */
 function fakeDb(tables: Record<string, Row[]>, override?: (q: Query) => Answer | undefined) {
+  const contexts = has0107;
   const queries: Query[] = [];
   const client = {
     from(table: string) {
@@ -401,6 +420,9 @@ function fakeDb(tables: Record<string, Row[]>, override?: (q: Query) => Answer |
       const answer = (): Answer => {
         const o = override?.(q);
         if (o) return o;
+        if (!contexts && table === "course_attempts" && q.ops.some((x) => typeof x.args[0] === "string" && x.args[0].includes("context_"))) {
+          return { data: null, error: { code: "42703", message: "column course_attempts.context_key does not exist" } };
+        }
         if (q.ops.some((x) => x.op === "upsert" || x.op === "delete" || x.op === "update" || x.op === "insert")) return { data: null, error: null };
         let rows = tables[table] ?? [];
         for (const { op, args } of q.ops) {
@@ -495,7 +517,7 @@ async function insightsCases() {
     const by = new Map(learners.map((l) => [l.userId, l]));
     const u1 = by.get("u1")!, u2 = by.get("u2")!, u3 = by.get("u3")!;
     const att = db.queries.find((q) => q.table === "course_attempts")!;
-    eq("the attempts select names status and is_revision", [/\bstatus\b/.test(selectOf(att)), selectOf(att).endsWith(", is_revision")], [true, true]);
+    eq("the attempts select names status, is_revision and, where it is there, the context", [/\bstatus\b/.test(selectOf(att)), selectOf(att).endsWith(", is_revision, context_key")], [true, true]);
     eq("u1, only revisits after day 0: last active stays day 0, inactive 14 days, the inactive flag, Last revisit carried",
       [u1.lastActive, u1.inactiveDays, u1.flags.some((f) => f.kind === "inactive"), u1.lastRevisitAt],
       [iso("2026-10-21T10:00:00Z"), 14, true, iso("2026-11-04T08:30:00Z")]);
@@ -550,7 +572,7 @@ async function insightsCases() {
     const db = reportCardDb((q) => (q.table === "course_attempts" && selectOf(q).includes("is_revision") ? { data: null, error: { code: "42703", message: 'column course_attempts.is_revision does not exist' } } : undefined));
     const { learners } = await insightsFor(db);
     const selects = db.queries.filter((q) => q.table === "course_attempts").map((q) => selectOf(q).includes("is_revision"));
-    eq("a database without 0103: the attempts read retries once without is_revision and the call answers", [selects, learners.length], [[true, false], 3]);
+    eq("a database without 0103: the attempts read retries once without is_revision (and once without the context, which came later) and the call answers", [selects, learners.length], [[true, false, false], 3]);
   }
   {
     // Another attempts error still throws, as fetchByIds did.
@@ -603,12 +625,12 @@ async function insightsCases() {
     const healthy = one((q) => (q.table === "organization_members" && selectOf(q) === "user_id" ? { data: [{ user_id: "u2" }], error: null } : undefined));
     const ok = await healthy.run();
     const upserts = healthy.db.queries.filter((q) => q.table === "report_card_cache" && q.ops.some((o) => o.op === "upsert"));
-    eq("control: a readable batch is upserted (four period rows)", [ok, upserts.length, (upserts[0]?.ops.find((o) => o.op === "upsert")?.args[0] as unknown[] | undefined)?.length], [{ learners: 1, batches: 1, pending: 0, skipped_unreadable: 0 }, 1, 4]);
+    eq("control: a readable batch is upserted (four period rows)", [ok, upserts.length, (upserts[0]?.ops.find((o) => o.op === "upsert")?.args[0] as unknown[] | undefined)?.length], [{ learners: 1, batches: 1, pending: 0, skipped_unreadable: 0, old_cards: 0, stopped: false, over: false }, 1, 4]);
     const failing = one((q) =>
       q.table === "organization_members" && selectOf(q) === "user_id" ? { data: [{ user_id: "u2" }], error: null }
         : isSnapshotRead(q) ? { data: null, error: { code: "57014", message: "statement timeout" } } : undefined);
     const { value: bad, lines } = await captureWarn(() => failing.run());
-    eq("a degraded batch: no upsert, counted as skipped_unreadable and pending", [bad, failing.db.queries.some((q) => q.table === "report_card_cache" && q.ops.some((o) => o.op === "upsert"))], [{ learners: 0, batches: 0, pending: 1, skipped_unreadable: 1 }, false]);
+    eq("a degraded batch: no upsert, counted as skipped_unreadable and pending", [bad, failing.db.queries.some((q) => q.table === "report_card_cache" && q.ops.some((o) => o.op === "upsert"))], [{ learners: 0, batches: 0, pending: 1, skipped_unreadable: 1, old_cards: 1, stopped: false, over: false }, false]);
     eq("the refresh logs once that it skipped", lines.map((x) => JSON.parse(x).event), ["report_card_grants_unreadable", "report_card_cache_skipped_unreadable"]);
   }
 
@@ -648,8 +670,10 @@ const pathRow = (path: string, over: Row): Row => ({
   due_at: null, assigned_at: PAST, ...over,
 });
 /** A learner's row on c1's version v1, in org1, individual (not a preview). */
-const att = (u: string, over: Row = {}): Row =>
-  attempt({ id: nextId(`att-${u}`), user_id: u, organization_id: "org1", context_kind: "individual", course_version_id: "v1", ...over });
+const att = (u: string, over: Row = {}): Row => {
+  const row: Row = attempt({ id: nextId(`att-${u}`), user_id: u, organization_id: "org1", context_kind: "individual", course_version_id: "v1", ...over });
+  return { ...row, context_key: row.context_kind === "path" ? `path:${row.learning_path_id as string}` : row.context_kind };
+};
 const inProgress: Row = { status: "in_progress", completion_status: "in_progress", success_status: "unknown", score: null, completed_at: null };
 const failedRow: Row = { success_status: "failed", score: 0.4 };
 const grantOf = (u: string, usedAttempt: string): Row => ({ ...grant(nextId("g"), u, usedAttempt), organization_id: "org1" });
@@ -697,8 +721,11 @@ async function bothReaders(users: string[], db: ReturnType<typeof fakeDb>, cours
 
 async function reminderReadCases() {
   console.log("\nADR 0029 (note of 2026-11-25, part 1) — the reminder's read answers what the Report Card answers, learner by learner");
-  /** `reader`: the reminder's lines where inactive content parts them from the Report Card's (ADR 0024 O5-f (2)). */
-  type World = { label: string; users: string[]; patch: (t: Tables) => void; card: Array<string | null>; courseActive?: boolean; reader?: Array<string | null> };
+  /**
+   * `reader`: the reminder's lines where inactive content parts them from the Report Card's (ADR 0024 O5-f (2)).
+   * `library`: both readers' lines on a database with 0107, where a path gives none; absent when they are the same.
+   */
+  type World = { label: string; users: string[]; patch: (t: Tables) => void; card: Array<string | null>; courseActive?: boolean; reader?: Array<string | null>; library?: Array<string | null> };
   const worlds: World[] = [
     { label: "a row of their own: released, not yet released, released in the past", users: usersOf(3),
       patch: (t) => t.course_assignments.push(ownRow("u1"), ownRow("u2", { release_at: FUTURE }), ownRow("u3", { release_at: PAST })),
@@ -750,13 +777,13 @@ async function reminderReadCases() {
           pathRow("p1", { assignee_type: "group", group_id: "g1" }), pathRow("p1", { assignee_type: "group", group_id: "g3" }),
           pathRow("p2", { assignee_type: "user", user_id: "u5" }), pathRow("p3", { assignee_type: "user", user_id: "u6" }),
         );
-      }, card: ["not_started", "not_started", "not_started", "not_started", null, null] },
+      }, card: ["not_started", "not_started", "not_started", "not_started", null, null], library: [null, null, null, null, null, null] },
     { label: "a path assigned to the organisation", users: usersOf(2),
       patch: (t) => {
         t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true });
         t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: PAST });
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "org" }));
-      }, card: ["not_started", "not_started"] },
+      }, card: ["not_started", "not_started"], library: [null, null] },
     { label: "an inactive course: its own row, a team's row and a path give nothing; an opened one keeps its line on the Report Card, and none is reminded", users: usersOf(5), courseActive: false,
       patch: (t) => {
         t.courses = t.courses.map((c) => (c.id === "c1" ? { ...c, is_active: false } : c));
@@ -784,7 +811,8 @@ async function reminderReadCases() {
         t.learning_path_assignments.push(...["u1", "u2", "u5", "u7"].map((u) => pathRow("p3", { assignee_type: "user", user_id: u })));
         t.course_assignments.push(ownRow("u5"));
       }, card: ["in_progress", "passed", "in_progress", "in_progress", "in_progress", "in_progress", null, "in_progress"],
-      reader: [null, null, "in_progress", "in_progress", "in_progress", "in_progress", null, null] },
+      reader: [null, null, "in_progress", "in_progress", "in_progress", "in_progress", null, null],
+      library: [null, null, null, null, "not_started", "in_progress", null, null] },
   ];
   /**
    * The attempts, with no assignment row (a line from the rows alone) and
@@ -802,7 +830,7 @@ async function reminderReadCases() {
       att("u5", { success_status: "unknown", score: null }),
       att("u6", { ...inProgress, status: "abandoned" }),
       att("u7", { ...inProgress, is_revision: true }),
-      att("u8", { context_kind: "preview" }),
+      ...(has0107 ? [att("u8", { context_kind: "preview" })] : []), // a database without 0107 has no preview
       att("u9"), att("u9", { ...inProgress, id: "t9", started_at: iso("2026-11-03T08:00:00Z") }),
       att("u10"), att("u10", { ...failedRow, id: "t10", started_at: iso("2026-10-20T09:00:00Z"), completed_at: iso("2026-10-20T11:00:00Z") }),
       att("u11"), att("u11", { ...inProgress, id: "t11", status: "abandoned", started_at: iso("2026-10-20T09:00:00Z") }),
@@ -844,9 +872,17 @@ async function reminderReadCases() {
         t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: null });
         t.course_assignments.push(ownRow("u1"));
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "user", user_id: "u2" }));
-      }, card: ["not_started", "not_started"] },
+      }, card: ["not_started", "not_started"], library: ["not_started", null] },
   );
   for (const w of worlds) {
+    await guarded(`${w.label}, with 0107`, async () => {
+      has0107 = true;
+      const { db } = readerDb(w.users, w.patch);
+      const r = await bothReaders(w.users, db, w.courseActive ?? true);
+      const want = w.library ?? w.card;
+      eq(`${w.label}, with 0107: the Report Card's Library lines, and the reminder's`, [r.card, r.reader], [want, w.library ? want : w.reader ?? want]);
+    });
+    has0107 = false;
     await guarded(w.label, async () => {
       const { db } = readerDb(w.users, w.patch);
       const r = await bothReaders(w.users, db, w.courseActive ?? true);
@@ -855,7 +891,7 @@ async function reminderReadCases() {
     });
   }
 
-  console.log("\nthe Report Card reads a dynamic group's team in pages (lib/org/groups.ts resolveGroupMembers), and a failed read still reads as no team members");
+  console.log("\nthe Report Card reads a dynamic group's team in pages (lib/org/groups.ts groupMembersStrict), and a failed read fails the card");
   {
     const users = usersOf(5);
     /** bigTeam, and u5's row first, so the first page holds a named learner. */
@@ -890,43 +926,42 @@ async function reminderReadCases() {
         [many.db.queries.filter((q) => q.table === "team_members").map((q) => (q.ops.find((o) => o.op === "in")!.args[1] as unknown[]).length), many.lines],
         [[150, 150, 10], ["not_started", "not_started", "not_started", null, "not_started"]]);
     });
-    await guarded("the team read fails", async () => {
+    await guarded("the team read fails: an error, never a team that holds nobody", async () => {
       const BOOM = { data: null, error: { code: "XX000", message: "stub read failure" } };
-      const first = await card((q) => (q.table === "team_members" ? BOOM : undefined));
-      eq("the first call fails: no throw, and the team holds nobody (as today's failed read)", first.lines, [null, null, null, null, null]);
-      const later = await card((q) => (q.table === "team_members" && q.ops.some((o) => o.op === "range" && o.args[0] === 1000) ? BOOM : undefined));
-      eq("a later page fails: no throw, and the team holds nobody, u5 of the first page too (any failed call reads as today's failed read)", later.lines, [null, null, null, null, null]);
-      const noList = await card((q) => (q.table === "team_members" ? { data: null, error: null } : undefined));
-      eq("an answer that is not a list: the team holds nobody, as today", noList.lines, [null, null, null, null, null]);
+      const said = (override: (q: Query) => Answer | undefined) => card(override).then(() => "a card", (e: Error) => e.message);
+      const want = "group members: the read failed";
+      eq("the first call fails", await said((q) => (q.table === "team_members" ? BOOM : undefined)), want);
+      eq("a later page fails", await said((q) => (q.table === "team_members" && q.ops.some((o) => o.op === "range" && o.args[0] === 1000) ? BOOM : undefined)), want);
+      eq("an answer that is not a list", await said((q) => (q.table === "team_members" ? { data: null, error: null } : undefined)), want);
     });
   }
 
   console.log("\nADR 0029 (note of 2026-11-25, part 1, points 6 and 7) — the reminder's read: its calls, whatever the team's or the organisation's size");
   /** Every learner a row of their own (c), unless the world says otherwise. */
-  type CallWorld = { label: string; calls: number; patch: (t: Tables, users: string[]) => void; courseActive?: boolean };
+  type CallWorld = { label: string; /** With 0107; a path is not read then. */ calls: number; /** Without it: the learners' rows are read once more, and the paths are. */ before0107: number; patch: (t: Tables, users: string[]) => void; courseActive?: boolean };
   const pathOf = (t: Tables, released = true) => {
     t.learning_paths.push({ id: "p1", organization_id: "org1", name: "P1", is_active: true });
     t.learning_path_courses.push({ path_id: "p1", course_id: "c1", step_number: 1, release_at: released ? null : FUTURE });
   };
   const callWorlds: CallWorld[] = [
-    { label: "everybody has opened it, nobody has finished it: the versions and the rows", calls: 2,
+    { label: "everybody has opened it, nobody has finished it: the versions and the rows", calls: 2, before0107: 3,
       patch: (t, us) => { for (const u of us) { t.course_attempts.push(att(u, inProgress)); t.course_assignments.push(ownRow(u)); } } },
-    { label: "each by a row of their own, nobody has opened it: the versions, the rows, their own rows", calls: 3,
+    { label: "each by a row of their own, nobody has opened it: the versions, the rows, their own rows", calls: 3, before0107: 4,
       patch: (t, us) => { for (const u of us) t.course_assignments.push(ownRow(u)); } },
-    { label: "the same, and somebody has finished it: and their grants", calls: 4,
+    { label: "the same, and somebody has finished it: and their grants", calls: 4, before0107: 5,
       patch: (t, us) => { for (const u of us) t.course_assignments.push(ownRow(u)); t.course_attempts.push(att(us[0])); } },
-    { label: "only through a dynamic group, the course on no path: a to e, the groups, the member fields", calls: 7,
+    { label: "only through a dynamic group, the course on no path: a to e, the groups, the member fields", calls: 6, before0107: 8,
       patch: (t) => {
         t.org_groups.push(group("g3", "dynamic", { verticals: ["V1"] }));
         t.course_assignments.push(courseRow({ assignee_type: "group", group_id: "g3" }));
       } },
-    { label: "only through a path a dynamic group is assigned: a to h, the groups, the member fields", calls: 10,
+    { label: "only through a path a dynamic group is assigned: a to h, the groups, the member fields", calls: 4, before0107: 11,
       patch: (t) => {
         pathOf(t);
         t.org_groups.push(group("g3", "dynamic", { verticals: ["V1"] }));
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "group", group_id: "g3" }));
       } },
-    { label: "every step: a team, a static and a dynamic group with a team rule, a path, a finished learner", calls: 13,
+    { label: "every step: a team, a static and a dynamic group with a team rule, a path, a finished learner", calls: 9, before0107: 14,
       patch: (t, us) => {
         pathOf(t);
         t.course_attempts.push(att(us[0]));
@@ -937,36 +972,39 @@ async function reminderReadCases() {
         t.organization_members = t.organization_members.map((m) => (m.user_id === us[3] ? { ...m, business_vertical: "V9" } : m));
         t.learning_path_assignments.push(pathRow("p1", { assignee_type: "user", user_id: us[4] }), pathRow("p1", { assignee_type: "team", team_id: "t1" }));
       } },
-    { label: "an inactive course, opened by one: nothing is read", calls: 0, courseActive: false,
+    { label: "an inactive course, opened by one: nothing is read", calls: 0, before0107: 0, courseActive: false,
       patch: (t, us) => {
         t.courses = t.courses.map((c) => (c.id === "c1" ? { ...c, is_active: false } : c));
         for (const u of us) t.course_assignments.push(ownRow(u));
         t.course_attempts.push(att(us[1], inProgress));
       } },
-    { label: "everybody has opened it in an active path only: the versions, the rows, the path", calls: 3,
+    { label: "everybody has opened it in an active path only: the versions, the rows, the path", calls: 4, before0107: 4,
       patch: (t, us) => {
         pathOf(t);
         for (const u of us) t.course_attempts.push(att(u, { ...inProgress, context_kind: "path", learning_path_id: "p1" }));
       } },
-    { label: "everybody has opened it in an inactive path only: the same, c, d, the steps, the step's path", calls: 7,
+    { label: "everybody has opened it in an inactive path only: the same, c, d, the steps, the step's path", calls: 4, before0107: 8,
       patch: (t, us) => {
         pathOf(t);
         t.learning_paths = t.learning_paths.map((p) => ({ ...p, is_active: false }));
         for (const u of us) t.course_attempts.push(att(u, { ...inProgress, context_kind: "path", learning_path_id: "p1" }));
       } },
   ];
-  for (const w of callWorlds) {
+  for (const [w, old] of callWorlds.flatMap((w) => [[w, false], [w, true]] as const)) {
+    const want = old ? w.before0107 : w.calls;
     await guarded(w.label, async () => {
       const measured: string[] = [];
       for (const [n, others] of [[5, 95], [50, 50], [5, 2_495], [50, 2_450]] as const) {
         const users = usersOf(n);
+        has0107 = !old;
         const { db } = readerDb(users, (t) => w.patch(t, users), undefined, others);
+        has0107 = false;
         let counted = 0;
         await readCourseReminderLines(db.client, { orgId: "org1", courseId: "c1", courseActive: w.courseActive ?? true, userIds: users, countCall: () => { counted++; }, now: NOW });
         measured.push(`${n} of ${n + others}: ${counted} counted, ${db.queries.length} made`);
       }
-      eq(`${w.label}: ${w.calls} calls, each counted, for 5 and 50 learners in an organisation of 100 and of 2,500`,
-        measured, [[5, 95], [50, 50], [5, 2_495], [50, 2_450]].map(([n, o]) => `${n} of ${n + o}: ${w.calls} counted, ${w.calls} made`));
+      eq(`${w.label}${old ? ", without 0107" : ""}: ${want} calls, each counted, for 5 and 50 learners in an organisation of 100 and of 2,500`,
+        measured, [[5, 95], [50, 50], [5, 2_495], [50, 2_450]].map(([n, o]) => `${n} of ${n + o}: ${want} counted, ${want} made`));
     });
   }
   await guarded("a course with no version", async () => {
@@ -1032,6 +1070,402 @@ const root = path.resolve(__dirname, "../..");
 const read = (f: string) => fs.readFileSync(path.join(root, f), "utf8");
 /** Line and block comments blanked, strings kept. */
 const code = (f: string) => read(f).replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " ")).replace(/(^|[^:"'`\\])\/\/[^\n]*/g, "$1");
+
+/* ---------------- each product in its own context (ADR 0024 step 49) ---------------- */
+
+const daysAgoAt = (n: number) => new Date(NOW.getTime() - n * 86_400_000).toISOString();
+/** A learner's row of the step view: the standing result of one step. */
+const stepRow = (u: string, path: string, course: string, n: number, over: Row): Row => ({
+  organization_id: "org1", user_id: u, path_id: path, course_id: course, step_number: n,
+  done: false, failed: false, retake_live: false, latest_result: null, latest_score: null, official_attempt_id: null, ...over,
+});
+const inContext = (key: string): Row => ({ context_kind: key.split(":")[0], learning_path_id: key.startsWith("path:") ? key.slice(5) : null, key });
+/** One attempt of `u` on `course` in the product `key`. */
+const attIn = (u: string, key: string, course: string, over: Row = {}): Row => {
+  const { key: context_key, ...rest } = inContext(key);
+  return { ...att(u, { course_version_id: `v${course.slice(1)}`, ...rest, ...over }), context_key };
+};
+/**
+ * Path One holds Alpha and Beta, Path Two Beta and Gamma, Old Path (switched off) Gamma.
+ *   u1  Alpha in the Library, passed with 90; Path One, Alpha failed there with 40.
+ *   u2  Path One completed (80 and no score); Gamma in a journey, passed with 100.
+ *   u3  Path Two, not begun for 20 days and past its date; Old Path, opened.
+ *   u4  Path Two, begun, nothing done for 9 days; Old Path, never opened.
+ */
+const products = (t: Tables) => {
+  t.courses.push({ id: "c3", organization_id: "org1", title: "Gamma", is_active: true });
+  t.course_versions.push({ id: "v3", course_id: "c3", unit_count: null });
+  t.learning_paths.push(
+    { id: "p1", organization_id: "org1", name: "Path One", is_active: true }, { id: "p2", organization_id: "org1", name: "Path Two", is_active: true },
+    { id: "p3", organization_id: "org1", name: "Old Path", is_active: false });
+  t.learning_path_courses.push(
+    { path_id: "p1", course_id: "c1", step_number: 1, release_at: null }, { path_id: "p1", course_id: "c2", step_number: 2, release_at: null },
+    { path_id: "p2", course_id: "c2", step_number: 1, release_at: null }, { path_id: "p2", course_id: "c3", step_number: 2, release_at: null },
+    { path_id: "p3", course_id: "c3", step_number: 1, release_at: null });
+  t.course_assignments.push(ownRow("u1"));
+  const enrolled: Array<[string, string, string, string | null]> = [
+    ["u1", "p1", PAST, null], ["u2", "p1", PAST, null], ["u3", "p2", daysAgoAt(20), daysAgoAt(2)], ["u3", "p3", PAST, daysAgoAt(2)], ["u4", "p2", PAST, null], ["u4", "p3", PAST, daysAgoAt(2)],
+  ];
+  for (const [u, p, at, due] of enrolled) t.learning_path_assignments.push(pathRow(p, { user_id: u, assigned_at: at, due_at: due }));
+  t.v_path_enrollment_terms = enrolled.map(([user_id, path_id, enrolled_at, due_at]) => ({ organization_id: "org1", user_id, path_id, enrolled_at, due_at }));
+  t.learning_path_completions = [{ organization_id: "org1", user_id: "u2", path_id: "p1", completed_at: daysAgoAt(3) }];
+  const day = (n: number): Row => ({ started_at: daysAgoAt(n), completed_at: daysAgoAt(n), last_activity_at: daysAgoAt(n) });
+  t.course_attempts.push(
+    attIn("u1", "individual", "c1", { id: "u1-lib", score: 0.9, ...day(5) }),
+    attIn("u1", "path:p1", "c1", { id: "u1-p1", ...failedRow, ...day(4) }),
+    attIn("u2", "path:p1", "c1", { id: "u2-p1a", score: 0.8, ...day(6) }),
+    attIn("u2", "path:p1", "c2", { id: "u2-p1b", success_status: "unknown", score: null, ...day(3) }),
+    attIn("u2", "journey:j1:1", "c3", { id: "u2-j", score: 1, ...day(1) }),
+    attIn("u3", "path:p3", "c3", { id: "u3-p3", ...inProgress, started_at: daysAgoAt(8), last_activity_at: daysAgoAt(8) }),
+    attIn("u4", "path:p2", "c2", { id: "u4-p2", ...inProgress, started_at: daysAgoAt(9), last_activity_at: daysAgoAt(9) }),
+  );
+  // As the server gives it, a score is a number or the text of one.
+  t.v_path_step_status = [
+    stepRow("u1", "p1", "c1", 1, { failed: true, latest_result: "failed", latest_score: "0.4", official_attempt_id: "u1-p1" }),
+    stepRow("u2", "p1", "c1", 1, { done: true, latest_result: "passed", latest_score: 0.8, official_attempt_id: "u2-p1a" }),
+    stepRow("u2", "p1", "c2", 2, { done: true, latest_result: "completed", official_attempt_id: "u2-p1b" }),
+  ];
+};
+const RULE_READS = ["v_path_enrollment_terms", "learning_path_completions", "v_path_step_status"];
+
+async function contextCases() {
+  console.log("\nADR 0024 step 49 — each product in its own context: lines, totals, flags, lens, reminder");
+  const users = usersOf(4);
+  const world = (with0107: boolean, patch?: (t: Tables) => void, override?: (q: Query) => Answer | undefined) => {
+    has0107 = with0107;
+    return readerDb(users, (t) => { products(t); patch?.(t); }, override).db;
+  };
+  const run = async (db: ReturnType<typeof fakeDb>, content = "") => {
+    const r = await captureWarn(() => computeLearnerInsights(db.client, { orgId: "org1", orgSlug: "acme", userIds: users, periodDays: 30, content, now: NOW }));
+    return { learners: r.value.learners, by: new Map(r.value.learners.map((l) => [l.userId, l])), lines: r.lines };
+  };
+  const courseLines = (l: LearnerInsight) => l.courses.map((c) => [c.courseId, c.status, c.officialScore, c.isAssigned, c.attempts]);
+  const pathLines = (l: LearnerInsight) => l.paths.map((p) => [p.pathId, p.status ?? null, p.stepsDone, p.stepsTotal, p.inactive ?? false]);
+  const flagsOf = (l: LearnerInsight) => l.flags.filter((f) => f.contentKind === "path").map((f) => [f.kind, f.severity, f.contentKind, f.contentId, f.detail]);
+
+  const db = world(true);
+  const { learners, by, lines } = await run(db);
+  const [u1, u2, u3, u4] = users.map((u) => by.get(u)!);
+  eq("nothing disagrees and nothing is logged", lines, []);
+  eq("course lines: the Library only. A path gives its courses no line, a journey neither",
+    [u1, u2, u3, u4].map(courseLines), [[["c1", "passed", 90, true, 1]], [], [], []]);
+  eq("path lines: the path rule's status and steps; an inactive path only where the learner did something",
+    [u1, u2, u3, u4].map(pathLines),
+    [[["p1", "failed", 0, 2, false]], [["p1", "completed", 2, 2, false]], [["p3", "in_progress", 0, 1, true], ["p2", "not_started", 0, 2, false]], [["p2", "in_progress", 0, 2, false]]]);
+  eq("the steps of a path carry their own result, its date, a score read from text or number, and the first pass",
+    u1.paths[0].steps!.concat(u2.paths[0].steps!).map((s) => [s.title, s.done, s.failed, s.result, s.score, s.completedAt, s.passedFirstTime]),
+    [["Alpha", false, true, "failed", 40, daysAgoAt(4), false], ["Beta", false, false, null, null, null, false],
+      ["Alpha", true, false, "passed", 80, daysAgoAt(6), true], ["Beta", true, false, "completed", null, daysAgoAt(3), false]]);
+  eq("a path's dates: assigned and due by its terms, completed by the stored row, last activity by its own attempts",
+    [[u1, 0], [u2, 0], [u3, 1], [u4, 0]].map(([l, i]) => (l as LearnerInsight).paths[i as number]).map((p) => [p.assignedAt, p.dueAt, p.completedAt, p.lastActivity, p.overdue]),
+    [[PAST, null, null, daysAgoAt(4), false], [PAST, null, daysAgoAt(3), daysAgoAt(3), false], [daysAgoAt(20), daysAgoAt(2), null, null, true], [PAST, null, null, daysAgoAt(9), false]]);
+  eq("counting: a path is one item, done when the path was completed; a course in the Library and in a path is two lines",
+    [u1, u2, u3, u4].map((l) => [l.assigned, l.completed, l.completionPct]), [[2, 1, 50], [1, 1, 100], [1, 0, 0], [1, 0, 0]]);
+  eq("results: each Library result and each step's own; the average is over them, not over a path's mean",
+    [u1, u2, u3].map((l) => [l.assessmentsWithResult, l.avgScore, l.passedFirstTime]), [[2, 65, 1], [1, 80, 1], [0, null, 0]]);
+  eq("in the period: one completion a course and one a path, one first pass a result",
+    [u1, u2, u3].map((l) => [l.completedInPeriod, l.passedFirstTimeInPeriod]), [[1, 1], [1, 1], [0, 0]]);
+  eq("a journey's attempt dates only 'last active'", u2.lastActive, daysAgoAt(1));
+  eq("flags of a path name the path: failed with its steps, overdue, not started, stuck; an inactive path has none",
+    [u1, u2, u3, u4].map(flagsOf),
+    [[["failed", "critical", "path", "p1", "Path One · failed: Alpha"]], [],
+      [["overdue", "critical", "path", "p2", "Path Two · due 2026-11-02"], ["not_started", "normal", "path", "p2", "Path Two · assigned 20d ago"]],
+      [["stuck", "high", "path", "p2", "Path Two · no activity for 9d"]]]);
+  eq("three reads of the path rule for the four learners", RULE_READS.map((t) => db.queries.filter((q) => q.table === t).length), [1, 1, 1]);
+  eq("one read of the grants, with their context", db.queries.filter((q) => q.table === "attempt_requests").map((q) => selectOf(q).includes("context_key")), [true]);
+
+  {
+    console.log("\n…the buttons: a course reminder for Library courses only, and the words that say so");
+    const groups = new Map(buildExceptions(learners, { orgSlug: "acme", max: 9 }).map((g) => [g.kind, g]));
+    const shape = (k: ExceptionFlag["kind"]) => { const g = groups.get(k); return [g?.content?.kind, g?.actions.some((a) => a.kind === "remind"), g?.note ?? null]; };
+    eq("overdue, stuck and not started on a path: no reminder button, and the words", (["overdue", "stuck", "not_started"] as const).map(shape),
+      [1, 2, 3].map(() => ["path", false, "Reminders are sent for Library courses only."]));
+    eq("failed on a path: no words (a failed course has no reminder either), the link opens the path's lens",
+      [shape("failed"), groups.get("failed")?.actions.flatMap((a) => (a.kind === "link" ? [[a.label, a.href]] : []))],
+      [["path", false, null], [["View learning path", "/acme/team-performance?content=path:p1"]]]);
+    // Two late on a path, one on a course: the path leads, the button is the course's.
+    const late = (id: string, kind: "course" | "path", content: string, title: string) =>
+      learner({ userId: id, name: id, flags: [{ kind: "overdue", severity: "critical", contentId: content, contentKind: kind, contentTitle: title, detail: title }] });
+    const mixed = buildExceptions([late("a", "path", "p1", "Path One"), late("b", "path", "p1", "Path One"), late("c", "course", "c1", "Alpha")], { orgSlug: "acme" })[0];
+    eq("a path leads the group and a course is in it: the button names the course and its own people",
+      [mixed.content?.id, mixed.actions.flatMap((a) => (a.kind === "remind" ? [[a.label, a.contentId, a.userIds]] : [])), mixed.note], ["p1", [["Send reminder · Alpha", "c1", ["c"]]], "Reminders are sent for Library courses only."]);
+    const single = buildExceptions([late("c", "course", "c1", "Alpha")], { orgSlug: "acme" })[0];
+    eq("courses only: the button as it was, no words", [single.actions.flatMap((a) => (a.kind === "remind" ? [a.label] : [])), single.note ?? null], [["Send reminder"], null]);
+    // The tickets are about a course as well: they stay when a path leads.
+    const tickets = (g: ReturnType<typeof buildExceptions>[number]) => g.actions.flatMap((a) => (a.kind === "ticket" ? [[a.label, a.category, a.content, a.people.map((p) => p.userId)]] : []));
+    const alpha = { kind: "course", id: "c1", title: "Alpha" };
+    eq("…and the due-date ticket, for the course's own people", [tickets(mixed), tickets(single)],
+      [[["Raise ticket · extend due date · Alpha", "extend_due", alpha, ["c"]]], [["Raise ticket · extend due date", "extend_due", alpha, ["c"]]]]);
+    const failedOn = (id: string, kind: "course" | "path", content: string, title: string, openGrant = false) =>
+      learner({ userId: id, name: id, flags: [{ kind: "failed", severity: "critical", contentId: content, contentKind: kind, contentTitle: title, detail: title }],
+        courses: kind === "course" ? [{ courseId: content, limitReached: true, openGrant } as CourseLine] : [] });
+    const onPath = [failedOn("a", "path", "p1", "Path One"), failedOn("b", "path", "p1", "Path One"), failedOn("d", "path", "p1", "Path One")];
+    const retry = [failedOn("c", "course", "c1", "Alpha"), failedOn("e", "course", "c1", "Alpha", true)];
+    const [both, alone, none] = [[...onPath, ...retry], retry, onPath].map((ls) => buildExceptions(ls, { orgSlug: "acme" })[0]);
+    eq("failed, a path leads: the retry ticket stays for the course, for who used the tries and holds no open one; the link is the path's",
+      [both.content?.id, tickets(both), both.actions.flatMap((a) => (a.kind === "link" ? [a.label] : []))],
+      ["p1", [["Raise ticket · grant retry · Alpha", "grant_retry", alpha, ["c"]]], ["View learning path"]]);
+    eq("…courses only: as it was; paths only: no ticket", [tickets(alone), tickets(none)], [[["Raise ticket · grant retry", "grant_retry", alpha, ["c"]]], []]);
+    const team = buildTeamExceptions(teamCards([{ managerId: "m", managerName: "Mo", memberIds: ["a", "b", "c", "d", "e"], isOwn: false }], new Map([...onPath, ...retry].map((l) => [l.userId, l])), 30), { orgSlug: "acme" })[0];
+    eq("a team's ticket whose most failed item is a path says so", team.actions.flatMap((a) => (a.kind === "ticket" ? [a.content] : [])), [{ kind: "path", id: "p1", title: "Path One" }]);
+    const reader = await readCourseReminderLines(world(true).client, { orgId: "org1", courseId: "c1", courseActive: true, userIds: users, now: NOW });
+    eq("the reminder's read: a line for the Library learner, none for the learners of the path ('not assigned this course')", users.map((u) => reader.get(u)?.status ?? null), ["passed", null, null, null]);
+  }
+  {
+    console.log("\n…the lenses");
+    const viaPath = await run(world(true), "path:p1");
+    eq("a path's lens: that path's line, no course line, every number narrowed to it",
+      viaPath.learners.map((l) => [courseLines(l).length, l.paths.map((p) => p.pathId), l.assigned, l.avgScore]),
+      [[0, ["p1"], 1, 40], [0, ["p1"], 1, 80], [0, [], 0, null], [0, [], 0, null]]);
+    const courseDb = world(true);
+    const viaCourse = await run(courseDb, "course:c1");
+    eq("a course's lens: the Library line, no path, and the path rule is not read",
+      [viaCourse.learners.map((l) => [l.courses.map((c) => c.courseId), l.paths.length]), courseDb.queries.filter((q) => RULE_READS.includes(q.table)).length],
+      [[[["c1"], 0], [[], 0], [[], 0], [[], 0]], 0]);
+  }
+  {
+    console.log("\n…an open grant and a running retake count in their own product");
+    const open = (context_key: string): Row => ({ ...grant("g-open", "u1", ""), organization_id: "org1", used_attempt_id: null, used_at: null, context_key });
+    const stateWith = async (key: string) => (await run(world(true, (t) => t.attempt_requests.push(open(key))))).by.get("u1")!.courses[0].openGrant;
+    eq("a grant of the path leaves the Library line alone; a Library grant opens it", [await stateWith("path:p1"), await stateWith("individual")], [false, true]);
+  }
+  {
+    console.log("\n…a path line needs the assignment and the rule's enrolment");
+    const off = world(true, (t) => {
+      t.v_path_enrollment_terms = [...t.v_path_enrollment_terms.filter((r) => r.user_id !== "u4" || r.path_id !== "p2"), { organization_id: "org1", user_id: "u4", path_id: "p1", enrolled_at: PAST, due_at: null }]
+        .sort((a, b) => `${a.user_id}|${a.path_id}`.localeCompare(`${b.user_id}|${b.path_id}`));
+    });
+    const r = await run(off);
+    eq("u4 in Path Two by the assignment only, in Path One by the rule only: neither is a line", r.by.get("u4")!.paths.map((p) => p.pathId), []);
+    eq("…and one log line with the two counts, no person in it", r.lines.map((l) => JSON.parse(l)), [{ event: "report_card_paths_disagree", org_id: "org1", rule_only: 1, card_only: 1 }]);
+    // The enrolment view holds u4 by it, and so would the card's own expansion.
+    const foreign = world(true, (t) => {
+      t.learning_path_assignments.push(pathRow("p1", { assignee_type: "team", team_id: "t9", teams: { organization_id: "org2" } }));
+      t.team_members.push({ team_id: "t9", user_id: "u4" });
+      t.v_path_enrollment_terms.splice(4, 0, { organization_id: "org1", user_id: "u4", path_id: "p1", enrolled_at: PAST, due_at: null });
+    });
+    eq("another organisation's team on the path gives nobody a line", (await run(foreign)).by.get("u4")!.paths.map((p) => p.pathId), ["p2"]);
+  }
+  {
+    console.log("\n…a retake runs in a completed path; a completed path is past its date");
+    // u2 completed Path One, a granted retake of Alpha is running, and the path's date has passed.
+    const again = world(true, (t) => {
+      for (const r of t.v_path_enrollment_terms) if (r.user_id === "u2") r.due_at = daysAgoAt(1);
+      for (const r of t.v_path_step_status) if (r.user_id === "u2" && r.course_id === "c1") r.retake_live = true;
+    });
+    const l = (await run(again)).by.get("u2")!;
+    eq("the stored completion counts, whatever the status says while the retake runs", [l.paths[0].status, l.paths[0].completed, l.assigned, l.completed, l.completedInPeriod], ["in_progress", true, 1, 1, 1]);
+    eq("…and a completed path is never overdue", [l.paths[0].overdue, flagsOf(l)], [false, []]);
+  }
+  {
+    // The official attempt stands between an earlier and a later one of the same step.
+    const day = (n: number): Row => ({ started_at: daysAgoAt(n), completed_at: daysAgoAt(n), last_activity_at: daysAgoAt(n) });
+    const three = world(true, (t) => {
+      const at = t.course_attempts.findIndex((a) => a.id === "u2-p1a");
+      t.course_attempts.splice(at, 1, attIn("u2", "path:p1", "c1", { id: "u2-early", ...failedRow, ...day(12) }), t.course_attempts[at], attIn("u2", "path:p1", "c1", { id: "u2-late", score: 0.5, ...day(2) }));
+    });
+    eq("a step is dated by its official attempt, not by its first or its last", (await run(three)).by.get("u2")!.paths[0].steps![0].completedAt, daysAgoAt(6));
+  }
+  {
+    const r = await run(world(true, undefined, (q) => (isSnapshotRead(q) ? { data: null, error: { code: "57014", message: "timeout" } } : undefined)));
+    eq("the grants cannot be read: a path line says so, is not overdue and tells no step",
+      r.learners.flatMap((l) => l.paths.map((p) => [p.pathId, p.historyUnavailable, p.overdue, p.steps])), [["p1", true, false, []], ["p1", true, false, []], ["p3", true, false, []], ["p2", true, false, []], ["p2", true, false, []]]);
+  }
+  {
+    console.log("\n…a path the learner cannot go on with: the line keeps the path rule's words, the flags wait");
+    // Path Two (Beta, then Gamma). u3: assigned 20 days ago, due 2 days ago, never active here. u4: begun 9 days ago, due 2 days ago.
+    type Change = (t: Tables) => void;
+    const inTwo = (change: Change): Change => (t) => {
+      t.course_attempts = t.course_attempts.filter((a) => a.id !== "u3-p3");
+      for (const r of [...t.v_path_enrollment_terms, ...t.learning_path_assignments]) if (r.path_id === "p2") r.due_at = daysAgoAt(2);
+      change(t);
+    };
+    const opens = (course: string, at: string | null): Change => (t) => { for (const r of t.learning_path_courses) if (r.path_id === "p2" && r.course_id === course) r.release_at = at; };
+    const off = (course: string): Change => (t) => { for (const c of t.courses) if (c.id === course) c.is_active = false; };
+    const order = (mode: string): Change => (t) => { for (const p of t.learning_paths) if (p.id === "p2") p.sequence_mode = mode; };
+    const doneBy = (u: string, course: string, n: number, over: Row = {}): Change => (t) => {
+      const id = `${u}-${course}-done`;
+      t.course_attempts.push(attIn(u, "path:p2", course, { id, score: 0.8, started_at: daysAgoAt(12), completed_at: daysAgoAt(12), last_activity_at: daysAgoAt(12) }));
+      t.v_path_step_status = [...t.v_path_step_status, stepRow(u, "p2", course, n, { done: true, latest_result: "passed", latest_score: 0.8, official_attempt_id: id, ...over })]
+        .sort((a, b) => `${a.user_id}|${a.path_id}|${a.step_number}`.localeCompare(`${b.user_id}|${b.path_id}|${b.step_number}`));
+    };
+    const nextMonth = daysAgoAt(-30);
+    const show = async (u: string, ...changes: Change[]) => {
+      const l = (await run(world(true, inTwo((t) => changes.forEach((c) => c(t)))))).by.get(u)!;
+      const p = l.paths.find((x) => x.pathId === "p2")!;
+      return { l, p, is: [l.completed, l.assigned, p.status, p.overdue, pathWaitsText(p), flagsOf(l).map((f) => f[0])] };
+    };
+
+    eq("control: u3 can begin: late and not started; u4 can go on: late and stuck", [(await show("u3")).is, (await show("u4")).is],
+      [[0, 1, "not_started", true, null, ["overdue", "not_started"]], [0, 1, "in_progress", true, null, ["overdue", "stuck"]]]);
+    const asked = world(true);
+    await run(asked);
+    eq("the order of a path is read with its name", asked.queries.filter((q) => q.table === "learning_paths").map(selectOf), ["id, name, is_active, sequence_mode"]);
+    const waits = [0, 1, "in_progress", true, "No step is open now.", []];
+    eq("the first step done, the second opens next month: an item, no flag", (await show("u3", doneBy("u3", "c2", 1), opens("c3", nextMonth))).is, waits);
+    const byRecord: Change = (t) => { doneBy("u3", "c2", 1, { latest_result: null, latest_score: null, official_attempt_id: null })(t); t.course_attempts = t.course_attempts.filter((a) => a.id !== "u3-c2-done"); };
+    eq("…done by the stored record alone, so the path reads not started: no flag either", (await show("u3", byRecord, opens("c3", nextMonth))).is, [0, 1, "not_started", true, "No step is open now.", []]);
+    eq("the first step done, the second's course switched off: the same", (await show("u3", doneBy("u3", "c2", 1), off("c3"))).is, waits);
+    const none = [0, 0, "not_started", true, "No step is open yet.", []];
+    const noSteps: Change = (t) => { t.learning_path_courses = t.learning_path_courses.filter((r) => r.path_id !== "p2"); };
+    for (const [what, ...changes] of [["a path without a step", noSteps], ["every step opens next month", opens("c2", nextMonth), opens("c3", nextMonth)], ["every step's course switched off", off("c2"), off("c3")]] as Array<[string, ...Change[]]>) {
+      const r = await show("u3", ...changes);
+      eq(`${what}: no item, no flag, nor one on the learner for never being active`, [r.is, r.l.flags, r.l.status], [none, [], "on_track"]);
+    }
+    eq("every step done and no completion stored: an item, in progress, no flag", (await show("u3", doneBy("u3", "c2", 1), doneBy("u3", "c3", 2))).is, [0, 1, "in_progress", true, "Every step is done.", []]);
+    const stored: Change = (t) => { t.learning_path_completions.push({ organization_id: "org1", user_id: "u3", path_id: "p2", completed_at: daysAgoAt(3) }); };
+    eq("a completed path is an item whatever is open", (await show("u3", noSteps, stored)).is, [1, 1, "completed", false, null, []]);
+
+    eq("the step opened 3 days ago: late, but not yet 'not started' or 'stuck'", [(await show("u3", opens("c2", daysAgoAt(3)))).is[5], (await show("u4", opens("c2", daysAgoAt(3)))).is[5]], [["overdue"], ["overdue"]]);
+    eq("…8 days ago: flagged, with the days of the assignment and of the last activity", [flagsOf((await show("u3", opens("c2", daysAgoAt(8)))).l).map((f) => f[4]), flagsOf((await show("u4", opens("c2", daysAgoAt(8)))).l).map((f) => f[4])],
+      [["Path Two · due 2026-11-02", "Path Two · assigned 20d ago"], ["Path Two · due 2026-11-02", "Path Two · no activity for 9d"]]);
+    eq("never active, and the first step opened 3 days ago: no 'inactive' on the learner", (await show("u3", opens("c2", daysAgoAt(3)))).l.flags.map((f) => f.kind), ["overdue"]);
+    const undated: Change = (t) => { for (const r of t.v_path_enrollment_terms) if (r.path_id === "p2") r.enrolled_at = null; };
+    eq("no assignment date: never 'not started' by the step's date alone", (await show("u3", opens("c2", daysAgoAt(8)), undated)).is[5], ["overdue"]);
+
+    const blocked = [off("c2"), opens("c3", daysAgoAt(3))];
+    eq("a fixed order: the first step cannot be done, so the second is locked: no item", (await show("u3", order("strict"), ...blocked)).is, none);
+    eq("…in any order the second can be started, since 3 days", [(await show("u3", order("random"), ...blocked)).is, (await show("u3", order("random"), ...blocked)).p.canStartSince], [[0, 1, "not_started", true, null, ["overdue"]], daysAgoAt(3)]);
+    const since = async (a: string | null, b: string | null) => (await show("u3", order("random"), opens("c2", a), opens("c3", b))).p.canStartSince;
+    eq("since when: the earliest date of the steps that can be started; none when one has no date; a step still ahead does not count",
+      [await since(daysAgoAt(3), daysAgoAt(8)), await since(daysAgoAt(3), null), await since(daysAgoAt(3), nextMonth)], [daysAgoAt(8), null, daysAgoAt(3)]);
+
+    eq("a step done, every course switched off since: still an item", (await show("u3", doneBy("u3", "c2", 1), off("c2"), off("c3"))).is, waits);
+    eq("…and every step done", (await show("u3", doneBy("u3", "c2", 1), doneBy("u3", "c3", 2), off("c2"), off("c3"))).is, [0, 1, "in_progress", true, "Every step is done.", []]);
+
+    // Failed on the first step, whose course was then switched off: nothing done, nothing to do. No item and no flag, but the result counts.
+    const failedFirst: Change = (t) => {
+      t.course_attempts = t.course_attempts.map((a) => (a.id === "u4-p2" ? { ...a, status: "completed", completion_status: "completed", ...failedRow } : a));
+      t.v_path_step_status = [...t.v_path_step_status, stepRow("u4", "p2", "c2", 1, { failed: true, latest_result: "failed", latest_score: 0.4, official_attempt_id: "u4-p2" })];
+    };
+    const [can, cannot] = [await show("u4", failedFirst), await show("u4", failedFirst, off("c2"))];
+    const told = (x: typeof can) => [x.is[1], x.is[4], x.is[5], x.l.avgScore, x.l.assessmentsWithResult];
+    eq("failed: flagged as before while the path is an item; no item, no flag when it is none, and the score stays in the average", [told(can), told(cannot)], [[1, null, ["failed", "overdue"], 40, 1], [0, "No step is open now.", [], 40, 1]]);
+    const pathOff = await show("u4", failedFirst, (t) => { for (const p of t.learning_paths) if (p.id === "p2") p.is_active = false; });
+    eq("a path that is switched off: its result is in no figure", told(pathOff), [0, null, [], null, 0]);
+
+    // u4 repeats the first step, which opened 3 days ago; the second is still ahead.
+    const repeats = [doneBy("u4", "c2", 1, { retake_live: true }), opens("c2", daysAgoAt(3)), opens("c3", nextMonth)];
+    const r = await show("u4", ...repeats);
+    eq("a granted retake runs: the learner can go on, and no release date moves the clock", [r.is, r.p.canStart, r.p.canStartSince], [[0, 1, "in_progress", true, null, ["overdue", "stuck"]], true, null]);
+    const both = await show("u4", ...repeats, opens("c3", daysAgoAt(3)));
+    eq("…also when another step opened 3 days ago", [both.is[5], both.p.canStartSince], [["overdue", "stuck"], null]);
+    eq("…not when its course is switched off", (await show("u4", ...repeats, off("c2"))).p.canStart, false);
+
+    // Seen by a manager from whom the one open step is hidden: the same answer, from the stored line.
+    const seen = (l: LearnerInsight) => applyCoverage(l, (type, id) => type !== "course" || id !== "c2", 30, NOW.getTime()).learner;
+    const [open, shut] = [(await show("u3")).l, (await show("u3", noSteps)).l];
+    eq("a hidden step changes neither the flags nor the count", [[flagsOf(seen(open)).map((f) => f[0]), seen(open).assigned, seen(open).paths[0].hiddenSteps], [seen(shut).assigned, seen(shut).flags]], [[["overdue", "not_started"], 1, 1], [0, []]]);
+  }
+  {
+    console.log("\n…what a path line stands on: a failed read fails the card, and the refresh writes nothing");
+    const timeout = { data: null, error: { code: "57014", message: "timeout" } };
+    // Path Two is also given to a static group, and to a group by its team rule. No step has a result:
+    // a result on a step of a path that was not read is an error of its own.
+    const grouped = (t: Tables) => {
+      t.v_path_step_status = [];
+      t.org_groups.push(group("gs", "static"), group("gd", "dynamic", { team_ids: ["t6"] }));
+      t.org_group_members.push({ group_id: "gs", user_id: "u3" });
+      t.team_members.push({ team_id: "t6", user_id: "u4" });
+      for (const g of ["gs", "gd"]) t.learning_path_assignments.push(pathRow("p2", { assignee_type: "group", group_id: g, org_groups: { organization_id: "org1" } }));
+    };
+    const reads: Array<[string, (q: Query) => boolean]> = [
+      ["the courses", (q) => q.table === "courses" && !selectOf(q).includes("pass_required")],
+      ["the learning paths", (q) => q.table === "learning_paths"],
+      ["the steps of the paths", (q) => q.table === "learning_path_courses"],
+      ["the paths' assignments", (q) => q.table === "learning_path_assignments"],
+      ["the groups", (q) => q.table === "org_groups"],
+      ["a static group's members", (q) => q.table === "org_group_members"],
+      ["the members a group's rule reads", (q) => q.table === "organization_members" && selectOf(q).includes("job_role")],
+      ["a rule's team", (q) => q.table === "team_members"],
+      ["the scoring rules", (q) => q.table === "rpc/effective_attempt_policies"],
+      ["the pass-required marks", (q) => q.table === "courses" && selectOf(q).includes("pass_required")],
+    ];
+    const upserts = (d: ReturnType<typeof fakeDb>) => d.queries.filter((q) => q.ops.some((o) => o.op === "upsert")).length;
+    const nightly = async (override?: (q: Query) => Answer | undefined) => {
+      const d = world(true, grouped, override);
+      const said = await captureWarn(() => refreshOrgCache(d.client, { id: "org1", slug: "acme" }).then((r) => `${r.learners} cards`, () => "failed"));
+      return [said.value, upserts(d)];
+    };
+    eq("control: with every read answered the card shows and the refresh writes", [(await run(world(true, grouped))).by.get("u3")!.paths.map((p) => p.pathId), await nightly()], [["p3", "p2"], ["4 cards", 1]]);
+    for (const [what, is] of reads) {
+      let hit = 0;
+      const fails = (q: Query) => (is(q) ? (hit++, timeout) : undefined);
+      const shown = await run(world(true, grouped, fails)).then(() => "a card", () => "failed");
+      eq(`${what}: the card fails, nothing is stored`, [shown, await nightly(fails), hit], ["failed", ["failed", 0], 2]);
+    }
+    const older = (is: (q: Query) => boolean, code: string, message: string) => run(world(true, grouped, (q) => (is(q) ? { data: null, error: { code, message } } : undefined))).then((r) => r.learners.length, () => "failed");
+    eq("a database from before the groups, the scoring rules or the pass-required mark still answers", [
+      await older(reads[4][1], "PGRST205", "Could not find the table 'public.org_groups' in the schema cache"),
+      await older(reads[8][1], "PGRST202", "Could not find the function public.effective_attempt_policies in the schema cache"),
+      await older(reads[9][1], "42703", "column courses.pass_required does not exist"),
+    ], [4, 4, 4]);
+    // By the code: the server that reads its schema again speaks of the schema cache as well.
+    const retrying = (i: number) => older(reads[i][1], "PGRST002", "Could not query the database for the schema cache. Retrying.");
+    eq("the server cannot read its schema just now: the groups, the rules and the marks are failed reads, not absent", [await retrying(4), await retrying(8), await retrying(9)], ["failed", "failed", "failed"]);
+    const journeys = (code: string, message: string) => older((q) => q.table === "journey_enrollments", code, message);
+    eq("the journeys the same: absent by the code of a table or a column, and never by words", [
+      await journeys("PGRST205", "Could not find the table 'public.journey_enrollments' in the schema cache"), await journeys("42703", "column journey_versions_1.unlock_mode does not exist"),
+      await journeys("PGRST002", "Could not query the database for the schema cache. Retrying."), await journeys("42501", "permission denied for relation journey_enrollments"),
+    ], [4, 4, "failed", "failed"]);
+  }
+  for (const table of RULE_READS) {
+    const thrown = await run(world(true, undefined, (q) => (q.table === table ? { data: null, error: { code: "57014", message: "timeout" } } : undefined))).then(() => "no error", (e: Error) => e.message);
+    eq(`a failed read of ${table} is an error, never a card without its paths`, thrown.startsWith("learning paths: "), true);
+  }
+  {
+    console.log("\n…a database without 0107: today's card whole");
+    const old = world(false);
+    const r = await run(old);
+    eq("no relation of the path rule is read", old.queries.filter((q) => RULE_READS.includes(q.table)).length, 0);
+    eq("a path gives its courses as course lines, one line a course over every product", r.learners.map((l) => l.courses.map((c) => c.courseId).sort()), [["c1", "c2"], ["c1", "c2", "c3"], ["c2", "c3"], ["c2", "c3"]]);
+    eq("a path line has no status and is no item: the courses are", r.learners.map((l) => [l.paths.map((p) => [p.pathId, p.status ?? null]), l.assigned]),
+      [[[["p1", null]], 2], [[["p1", null]], 2], [[["p2", null]], 2], [[["p2", null]], 2]]);
+    eq("only an overdue path is flagged, as before", r.learners.flatMap((l) => l.flags.filter((f) => f.contentKind === "path").map((f) => [l.userId, f.kind])), [["u3", "overdue"]]);
+  }
+  has0107 = false;
+}
+
+/* ---------------- the stored card's form ---------------- */
+
+async function cacheCases() {
+  console.log("\nADR 0024 step 49 — a stored card says its form; another form counts as missing");
+  has0107 = true;
+  const now = () => new Date().toISOString();
+  const users = usersOf(20);
+  const cardRow = (u: string, over: Row = {}, v: unknown = CARD_VERSION): Row => ({
+    organization_id: "org1", user_id: u, period: "30", computed_at: now(), v, insight: { ...learner({ userId: u, name: `stored ${u}` }), ...(v === null ? {} : { v }) }, ...over,
+  });
+  const dbWith = (cards: Row[], who = users) => readerDb(who, (t) => { t.report_card_cache = cards; }).db;
+  const readOf = async (cards: Row[]) => {
+    const r = await readCachedInsights(dbWith(cards).client, "org1", users, 30);
+    return r && { used: r.learners.length, missing: r.missing };
+  };
+  eq("the form is 3", CARD_VERSION, 3);
+  eq("cards of this form are used", await readOf(users.map((u) => cardRow(u))), { used: 20, missing: [] });
+  for (const [label, v] of [["no number", null], ["1", 1], ["2, which does not say whether a path can go on", 2], ["a later form", 4], ["the text \"3\"", "3"]] as const) {
+    eq(`${label}: a card beside 19 good ones is missing, and all of them so is no cache at all`,
+      [await readOf([cardRow("u1", {}, v), ...users.slice(1).map((u) => cardRow(u))]), await readOf(users.map((u) => cardRow(u, {}, v)))], [{ used: 19, missing: ["u1"] }, null]);
+  }
+  {
+    const load = (v: unknown) => loadScopedInsights(dbWith(users.map((u) => cardRow(u, {}, v))).client, { orgId: "org1", orgSlug: "acme", userIds: users, periodDays: 30, useCache: true });
+    const [old, good] = [await load(2), await load(3)];
+    eq("the page over old cards computes live and shows none of them; over cards of this form it shows them",
+      [[old.computedAt, old.learners.some((l) => l.name.startsWith("stored"))], [good.computedAt !== null, good.learners.every((l) => l.name.startsWith("stored"))]], [[null, false], [true, true]]);
+  }
+  {
+    // u1 has the oldest card of this form, u2 a newer one, u3 a brand-new card without a number, u4 none.
+    const who = ["u1", "u2", "u3", "u4"];
+    const db = dbWith([cardRow("u1", { computed_at: daysAgoAt(3) }), cardRow("u2", { computed_at: daysAgoAt(1) }), cardRow("u3", {}, null)], who);
+    const r = await refreshOrgCache(db.client, { id: "org1", slug: "acme" });
+    const age = db.queries.find((q) => q.table === "report_card_cache")!;
+    const upsert = db.queries.find((q) => q.ops.some((o) => o.op === "upsert"))!.ops.find((o) => o.op === "upsert")!.args[0] as Row[];
+    eq("the refresh reads the form beside the age, one read for the organisation", [selectOf(age), age.ops.some((o) => o.op === "in")], ["user_id, computed_at, v:insight->v", false]);
+    eq("…takes a card of another form and a person without one first, then the oldest", db.queries.find((q) => q.table === "course_attempts")!.ops.find((o) => o.op === "in")!.args[1], ["u3", "u4", "u1", "u2"]);
+    eq("…writes the form into every card, and nobody is left without one", [upsert.length, upsert.every((x) => (x.insight as Row).v === 3), r.old_cards], [16, true, 0]);
+  }
+  has0107 = false;
+}
 
 function sourceCases() {
   // ADR 0014:188's skip ("records could not be read; try again") left with
@@ -1114,6 +1548,8 @@ function sourceCases() {
 }
 
 insightsCases()
+  .then(contextCases)
+  .then(cacheCases)
   .then(sourceCases)
   .then(() => {
     console.log(`\n${pass} passed, ${fail} failed`);

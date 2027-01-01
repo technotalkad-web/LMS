@@ -17,9 +17,15 @@
  *     feeds answer null for revision_visits and last_revision_at, never a
  *     silent 0.
  *
+ * One product's visits (ADR 0024 step 49): a reader given a `contextKey`
+ * reads the visits of that context only (revision_visits.context_key, 0107).
+ * On a database without the column the first page answers 42703 and is read
+ * once more without the filter, every visit; the next pages follow that
+ * decision. The Course Reports tile reads `individual`, the Library's visits.
+ *
  * No next/* import and no runtime Supabase import, so unit tests load it.
  */
-import { isSchemaMissing, type PgError } from "@/lib/scoring/attempt-kind";
+import { isSchemaMissing, readWithOptionalFilter, type OptionalFilterState, type PgError } from "@/lib/scoring/attempt-kind";
 
 // Supabase's builder generics get "excessively deep" when threaded through
 // helpers; the calls here are simple enough that a loose client is safer.
@@ -82,11 +88,12 @@ function logFailure(courseIds: string[] | undefined, error: unknown): void {
 
 /**
  * Pages every visit of the organisation matching the filters, up to `cap` pages.
- * `countCall` (ADR 0029 rule FP2), when given, is called before each page.
+ * `countCall`, when given, is called before each call, so a request that counts its calls counts these.
+ * `contextKey`: the visits of this context only (the header).
  */
 async function drainVisits(
   svc: AnyClient,
-  args: { orgId: string; courseIds?: string[]; userIds?: string[]; cap?: number; countCall?: () => unknown }
+  args: { orgId: string; courseIds?: string[]; userIds?: string[]; cap?: number; countCall?: () => unknown; contextKey?: string }
 ): Promise<{ rows: VisitRow[]; capped: boolean; failed: boolean; missing: boolean }> {
   const courseIds = args.courseIds === undefined ? undefined : [...new Set(args.courseIds.filter(Boolean))];
   const userIds = args.userIds === undefined ? undefined : [...new Set(args.userIds.filter(Boolean))];
@@ -94,22 +101,28 @@ async function drainVisits(
   if (!args.orgId || courseIds?.length === 0 || userIds?.length === 0) return { rows, capped: false, failed: false, missing: false };
   const cap = args.cap ?? REVISION_VISITS_PAGE_CAP;
   let pages = 0;
+  const context: OptionalFilterState = { applies: null };
   try {
     for (const courseChunk of chunks(courseIds)) {
       for (const userChunk of chunks(userIds)) {
         for (let from = 0; ; from += PAGE) {
           if (pages >= cap) return { rows, capped: true, failed: false, missing: false };
-          args.countCall?.();
-          let q = svc.from("revision_visits").select("user_id, course_id, launched_at").eq("organization_id", args.orgId);
-          if (courseChunk) q = q.in("course_id", courseChunk);
-          if (userChunk) q = q.in("user_id", userChunk);
-          const { data, error } = (await q
-            .order("launched_at", { ascending: true })
-            .order("id", { ascending: true })
-            .range(from, from + PAGE - 1)) as { data: VisitRow[] | null; error: PgError };
+          const read = (only: boolean): PromiseLike<{ data: VisitRow[] | null; error: PgError }> => {
+            args.countCall?.();
+            let q = svc.from("revision_visits").select("user_id, course_id, launched_at").eq("organization_id", args.orgId);
+            if (courseChunk) q = q.in("course_id", courseChunk);
+            if (userChunk) q = q.in("user_id", userChunk);
+            if (only) q = q.eq("context_key", args.contextKey);
+            return q
+              .order("launched_at", { ascending: true })
+              .order("id", { ascending: true })
+              .range(from, from + PAGE - 1);
+          };
+          const { data, error } = args.contextKey === undefined ? await read(false) : await readWithOptionalFilter("context_key", context, read);
           pages++;
           if (error) {
-            if (isSchemaMissing(error)) return { rows: [], capped: false, failed: false, missing: true };
+            // Once a filtered page has answered, the table is there: any error is a failed read.
+            if (isSchemaMissing(error) && context.applies !== true) return { rows: [], capped: false, failed: false, missing: true };
             logFailure(courseIds, error);
             return { rows: [], capped: false, failed: true, missing: false };
           }
@@ -149,12 +162,12 @@ export async function fetchRevisionVisitStats(
   return { byPair, capped, failed };
 }
 
-/** The Course Reports tile: "Revisits: total · learners who revisited · last 30 days". */
+/** The Course Reports tile: "Revisits: total · learners who revisited · last 30 days", of the product `contextKey` names. */
 export async function fetchCourseRevisitSummary(
   svc: AnyClient,
-  args: { orgId: string; courseId: string; sinceIso: string; cap?: number }
+  args: { orgId: string; courseId: string; contextKey: string; sinceIso: string; cap?: number }
 ): Promise<CourseRevisitSummary> {
-  const { rows, capped, failed, missing } = await drainVisits(svc, { orgId: args.orgId, courseIds: [args.courseId], cap: args.cap });
+  const { rows, capped, failed, missing } = await drainVisits(svc, { orgId: args.orgId, courseIds: [args.courseId], contextKey: args.contextKey, cap: args.cap });
   const since = Date.parse(args.sinceIso);
   const learners = new Set<string>();
   let recent = 0;

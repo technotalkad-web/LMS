@@ -175,8 +175,9 @@ export async function fetchActiveMembers(
  *
  * Every read is paged (pages of 1,000 rows in a stable order) and a team
  * rule's `.in()` lists hold at most 150 ids, so no set is cut at the
- * server's 1,000-row cap: the Report Card reads a dynamic group's team here,
- * the manager's reminder through namedMembershipStrict, and the two agree.
+ * server's 1,000-row cap. The Report Card reads its groups through the strict
+ * sibling (groupMembersStrict), the manager's reminder through
+ * namedMembershipStrict, and the two agree.
  * Fail-soft, as before paging: a static group's failed page ends its rows
  * there; a team rule's failed call reads as its one unpaged call did on an
  * error, no team members (readByIdsSoft).

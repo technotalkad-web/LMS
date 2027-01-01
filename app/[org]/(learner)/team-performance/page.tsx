@@ -1,7 +1,8 @@
 import { Users } from "lucide-react";
 import { redirect } from "next/navigation";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
+import { withinLimit } from "./_components/within-limit";
 import { canSeeEmail, l2GroupsOf, loadManagerContext, teamsOf } from "@/lib/manager/access";
 import { computeLearnerInsights } from "@/lib/manager/insights";
 import { loadScopedInsights } from "@/lib/manager/cache";
@@ -36,24 +37,22 @@ export const dynamic = "force-dynamic";
  * on the card is computed over visible content only (decision 22).
  */
 const noVerticalNote = "Your Business Vertical is not set, so no mapped content is visible. Ask your administrator to set your vertical and department.";
-export default async function TeamPerformancePage({
-  params,
-  searchParams,
-}: {
+type Props = {
   params: Promise<{ org: string }>;
   searchParams?: Promise<{
     period?: string; content?: string; status?: string; team?: string;
     city?: string; l2?: string; vertical?: string; branch?: string; by?: string;
   }>;
-}) {
+};
+
+export default async function TeamPerformancePage(props: Props) {
+  return withinLimit((svc) => teamPerformance(props, svc));
+}
+
+async function teamPerformance({ params, searchParams }: Props, svc: SupabaseClient) {
   const { org: orgSlug } = await params;
   const sp = (await searchParams) ?? {};
   const { user, org } = await requireOrgAccess(orgSlug);
-  const svc = createServiceClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { persistSession: false } }
-  );
   const ctx = await loadManagerContext(svc, org.id, user.id);
 
   if (!ctx.isManager) {

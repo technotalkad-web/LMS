@@ -3,7 +3,7 @@ import { fetchByIds } from "@/lib/db/chunked";
 import { loadScopes, scopeLabel, type ContentScopes, type ContentType, type ScopePair } from "@/lib/content/scopes";
 import { deriveLearner } from "./derive";
 import type { Catalog } from "./insights";
-import type { LearnerInsight } from "./types";
+import type { LearnerInsight, PathLine } from "./types";
 
 /**
  * The manager visibility rule (Phase 4c, addendum §6):
@@ -82,18 +82,33 @@ export function visibilityFor(cov: Coverage, scopeMap: Map<string, ContentScopes
 }
 
 /**
- * Apply rule 1 to one learner: drop hidden lines and re-derive every number
- * that depends on content (decision 22). Engagement stays person-level.
+ * A path line without the steps whose course this manager may not see (ADR
+ * 0024, note of 2027-01-01, point 4): a visible path must not tell through a
+ * step what the course's own line keeps back. The steps are taken out, not
+ * marked, so no title, course id, result, score or date of them leaves the
+ * server. The path's own figures stay.
+ */
+function withoutHiddenSteps(p: PathLine, visible: Visible): PathLine {
+  const steps = p.steps ?? [];
+  const shown = steps.filter((s) => visible("course", s.courseId));
+  if (shown.length === steps.length) return p;
+  return { ...p, steps: shown, hiddenSteps: steps.length - shown.length, hiddenFailed: steps.some((s) => s.failed && !visible("course", s.courseId)) };
+}
+
+/**
+ * Apply rule 1 to one learner: drop hidden lines, and the hidden steps of a
+ * visible path, and re-derive every number that depends on content (decision
+ * 22). `hidden` counts the lines. Engagement stays person-level.
  * Rows computed before Phase 4c (no `done` on the lines) are returned as is;
  * the precompute refreshes them within the hour.
  */
 export function applyCoverage(l: LearnerInsight, visible: Visible, periodDays: number | null, nowMs: number): { learner: LearnerInsight; hidden: number } {
   if (l.courses.some((c) => typeof c.done !== "boolean") || l.journeys.some((j) => typeof j.daysInPeriod !== "number")) return { learner: l, hidden: 0 };
   const courses = l.courses.filter((c) => visible("course", c.courseId));
-  const paths = l.paths.filter((p) => visible("path", p.pathId));
+  const paths = l.paths.filter((p) => visible("path", p.pathId)).map((p) => withoutHiddenSteps(p, visible));
   const journeys = l.journeys.filter((j) => visible("journey", j.programId));
   const hidden = l.courses.length - courses.length + (l.paths.length - paths.length) + (l.journeys.length - journeys.length);
-  if (hidden === 0) return { learner: l, hidden: 0 };
+  if (hidden === 0 && !paths.some((p) => p.hiddenSteps)) return { learner: l, hidden: 0 };
   // ADR 0014:188: a learner whose grant read failed stays degraded (no
   // figure from the remaining lines); the spread keeps the flag.
   const d = deriveLearner({ courses, paths, journeys, lastActive: l.lastActive, periodDays, nowMs, historyUnavailable: l.historyUnavailable === true });
@@ -128,7 +143,10 @@ export async function scopeForManager(
   const extra = new Set<string>();
   for (const l of args.learners) {
     for (const c of l.courses) extra.add(`course:${c.courseId}`);
-    for (const p of l.paths) extra.add(`path:${p.pathId}`);
+    for (const p of l.paths) {
+      extra.add(`path:${p.pathId}`);
+      for (const s of p.steps ?? []) extra.add(`course:${s.courseId}`);
+    }
     for (const j of l.journeys) extra.add(`journey:${j.programId}`);
   }
   for (const it of items) extra.delete(`${it.type}:${it.id}`);

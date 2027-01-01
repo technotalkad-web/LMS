@@ -178,6 +178,7 @@ if (WITH_READS) {
   const enrolled = await count("select count(*) as n from public.v_course_enrollments_expanded");
   const pathEnrolled = await count("select count(*) as n from public.v_path_enrollments_expanded");
   console.log(`  enrolments: Individual ${enrolled}, learning paths ${pathEnrolled}${WIDE ? ` (the seed with many ${WIDE} enrolments)` : ""}`);
+  console.log(`  the Report Card's round: ${who.learners.length} learners`);
   cells.push(...await readMatrix(db, { state: "none", who, reads: CHOSEN }));
 }
 await db.exec("analyze");

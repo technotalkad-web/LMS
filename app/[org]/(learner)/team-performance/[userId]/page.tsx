@@ -1,12 +1,15 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
+import { withinLimit } from "../_components/within-limit";
 import { Avatar } from "@/components/ui/avatar";
 import { canSeeEmail, loadManagerContext } from "@/lib/manager/access";
 import { computeLearnerInsights } from "@/lib/manager/insights";
 import { scopeForManager } from "@/lib/manager/coverage";
+import { countedOf, hiddenStepsText, pathScore, pathWaitsText } from "@/lib/manager/derive";
+import { REMINDER_COURSES_ONLY, canRemind, remindsLess } from "@/lib/manager/report-card";
 import { PERIODS, type ExceptionAction } from "@/lib/manager/types";
 import { Card, Kpi, Pill, StatusPill, fmtDate, relativeDays } from "../_components/ui";
 import { ActionButton, RaiseTicketButton } from "../_components/report-card-client";
@@ -21,21 +24,19 @@ export const dynamic = "force-dynamic";
  * 404, never a leak. Email shows only for the viewer's own direct reports
  * (§12: names, never emails, outside the L1 view).
  */
-export default async function EmployeeReportPage({
-  params,
-  searchParams,
-}: {
+type Props = {
   params: Promise<{ org: string; userId: string }>;
   searchParams?: Promise<{ period?: string }>;
-}) {
+};
+
+export default async function EmployeeReportPage(props: Props) {
+  return withinLimit((svc) => employeeReport(props, svc));
+}
+
+async function employeeReport({ params, searchParams }: Props, svc: SupabaseClient) {
   const { org: orgSlug, userId } = await params;
   const sp = (await searchParams) ?? {};
   const { user, org } = await requireOrgAccess(orgSlug);
-  const svc = createServiceClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { persistSession: false } }
-  );
   const ctx = await loadManagerContext(svc, org.id, user.id);
   if (!ctx.scope.all.has(userId)) notFound();
   const showEmail = canSeeEmail(ctx, userId);
@@ -88,7 +89,7 @@ export default async function EmployeeReportPage({
   }
   if (activeJourney && !activeJourney.onTrack) actions.push({ kind: "remind", label: "Send journey reminder", target: "journey", contentId: activeJourney.programId, userIds: [l.userId] });
   for (const f of l.flags) {
-    if ((f.kind === "stuck" || f.kind === "overdue" || f.kind === "not_started") && f.contentKind === "course" && f.contentId) {
+    if ((f.kind === "stuck" || f.kind === "overdue" || f.kind === "not_started") && canRemind(f)) {
       actions.push({ kind: "remind", label: `${f.kind === "not_started" ? "Send start reminder" : "Send reminder"} · ${f.contentTitle}`, target: f.kind === "not_started" ? "start" : "course", contentId: f.contentId, userIds: [l.userId] });
     }
   }
@@ -100,6 +101,11 @@ export default async function EmployeeReportPage({
     return true;
   }).slice(0, 4);
   const openGrants = l.courses.filter((c) => c.openGrant);
+  const pathsNotReminded = remindsLess(l.flags);
+  const stepsCounted = countedOf(l).resultPaths.flatMap((p) => p.steps ?? []);
+  const failedN = l.courses.filter((c) => c.status === "failed" || c.passRequiredUnmet).length + stepsCounted.filter((s) => s.failed).length;
+  const passedN = l.courses.filter((c) => c.status === "passed").length + stepsCounted.filter((s) => s.result === "passed").length;
+  const PATH_STATUS = { not_started: ["Not started", "none"], in_progress: ["In progress", "warn"], failed: ["Not passed", "bad"], completed: ["Completed", "ok"] } as const;
 
   // A pass-required module that is not passed reads as "Not passed" (red), never as a green "Completed".
   const statusWord = (c: { status: string; passRequiredUnmet: boolean }) =>
@@ -132,7 +138,7 @@ export default async function EmployeeReportPage({
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Kpi label="Completion" value={l.completionPct === null ? "—" : `${l.completionPct}%`} sub={unavailable ? UNAVAILABLE_TEXT : `${l.completed} of ${l.assigned} assigned`} tone={l.completionPct === null ? undefined : l.completionPct >= 85 ? "ok" : l.completionPct >= 65 ? "warn" : "bad"} />
-        <Kpi label="Avg official score" value={l.avgScore === null ? "—" : String(l.avgScore)} sub={unavailable ? UNAVAILABLE_TEXT : `${l.courses.filter((c) => c.status === "failed" || c.passRequiredUnmet).length} failed · ${l.courses.filter((c) => c.status === "passed").length} passed`} tone={l.avgScore === null ? undefined : l.avgScore >= 75 ? "ok" : l.avgScore >= 60 ? "warn" : "bad"} />
+        <Kpi label="Avg official score" value={l.avgScore === null ? "—" : String(l.avgScore)} sub={unavailable ? UNAVAILABLE_TEXT : `${failedN} failed · ${passedN} passed`} tone={l.avgScore === null ? undefined : l.avgScore >= 75 ? "ok" : l.avgScore >= 60 ? "warn" : "bad"} />
         <Kpi label="Journey" value={activeJourney ? `${activeJourney.day}/${activeJourney.total}` : l.journeys[0]?.status === "completed" ? "Done" : "—"} sub={activeJourney ? (activeJourney.behind ? `${activeJourney.behind} days behind` : activeJourney.overdueDeadline ? "past deadline" : `on track · next: ${activeJourney.nextModule ?? "—"}`) : null} tone={activeJourney ? (activeJourney.onTrack ? "ok" : activeJourney.behind >= 3 ? "bad" : "warn") : undefined} />
         <Kpi label="Last active" value={relativeDays(l.lastActive, nowMs)} sub={l.lastActive ? fmtDate(l.lastActive) : "no learning activity yet"} tone={l.inactiveDays === null ? undefined : l.inactiveDays >= 14 ? "bad" : l.inactiveDays >= 7 ? "warn" : "ok"} />
       </div>
@@ -147,10 +153,15 @@ export default async function EmployeeReportPage({
         {openGrants.length > 0 && (
           <p className="text-xs text-muted mt-2">Already holds an unused extra attempt on {openGrants.map((c) => c.title).join(", ")}.</p>
         )}
-        {uniqueActions.length === 0 && (
+        {pathsNotReminded && <p className="text-xs text-muted mt-2">{REMINDER_COURSES_ONLY}</p>}
+        {uniqueActions.length === 0 && !pathsNotReminded && (
           <p className="text-xs text-muted mt-2">
             {/* ADR 0014:188: no reassurance while the history is unreadable. */}
-            {l.historyUnavailable ? "History unavailable for 1 learner. Please reload." : "Nothing is flagged — nothing to chase right now."}
+            {l.historyUnavailable
+              ? "History unavailable for 1 learner. Please reload."
+              : reasons.length > 0
+                ? `Flagged: ${reasons.join("; ")}. There is no suggested action for this; you can raise a support ticket.`
+                : "Nothing is flagged — nothing to chase right now."}
           </p>
         )}
       </Card>
@@ -199,7 +210,7 @@ export default async function EmployeeReportPage({
                   <td className="px-5 py-2.5 text-xs text-muted">{c.lastActivity ? relativeDays(c.lastActivity, nowMs) : "—"}{c.nudges ? ` · ${c.nudges} reminder${c.nudges === 1 ? "" : "s"}` : ""}</td>
                 </tr>
               ))}
-              {l.courses.length === 0 && <tr><td colSpan={7} className="px-5 py-6 text-center text-sm text-muted">Nothing assigned yet.</td></tr>}
+              {l.courses.length === 0 && <tr><td colSpan={7} className="px-5 py-6 text-center text-sm text-muted">{l.paths.length > 0 ? "No Library course assigned." : "Nothing assigned yet."}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -229,12 +240,21 @@ export default async function EmployeeReportPage({
               <ul className="space-y-2 text-sm">
                 {l.paths.map((p) => (
                   <li key={p.pathId} className="flex flex-wrap items-baseline justify-between gap-2">
-                    <span className="font-medium">{p.name}</span>
+                    <span className="font-medium">
+                      {p.name}
+                      {p.inactive && <span className="ml-2 text-[11px] font-normal text-muted">Inactive</span>}
+                      {(p.steps ?? []).some((s) => s.failed) && (
+                        <span className="block text-[11px] font-normal text-red-700">Not passed: {(p.steps ?? []).filter((s) => s.failed).map((s) => s.title).join(", ")}</span>
+                      )}
+                      {pathWaitsText(p) && <span className="block text-[11px] font-normal text-muted">{pathWaitsText(p)}</span>}
+                      {hiddenStepsText(p) && <span className="block text-[11px] font-normal text-muted">{hiddenStepsText(p)}</span>}
+                    </span>
                     {p.historyUnavailable ? (
                       <span className="text-xs text-muted">{UNAVAILABLE_TEXT}</span>
                     ) : (
-                      <span className={`text-xs ${p.overdue ? "text-red-700 font-semibold" : "text-muted"}`}>
-                        {p.stepsDone}/{p.stepsTotal} steps{p.dueAt ? ` · due ${fmtDate(p.dueAt)}` : ""}{p.overdue ? " · overdue" : ""}
+                      <span className={`text-xs ${p.overdue && !p.noItem ? "text-red-700 font-semibold" : "text-muted"}`}>
+                        {p.status && <span className="mr-2"><Pill tone={PATH_STATUS[p.status][1]}>{PATH_STATUS[p.status][0]}</Pill></span>}
+                        {p.stepsDone}/{p.stepsTotal} steps{pathScore(p) === null ? "" : ` · average ${pathScore(p)}`}{p.dueAt ? ` · due ${fmtDate(p.dueAt)}` : ""}{p.overdue && !p.noItem ? " · overdue" : ""}
                       </span>
                     )}
                   </li>

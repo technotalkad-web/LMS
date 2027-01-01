@@ -37,7 +37,9 @@
  *       loader behind the course card and Reports tab, the learners table,
  *       its CSV) are the Individual product, so each goes through
  *       individualContextOnly and adds `.eq("context_kind", "individual")`
- *       when it applies; no other file calls individualContextOnly (a path
+ *       when it applies; beside them only the reminders cron, whose
+ *       reminders are of the Library course, and the two grants of a Library
+ *       retry call individualContextOnly (a path
  *       or journey surface must never read the Individual context only).
  *
  * Run:  npx tsx tests/unit/enrolment-definition.test.ts   (or npm run test:unit)
@@ -229,6 +231,16 @@ console.log("\n(e) the Individual product's attempts reads take the Individual c
     eq(`${f}: and adds .eq("context_kind", "individual") when it applies, nothing else`,
       /\.range\((f|from), (t|to)\);\s*return only \? q\.eq\("context_kind", "individual"\) : q;\s*\}\)/.test(src), true);
   }
+  // The reminders cron asks for room before its second read, so its shape differs.
+  const REMINDERS = "app/api/cron/reminders/route.ts";
+  const cron = stripTsComments(read(REMINDERS));
+  eq(`${REMINDERS}: one course_attempts read, inside individualContextOnly(individual, …), one state for the run, with the filter when it applies`,
+    [cron.split(`.from("course_attempts")`).length - 1, /const individual: IndividualFilterState = \{ applies: null \};/.test(cron),
+      /individualContextOnly<unknown>\(individual, \(columns, first, last, only\) =>[\s\S]*?\.from\("course_attempts"\)[\s\S]*?return \(only \? q\.eq\("context_kind", "individual"\) : q\)/.test(cron)],
+    [1, true, true]);
+  // The bulk grant and the ticket's grant ask who failed the Library course
+  // (step 37; preview-isolation-sites.test.ts (g) holds their reads).
+  const GRANTS = ["app/api/attempt-requests/bulk/route.ts", "lib/attempts/grant.ts"];
   // No other file calls it: a path or journey surface reads its own context
   // (ADR 0024 steps 43 and 45), never the Individual one.
   const walk = (dir: string, out: string[]) => {
@@ -242,8 +254,8 @@ console.log("\n(e) the Individual product's attempts reads take the Individual c
   };
   const all: string[] = [];
   for (const d of ["app", "lib", "components"]) walk(path.join(root, d), all);
-  const callers = all.filter((f) => /(?<!function\s)\bindividualContextOnly\(/.test(stripTsComments(read(f)))).sort();
-  eq("individualContextOnly is called by exactly these three files", callers, [...INDIVIDUAL_READERS].sort());
+  const callers = all.filter((f) => /(?<!function\s)\bindividualContextOnly(?:<\w+>)?\(/.test(stripTsComments(read(f)))).sort();
+  eq("individualContextOnly is called by exactly these three files, the reminders cron and the two grants", callers, [...INDIVIDUAL_READERS, REMINDERS, ...GRANTS].sort());
 }
 
 console.log(`\n==== enrolment definition: ${pass} passed, ${fail} failed ====`);

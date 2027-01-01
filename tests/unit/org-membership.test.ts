@@ -1831,7 +1831,7 @@ async function main() {
             eq("reminders, 1,100 assignment rows (past the cap): every row is read in two pages, so all 1,100 learners are due (those the call has no room for are left)",
               [r2.status, r2.body.ok, r2.body.due, pages("course_assignments")], [200, true, 1100, 2]);
             mailWorld({ assignments: [ca("c-live", LIVE, "org")], extraMembers: many.map((u) => M(LIVE, u, "user", "active")) });
-            mt.course_attempts = everyone.map((u, i) => ({ id: `at-${i}`, user_id: u, course_versions: { course_id: "c-live" }, completion_status: "completed", success_status: "passed" }));
+            mt.course_attempts = everyone.map((u, i) => ({ id: `at-${i}`, user_id: u, context_kind: "individual", course_versions: { course_id: "c-live" }, completion_status: "completed", success_status: "passed" }));
             const r3 = await remindRun();
             eq("reminders, 1,105 finished learners (attempts past the cap): every attempt is read in two pages, so nobody who finished is reminded",
               [r3.status, r3.body.due, mailed(), pages("course_attempts")], [200, 0, [], 2]);

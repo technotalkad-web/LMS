@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { chunk, fetchAll, fetchByIds, readAllSoft, readAllStrict, readByIdsSoft } from "@/lib/db/chunked";
+import { chunk, fetchAll, fetchByIds, readAllSoft, readAllStrict } from "@/lib/db/chunked";
 import {
   DEFAULT_POLICY,
   attemptCounts,
@@ -17,6 +17,7 @@ import {
   GrantReadError,
   fetchPassRequired,
   grantSnapshotForUsers,
+  isMissingRelation,
   readPagedWithOptionalColumn,
   type GrantSnapshot,
   type OptionalColumnState,
@@ -36,23 +37,37 @@ import {
   todayStr,
 } from "@/lib/journey/journey";
 import { readJourneyCredits } from "@/lib/journey/credits-read";
-import { fetchActiveMembers, namedMembershipStrict, resolveGroupMembers, type AssigneeRow, type GroupRow } from "@/lib/org/groups";
+import { groupMembersStrict, namedMembershipStrict, type AssigneeRow, type GroupRow } from "@/lib/org/groups";
 import { isReleased } from "@/lib/learner/release";
+import { pathDisplay } from "@/lib/paths/progress";
+import { ASSIGNED_TO, liveInPath, loadPathsOfLearners, ownAssignments, type LearnerPath, type OwnedAssignment } from "@/lib/paths/report-read";
 import { THRESHOLDS } from "./report-card";
 import { DAY, daysAgo, deriveLearner, fmtDay, maxIso, minIso } from "./derive";
-import type { CourseLine, JourneyInsight, LearnerInsight, PathLine } from "./types";
+import type { CourseLine, JourneyInsight, LearnerInsight, PathLine, PathLineStep } from "./types";
 
 /**
  * Per-learner insights for a SCOPED list of people (a manager's team), live.
  *
  * This is the Learner Analytics per-learner computation extracted into one
  * function: the same assignment expansion (user / team / group / org, released
- * only, paths entitle their courses), the same official-attempt scoring
+ * only), the same official-attempt scoring
  * (policy + granted retakes), the same journey maths as the reminder cron,
  * `course_attempts.last_activity_at` for engagement (not the gamification
  * clock, which ignores journey courses), and the §3 exception rules. All reads
  * are service-role and chunked; the caller has already resolved WHO may be
  * read (lib/manager/access.ts).
+ *
+ * Each product is read in its own context (ADR 0024 step 49). A course line is
+ * the Library course: a released assignment of the course, or an attempt in
+ * the Library. A path line is a learning path the learner is assigned, judged
+ * by the path rule (lib/paths/report-read.ts). An attempt in a path or a
+ * journey is on no course line; every attempt but a preview dates "last
+ * active". An attempt in a journey is in no average and no first-time pass
+ * either, until release 2 counts a journey's days by the journey's own rule.
+ * What is counted from the lines is countedOf's (derive.ts). On a database
+ * without 0107 attempts have no context: a path then gives its courses, one
+ * line a course over all of its attempts, and the path line says how many are
+ * done. fetchAttemptRows decides once which of the two holds.
  */
 
 export type InsightOptions = {
@@ -105,6 +120,8 @@ type AttemptRow = {
   is_revision?: boolean | null;
   /** The Learning Path the attempt was made in; read for the reminder only. */
   learning_path_id?: string | null;
+  /** 0107: the product the attempt was made in, "individual" for the Library; absent on a database without it. */
+  context_key?: string | null;
 };
 type CourseAssign = {
   course_id: string;
@@ -116,12 +133,7 @@ type CourseAssign = {
   release_at: string | null;
   assigned_at: string | null;
 };
-type PathAssign = {
-  path_id: string;
-  assignee_type: "user" | "org" | "team" | "group";
-  user_id: string | null;
-  team_id: string | null;
-  group_id?: string | null;
+type PathAssign = OwnedAssignment & {
   due_at: string | null;
   assigned_at: string | null;
 };
@@ -137,11 +149,16 @@ type EnrRow = {
     | Array<{ days: unknown; days_total: number; count_sundays: boolean; unlock_mode?: string | null }>;
 };
 
-/** A relation that does not exist yet (pre-migration database) — the only read failure tolerated. */
-function isMissingRelation(e: unknown): boolean {
-  const msg = e instanceof Error ? e.message : String(e);
-  return /does not exist|schema cache|relation/i.test(msg);
-}
+/** The context of a Library attempt or grant (0107). */
+const LIBRARY = "individual";
+
+/**
+ * The codes of a table, a column or a function that is not on this database
+ * yet. By code and never by words: PGRST002, the server reading its schema
+ * again, also speaks of the "schema cache", and it is a failed read.
+ */
+const NOT_THERE_YET = ["42P01", "PGRST205", "42703", "PGRST204", "42883", "PGRST202"];
+const codeOf = (e: unknown): string => (e as PgError)?.code ?? "";
 const toScorable = (a: AttemptRow) => ({
   id: a.id,
   score: a.score,
@@ -160,9 +177,9 @@ void fmtDay; void daysAgo;
  * Report Card's roll-up and for the manager's reminder
  * (readCourseReminderLines), so the two cannot drift. `status` is
  * courseStatus over computeScoring of the learner's rows on the course,
- * with the retake ids of their approved grants. ADR 0024's phase that moves
- * the Report Card's lines onto contextResult moves this function, and both
- * readers with it.
+ * with the retake ids of their approved grants. Where attempts have a context
+ * (ADR 0024 step 49) `list` holds the rows of one: the Library's for a course
+ * line, the path's for the first-pass mark of a path's step.
  */
 function scoreLine(list: AttemptRow[], policy: EffectivePolicy, retakeIds: ReadonlySet<string>) {
   const scorable = list.map(toScorable);
@@ -170,6 +187,11 @@ function scoreLine(list: AttemptRow[], policy: EffectivePolicy, retakeIds: Reado
   // ADR 0014 step 10: "in_progress" while a granted retake runs.
   const status = courseStatus(scoring, scorable);
   return { scorable, scoring, status };
+}
+
+/** Whether the learner's FIRST completed attempt passed (under best/latest policies the official one may be a later one). */
+function passedFirst(list: AttemptRow[], scoring: ReturnType<typeof computeScoring>): boolean {
+  return list.find((a) => scoring.attemptNumber.get(a.id) === 1)?.success_status === "passed";
 }
 
 /** The attempts select; `is_revision` (0103) is added through the narrower-select fallback. */
@@ -194,13 +216,20 @@ const ATTEMPT_COLUMNS =
  * ADR 0029, note of 2026-11-25, part 1: the manager's reminder reads the
  * named learners' rows on one course through this same read, narrowed to
  * the course's versions (`versionIds`, at most 100 a call beside at most 50
- * learners), each with its path (`learning_path_id`, 0034). For that caller
+ * learners), of the Library only where attempts have a context, and each with
+ * its path (`learning_path_id`, 0034). For that caller
  * an answer that is not a list is an error too (`strict`): it decides who is
  * mailed. The Report Card passes no versions and reads as before.
  * `countCall` (ADR 0029 rule FP2), when given, is called before each call,
  * every chunk, page and fallback included.
+ *
+ * `contexts`: whether the database has 0107's columns, as the first page
+ * found (null when nothing was read). Each row then carries `context_key`,
+ * and the caller reads every product in its own context.
  */
-async function fetchAttemptRows(svc: SupabaseClient, orgId: string, userIds: string[], countCall?: () => unknown, versionIds?: string[]): Promise<AttemptRow[]> {
+async function fetchAttemptRows(
+  svc: SupabaseClient, orgId: string, userIds: string[], countCall?: () => unknown, versionIds?: string[]
+): Promise<{ rows: AttemptRow[]; contexts: boolean | null }> {
   const strict = versionIds !== undefined;
   const out: AttemptRow[] = [];
   const decided: OptionalColumnState = { columns: null };
@@ -212,8 +241,10 @@ async function fetchAttemptRows(svc: SupabaseClient, orgId: string, userIds: str
         (cols, from, to): PromiseLike<{ data: unknown[] | null; error: PgError }> =>
           readWithContextFilter(previews, (apply) => {
             countCall?.();
-            const q = withoutPreviews(svc.from("course_attempts").select(cols).in("user_id", part).eq("organization_id", orgId), apply);
-            return (versions ? q.in("course_version_id", versions) : q).order("id").range(from, to);
+            const columns = apply ? `${cols}, context_key` : cols;
+            const q = withoutPreviews(svc.from("course_attempts").select(columns).in("user_id", part).eq("organization_id", orgId), apply);
+            const kept = apply && strict ? q.eq("context_kind", "individual") : q;
+            return (versions ? kept.in("course_version_id", versions) : kept).order("id").range(from, to);
           }),
         strict ? `${ATTEMPT_COLUMNS}, learning_path_id` : ATTEMPT_COLUMNS,
         { state: decided, nullIsError: strict }
@@ -222,7 +253,79 @@ async function fetchAttemptRows(svc: SupabaseClient, orgId: string, userIds: str
       out.push(...(res.data as AttemptRow[]));
     }
   }
-  return out;
+  return { rows: out, contexts: previews.applies };
+}
+
+/**
+ * The card's line of one path of one learner, or null when there is none: an
+ * inactive path shows only what the learner did in it. Status, steps done,
+ * results, the due date and the completion are the path rule's
+ * (loadPathsOfLearners); the learner's attempts in the path's own context
+ * (`attempts`, of any course) date them and say what passed first time.
+ * Whether the learner can go on is the launch's rule, read from pathDisplay().
+ * `unreadable`: the grants could not be read (ADR 0014:188).
+ */
+export function pathLineOf(
+  path: LearnerPath,
+  x: {
+    name: string;
+    active: boolean;
+    attempts: AttemptRow[];
+    courseOf: ReadonlyMap<string, string>;
+    titleOf: (courseId: string) => string;
+    policyOf: (courseId: string) => EffectivePolicy;
+    retakeIdsOf: (courseId: string) => ReadonlySet<string>;
+    /** The release date of a step of this path. */
+    releaseOf: (courseId: string) => string | null;
+    activeCourses: ReadonlySet<string>;
+    sequenceMode: string | null;
+    nowIso: string;
+    unreadable: boolean;
+  }
+): PathLine | null {
+  const live = excludeAbandoned(x.attempts);
+  if (!x.active && live.length === 0 && !path.completed && path.steps_done === 0) return null;
+  let lastActivity: string | null = null;
+  for (const a of live) lastActivity = maxIso(lastActivity, maxIso(a.last_activity_at, maxIso(a.completed_at, a.started_at)));
+  const steps = path.steps.map((s): PathLineStep => {
+    const list = x.attempts.filter((a) => x.courseOf.get(a.course_version_id) === s.course_id);
+    const { scoring } = scoreLine(list, x.policyOf(s.course_id), x.retakeIdsOf(s.course_id));
+    return {
+      courseId: s.course_id,
+      title: x.titleOf(s.course_id),
+      done: s.done,
+      failed: s.failed,
+      result: s.latest_result,
+      score: s.latest_score === null ? null : Math.round(Number(s.latest_score) * 100),
+      completedAt: s.latest_result === null ? null : list.find((a) => a.id === s.official_attempt_id)?.completed_at ?? null,
+      passedFirstTime: passedFirst(list, scoring),
+    };
+  });
+  // The steps whose course is active, each in the state the learner's page gives it.
+  const nowMs = new Date(x.nowIso).getTime();
+  const open = pathDisplay({ steps: path.steps.map((s) => ({ ...s, released: isReleased(x.releaseOf(s.course_id), nowMs) })) }, x.activeCourses, x.sequenceMode);
+  const retake = open.steps.some((s) => s.retake_live);
+  const since = open.steps.filter((s) => s.state === "current").map((s) => x.releaseOf(s.course_id));
+  const canStart = retake || since.length > 0;
+  return {
+    pathId: path.path_id,
+    name: x.name,
+    status: path.status,
+    completed: path.completed,
+    completedAt: path.completed_at,
+    assignedAt: path.enrolled_at,
+    dueAt: path.due_at,
+    overdue: x.active && !x.unreadable && !path.completed && !!path.due_at && path.due_at < x.nowIso,
+    lastActivity,
+    stepsTotal: path.steps_total,
+    stepsDone: path.steps_done,
+    steps: x.unreadable ? [] : steps,
+    canStart,
+    canStartSince: retake || since.includes(null) ? null : since.reduce(minIso, null),
+    ...(!path.completed && !canStart && path.steps_done === 0 ? { noItem: true } : {}),
+    ...(x.active ? {} : { inactive: true }),
+    ...(x.unreadable ? { historyUnavailable: true } : {}),
+  };
 }
 
 export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightOptions): Promise<InsightsResult> {
@@ -253,21 +356,24 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   // The catalog decides which courses and paths count (activeCourse,
   // activePath), so it is read in pages of 1,000 rows, the id breaking a
   // tie of titles, and no course or path is cut at the server's row cap.
-  // Fail-soft, as before paging: a failed call reads as no rows (readAllSoft).
-  const allCourses = await readAllSoft<{ id: string; title: string; is_active: boolean }>((from, to) =>
-    svc.from("courses").select("id, title, is_active").eq("organization_id", orgId).order("title").order("id").range(from, to)
+  // A failed read throws: read as no rows, every path would be inactive and
+  // every assigned course gone, and the nightly refresh would store it.
+  const allCourses = await fetchAll<{ id: string; title: string; is_active: boolean }>(
+    svc, "courses", "id, title, is_active", (q) => q.eq("organization_id", orgId).order("id"), "title"
   );
   const courseTitle = new Map(allCourses.map((c) => [c.id, c.title]));
-  const allPaths = await readAllSoft<{ id: string; name: string; is_active: boolean }>((from, to) =>
-    svc.from("learning_paths").select("id, name, is_active").eq("organization_id", orgId).order("name").order("id").range(from, to)
+  const allPaths = await fetchAll<{ id: string; name: string; is_active: boolean; sequence_mode: string | null }>(
+    svc, "learning_paths", "id, name, is_active, sequence_mode", (q) => q.eq("organization_id", orgId).order("id"), "name"
   );
   const pathName = new Map(allPaths.map((p) => [p.id, p.name]));
+  const sequenceOf = new Map(allPaths.map((p) => [p.id, p.sequence_mode]));
   const pathCourseRows = allPaths.length
     ? await fetchByIds<{ path_id: string; course_id: string; step_number: number; release_at: string | null }>(
         svc, "learning_path_courses", "path_id, course_id, step_number, release_at", "path_id", allPaths.map((p) => p.id), undefined, "path_id"
       )
     : [];
   pathCourseRows.sort((a, b) => (a.step_number ?? 0) - (b.step_number ?? 0));
+  const stepRelease = new Map(pathCourseRows.map((r) => [`${r.path_id}:${r.course_id}`, r.release_at]));
   // Only ACTIVE paths and RELEASED steps of ACTIVE courses count (a learner
   // cannot open a deactivated path/course or an unreleased step, so none of
   // them may read as "not started"/overdue or be nudged about) — the same
@@ -316,7 +422,10 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   };
 
   /* ---- attempts + versions ---- */
-  const attempts = await fetchAttemptRows(svc, orgId, userIds);
+  const read = await fetchAttemptRows(svc, orgId, userIds);
+  const attempts = read.rows;
+  /** Whether each product has its own attempts (0107): the one decision between the two forms of the card. */
+  const contexts = read.contexts === true;
   const versionIds = [...new Set(attempts.map((a) => a.course_version_id))];
   const versionRows = versionIds.length
     ? await fetchByIds<{ id: string; course_id: string; unit_count: number | null }>(
@@ -328,9 +437,10 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   const attemptsByUser = new Map<string, AttemptRow[]>();
   for (const a of attempts) attemptsByUser.set(a.user_id, [...(attemptsByUser.get(a.user_id) ?? []), a]);
 
-  /* ---- assignment expansion (released only; paths entitle their courses) ---- */
+  /* ---- assignment expansion (released only) ---- */
   const courseAssigns = await fetchAll<CourseAssign>(svc, "course_assignments", "*", (q) => q.eq("organization_id", orgId));
-  const pathAssigns = await fetchAll<PathAssign>(svc, "learning_path_assignments", "*", (q) => q.eq("organization_id", orgId));
+  const pathAssignRows = await fetchAll<PathAssign>(svc, "learning_path_assignments", contexts ? `*, ${ASSIGNED_TO}` : "*", (q) => q.eq("organization_id", orgId));
+  const pathAssigns = contexts ? ownAssignments(pathAssignRows, orgId) : pathAssignRows;
   const teamIds = [...new Set([...courseAssigns, ...pathAssigns].filter((a) => a.assignee_type === "team" && a.team_id).map((a) => a.team_id as string))];
   const teamUserIds = new Map<string, Set<string>>();
   if (teamIds.length) {
@@ -343,24 +453,16 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   const groupIds = [...new Set([...courseAssigns, ...pathAssigns].filter((a) => a.assignee_type === "group" && a.group_id).map((a) => a.group_id as string))];
   const groupUserIds = new Map<string, Set<string>>();
   if (groupIds.length) {
-    try {
-      // `.in()` lists of 150 ids, pages of 1,000 rows; a failed call reads
-      // as no groups, as the one unpaged call did (readByIdsSoft).
-      const groupRows = await readByIdsSoft<GroupRow>(groupIds, (ids, from, to) =>
-        svc.from("org_groups").select("id, organization_id, name, group_type, rules, is_active").in("id", ids).order("id").range(from, to)
-      );
-      const groups = groupRows.filter((g) => g.is_active !== false);
-      const needsMembers = groups.some((g) => g.group_type === "dynamic");
-      const allMembers = needsMembers ? await fetchActiveMembers(svc, orgId) : undefined;
-      for (const g of groups) {
-        const ids = await resolveGroupMembers(svc, g, allMembers);
-        groupUserIds.set(g.id, new Set(ids.filter((u) => userSet.has(u))));
-      }
-    } catch (e) {
-      // Only a pre-0067 database (no org_groups) is tolerated; a transient
-      // read error must not silently shrink the assigned set.
-      if (!isMissingRelation(e)) throw e;
-    }
+    // Only a pre-0067 database (no org_groups) is tolerated; any other failed
+    // read, of the groups or of who is in them, must not silently shrink the
+    // assigned set, so it throws.
+    const groupRows = await fetchByIds<GroupRow>(svc, "org_groups", "id, organization_id, name, group_type, rules, is_active", "id", groupIds).catch((e) => {
+      if (!isMissingRelation(e as PgError, "org_groups")) throw e;
+      return [] as GroupRow[];
+    });
+    const members = await groupMembersStrict(svc, orgId, groupRows.filter((g) => g.is_active !== false), () => true);
+    if (members === "unreadable") throw new Error("group members: the read failed");
+    for (const [gid, ids] of members) groupUserIds.set(gid, new Set([...ids].filter((u) => userSet.has(u))));
   }
   const targetsOf = (a: CourseAssign | PathAssign): Iterable<string> => {
     if (a.assignee_type === "user" && a.user_id) return userSet.has(a.user_id) ? [a.user_id] : [];
@@ -395,7 +497,7 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
     for (const uid of targetsOf(a)) addCourse(uid, a.course_id, a.due_at, a.assigned_at, false, a.assignee_type === "user");
   }
   for (const a of pathAssigns) {
-    if (!activePath.has(a.path_id)) continue;
+    if (!contexts && !activePath.has(a.path_id)) continue;
     for (const uid of targetsOf(a)) {
       const m = pathsByUser.get(uid) ?? new Map();
       const prev = m.get(a.path_id);
@@ -404,13 +506,31 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
         assignedAt: prev ? minIso(prev.assignedAt, a.assigned_at) : a.assigned_at,
       });
       pathsByUser.set(uid, m);
-      for (const cid of coursesOfPath.get(a.path_id) ?? []) addCourse(uid, cid, null, a.assigned_at, true);
+      if (!contexts) for (const cid of coursesOfPath.get(a.path_id) ?? []) addCourse(uid, cid, null, a.assigned_at, true);
     }
+  }
+
+  /* ---- the paths by the path rule: status, steps, dates (none under a course's or a journey's lens) ---- */
+  const rulePaths = new Map<string, LearnerPath[]>();
+  if (contexts && pathAssignRows.length > 0 && !lensCourse && !lensJourney) {
+    const stepsOf = new Map<string, Array<{ course_id: string; step_number: number }>>();
+    for (const r of pathCourseRows) stepsOf.set(r.path_id, [...(stepsOf.get(r.path_id) ?? []), r]);
+    const live = liveInPath(attempts.map((a) => ({ ...a, course_id: courseOfVersion.get(a.course_version_id) ?? "" })));
+    const got = await loadPathsOfLearners(svc, orgId, { userIds, stepsOf, live, room: { left: Infinity } });
+    if (!got.ok) throw new Error(`learning paths: ${got.code}`);
+    // A line needs both: an assignment that counts, and the rule's enrolment.
+    let ruleOnly = 0;
+    for (const p of got.rows) {
+      if (pathsByUser.get(p.user_id)?.has(p.path_id)) rulePaths.set(p.user_id, [...(rulePaths.get(p.user_id) ?? []), p]);
+      else ruleOnly++;
+    }
+    const cardOnly = [...pathsByUser.values()].reduce((n, m) => n + m.size, 0) - (got.rows.length - ruleOnly);
+    if (ruleOnly + cardOnly > 0) console.warn(JSON.stringify({ event: "report_card_paths_disagree", org_id: orgId, rule_only: ruleOnly, card_only: cardOnly }));
   }
 
   /* ---- journeys (same maths as the reminder cron) ---- */
   const tolerateMissing = <T,>(e: unknown): T[] => {
-    if (isMissingRelation(e)) return []; // pre-0058 database — no journeys
+    if (NOT_THERE_YET.includes(codeOf(e))) return []; // pre-0058 database — no journeys
     throw e;
   };
   const enrollments = await fetchByIds<EnrRow>(
@@ -477,7 +597,8 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   ).catch(() => []);
   const nudges = new Map<string, number>();
   for (const n of nudgeRows) nudges.set(`${n.user_id}:${n.course_id}`, n.nudge_count ?? 0);
-  const grantRows = await fetchByIds<{ user_id: string; course_id: string; expires_at: string | null }>(
+  // Where grants have a context, the bulk read below holds the unused ones too.
+  const grantRows = contexts ? [] : await fetchByIds<{ user_id: string; course_id: string; expires_at: string | null }>(
     svc, "attempt_requests", "user_id, course_id, expires_at", "user_id", userIds,
     (q) => q.eq("organization_id", orgId).eq("status", "approved").is("used_at", null), "user_id"
   ).catch(() => []);
@@ -497,20 +618,31 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
   // client-level failure cannot fail the page or the refresh either.
   const readGrants = async (): Promise<Map<string, GrantSnapshot> | null> => {
     try {
-      return await grantSnapshotForUsers(svc, orgId, null, userIds);
+      return await grantSnapshotForUsers(svc, orgId, null, userIds, nowIso, undefined, contexts);
     } catch (e) {
       console.warn(JSON.stringify({ event: "report_card_grants_unreadable", org_id: orgId, code: e instanceof GrantReadError ? e.code : null }));
       return null;
     }
   };
+  // The scoring rules and the pass-required marks decide what is done and
+  // passed: a database from before them has none, any other failed read throws.
+  const readFailed = (e: unknown) => {
+    const code = codeOf(e);
+    if (!NOT_THERE_YET.includes(code)) throw new Error(`scoring rules: the read failed (${code || "no answer"})`);
+  };
   const [policies, snapshots, passRequired, visits] = await Promise.all([
-    resolvePolicies(svc, courseIdList),
+    resolvePolicies(svc, courseIdList, { readFailed }),
     readGrants(),
-    fetchPassRequired(svc, courseIdList),
+    fetchPassRequired(svc, courseIdList, undefined, readFailed),
     // "Last revisit" beside the inactive flag (ADR 0014:199), fail-soft.
     fetchRevisionVisitStats(svc, { orgId, userIds }),
   ]);
   const historyUnavailable = snapshots === null;
+  if (contexts) {
+    for (const [k, s] of snapshots ?? []) {
+      if (s.rows.some((g) => g.context_key === LIBRARY && !g.used_at && (!g.expires_at || g.expires_at > nowIso))) openGrants.add(k);
+    }
+  }
   // The reader pages oldest first, so a capped read lacks the newest visits:
   // "Last revisit" is then absent, like a failed read, never an older date.
   const lastRevisitByUser = new Map<string, string>();
@@ -541,6 +673,7 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
     // Content lens → which courses count.
     let courseFilter: Set<string> | null = null;
     if (lensCourse) courseFilter = new Set([lensCourse]);
+    else if (lensPath && contexts) courseFilter = new Set(); // the path's own line, and nothing else
     else if (lensPath) courseFilter = new Set(coursesOfPath.get(lensPath) ?? []);
     else if (lensJourney) {
       courseFilter = new Set<string>();
@@ -550,7 +683,13 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
 
     const assignedMap = assignedByUser.get(uid) ?? new Map<string, AssignInfo>();
     const byCourse = new Map<string, AttemptRow[]>();
+    const byPath = new Map<string, AttemptRow[]>();
     for (const a of my) {
+      if (contexts && a.context_key !== LIBRARY) {
+        const key = a.context_key ?? "";
+        byPath.set(key, [...(byPath.get(key) ?? []), a]);
+        continue;
+      }
       const cid = courseOfVersion.get(a.course_version_id);
       if (cid) byCourse.set(cid, [...(byCourse.get(cid) ?? []), a]);
     }
@@ -624,7 +763,7 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
       const progress = courseProgress(list, unitCountByVersion, { retakeIds });
       // ADR 0014 step 7: the retake state and the result it replaces, from
       // the one chain (officialHistory + officialRetakeState).
-      const history = officialHistory(scorable, snapshot?.rows ?? []);
+      const history = officialHistory(scorable, (snapshot?.rows ?? []).filter((g) => !contexts || g.context_key === LIBRARY));
       const retake = officialRetakeState(history);
       const replaced = retake.state === "in_progress" ? retake.current : retake.state === "completed" ? retake.previous : null;
       // The "stuck" clock (derive.ts: "opened Nd ago" under the progress
@@ -639,10 +778,7 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
       // "Completed in period" is dated by the OFFICIAL attempt (decision 1),
       // never by a practice run's completion.
       const officialCompletedAt = scoring.officialStatus !== null ? official?.completed_at ?? null : null;
-      // "Passed first time" = the learner's FIRST completed attempt passed
-      // (under best/latest policies the official attempt may be a later one).
-      const firstAttempt = list.find((a) => scoring.attemptNumber.get(a.id) === 1);
-      const passedFirstTime = !!firstAttempt && firstAttempt.success_status === "passed";
+      const passedFirstTime = passedFirst(list, scoring);
       const hasOfficial = scoring.officialStatus !== null;
       const passRequiredUnmet = passRequired.has(cid) && hasOfficial && scoring.officialStatus !== "passed";
       // A pass-required module is only "done" once passed (same rule as the
@@ -684,7 +820,26 @@ export async function computeLearnerInsights(svc: SupabaseClient, opts: InsightO
     });
 
     const paths: PathLine[] = [];
-    for (const [pid, info] of pathsByUser.get(uid) ?? new Map<string, { due: string | null; assignedAt: string | null }>()) {
+    for (const p of rulePaths.get(uid) ?? []) {
+      if (lensPath && p.path_id !== lensPath) continue;
+      const line = pathLineOf(p, {
+        name: pathName.get(p.path_id) ?? "Learning path",
+        active: activePath.has(p.path_id),
+        attempts: byPath.get(`path:${p.path_id}`) ?? [],
+        courseOf: courseOfVersion,
+        titleOf: (cid) => courseTitle.get(cid) ?? "Untitled course",
+        policyOf: (cid) => policies.get(cid) ?? DEFAULT_POLICY,
+        retakeIdsOf: (cid) => snapshots?.get(`${uid}:${cid}`)?.retakeIds ?? new Set<string>(),
+        releaseOf: (cid) => stepRelease.get(`${p.path_id}:${cid}`) ?? null,
+        activeCourses: activeCourse,
+        sequenceMode: sequenceOf.get(p.path_id) ?? null,
+        nowIso,
+        unreadable: historyUnavailable,
+      });
+      if (line) paths.push(line);
+    }
+    if (contexts) paths.sort((a, b) => a.name.localeCompare(b.name));
+    else for (const [pid, info] of pathsByUser.get(uid) ?? new Map<string, { due: string | null; assignedAt: string | null }>()) {
       if (lensPath && pid !== lensPath) continue;
       if (lensCourse || lensJourney) continue;
       const steps = coursesOfPath.get(pid) ?? [];
@@ -749,6 +904,12 @@ const IDS_BESIDE_LEARNERS = 100;
  * computeLearnerInsights, because ADR 0024's guard admits no new file that
  * works out an official result (tests/unit/revision-listing.test.ts, part
  * (vii)); the status is scoreLine's, the Report Card's own.
+ *
+ * Library courses only (ADR 0024 step 49): where attempts have a context
+ * (0107), only an assignment of the course itself and an attempt in the
+ * Library give a line, as on the card. A path gives none, so its paths are not
+ * read. Everything below about paths is for a database without 0107, whose
+ * card shows a path's courses as course lines. `contexts` holds the decision.
  *
  * Inactive content reminds nobody (ADR 0024, note of 2026-11-14, O5-f (2)):
  * its launch is refused, so the mail's link would open nothing. The Report
@@ -844,11 +1005,14 @@ export async function readCourseReminderLines(
   );
   // b. The learners' rows on them: any row gives a line (previews are not read), but one made in an inactive path.
   const rowsOf = new Map<string, AttemptRow[]>();
+  let contexts: boolean | null = null;
   if (versions.length > 0) {
-    for (const r of await fetchAttemptRows(svc, orgId, users, count, versions.map((v) => v.id))) {
+    const read = await fetchAttemptRows(svc, orgId, users, count, versions.map((v) => v.id));
+    contexts = read.contexts;
+    for (const r of read.rows) {
       if (!named.has(r.user_id)) continue;
       (rowsOf.get(r.user_id) ?? rowsOf.set(r.user_id, []).get(r.user_id)!).push(r);
-      if (!r.learning_path_id) hasLine.add(r.user_id);
+      if (contexts || !r.learning_path_id) hasLine.add(r.user_id);
     }
     const onPaths = open().flatMap((u) => (rowsOf.get(u) ?? []).map((r) => ({ user: u, path: r.learning_path_id as string })));
     for (const part of chunk([...new Set(onPaths.map((r) => r.path))], 150)) {
@@ -877,7 +1041,9 @@ export async function readCourseReminderLines(
   }
   // e and f. The paths that give the course: a released step, an active path of this organisation.
   const paths: string[] = [];
-  if (open().length > 0) {
+  // A course without a version has no attempts to tell, so the database is asked.
+  if (contexts === null && open().length > 0) contexts = await hasContexts(svc, orgId, count);
+  if (!contexts && open().length > 0) {
     const steps = await all<{ path_id: string; release_at: string | null }>("learning_path_courses", (from, to) =>
       svc.from("learning_path_courses").select("path_id, release_at").eq("course_id", courseId).order("path_id").range(from, to)
     );
@@ -926,6 +1092,17 @@ export async function readCourseReminderLines(
     lines.set(u, { status: scoreLine(mine, DEFAULT_POLICY, retakeIds).status });
   }
   return lines;
+}
+
+/** Whether attempts have a context (0107): one call, two on a database without it. Any other error throws. */
+async function hasContexts(svc: SupabaseClient, orgId: string, countCall?: () => unknown): Promise<boolean> {
+  const state: ContextFilterState = { applies: null };
+  const { error } = await readWithContextFilter(state, (apply) => {
+    countCall?.();
+    return withoutPreviews(svc.from("course_attempts").select("id").eq("organization_id", orgId), apply).limit(1);
+  });
+  if (error) throw new Error(`course_attempts: ${error.message}`);
+  return state.applies === true;
 }
 
 /** Org-wide fail rate per course from the nightly matview (fail-soft: absent/unrefreshed → empty). */

@@ -597,6 +597,8 @@ What this note does not change. The six answers of 2026-11-25. No role or permis
 
 This narrows the row for phase 7 in the table of section 1: the pilot has the course and path reports without these five items. The six answers of 2026-11-25 stand. No role or permission changes. No production action is approved by this note.
 
+**Note 2027-01-01 (pointer: the Manager Report Card and the manager's reminder in the pilot).** ADR 0024's note of this date holds the card as built. For the pilot: a learning path is one item on a manager's card, judged by the path rule; the manager's "send reminder now" reaches Library courses only, which is what step 5's closing list owed to phase 7; and no reminder mail for a learning path exists. Release 2 gains two items with it: the results of a journey's days in the card's averages and first-time passes, with the journey lens, before the Journeys switch goes on; and a reminder for a learning path, if the owner asks for one. No production action is approved by this note.
+
 ## References
 
 - ADR 0024, `docs/adr/0024-three-independent-learning-products.md`: D3, D4, D8, D11; section A; section F (steps 33 to 36); steps 31, 40, 46, 48, 57, 64, 72, 73, 74, 74a, 76, 84, 85, 98, 99; section L; section T (steps 87 to 89); rows R3, R4, R5, R6, R8, R12, R19; decisions A17 and A21; the notes of 2026-11-15 (P2-6) and 2026-11-16 (step 16).

@@ -142,9 +142,11 @@ export type OptionalFilterState = { applies: boolean | null };
  * missing-column error included, is returned as it is. Any other error
  * decides nothing and is returned as it is, so the caller keeps its own
  * error path and a transient error is never retried without the filter.
+ * `column` may be a list, for columns that came in one migration: any of them
+ * missing means that none is there.
  */
 export async function readWithOptionalFilter<R extends { error: PgError }>(
-  column: string,
+  column: string | readonly string[],
   state: OptionalFilterState,
   read: (apply: boolean) => PromiseLike<R>
 ): Promise<R> {
@@ -152,7 +154,7 @@ export async function readWithOptionalFilter<R extends { error: PgError }>(
   const res = await read(true);
   if (state.applies === null) {
     if (!res.error) state.applies = true;
-    else if (isMissingColumn(res.error, column)) {
+    else if ((typeof column === "string" ? [column] : column).some((c) => isMissingColumn(res.error, c))) {
       state.applies = false;
       return await read(false);
     }
@@ -634,23 +636,31 @@ export async function unusedGrantFor(svc: AnyClient, userId: string, courseId: s
  * Course ids configured "pass required" among the given ids; empty set on a pre-0081 database.
  * `countCall` (ADR 0029 rule FP2), when given, is called before each call.
  */
-export async function fetchPassRequired(client: AnyClient, courseIds: string[], countCall?: () => unknown): Promise<Set<string>> {
+export async function fetchPassRequired(
+  client: AnyClient,
+  courseIds: string[],
+  countCall?: () => unknown,
+  readFailed?: (error: unknown) => void
+): Promise<Set<string>> {
   const out = new Set<string>();
   const ids = [...new Set(courseIds.filter(Boolean))];
   if (ids.length === 0) return out;
+  let failure: unknown = null;
   try {
-    for (let i = 0; i < ids.length; i += 300) {
+    for (let i = 0; failure === null && i < ids.length; i += 300) {
       countCall?.();
       const { data, error } = await client
         .from("courses")
         .select("id, pass_required")
         .in("id", ids.slice(i, i + 300))
         .eq("pass_required", true);
-      if (error) return out;
-      for (const r of (data ?? []) as Array<{ id: string }>) out.add(r.id);
+      if (error) failure = error;
+      else for (const r of (data ?? []) as Array<{ id: string }>) out.add(r.id);
     }
-  } catch {
-    /* pre-0081 */
+  } catch (e) {
+    /* pre-0081, or the call threw */
+    failure = e;
   }
+  if (failure !== null) readFailed?.(failure);
   return out;
 }

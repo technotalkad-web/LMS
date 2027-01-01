@@ -95,6 +95,8 @@ export type World = {
   allSettings: Row[] | null;
   /** Tables that answer as not on this database (PGRST205). */
   missingTables: string[];
+  /** A database without 0107: a read of course_attempts that names context_kind answers a missing column (42703). */
+  noContexts: boolean;
   /** notification_log's rows: every insert lands here with its time. */
   log: Row[];
   /** A database call's answer is handed back after this many milliseconds; 0: after one turn of the event loop. */
@@ -163,6 +165,7 @@ export function freshWorld(over: Partial<World> = {}): World {
     otherSent: {},
     allSettings: null,
     missingTables: [],
+    noContexts: false,
     log: [],
     readDelayMs: 0,
     failWrite: null,
@@ -381,6 +384,7 @@ const serve = async (input: RequestInfo | URL, init?: RequestInit): Promise<Resp
     }
     return json(answer);
   }
+  if (world.noContexts && table === "course_attempts" && url.search.includes("context_kind")) return json({ code: "42703", message: "column course_attempts.context_kind does not exist" }, 400);
   if (world.missingTables.includes(table)) return json({ code: "PGRST205", message: `Could not find the table 'public.${table}' in the schema cache` }, 404);
   if (method !== "GET" && method !== "HEAD" && !table.startsWith("rpc/") && world.failWrite?.(req)) return json({ code: "XX000", message: "stub write failure" }, 500);
   if (table === "notification_settings") {

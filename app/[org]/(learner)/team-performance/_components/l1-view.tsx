@@ -9,6 +9,7 @@ import {
   SEVERITY_META,
 } from "@/lib/manager/report-card";
 import { SEVERITY_RANK, type LearnerInsight } from "@/lib/manager/types";
+import { countedOf } from "@/lib/manager/derive";
 import type { Catalog } from "@/lib/manager/insights";
 import { Card, Dot, Pill, SEVERITY_TONE, StatusPill, relativeDays } from "./ui";
 import { ActionButton, RaiseTicketButton, ReportFilters } from "./report-card-client";
@@ -152,6 +153,7 @@ export function L1View(p: L1ViewProps) {
                             ))}
                           </div>
                         )}
+                        {g.note && <p className="text-[11px] text-muted mt-1.5">{g.note}</p>}
                       </div>
                     ))}
                 </div>
@@ -248,7 +250,7 @@ export function L1View(p: L1ViewProps) {
             </Card>
             <Card eyebrow={period.days ? `Last ${period.days} days` : "All time"}>
               <ul className="space-y-1.5 text-sm">
-                <li className="flex justify-between"><span>Courses completed</span><span className="tabular-nums font-medium">{summary.coursesCompleted}{summary.completionsDelta !== null ? <span className={`ml-2 text-xs ${summary.completionsDelta >= 0 ? "text-emerald-700" : "text-red-700"}`}>{summary.completionsDelta >= 0 ? "+" : ""}{summary.completionsDelta} vs previous</span> : null}</span></li>
+                <li className="flex justify-between"><span>{learners.some((l) => countedOf(l).itemPaths.length > 0) ? "Courses and learning paths completed" : "Courses completed"}</span><span className="tabular-nums font-medium">{summary.itemsCompleted}{summary.completionsDelta !== null ? <span className={`ml-2 text-xs ${summary.completionsDelta >= 0 ? "text-emerald-700" : "text-red-700"}`}>{summary.completionsDelta >= 0 ? "+" : ""}{summary.completionsDelta} vs previous</span> : null}</span></li>
                 <li className="flex justify-between"><span>Assessments passed first time</span><span className="tabular-nums font-medium">{summary.passedFirstTime}{period.days ? "" : ` / ${summary.assessmentsWithResult}`}</span></li>
                 <li className="flex justify-between"><span>Journey missions done</span><span className="tabular-nums font-medium">{summary.journeyMissions}</span></li>
                 <li className="flex justify-between"><span>Active this week</span><span className="tabular-nums font-medium">{readable.filter((l) => l.activeLast7d).length} / {readable.length}</span></li>

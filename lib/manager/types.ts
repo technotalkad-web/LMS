@@ -112,6 +112,29 @@ export type CourseLine = {
   historyUnavailable?: boolean;
 };
 
+/** One step of a path line, from the path's own attempts (ADR 0024). */
+export type PathLineStep = {
+  courseId: string;
+  title: string;
+  done: boolean;
+  /** Not done, the standing result is a fail, and no granted retake runs. */
+  failed: boolean;
+  /** The standing result, null while there is none. */
+  result: "passed" | "failed" | "completed" | null;
+  /** Its score 0–100. */
+  score: number | null;
+  /** When the standing result was reached. */
+  completedAt: string | null;
+  /** The learner's first completed attempt on the step passed. */
+  passedFirstTime: boolean;
+};
+
+/**
+ * A learning path of a learner. With `status` the line is one item of the
+ * card, judged by the path rule (ADR 0024). Without it the database has no
+ * attempt contexts (before 0107): the path's courses are course lines then,
+ * and the line says how many of them are done.
+ */
 export type PathLine = {
   pathId: string;
   name: string;
@@ -119,6 +142,35 @@ export type PathLine = {
   stepsDone: number;
   dueAt: string | null;
   overdue: boolean;
+  status?: "not_started" | "in_progress" | "failed" | "completed";
+  /** The path was completed; it stays so while a granted retake runs. */
+  completed?: boolean;
+  completedAt?: string | null;
+  assignedAt?: string | null;
+  /** The newest activity in the path. */
+  lastActivity?: string | null;
+  steps?: PathLineStep[];
+  /**
+   * The learner can go on today: a step can be started now (pathDisplay, as
+   * the learner's path page shows it), or a granted retake runs. Without it the
+   * path is not flagged overdue, stuck or not started. The status, `overdue`
+   * and the completion stay the path rule's. Like the two fields below it is
+   * of every step, and it is stored: a hidden step changes none of them.
+   */
+  canStart?: boolean;
+  /** Since when: the earliest release date of the steps that can be started; null when one has none or a granted retake runs. */
+  canStartSince?: string | null;
+  /** No step is done, none can be started, and it was not completed: no item of the card, and no flag. Its results count. */
+  noItem?: boolean;
+  /**
+   * How many steps the manager may not see (withoutHiddenSteps in coverage.ts;
+   * never in the stored card). They are not in `steps`: nothing of them is
+   * kept but this number, and whether one of them is failed.
+   */
+  hiddenSteps?: number;
+  hiddenFailed?: boolean;
+  /** The path is switched off: shown because the learner did something in it, counted and flagged nowhere. */
+  inactive?: boolean;
   /** The grant read failed: stepsDone and overdue are not computed and the path list prints the text. */
   historyUnavailable?: boolean;
 };
@@ -141,7 +193,7 @@ export type LearnerInsight = {
   completed: number;
   /** 0–100, null when nothing is assigned. */
   completionPct: number | null;
-  /** Mean official score over courses with an official result, 0–100. */
+  /** Mean official score over every result: Library courses and path steps, 0–100. */
   avgScore: number | null;
   assessmentsWithResult: number;
   passedFirstTime: number;
@@ -204,6 +256,8 @@ export type ExceptionGroup = {
   suggestion: string;
   /** Primary + secondary buttons the UI renders. */
   actions: ExceptionAction[];
+  /** What the buttons leave out (REMINDER_COURSES_ONLY). */
+  note?: string;
 };
 
 /** A person a ticket may name (id + display name; the server re-checks the id). */
@@ -242,7 +296,8 @@ export type Struggle = {
 
 export type PeriodSummary = {
   days: number | null;
-  coursesCompleted: number;
+  /** Library courses and learning paths completed. */
+  itemsCompleted: number;
   passedFirstTime: number;
   assessmentsWithResult: number;
   journeyMissions: number;
@@ -292,7 +347,7 @@ export type TeamCard = {
   inactive: number;
   needsSupport: number;
   /** Most-failed module in this team, if any. */
-  topFailed: { id: string; title: string; n: number } | null;
+  topFailed: { id: string; kind: "course" | "path"; title: string; n: number } | null;
   /** Completions this period minus the previous period (null for all time). */
   completionsDelta: number | null;
   /** People in the team with at least one exception (for a ticket raised about the team). */

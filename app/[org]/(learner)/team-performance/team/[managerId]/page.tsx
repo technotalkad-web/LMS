@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireOrgAccess } from "@/lib/auth/require-org-access";
+import { withinLimit } from "../../_components/within-limit";
 import { loadManagerContext, teamOf } from "@/lib/manager/access";
 import { computeLearnerInsights } from "@/lib/manager/insights";
 import { lensVisible, loadCoverage, scopeForManager } from "@/lib/manager/coverage";
@@ -16,21 +17,19 @@ export const dynamic = "force-dynamic";
  * viewer's own hierarchy (the viewer's own direct team included). Anything
  * else is not found, never a leak.
  */
-export default async function TeamDrillDownPage({
-  params,
-  searchParams,
-}: {
+type Props = {
   params: Promise<{ org: string; managerId: string }>;
   searchParams?: Promise<{ period?: string; content?: string; status?: string }>;
-}) {
+};
+
+export default async function TeamDrillDownPage(props: Props) {
+  return withinLimit((svc) => teamDrillDown(props, svc));
+}
+
+async function teamDrillDown({ params, searchParams }: Props, svc: SupabaseClient) {
   const { org: orgSlug, managerId } = await params;
   const sp = (await searchParams) ?? {};
   const { user, org } = await requireOrgAccess(orgSlug);
-  const svc = createServiceClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { persistSession: false } }
-  );
   const ctx = await loadManagerContext(svc, org.id, user.id);
   const team = ctx.isManager ? teamOf(ctx, managerId) : null;
   if (!team) notFound();

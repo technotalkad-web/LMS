@@ -38,6 +38,12 @@
  * own checks that the budget's count is the calls really made, in every
  * world, so a read left uncounted shows.
  *
+ * A path gives no line (ADR 0024 step 49): where attempts have a context
+ * (0107) the steps e to h are not made, and who holds the course through a
+ * path only is "not assigned this course". On a database without 0107 they
+ * are made as before, one call later: the read for the contexts is made again
+ * without them.
+ *
  * Inactive content reminds nobody (ADR 0024 O5-f (2)): an inactive course,
  * and a course opened only in an inactive path, whatever was opened there.
  *
@@ -137,7 +143,7 @@ type Kind = "plain" | "opened" | "finished" | "dynamic" | "pathDynamic" | "every
  * line reads more pages. `extraTeamRows`: that many more team rows on
  * COURSE, for teams of nobody named (a second page of the course's rows).
  */
-function seed(n: number, opts: { kind?: Kind; others?: number; extraTeamRows?: number } = {}) {
+function seed(n: number, opts: { kind?: Kind; others?: number; extraTeamRows?: number; noContexts?: boolean } = {}) {
   const team = Array.from({ length: n }, (_, i) => learner(i + 1));
   const kind = opts.kind ?? "plain";
   let seq = 0;
@@ -201,6 +207,7 @@ function seed(n: number, opts: { kind?: Kind; others?: number; extraTeamRows?: n
   }
   for (let i = 0; i < (opts.extraTeamRows ?? 0); i++) courseRows.push(courseRow({ assignee_type: "team", team_id: `0d100000-0000-4000-8000-${String(i + 1).padStart(12, "0")}` }));
   freshWorld({
+    noContexts: opts.noContexts ?? false,
     members: [
       { organization_id: ORG, user_id: MANAGER, role: "user", status: "active" },
       ...team.map((user_id, i) => ({ organization_id: ORG, user_id, role: "user", status: "active", line_manager_id: MANAGER, business_vertical: vertical.get(user_id) ?? (i % 2 === 0 ? "V1" : "V2") })),
@@ -294,18 +301,23 @@ async function main() {
     // The worlds of the note's sums (part 1, point 7). Measured; each row
     // within the note's rules: within 40, somebody due is emailed, and the
     // read's calls are the same for a team of 20 and of 50.
-    const SUMS: Array<[Kind, string, number, number, number, number, (n: number) => string[]]> = [
+    const SUMS: Array<[Kind, string, number, number, number, number, (n: number) => string[], "without 0107"?]> = [
       ["opened", "each has opened it, nobody has finished it", 2, 14, 10, 37, () => []],
       ["plain", "each by a row of their own, nobody has opened it", 3, 15, 9, 35, () => []],
       ["finished", "the same, and somebody has finished it", 4, 16, 9, 36, () => ["1 skipped: already completed"]],
-      ["dynamic", "only through a dynamic group, the course on no path", 7, 19, 7, 37, () => []],
-      ["pathDynamic", "only through a path that a dynamic group is assigned", 10, 22, 5, 36, () => []],
-      ["every", "every step: a team, a static and a dynamic group, a path, a finished learner", 13, 25, 3, 37, (n) => ["1 skipped: already completed", `${n - 12} skipped: not assigned this course`]],
+      ["dynamic", "only through a dynamic group, the course on no path", 6, 18, 8, 37, () => []],
+      ["pathDynamic", "only through a path that a dynamic group is assigned", 4, 16, 0, 16, (n) => [`${n} skipped: not assigned this course`]],
+      ["every", "a team, a static and a dynamic group, a finished learner, and a path that gives nobody a line", 9, 21, 5, 35, (n) => ["1 skipped: already completed", `${n - 9} skipped: not assigned this course`]],
+      ["plain", "each by a row of their own, nobody has opened it", 4, 16, 9, 36, () => [], "without 0107"],
+      ["dynamic", "only through a dynamic group, the course on no path", 8, 20, 6, 37, () => [], "without 0107"],
+      ["pathDynamic", "only through a path that a dynamic group is assigned", 11, 23, 5, 37, () => [], "without 0107"],
+      ["every", "every step: a team, a static and a dynamic group, a path, a finished learner", 14, 26, 2, 37, (n) => ["1 skipped: already completed", `${n - 12} skipped: not assigned this course`], "without 0107"],
     ];
-    for (const [kind, label, reader, before, emailed, total, others] of SUMS) {
+    for (const [kind, label, reader, before, emailed, total, others, old] of SUMS) {
+      const noContexts = old !== undefined;
       for (const n of [20, 50]) {
-        console.log(`\nPOST /api/manager/remind, a course target, a team of ${n}: ${label}`);
-        const team = seed(n, { kind });
+        console.log(`\nPOST /api/manager/remind, a course target, a team of ${n}: ${label}${old ? ` (${old})` : ""}`);
+        const team = seed(n, { kind, noContexts });
         const r = await remind(bodyFor("course", team));
         const o = outcome((r.body.results as Row[] | undefined) ?? []);
         const m = measure();
@@ -316,8 +328,8 @@ async function main() {
           [o.sent, o.left, o.other], [emailed, due - emailed, others(n)]);
         eq("…a notification_log row for each one emailed, and none for the rest", world.log.filter((x) => x.status === "sent").length, emailed);
       }
-      console.log(`\nauthorizeManager and sendReminders, a course target, a team of 20 (${kind}): the budget holds every call`);
-      const team = seed(20, { kind });
+      console.log(`\nauthorizeManager and sendReminders, a course target, a team of 20 (${kind}${old ? `, ${old}` : ""}): the budget holds every call`);
+      const team = seed(20, { kind, noContexts });
       const { budget, error } = await direct(bodyFor("course", team));
       eq("the budget's count is the calls made, with the middleware's, and at most 40; none of the Report Card's own reads (the policies, the visits, the benchmark, the journeys), the addresses read once",
         [error, budget.calls, budget.calls <= 40, calls.filter((c) => ["rpc/effective_attempt_policies", "revision_visits", "mv_course_performance", "journey_enrollments", "profiles"].includes(c.table)).length],
@@ -361,19 +373,19 @@ async function main() {
     }
 
     // The edge of the first send (roomForFirstSend): it needs 10 calls of
-    // room after the reads. Every step's 25 before the run, plus the
-    // reporting line's pages beyond the first: six pages of members make 30
-    // (the last count that still mails), seven make 31, where the run is not
+    // room after the reads. Every step's 26 before the run without 0107, plus
+    // the reporting line's pages beyond the first: five pages of members make
+    // 30 (the last count that still mails), six make 31, where the run is not
     // opened and every learner due is answered as left for room.
-    for (const [pages, others, before, mailed] of [[6, 5_500, 30, true], [7, 6_500, 31, false]] as const) {
+    for (const [pages, others, before, mailed] of [[5, 4_500, 30, true], [6, 5_500, 31, false]] as const) {
       console.log(`\nPOST /api/manager/remind, a course target, every step, a team of 20 in an organisation of ${pages} pages of members`);
-      const team = seed(20, { kind: "every", others });
+      const team = seed(20, { kind: "every", others, noContexts: true });
       const r = await remind(bodyFor("course", team));
       const o = outcome((r.body.results as Row[] | undefined) ?? []);
       const m = measure();
-      eq(`200; the read 13 calls, ${before} before the run, within 40; ${mailed ? "the run opened and somebody emailed" : "the run not opened: nobody emailed, all 11 due told that trying again will not help"}`,
+      eq(`200; the read 14 calls, ${before} before the run, within 40; ${mailed ? "the run opened and somebody emailed" : "the run not opened: nobody emailed, all 11 due told that trying again will not help"}`,
         [r.status, m.reader, m.beforeRun, o.total <= 40, opened(), o.sent > 0, o.sent + o.left, o.other],
-        [200, 13, before, true, mailed, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "8 skipped: not assigned this course"]]);
+        [200, 14, before, true, mailed, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "8 skipped: not assigned this course"]]);
       if (!mailed) {
         eq("…the whole request is its reads: no send, no log row, no state written", [o.total, ...nothingDone()], [before, 0, 0, 0, false]);
         const again = await remind(bodyFor("course", team));
@@ -383,18 +395,18 @@ async function main() {
     }
 
     // The read's most calls: every step, and one learner whose only row was made in an inactive path (its path is one read more).
-    for (const [pages, others, before, mailed] of [[1, 0, 26, true], [5, 4_500, 30, true], [6, 5_500, 31, false]] as const) {
+    for (const [pages, others, before, mailed] of [[1, 0, 27, true], [4, 3_500, 30, true], [5, 4_500, 31, false]] as const) {
       console.log(`\nPOST /api/manager/remind, a course target, every step and a row of an inactive path, a team of 50, ${pages} page(s) of members`);
-      const team = seed(50, { kind: "every", others });
+      const team = seed(50, { kind: "every", others, noContexts: true });
       const gone = "0e600000-0000-4000-8000-000000000001";
       world.tables.learning_paths.push({ id: gone, organization_id: ORG, name: "Path Gone", is_active: false });
       world.tables.course_attempts.push({ ...world.tables.course_attempts[0], id: "0e600000-0000-4000-8000-000000000002", user_id: team[49], completion_status: "incomplete", success_status: "unknown", status: "in_progress", completed_at: null, context_kind: "path", learning_path_id: gone });
       const r = await remind(bodyFor("course", team));
       const o = outcome((r.body.results as Row[] | undefined) ?? []);
       const m = measure();
-      eq(`200; the read 14 calls, ${before} before the run, within 40; ${mailed ? "somebody emailed" : "nobody emailed, all 11 due told that trying again will not help"}; the learner of the inactive path skipped with the unassigned`,
+      eq(`200; the read 15 calls, ${before} before the run, within 40; ${mailed ? "somebody emailed" : "nobody emailed, all 11 due told that trying again will not help"}; the learner of the inactive path skipped with the unassigned`,
         [r.status, m.reader, m.beforeRun, o.total <= 40, o.sent > 0, o.sent + o.left, o.other],
-        [200, 14, before, true, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "38 skipped: not assigned this course"]]);
+        [200, 15, before, true, mailed, mailed ? 11 : 0, ["1 skipped: already completed", ...(mailed ? [] : [`11 failed: ${TOO_MUCH}`]), "38 skipped: not assigned this course"]]);
     }
 
     {
@@ -417,7 +429,7 @@ async function main() {
         for (const r of world.tables.course_attempts) Object.assign(r, { context_kind: "path", learning_path_id: PATH });
       }, "not assigned this course"],
     ] as const) {
-      const team = seed(5, { kind: "opened" });
+      const team = seed(5, { kind: "opened", noContexts: true });
       arrange();
       const r = await remind(bodyFor("course", team));
       eq(`${name}: 200, everybody skipped, "${reason}"; nothing sent, no log row, no state written, no run opened`,
@@ -426,6 +438,22 @@ async function main() {
       for (const p of world.tables.learning_paths) p.is_active = true;
       const again = await remind(bodyFor("course", team));
       eq("…made active again: everybody is emailed", outcome((again.body.results as Row[] | undefined) ?? []).sent, 5);
+    }
+
+    {
+      // With 0107 an active path gives no line either: assigned, and opened there by everybody.
+      const team = seed(5, { kind: "pathDynamic" });
+      world.tables.course_attempts = team.map((user_id, i) => ({
+        id: `0e700000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`, organization_id: ORG, user_id, course_version_id: VERSION, status: "in_progress", completion_status: "in_progress", success_status: "unknown",
+        is_revision: false, context_kind: "path", context_key: `path:${PATH}`, learning_path_id: PATH,
+      }));
+      const r = await remind(bodyFor("course", team));
+      eq("a course each holds and has opened in an active path only: everybody \"not assigned this course\", nothing sent, no run opened",
+        [r.status, outcome((r.body.results as Row[] | undefined) ?? []).other, ...nothingDone()], [200, ["5 skipped: not assigned this course"], 0, 0, 0, false]);
+      eq("…and no path is read", calls.filter((c) => c.table.startsWith("learning_path")).length, 0);
+      world.tables.course_attempts[0] = { ...world.tables.course_attempts[0], context_kind: "individual", context_key: "individual", learning_path_id: null };
+      const again = outcome(((await remind(bodyFor("course", team))).body.results as Row[] | undefined) ?? []);
+      eq("…the one who opened it in the Library is emailed, the others are not", [again.sent, again.other], [1, ["4 skipped: not assigned this course"]]);
     }
 
     console.log("\nPOST /api/manager/remind, a course target: a failed read of the reminder's, step by step (part 1, point 9)");
@@ -447,9 +475,10 @@ async function main() {
         ["m, the grants", (c) => c.table === "attempt_requests"],
       ];
       for (const [step, failing] of STEPS) {
-        const team = seed(20, { kind: "every" });
+        const team = seed(20, { kind: "every", noContexts: /^[e-h],/.test(step) });
         let hit = 0;
-        answerRead = (c) => (failing(c) ? (hit++, fail) : null);
+        const world0107 = (c: Call) => world.noContexts && c.table === "course_attempts" && c.query.includes("context_");
+        answerRead = (c) => (failing(c) && !world0107(c) ? (hit++, fail) : null);
         const r = await remind(bodyFor("course", team));
         eq(`${step} fails: 503 with the words; the read was made; nothing sent, no log row, no state written, no run opened`,
           [r.status, r.body.error, hit > 0, ...nothingDone()], [503, UNREADABLE, true, 0, 0, 0, false]);
@@ -489,7 +518,6 @@ async function main() {
         c.table === table && when(c) ? { status: 400, body: { code: "42703", message: `column ${table}.${column} does not exist` } } : null;
       const CASES: Array<[string, () => void, number]> = [
         ["a database without is_revision (0103): the learners' rows read again without it", () => { answerRead = missingColumn("is_revision", "course_attempts", (c) => c.select.includes("is_revision")); }, 1],
-        ["a database without context_kind (0107): the learners' rows read again without the preview filter", () => { answerRead = missingColumn("context_kind", "course_attempts", (c) => c.query.includes("context_kind=neq.preview")); }, 1],
         ["a database without reissued_from (0103): the grants read again without it", () => { answerRead = missingColumn("reissued_from", "attempt_requests", (c) => c.select.includes("reissued_from")); }, 1],
         ["a database without department (0096): the member fields read again without it", () => { answerRead = missingColumn("department", "organization_members", (c) => c.select.includes("job_role") && c.select.includes("department")); }, 1],
         ["a database without attempt_requests (before 0083): no grants", () => { world.missingTables = ["attempt_requests"]; }, 0],
@@ -500,9 +528,9 @@ async function main() {
         const r = await remind(bodyFor("course", team));
         const o = outcome((r.body.results as Row[] | undefined) ?? []);
         const m = measure();
-        eq(`${label}: 200, the read ${13 + more} calls, ${25 + more} before the run, the same answers but for room, somebody emailed, within 40`,
+        eq(`${label}: 200, the read ${9 + more} calls, ${21 + more} before the run, the same answers but for room, somebody emailed, within 40`,
           [r.status, m.reader, m.beforeRun, o.sent + o.left, o.other, o.sent > 0, o.total <= 40],
-          [200, 13 + more, 25 + more, baseline.outcome.sent + baseline.outcome.left, baseline.outcome.other, true, true]);
+          [200, 9 + more, 21 + more, baseline.outcome.sent + baseline.outcome.left, baseline.outcome.other, true, true]);
       }
       {
         seed(20, { kind: "every" });
