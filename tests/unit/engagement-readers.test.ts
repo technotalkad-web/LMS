@@ -181,6 +181,8 @@ console.log("\n(b) every engagement fold and open-row pick under app/ and lib/ s
       { kind: "not-a-fold", why: "journey day completions, which a revisit never writes (ADR 0014 step 12)" }),
     S("app/[org]/(learner)/courses/[courseId]/attempts/[attemptId]/page.tsx", 'const isReset = a.status === "abandoned" && a.completion_status !== "completed";',
       { kind: "not-a-fold", why: "one attempt's own label" }),
+    S("lib/preview/runs.ts", "lastActivityAt: r.last_activity_at ?? r.completed_at ?? r.started_at,",
+      { kind: "not-a-fold", why: "one preview's own date in Preview Reports (ADR 0024 step 84); both its reads take course previews only", guard: /(?:\.select\([^;]*REPORT_COLUMNS[^;]*\.eq\("context_kind", "preview"\)\s*\.eq\("preview_kind", "course"\)[\s\S]*){2}/ }),
     S("lib/xapi/process-statement.ts", 'if (isOutcome && aboutAu && r.completion_status !== "completed") {',
       { kind: "not-a-fold", why: "the statement processor's completion rule; revision rows never reach it (R-5)" }),
   ]);

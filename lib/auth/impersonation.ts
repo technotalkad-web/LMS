@@ -1,5 +1,5 @@
 import { cookies } from "next/headers";
-import { createClient as createServiceClient } from "@supabase/supabase-js";
+import { createClient as createServiceClient, isAuthSessionMissingError } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/server";
 import crypto from "crypto";
 
@@ -91,42 +91,47 @@ export type ImpersonationSession = {
 
 /**
  * The signed-in user's id, verified by the auth server (getUser, never the
- * unverified getSession), or null when signed out or when the check fails.
+ * unverified getSession); null when nobody is signed in, "unreadable" when
+ * the check fails.
  */
-async function signedInUserId(): Promise<string | null> {
+async function signedInUserId(): Promise<string | null | "unreadable"> {
   try {
     const supabase = await createClient();
     const {
       data: { user },
       error,
     } = await supabase.auth.getUser();
-    if (error || !user) return null;
-    return user.id;
+    if (user && !error) return user.id;
+    return isAuthSessionMissingError(error) ? null : "unreadable";
   } catch {
-    return null;
+    return "unreadable";
   }
 }
 
 /**
  * Read the impersonation session from the request cookies, validating
- * the HMAC and re-checking the DB row. Returns null if missing,
- * forged, expired, ended or revoked, and null unless the signed-in user
- * is the platform owner who started it (actor_user_id).
+ * the HMAC and re-checking the DB row. "none" if missing, forged,
+ * expired, ended or revoked, and "none" unless the signed-in user is the
+ * platform owner who started it (actor_user_id). "unreadable" when the
+ * cookie is well signed and the user check or the row read failed, so
+ * nobody can say whether a session is on: for a caller that must refuse
+ * then. Every other caller uses getImpersonation().
  *
  * Read-only: it never writes a cookie, because Server Components call it
  * and their cookies cannot be changed. A cookie it ignores is removed by
  * the end paths below or by its own 60-minute expiry.
  */
-export async function getImpersonation(): Promise<ImpersonationSession | null> {
+export async function readImpersonation(): Promise<ImpersonationSession | "none" | "unreadable"> {
   const jar = await cookies();
   const raw = jar.get(COOKIE_NAME)?.value;
-  if (!raw) return null;
+  if (!raw) return "none";
   const id = unpack(raw);
-  if (!id) return null;
+  if (!id) return "none";
 
   // Only a well-signed cookie costs the user check and the row read.
   const userId = await signedInUserId();
-  if (!userId) return null;
+  if (userId === "unreadable") return "unreadable";
+  if (!userId) return "none";
 
   const svc = createServiceClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -134,7 +139,7 @@ export async function getImpersonation(): Promise<ImpersonationSession | null> {
     { auth: { persistSession: false } }
   );
 
-  const { data: row } = await svc
+  const { data: row, error } = await svc
     .from("platform_impersonation_sessions")
     .select(
       "id, actor_user_id, target_org_id, target_user_id, started_at, expires_at, ended_at, revoked_at"
@@ -143,7 +148,8 @@ export async function getImpersonation(): Promise<ImpersonationSession | null> {
     .eq("actor_user_id", userId)
     .maybeSingle();
 
-  if (!row) return null;
+  if (error) return "unreadable";
+  if (!row) return "none";
   const r = row as {
     id: string;
     actor_user_id: string;
@@ -155,9 +161,9 @@ export async function getImpersonation(): Promise<ImpersonationSession | null> {
     revoked_at: string | null;
   };
   // The query filters on the user too; this comparison is what decides.
-  if (r.actor_user_id !== userId) return null;
-  if (r.ended_at || r.revoked_at) return null;
-  if (new Date(r.expires_at).getTime() < Date.now()) return null;
+  if (r.actor_user_id !== userId) return "none";
+  if (r.ended_at || r.revoked_at) return "none";
+  if (new Date(r.expires_at).getTime() < Date.now()) return "none";
 
   return {
     id: r.id,
@@ -167,6 +173,12 @@ export async function getImpersonation(): Promise<ImpersonationSession | null> {
     started_at: r.started_at,
     expires_at: r.expires_at,
   };
+}
+
+/** The impersonation session, or null when readImpersonation() answers "none" or "unreadable". */
+export async function getImpersonation(): Promise<ImpersonationSession | null> {
+  const session = await readImpersonation();
+  return typeof session === "string" ? null : session;
 }
 
 /**
